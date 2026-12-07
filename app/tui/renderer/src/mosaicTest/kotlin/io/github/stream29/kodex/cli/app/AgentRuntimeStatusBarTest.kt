@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.testSuite
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.runMosaicTest
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture as startRpcFrontendFixture
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
@@ -14,11 +15,45 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val agentRuntimeStatusBarTest by testSuite {
+    test("busy recovery displays reconnecting instead of the previous running controls") {
+        val fixture = startRpcFrontendFixture(this)
+        try {
+            val underlying = requireNotNull(fixture.create().rootAgent.value)
+            val agent = object : AgentViewModel by underlying {
+                override val coreSync = MutableStateFlow(AgentCoreSyncState.Busy)
+            }
+            for (columns in listOf(40, 60, 80)) {
+                runMosaicTest {
+                    val state = AgentStateValue.Compacting
+                    val settings = agent.settings.value
+                    val snapshot = setContentAndSnapshot {
+                        io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                            AgentRuntimeStatusContent(
+                                agent, state, true, settings, 123L,
+                                MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
+                                {}, {},
+                            )
+                        }
+                    }
+                    assertTrue("Backend busy; reconnecting…" in snapshot, snapshot)
+                    assertFalse("[Stop]" in snapshot || "123t" in snapshot, snapshot)
+                    assertEquals(
+                        agentRuntimeStatusBarRows(
+                            columns, state, true, settings, 123L,
+                            agent.environmentId.value, agent.environment.value, coreSync = AgentCoreSyncState.Busy,
+                        ),
+                        snapshot.lines().size,
+                    )
+                }
+            }
+        } finally { fixture.closeAndJoin() }
+    }
     test("runningAgentHidesOnlyCompact") {
         assertTrue(compactVisible(false))
         assertFalse(compactVisible(true))

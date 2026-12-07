@@ -33,6 +33,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -55,12 +56,17 @@ public actual fun CoroutineScope.openHttpOutput(
     onStateFailure: (Throwable) -> Unit,
 ): HttpOutput = HttpOutputImpl(this, agentId, runtime, initialSnapshot, onStateFailure)
 
+internal fun CoroutineScope.projectHttpOutput(
+    agentId: AgentId, runtime: AgentBusiness, initialSnapshot: AgentStateSnapshot, snapshots: Flow<AgentStateSnapshot>,
+): HttpOutput = HttpOutputImpl(this, agentId, runtime, initialSnapshot, {}, snapshots)
+
 private class HttpOutputImpl(
     parentScope: CoroutineScope,
     private val agentId: AgentId,
     private val runtime: AgentBusiness,
     initialSnapshot: AgentStateSnapshot,
     private val onStateFailure: (Throwable) -> Unit,
+    snapshots: Flow<AgentStateSnapshot> = runtime.getStateFlow(agentId),
 ) : HttpOutput {
     private sealed interface SlotModel {
         val slot: OutputSlot
@@ -109,7 +115,7 @@ private class HttpOutputImpl(
                 applySnapshotLocked(initialSnapshot)
             }
             try {
-                runtime.getStateFlow(agentId).collect { next ->
+                snapshots.collect { next ->
                     stateMutex.withLock {
                         applySnapshotLocked(next)
                     }
@@ -255,7 +261,7 @@ private class HttpOutputImpl(
                     stateMutex.withLock {
                         if (closed || currentNonce != nonce) return@withLock
                         val active = slots[model.slot] as? SlotModel.Text ?: return@withLock
-                        if (active.textKey != textKey || active.unavailable) return@withLock
+                        if (active !== model || active.textKey != textKey || active.unavailable) return@withLock
                         val nextBytes = try {
                             BusinessUtf8.advance(active.byteCount, chunk)
                         } catch (_: IllegalArgumentException) {
@@ -288,7 +294,7 @@ private class HttpOutputImpl(
                     stateMutex.withLock {
                         if (!closed && currentNonce == nonce) {
                             val active = slots[model.slot] as? SlotModel.Text
-                            if (active != null && active.textKey == textKey && !active.unavailable) {
+                            if (active === model && active.textKey == textKey && !active.unavailable) {
                                 markFieldUnavailableLocked(active)
                             }
                         }
@@ -684,7 +690,7 @@ private fun splitQualifiedName(rawName: String?): Pair<String?, String?> {
     }
 }
 
-private fun AgentStateSnapshot.toLegacyAgentStateValue(): AgentStateValue = when (this) {
+internal fun AgentStateSnapshot.toLegacyAgentStateValue(): AgentStateValue = when (this) {
     AgentStateSnapshot.Empty -> AgentStateValue.Empty
     AgentStateSnapshot.UserMessage -> AgentStateValue.UserMessage
     AgentStateSnapshot.AssistantMessage -> AgentStateValue.AssistantMessage

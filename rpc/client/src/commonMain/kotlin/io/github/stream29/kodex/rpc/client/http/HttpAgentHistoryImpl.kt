@@ -12,6 +12,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 
 public actual suspend fun CoroutineScope.httpCachedAgentStorage(
@@ -28,6 +29,32 @@ public actual suspend fun CoroutineScope.httpCachedAgentStorage(
         { nonce, from, to, types, limit -> historyRead { runtime.getLastCommitsIn(agentId, nonce, from, to, types, limit) } },
     ),
 )
+
+public actual fun CoroutineScope.httpCachedAgentStorage(
+    agentId: AgentId, runtime: AgentBusiness, nonce: StateFlow<Long>, latestIndex: StateFlow<Int>,
+    readEpoch: () -> Any?,
+): ObservableKodexAgentStorage = cachedAgentStorage(
+    agentId,
+    AgentHistoryReads(
+        { error("Page supplies its own cache nonce") },
+        { error("Page supplies its own cache nonce") },
+        { error("Page supplies its own history tail") },
+        { error("Page supplies its own history tail") },
+        { n, from, to, types -> pageRead { runtime.countCommitsIn(agentId, n, from, to, types) } },
+        { n, from, to, types, limit -> pageRead { runtime.getFirstCommitsIn(agentId, n, from, to, types, limit) } },
+        { n, from, to, types, limit -> pageRead { runtime.getLastCommitsIn(agentId, n, from, to, types, limit) } },
+    ),
+    nonce, latestIndex, readEpoch = readEpoch,
+)
+
+private inline fun <T> pageRead(read: () -> T): T = try {
+    read()
+} catch (failure: BusinessCallException) {
+    if ((failure.failure as? BusinessCallFailure.Reported)?.error?.code == BusinessErrorCode.CACHE_NONCE_MISMATCH) {
+        throw CacheNonceMismatch()
+    }
+    throw failure
+}
 
 private suspend inline fun <T> historyRead(read: () -> T): T = try {
     read()

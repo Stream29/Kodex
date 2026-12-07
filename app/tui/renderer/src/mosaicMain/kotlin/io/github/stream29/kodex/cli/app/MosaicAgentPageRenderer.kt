@@ -154,6 +154,7 @@ private fun measureAgentPage(
         environmentId = inputs.environmentId,
         environment = inputs.environment,
         workspaceSyncState = workspaceSyncState,
+        coreSync = inputs.coreSync,
     )
     val flexibleRows =
         (rows - HistoryComposerSeparatorRows - statusBarRows - composerStatusRows).coerceAtLeast(0)

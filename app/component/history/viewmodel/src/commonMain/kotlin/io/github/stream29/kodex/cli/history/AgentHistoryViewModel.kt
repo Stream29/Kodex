@@ -44,6 +44,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -109,6 +111,13 @@ internal class AgentHistoryViewModelImpl(
                 commands.send(HistoryCommand.Refresh(latestIndex))
             }
         }
+        agentState.readEpoch?.let { epochs ->
+            scope.launch {
+                epochs.drop(1).filterNotNull().collect {
+                    commands.send(HistoryCommand.Refresh(agentState.latestIndex.value))
+                }
+            }
+        }
         agentState.cacheNonce?.let { nonce ->
             scope.launch {
                 nonce.collect { generation ->
@@ -119,14 +128,24 @@ internal class AgentHistoryViewModelImpl(
         }
         scope.launch {
             val observable = agentState.storage as? ObservableKodexAgentStorage
-            val changes = if (observable == null) agentState.latestIndex.map { it to null }
+            val timeline = if (observable == null) agentState.latestIndex.map { it to null }
                 else combine(agentState.latestIndex, observable.cacheNonce) { index, nonce -> index to nonce }
-            changes.collect { (latestIndex, nonce) ->
+            val changes = agentState.readEpoch?.let { epochs ->
+                combine(timeline, epochs.filterNotNull()) { position, epoch -> position to epoch }
+            } ?: timeline.map { it to null }
+            changes.collect { (position, epoch) ->
+                val (latestIndex, nonce) = position
                 try {
                     val pending = loadPendingTools(latestIndex)
-                    if (nonce == observable?.cacheNonce?.value) publishPendingTools(pending)
+                    if (nonce == observable?.cacheNonce?.value &&
+                        epoch === agentState.readEpoch?.value
+                    ) publishPendingTools(pending)
                 } catch (failure: CacheNonceMismatch) {
                     if (observable == null) throw failure
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (agentState.readEpoch == null) throw failure
                 }
             }
         }
@@ -595,6 +614,7 @@ internal class AgentHistoryViewModelImpl(
                 })
                 visibleItems = emptyList()
                 activeGeneration = replacementGeneration
+                initialized = false
                 releaseAllCachedItems()
                 chunks = emptyList()
                 publishHistoryItems(
@@ -607,7 +627,7 @@ internal class AgentHistoryViewModelImpl(
                 activeGeneration = replacementGeneration
             }
 
-            val batch = withContext(Dispatchers.Default) {
+            val batch = readInCurrentEpoch {
                 agentState.storage.readHistoryPage(
                     fromInclusive = latestIndex,
                     snapshotIndex = latestIndex,
@@ -659,7 +679,7 @@ internal class AgentHistoryViewModelImpl(
                 replaceWindow(latestIndex, invalidate = false)
                 return
             }
-            val batch = withContext(Dispatchers.Default) {
+            val batch = readInCurrentEpoch {
                 agentState.storage.readHistoryPage(
                     fromInclusive = latestIndex,
                     snapshotIndex = latestIndex,
@@ -707,7 +727,7 @@ internal class AgentHistoryViewModelImpl(
                     return
                 }
                 mutableLoadState.value = AgentHistoryLoadState.LoadingOlder
-                val batch = withContext(Dispatchers.Default) {
+                val batch = readInCurrentEpoch {
                     agentState.storage.readHistoryPage(
                         fromInclusive = fromInclusive,
                         snapshotIndex = observedLatestIndex,
@@ -745,7 +765,7 @@ internal class AgentHistoryViewModelImpl(
                     return
                 }
                 mutableLoadState.value = AgentHistoryLoadState.LoadingNewer
-                val batch = withContext(Dispatchers.Default) {
+                val batch = readInCurrentEpoch {
                     agentState.storage.readNewerHistoryPage(
                         afterExclusive = head.newestStorageIndex,
                         snapshotIndex = observedLatestIndex,
@@ -782,7 +802,8 @@ internal class AgentHistoryViewModelImpl(
         suspend fun seekToStorageIndex(storageIndex: Int, intent: HistoryNavigationIntent) {
             if (!isCurrent(intent)) return
             val snapshotIndex = agentState.latestIndex.value
-            val indexEntry = withContext(Dispatchers.Default) {
+            val epoch = readableEpoch()
+            val indexEntry = readInCurrentEpoch(epoch) {
                 agentState.storage.getCommitExact(storageIndex, AgentCommitType.IndexTypes)?.commit as? IndexCommit
             }
             if (!isCurrent(intent)) return
@@ -794,7 +815,7 @@ internal class AgentHistoryViewModelImpl(
                 "The selected History entry is no longer available."
             }
             if (!intent.exactAnchor) mutableLoadState.value = AgentHistoryLoadState.Initializing
-            val batch = withContext(Dispatchers.Default) {
+            val batch = readInCurrentEpoch(epoch) {
                 agentState.storage.readHistoryPage(
                     fromInclusive = displayIndex,
                     snapshotIndex = snapshotIndex,
@@ -804,7 +825,7 @@ internal class AgentHistoryViewModelImpl(
             check(batch.items.isNotEmpty()) {
                 "The selected History entry has no visible History item."
             }
-            val newer = withContext(Dispatchers.Default) {
+            val newer = readInCurrentEpoch(epoch) {
                 agentState.storage.readNewerHistoryChunk(
                     afterExclusive = batch.items.first().newestStorageIndex,
                     snapshotIndex = snapshotIndex,
@@ -936,13 +957,24 @@ internal class AgentHistoryViewModelImpl(
     }
 
     private suspend fun loadPendingTools(latestIndex: Int): List<PendingRecord> =
-        withContext(Dispatchers.Default) {
+        readInCurrentEpoch {
             if (latestIndex >= 0) {
                 agentState.storage.getUnstableAtOrNull(latestIndex).orEmpty()
             } else {
                 emptyList()
             }
         }
+
+    private fun readableEpoch(): Any? = agentState.readEpoch?.let {
+        it.value ?: throw CacheNonceMismatch()
+    }
+
+    private suspend fun <T> readInCurrentEpoch(epoch: Any? = readableEpoch(), read: suspend () -> T): T {
+        if (epoch !== agentState.readEpoch?.value) throw CacheNonceMismatch()
+        val result = withContext(Dispatchers.Default) { read() }
+        if (epoch !== agentState.readEpoch?.value) throw CacheNonceMismatch()
+        return result
+    }
 
     private fun publishHistoryItems(
         chunks: List<HistoryWindowChunk>,

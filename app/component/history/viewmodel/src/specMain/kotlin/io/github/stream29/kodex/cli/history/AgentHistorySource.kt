@@ -22,4 +22,6 @@ public data class AgentHistorySource(
     public val latestIndex: StateFlow<Int>,
     public val state: StateFlow<KodexAgentStateValue>,
     public val cacheNonce: StateFlow<Long>? = null,
+    /** Local observation identity for a recoverable page; null value means temporarily unreadable. */
+    public val readEpoch: StateFlow<Any?>? = null,
 )

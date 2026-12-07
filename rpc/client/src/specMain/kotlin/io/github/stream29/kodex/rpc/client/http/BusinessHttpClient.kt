@@ -42,6 +42,18 @@ public interface BusinessHttpClient {
     )
 }
 
+/** Transport attempts for the built-in Session coordinator, which owns the retry budget. */
+internal interface SessionHttpAttempts : BusinessHttpClient {
+    suspend fun <P, B, R> unaryOnce(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): R
+    fun <P, B, R> observeOnce(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, healthy: () -> Unit): Flow<R>
+}
+
+/** A malformed or unexpected response, not evidence of a disconnected transport. */
+public class InvalidSessionHttpReply internal constructor(
+    public val routeId: String,
+    public val requestId: String,
+) : Exception("Invalid backend response ($routeId, request $requestId).")
+
 /** Engine integration only. Must not redirect, perform auth challenges, or retry an ambiguous send. */
 public interface BusinessHttpTransport {
     /** Opens headers only; canceling this wait must abort the request. [owner] outlives the body read. */

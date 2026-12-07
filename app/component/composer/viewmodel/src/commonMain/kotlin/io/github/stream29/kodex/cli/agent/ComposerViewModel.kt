@@ -42,6 +42,7 @@ private class ComposerViewModelImpl(
             running = dependencies.runtime.running.value,
             pendingSteer = dependencies.runtime.pendingSteer.value,
             requestInput = dependencies.requestInput.presentation.value,
+            submitEnabled = dependencies.runtime.submitEnabled?.value != false,
         ),
     )
     private val submissionMutex = Mutex()
@@ -51,6 +52,11 @@ private class ComposerViewModelImpl(
     override val state: StateFlow<ComposerState> = mutableState.asStateFlow()
 
     init {
+        dependencies.runtime.submitEnabled?.let { enabled ->
+            observations += ownerScope.launch {
+                enabled.collect { updateProjection { state -> state.copy(submitEnabled = it) } }
+            }
+        }
         observations += ownerScope.launch {
             dependencies.runtime.running.collect { running ->
                 updateProjection { it.copy(running = running) }
@@ -118,7 +124,9 @@ private class ComposerViewModelImpl(
     }
 
     override suspend fun submit(expectedRevision: Long) {
+        if (dependencies.runtime.submitEnabled?.value == false) return
         submissionMutex.withLock {
+            if (dependencies.runtime.submitEnabled?.value == false) return@withLock
             val captured = state.value
             if (closed || captured.lifecycle == ComposerLifecycle.Closed) return@withLock
             if (captured.revision != expectedRevision) return@withLock

@@ -143,6 +143,8 @@ public interface AgentViewModel :
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val historyAction: StateFlow<AgentHistoryActionState>
     public val lifecycle: StateFlow<AgentLifecycleState>
+    /** Non-ready values retain the last view and draft, but cannot authorize core commands. */
+    public val coreSync: StateFlow<AgentCoreSyncState> get() = defaultAgentCoreSyncState()
     /** Daemon binding of this Agent's root Session, or empty until loaded. */
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()

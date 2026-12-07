@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.ComposerDependencies
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
@@ -36,6 +37,7 @@ internal fun createRpcComposerViewModel(
             override val runtime = object : ComposerRuntimePort {
                 override val running: StateFlow<Boolean> = binding.running
                 override val pendingSteer: StateFlow<List<AgentCommit.Steerable>> = binding.pendingSteer
+                override val submitEnabled = binding.coreSync.projectState { it == AgentCoreSyncState.Ready }
             }
 
             override val submit = ComposerSubmitPort { _, content ->

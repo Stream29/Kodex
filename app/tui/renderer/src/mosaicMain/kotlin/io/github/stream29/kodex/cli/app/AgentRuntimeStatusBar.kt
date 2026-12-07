@@ -5,6 +5,7 @@ import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Text as MosaicText
 import com.jakewharton.mosaic.ui.TextStyle
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfiguration
@@ -45,7 +46,7 @@ internal class MosaicAgentStatusRenderer(
     }
 
     @Composable
-    override fun Text(value: String) { MosaicText(value) }
+    override fun Text(value: String) { MosaicText(value.ellipsizeToTerminalWidth(statusBarWidth(columns))) }
 
     @Composable
     override fun Action(label: String, enabled: Boolean, onClick: () -> Unit) {
@@ -182,6 +183,7 @@ internal fun agentRuntimeStatusBarRows(
     environmentId: String = "",
     environment: EnvironmentDescriptor? = null,
     workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
+    coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
 ): Int {
     val resolvedEnvironmentId = environmentId.trim()
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
@@ -192,9 +194,13 @@ internal fun agentRuntimeStatusBarRows(
         requestUserInputMode = settings.requestUserInputMode,
     )
     val widths = buildList {
-        tokenCount?.let { add("${it}t".terminalCellWidth()) }
-        add(buttonWidth(state.runtimeControl(running).label()))
-        if (compactVisible(running)) add(buttonWidth("Compact"))
+        val reconnecting = agentCoreSyncStatusLabel(coreSync)
+        if (reconnecting != null) add(reconnecting.ellipsizeToTerminalWidth(statusBarWidth(columns)).terminalCellWidth())
+        else {
+            tokenCount?.let { add("${it}t".terminalCellWidth()) }
+            add(buttonWidth(state.runtimeControl(running).label()))
+            if (compactVisible(running)) add(buttonWidth("Compact"))
+        }
         addAll(runtimeConfigurationButtonWidths(configuration))
         add(buttonWidth(workspaceButtonLabel(descriptor?.displayName, settings.cwd, columns)))
         workspaceSyncStatusLabel(workspaceSyncState, columns)?.let { label ->

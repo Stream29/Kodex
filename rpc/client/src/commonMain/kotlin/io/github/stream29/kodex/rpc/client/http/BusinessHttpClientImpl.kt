@@ -23,7 +23,7 @@ import kotlin.uuid.Uuid
 
 public actual fun businessHttpClient(transport: BusinessHttpTransport): BusinessHttpClient = HttpBusinessClient(transport)
 
-private class HttpBusinessClient(private val transport: BusinessHttpTransport) : BusinessHttpClient {
+private class HttpBusinessClient(private val transport: BusinessHttpTransport) : SessionHttpAttempts {
     override suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
     ): R {
@@ -52,10 +52,30 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
         }
     }
 
+    override suspend fun <P, B, R> unaryOnce(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): R {
+        require(route.response.event == null)
+        val request = prepare(route, parameters, body).request()
+        return sessionAttempt(route, request) { send(route, request) }
+    }
+
+    override fun <P, B, R> observeOnce(
+        route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, healthy: () -> Unit,
+    ): Flow<R> {
+        require(route.response == BusinessHttpResponse.Snapshot && route.recovery == BusinessRecovery.RefreshSnapshot)
+        return flow {
+            val request = prepare(route, parameters, body).request()
+            sessionAttempt(route, request) {
+                stream(route, request, healthy) { deliver { emit(it) }; true }
+            }
+        }
+    }
+
     private suspend fun <P, B, R> send(route: BusinessHttpRoute<P, B, R>, prepared: PreparedRequest): R =
+        send(route, prepared.request())
+
+    private suspend fun <P, B, R> send(route: BusinessHttpRoute<P, B, R>, request: BusinessHttpRequest): R =
         timed(route.wait + BusinessHttpClientDeadlineGrace) {
             coroutineScope {
-                val request = prepared.request()
                 transport.open(this, request).use { reply ->
                     reply.requireSuccess(route, request)
                     if (route.response == BusinessHttpResponse.NoContent) {
@@ -136,8 +156,14 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
         prepared: PreparedRequest,
         healthy: () -> Unit,
         onValue: suspend (R) -> Boolean,
+    ): Unit = stream(route, prepared.request(), healthy, onValue)
+
+    private suspend fun <P, B, R> stream(
+        route: BusinessHttpRoute<P, B, R>,
+        request: BusinessHttpRequest,
+        healthy: () -> Unit,
+        onValue: suspend (R) -> Boolean,
     ) = coroutineScope {
-        val request = prepared.request()
         val first = TimeSource.Monotonic.markNow()
         // Server's admission/first payload clock wins; keep a small grace for its structured error.
         val firstBudget = route.wait + BusinessHttpClientDeadlineGrace
@@ -169,8 +195,36 @@ private class HttpBusinessClient(private val transport: BusinessHttpTransport) :
 private class CallbackFailure(val original: Throwable) : Exception()
 private inline fun <T> deliver(block: () -> T): T =
     try { block() } catch (failure: Throwable) { throw CallbackFailure(failure) }
-private class RejectedReply(val error: BusinessError?, val transient: Boolean) : Exception() {
+private class RejectedReply(
+    val error: BusinessError?,
+    val transient: Boolean,
+    val ambiguousCommandError: BusinessError? = null,
+) : Exception() {
     fun publicFailure() = BusinessCallException(error?.let(BusinessCallFailure::Reported) ?: BusinessCallFailure.Unconfirmed)
+}
+
+private suspend inline fun <T> sessionAttempt(
+    route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest, call: () -> T,
+): T = try {
+    call()
+} catch (failure: CallbackFailure) {
+    throw failure.original
+} catch (_: BusinessTransportUnavailable) {
+    currentCoroutineContext().ensureActive()
+    throw BusinessCallException(
+        if (request.nonReplayable) BusinessCallFailure.Unconfirmed else BusinessCallFailure.Transient,
+    )
+} catch (failure: RejectedReply) {
+    currentCoroutineContext().ensureActive()
+    // This path only diagnoses A03 failure; the error must not assert any command effect.
+    val error = failure.error ?: failure.ambiguousCommandError?.copy(effect = BusinessEffect.Unknown)
+    throw when {
+        error != null -> BusinessCallException(BusinessCallFailure.Reported(error))
+        failure.transient -> BusinessCallException(
+            if (request.nonReplayable) BusinessCallFailure.Unconfirmed else BusinessCallFailure.Transient,
+        )
+        else -> InvalidSessionHttpReply(route.id, request.requestId)
+    }
 }
 
 private suspend fun recoverStream(run: suspend (reconnect: Boolean, healthy: () -> Unit) -> Unit) {
@@ -240,7 +294,7 @@ private fun reportedError(
     if (request.nonReplayable && (error.effect == BusinessEffect.Unknown || error.code in CommandUnconfirmedCodes)) {
         // An intermediary/engine might have resent the request after its first admission. Even a
         // validated 401 (e.g. after changing the password) cannot establish that it did not run.
-        return RejectedReply(null, transient = false)
+        return RejectedReply(null, transient = false, ambiguousCommandError = error)
     }
     return RejectedReply(error, transient = error.code == BusinessErrorCode.UNAVAILABLE)
 }

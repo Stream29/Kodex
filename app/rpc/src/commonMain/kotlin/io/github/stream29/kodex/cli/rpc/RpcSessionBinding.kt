@@ -14,7 +14,9 @@ import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
+import io.github.stream29.kodex.app.agent.contract.defaultAgentCoreSyncState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -52,6 +54,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onCompletion
@@ -94,13 +97,20 @@ public actual class RpcSessionBinding private constructor(
     private val owner: Job,
     private val actions: SessionBindingActions,
     private val invalidate: (Throwable) -> Unit,
+    private val core: BuiltInSessionCore? = null,
 ) {
     public actual fun ensureActive(): Unit = owner.ensureActive()
+    internal val coreSync = core?.sync ?: defaultAgentCoreSyncState()
+    internal val historyReadEpoch = core?.readEpoch
+    internal fun commandEpoch(): Any? = core?.commandEpoch()
+    internal fun ensureCommandEpoch(epoch: Any?) {
+        check(epoch === commandEpoch()) { "The Agent was resynchronized. Repeat the action using the current view." }
+    }
     /** Reports against this exact binding generation, not whichever tab binding comes later. */
     internal fun failRecovery(failure: Throwable) { if (owner.isActive) invalidate(failure) }
 
-    private suspend fun <R> command(action: suspend () -> R): R =
-        runSessionCommand(owner, invalidate, action)
+    private suspend fun <R> command(requiresCore: Boolean = true, action: suspend () -> R): R =
+        runSessionCommand(owner, invalidate, if (requiresCore) core else null, action)
 
     public actual suspend fun submit(content: List<ContentItem>): Unit =
         command { actions.submit(content) }
@@ -109,21 +119,24 @@ public actual class RpcSessionBinding private constructor(
     public actual suspend fun forcedCompact(): Int = command { actions.forcedCompact() }
     public actual suspend fun clearPending(): Int = command { actions.clearPending() }
     public actual suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse): Unit =
-        command { actions.submitAskUserAnswer(askId, response) }
+        command {
+            if (core != null) check(pendingAskUser.value?.askId == askId) { "The input request is no longer current." }
+            actions.submitAskUserAnswer(askId, response)
+        }
     public actual suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice =
-        command { actions.readEnvironmentTerminalOutput(ref, offset, limit) }
+        command(requiresCore = false) { actions.readEnvironmentTerminalOutput(ref, offset, limit) }
     public actual suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit =
-        command { actions.killEnvironmentTerminal(ref) }
+        command(requiresCore = false) { actions.killEnvironmentTerminal(ref) }
     public actual suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long): Unit =
         command { actions.revertHistory(untilExclusive, selectedCacheNonce) }
     public actual suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
         command { actions.forkHistory(untilExclusive, selectedCacheNonce) }
     internal val hasWorkspaceApi: Boolean get() = actions.supportsWorkspaceApi
-    internal suspend fun getWorkspace(): AgentWorkspaceSnapshot = command { actions.getWorkspace() }
+    internal suspend fun getWorkspace(): AgentWorkspaceSnapshot = command(requiresCore = false) { actions.getWorkspace() }
     internal suspend fun compareAndSetWorkspace(
         expect: AgentWorkspaceSnapshot,
         update: AgentWorkspaceSnapshot,
-    ): AgentWorkspaceUpdateResult = command { actions.compareAndSetWorkspace(expect, update) }
+    ): AgentWorkspaceUpdateResult = command(requiresCore = false) { actions.compareAndSetWorkspace(expect, update) }
     public actual suspend fun readCreatedAt(): Instant? =
         storage.getCommitAtOrBefore(0)?.createdAt?.takeIf { it != Instant.DISTANT_PAST }
     public actual suspend fun readUpdatedAt(): Instant? =
@@ -181,13 +194,13 @@ public actual class RpcSessionBinding private constructor(
                 agentId = agentId,
                 storage = storage,
                 latestIndex = latest,
-                state = preview.state,
+                state = bootstrap.core.state,
                 displayState = preview.displayState,
                 running = httpBinding.running,
                 environmentTerminals = bootstrap.terminals,
                 environmentTerminalsLoadState = bootstrap.terminalsLoadState,
                 settings = bootstrap.settings.asSuspendMutableStateFlow { expect, update ->
-                    runSessionCommand(owner, invalidate) { httpBinding.compareAndSetSettings(expect, update) }
+                    runSessionCommand(owner, invalidate, bootstrap.core) { httpBinding.compareAndSetSettings(expect, update) }
                 },
                 pendingSteer = httpBinding.pendingSteer,
                 pendingAskUser = bootstrap.pendingAskUser,
@@ -196,6 +209,7 @@ public actual class RpcSessionBinding private constructor(
                 owner = owner,
                 actions = actions,
                 invalidate = invalidate,
+                core = bootstrap.core,
             )
         }
 
@@ -328,23 +342,23 @@ private data class LegacyBootstrapBundle(
 private suspend fun <R> runSessionCommand(
     owner: Job,
     invalidate: (Throwable) -> Unit,
+    core: BuiltInSessionCore? = null,
     action: suspend () -> R,
 ): R {
     owner.ensureActive()
+    val epoch = core?.commandEpoch()
     return try {
         action()
     } catch (error: Throwable) {
-        val translated = error.toKnownSessionRejectionOrNull()
-        if (translated != null) {
-            if (translated is AgentNotActive || translated is AgentNotFound || translated is SessionNotActive || translated is SessionNotFound) {
-                invalidate(translated)
+        val reason = error.toKnownSessionRejectionOrNull() ?: error
+        if (reason is AgentNotActive || reason is AgentNotFound || reason is SessionNotActive || reason is SessionNotFound) {
+            if (core != null && epoch != null) {
+                core.rejectCommand(epoch, error)
+            } else {
+                invalidate(reason)
             }
-            throw translated
         }
-        if (error is AgentNotActive || error is AgentNotFound || error is SessionNotActive || error is SessionNotFound) {
-            invalidate(error)
-        }
-        throw error
+        throw reason
     }
 }
 
@@ -421,16 +435,17 @@ internal suspend fun <T> CoroutineScope.visibleValue(
  */
 internal fun <T> CoroutineScope.auxiliaryVisibleValue(
     storage: ObservableKodexAgentStorage,
+    sync: StateFlow<AgentCoreSyncState> = defaultAgentCoreSyncState(),
     read: suspend (Int) -> T?,
 ): StateFlow<T?> {
     val value = MutableStateFlow<T?>(null)
     launch {
         var lastLoadedKey: Pair<Long, Int>? = null
         var lastLoadedNonce: Long? = null
-        combine(storage.cacheNonce, storage.latestIndexFlow) { nonce, tail ->
-            nonce to tail
-        }.collect { pair ->
-            if (pair == lastLoadedKey) return@collect
+        combine(storage.cacheNonce, storage.latestIndexFlow, sync) { nonce, tail, status ->
+            (nonce to tail) to status
+        }.collectLatest { (pair, status) ->
+            if (status != AgentCoreSyncState.Ready || pair == lastLoadedKey) return@collectLatest
             if (lastLoadedNonce != null && pair.first != lastLoadedNonce) {
                 value.value = null
             }
@@ -446,7 +461,7 @@ internal fun <T> CoroutineScope.auxiliaryVisibleValue(
                         break
                     }
                 } catch (_: CacheNonceMismatch) {
-                    storage.cacheNonce.first { it != nonce }
+                    return@collectLatest
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Throwable) {

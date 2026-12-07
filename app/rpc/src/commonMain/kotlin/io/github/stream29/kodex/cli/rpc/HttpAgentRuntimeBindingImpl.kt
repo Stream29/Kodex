@@ -7,9 +7,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
-import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
-import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -53,19 +50,13 @@ public actual suspend fun CoroutineScope.bindHttpAgentRuntimeWithPreview(
 
 internal class HttpSessionBootstrap(
     val binding: HttpAgentRuntimeBinding,
+    val core: BuiltInSessionCore,
     val workspace: AgentWorkspaceSnapshot,
     val pendingAskUser: StateFlow<AskUserEntry?>,
     val settings: StateFlow<KodexAgentSettings>,
     val tokenCount: StateFlow<LlmRequestMeta?>,
     val terminals: StateFlow<Map<Int, EnvironmentTerminalSummary>>,
     val terminalsLoadState: StateFlow<AgentShellSessionsLoadState>,
-)
-
-private class StorageBootstrapBundle(
-    val storage: ObservableKodexAgentStorage,
-    val pendingAskUser: StateFlow<AskUserEntry?>,
-    val settings: StateFlow<KodexAgentSettings>,
-    val tokenCount: StateFlow<LlmRequestMeta?>,
 )
 
 internal suspend fun CoroutineScope.bindHttpSessionBootstrap(
@@ -81,12 +72,7 @@ internal suspend fun CoroutineScope.bindHttpSessionBootstrap(
     try {
         // Round 1: single activation A03, followed by periodic renewal every 20 seconds.
         runtime.keepAgentAlive(agentId)
-        binding.launch {
-            while (true) {
-                delay(20.seconds)
-                runtime.keepAgentAlive(agentId)
-            }
-        }
+        val core = BuiltInSessionCore(binding, agentId, runtime, onOwnerInvalid)
         // Auxiliary terminals load (G64/G71): runs in background after activation, never blocks core ready
         // and never fails the tab; keeps Loading/Failed state so unknown data is never rendered as empty.
         val terminals = MutableStateFlow<Map<Int, EnvironmentTerminalSummary>>(emptyMap())
@@ -113,70 +99,33 @@ internal suspend fun CoroutineScope.bindHttpSessionBootstrap(
         // immediately once cacheNonce + latestIndex resolve.
         val result = coroutineScope {
             val unarchiveDeferred = async { afterActivation() }
-            val runningDeferred = async {
-                binding.rpcStateIn({ runtime.getRunningTurn(agentId) }, { runtime.getRunningTurnFlow(agentId).required() })
-            }
-            val pendingDeferred = async {
-                binding.rpcStateIn({ runtime.getPendingSteer(agentId) }, { runtime.getPendingSteerFlow(agentId).required() })
-            }
-            val previewDeferred = async {
-                val initialSnapshot = runtime.getState(agentId)
-                binding.openHttpOutput(agentId, runtime, initialSnapshot, onStateFailure = onOwnerInvalid)
-            }
             val workspaceDeferred = async { runtime.getWorkspace(agentId) }
-            val storageBundleDeferred = async {
-                val storage = binding.httpCachedAgentStorage(agentId, runtime)
-                // Auxiliary token count load (A10): non-blocking and failure-isolated.
-                val tokenCount = binding.auxiliaryVisibleValue(storage) { position ->
-                    if (position >= 0) storage.getLlmRequestMetaAtOrNull(position) else null
-                }
-                coroutineScope {
-                    val pendingAskDeferred = async {
-                        binding.visibleValue(storage) { position ->
-                            if (position >= 0) {
-                                storage.getAskUsersAt(position)
-                                    .filter { it.answer == null }
-                                    .minByOrNull { it.askId }
-                            } else {
-                                null
-                            }
-                        }
-                    }
-                    val settingsDeferred = async {
-                        binding.visibleValue(storage) { position -> storage.getSettingsAt(position) }
-                    }
-                    StorageBootstrapBundle(
-                        storage = storage,
-                        pendingAskUser = pendingAskDeferred.await(),
-                        settings = settingsDeferred.await(),
-                        tokenCount = tokenCount,
-                    )
-                }
-            }
             // Wait for unarchive receipt confirmation and all core reads before marking ready.
             unarchiveDeferred.await()
-            val bundle = storageBundleDeferred.await()
+            val initial = core.awaitInitial()
             val boundAgent = HttpBoundAgent(
                 agentId = agentId,
-                storage = bundle.storage,
-                running = runningDeferred.await(),
-                pendingSteer = pendingDeferred.await(),
-                previewState = previewDeferred.await(),
+                storage = initial.storage,
+                running = core.running,
+                pendingSteer = core.pendingSteer,
+                previewState = initial.output,
                 owner = job,
                 runtime = runtime,
-                onOwnerInvalid = onOwnerInvalid,
+                onOwnerInvalid = {},
             )
             HttpSessionBootstrap(
                 binding = boundAgent,
+                core = core,
                 workspace = workspaceDeferred.await(),
-                pendingAskUser = bundle.pendingAskUser,
-                settings = bundle.settings,
-                tokenCount = bundle.tokenCount,
+                pendingAskUser = core.pendingAskUser,
+                settings = core.settings,
+                tokenCount = initial.tokenCount,
                 terminals = terminals.asStateFlow(),
                 terminalsLoadState = terminalsLoadState.asStateFlow(),
             )
         }
         job.ensureActive()
+        core.opened()
         return result
     } catch (failure: Throwable) {
         try {

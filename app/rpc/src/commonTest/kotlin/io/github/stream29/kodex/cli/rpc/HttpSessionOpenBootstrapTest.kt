@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -73,6 +75,58 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("an open tab keeps its Agent, History and Composer while a background core generation resynchronizes") {
+        val http = GatedSessionHttp()
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = "/workspace") { app ->
+            val root = app.viewModel
+            val catalog = assertNotNull(root.sessionCatalog)
+            val key = SessionGroupKey(environmentId = "local", cwd = "/workspace")
+            val observer = launch { catalog.observeGroups(MutableStateFlow(null)) { throw it } }
+            try {
+                val entry = withTimeout(5.seconds) {
+                    catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
+                        .pages.getValue(key).entries.single()
+                }
+                val target = SessionGroupTarget(key, entry)
+                catalog.requestOpen(target)
+                val tab = assertNotNull(root.navigation.value.selectedSession)
+                val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+                val history = agent.history
+                val composer = agent.composer
+                val revision = composer.update("draft", 5)
+                val openStream = http.currentStateStream
+                withTimeout(5.seconds) { openStream.entered.await() }
+                val resyncRead = http.gate("A04")
+                http.disconnectStateStream()
+                withTimeout(5.seconds) { agent.coreSync.first { it == AgentCoreSyncState.Reconnecting } }
+                root.selectNewSession()
+                withTimeout(5.seconds) { resyncRead.entered.await() }
+
+                composer.submit(revision)
+                composer.update("still editing", 13)
+                assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
+                assertSame(agent, tab.rootAgent.value)
+                assertSame(history, agent.history)
+                assertEquals("still editing", composer.state.value.text)
+                assertEquals(0, http.count("A15"))
+
+                resyncRead.release.complete(Unit)
+                withTimeout(5.seconds) { agent.coreSync.first { it == AgentCoreSyncState.Ready } }
+                assertEquals(ApplicationTabSelection.NewSession, root.navigation.value.selection)
+                assertSame(agent, tab.rootAgent.value)
+                assertSame(history, agent.history)
+                assertSame(composer, agent.composer)
+                assertEquals("still editing", composer.state.value.text)
+                assertEquals(1, http.count("A03"))
+                assertEquals(1, http.count("G54"))
+                assertEquals(0, http.count("A15"))
+                assertTrue(root.closeTab(tab))
+            } finally {
+                observer.cancel()
+            }
+        }
+    }
+
     test("selects loading tab before first HTTP reply, overlaps core reads, enforces dependencies, and isolates slow/failed auxiliaries") {
         val http = GatedSessionHttp()
         val a03Gate = http.gate("A03")
@@ -431,6 +485,13 @@ private class GatedSessionHttp : BusinessHttpClient {
     val mismatchTriggered = CompletableDeferred<Unit>()
     private val activeStreamsState = MutableStateFlow(0)
     val activeStreams: Int get() = activeStreamsState.value
+    private val stateStream = MutableStateFlow(Gate())
+    val currentStateStream: Gate get() = stateStream.value
+
+    fun disconnectStateStream() {
+        val old = stateStream.getAndUpdate { Gate() }
+        old.release.complete(Unit)
+    }
 
     fun gate(key: String): Gate = Gate().also { gates[key] = it }
     fun clearGate(key: String) { gates.remove(key) }
@@ -458,7 +519,7 @@ private class GatedSessionHttp : BusinessHttpClient {
         mayRetry: () -> Boolean,
     ): R {
         val key = routeKey(route, body)
-        if (key in setOf("A03", "G54", "A04", "A06", "A32", "A17", "A12", "A35", "G64", "A10:ask", "A10:settings", "A10:token")) {
+        if (key in setOf("A03", "G54", "A04", "A06", "A32", "A17", "A12", "A15", "A35", "G64", "A10:ask", "A10:settings", "A10:token")) {
             enteredRoutesState.update { it + key }
         }
         gates[key]?.let { gate ->
@@ -514,6 +575,7 @@ private class GatedSessionHttp : BusinessHttpClient {
             G.unarchiveSession -> Unit
             G.listEnvironmentTerminals -> listOf(terminalSummary)
             A.keepAgentAlive -> Unit
+            A.submit -> Unit
             A.getCacheNonce -> nonceFlow.value
             A.getLatestIndex -> 1
             A.getRunningTurn -> false
@@ -547,7 +609,13 @@ private class GatedSessionHttp : BusinessHttpClient {
                 A.getLatestIndexFlow -> emit(1 as R)
                 A.getRunningTurnFlow -> emit(false as R)
                 A.getPendingSteerFlow -> emit(emptyList<Nothing>() as R)
-                A.getStateFlow -> emit(AgentStateSnapshot.AssistantMessage as R)
+                A.getStateFlow -> {
+                    val current = currentStateStream
+                    current.entered.complete(Unit)
+                    emit(AgentStateSnapshot.AssistantMessage as R)
+                    current.release.await()
+                    throw BusinessCallException(BusinessCallFailure.Transient)
+                }
                 G.listEnvironmentTerminalsFlow -> emit(listOf(terminalSummary) as R)
                 else -> Unit
             }

@@ -1,7 +1,9 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
 import io.github.stream29.kodex.cli.agent.canCompact
@@ -28,25 +30,36 @@ public actual fun AgentRuntimeStatusContent(
 ) {
     val resolvedEnvironmentId = environmentId.trim()
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
+    val sync = viewModel.coreSync.collectAsState().value
     renderer.Frame(
         regular = {
-            tokenCount?.let { renderer.Text("${it}t") }
-            val control = state.runtimeControl(running)
-            renderer.Action(control.label(), true) {
-                when (control) {
-                    AgentRuntimeControl.Stop -> viewModel.cancel()
-                    AgentRuntimeControl.ClearPending -> viewModel.clearPending()
-                    AgentRuntimeControl.Resume -> viewModel.resume()
+            val reconnecting = agentCoreSyncStatusLabel(sync)
+            if (reconnecting != null) renderer.Text(reconnecting)
+            else {
+                tokenCount?.let { renderer.Text("${it}t") }
+                val control = state.runtimeControl(running)
+                renderer.Action(control.label(), true) {
+                    when (control) {
+                        AgentRuntimeControl.Stop -> viewModel.cancel()
+                        AgentRuntimeControl.ClearPending -> viewModel.clearPending()
+                        AgentRuntimeControl.Resume -> viewModel.resume()
+                    }
                 }
-            }
-            if (compactVisible(running)) {
-                renderer.Action("Compact", state.canCompact(running), viewModel::forceCompact)
+                if (compactVisible(running)) {
+                    renderer.Action("Compact", state.canCompact(running), viewModel::forceCompact)
+                }
             }
             renderer.Configuration(viewModel.runtimeConfiguration)
             renderer.Workspace(descriptor?.displayName, settings.cwd, descriptor?.status, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },
     )
+}
+
+public actual fun agentCoreSyncStatusLabel(sync: AgentCoreSyncState): String? = when (sync) {
+    AgentCoreSyncState.Reconnecting -> "Reconnecting…"
+    AgentCoreSyncState.Busy -> "Backend busy; reconnecting…"
+    AgentCoreSyncState.Ready -> null
 }
 
 public actual fun compactVisible(running: Boolean): Boolean = !running

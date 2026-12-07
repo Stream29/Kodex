@@ -104,18 +104,7 @@ internal suspend fun CoroutineScope.cachedAgentStorage(
         }
         currentCoroutineContext().ensureActive()
         binding.ensureActive()
-        return RpcCachedAgentStorage(
-            agentId = agentId,
-            reads = reads,
-            binding = binding,
-            cacheNonce = nonce,
-            latestIndexFlow = latest,
-            valueCacheSize = valueCacheSize,
-            timeSource = timeSource,
-        ).also { view ->
-            binding.invokeOnCompletion { view.clearValues() }
-            scope.launch { nonce.collect { view.invalidateOldValues() } }
-        }
+        return scope.cachedAgentStorage(agentId, reads, nonce, latest, valueCacheSize, timeSource, null)
     } catch (failure: Throwable) {
         try {
             withContext(NonCancellable) {
@@ -126,6 +115,21 @@ internal suspend fun CoroutineScope.cachedAgentStorage(
         }
         throw failure
     }
+}
+
+internal fun CoroutineScope.cachedAgentStorage(
+    agentId: AgentId,
+    reads: AgentHistoryReads,
+    nonce: StateFlow<Long>,
+    latest: StateFlow<Int>,
+    valueCacheSize: Int = 1_024,
+    timeSource: TimeSource = TimeSource.Monotonic,
+    readEpoch: (() -> Any?)?,
+): ObservableKodexAgentStorage = RpcCachedAgentStorage(
+    agentId, reads, coroutineContext.job, nonce, latest, valueCacheSize, timeSource, readEpoch,
+).also { view ->
+    coroutineContext.job.invokeOnCompletion { view.clearValues() }
+    launch { nonce.collect { view.invalidateOldValues() } }
 }
 
 private fun <T> Flow<T>.untilBindingEnds(binding: CompletableJob): Flow<T> = onCompletion { cause ->
@@ -169,6 +173,7 @@ private class RpcCachedAgentStorage(
     override val latestIndexFlow: StateFlow<Int>,
     valueCacheSize: Int,
     timeSource: TimeSource,
+    private val readEpoch: (() -> Any?)?,
 ) : ObservableKodexAgentStorage {
     private val mutex = Mutex()
     private var valuesNonce: Long? = null
@@ -201,11 +206,12 @@ private class RpcCachedAgentStorage(
         range: IntRange,
         types: Set<AgentCommitType>,
     ): Int {
+        val epoch = readableEpoch()
         val nonce = cached { it }
         val result = remote {
             reads.countCommitsIn(nonce, range.first, range.last, types)
         }
-        return cached(nonce) { result }
+        return cached(nonce, epoch) { result }
     }
 
     override suspend fun getFirstCommitsIn(
@@ -213,13 +219,14 @@ private class RpcCachedAgentStorage(
         types: Set<AgentCommitType>,
         limit: Int,
     ): List<IndexedAgentCommit> {
+        val epoch = readableEpoch()
         val exactKey = ExactCacheKey(range.first, types).takeIf { range.first == range.last && limit > 0 }
-        val (nonce, hit) = cached { it to exactKey?.let(values::get) }
+        val (nonce, hit) = cached(expectedEpoch = epoch) { it to exactKey?.let(values::get) }
         if (hit != null) return hit.take(limit)
         val result = remote {
             reads.getFirstCommitsIn(nonce, range.first, range.last, types, limit)
         }
-        return cached(nonce) {
+        return cached(nonce, epoch) {
             cacheResult(result, types, limit)
             result
         }
@@ -230,13 +237,14 @@ private class RpcCachedAgentStorage(
         types: Set<AgentCommitType>,
         limit: Int,
     ): List<IndexedAgentCommit> {
+        val epoch = readableEpoch()
         val exactKey = ExactCacheKey(range.first, types).takeIf { range.first == range.last && limit > 0 }
-        val (nonce, hit) = cached { it to exactKey?.let(values::get) }
+        val (nonce, hit) = cached(expectedEpoch = epoch) { it to exactKey?.let(values::get) }
         if (hit != null) return hit.takeLast(limit)
         val result = remote {
             reads.getLastCommitsIn(nonce, range.first, range.last, types, limit)
         }
-        return cached(nonce) {
+        return cached(nonce, epoch) {
             cacheResult(result, types, limit)
             result
         }
@@ -270,9 +278,17 @@ private class RpcCachedAgentStorage(
     }
 
     /** Only local cache operations are serialized, never the RPC or backend storage. */
-    private suspend fun <R> cached(expectedNonce: Long? = null, action: (Long) -> R): R =
+    private fun readableEpoch(): Any? {
+        binding.ensureActive()
+        return readEpoch?.let { it() ?: throw CacheNonceMismatch() }
+    }
+
+    private suspend fun <R> cached(
+        expectedNonce: Long? = null, expectedEpoch: Any? = null, action: (Long) -> R,
+    ): R =
         mutex.withLock {
             ensureActive()
+            if (expectedEpoch != null && expectedEpoch !== readEpoch?.invoke()) throw CacheNonceMismatch()
             val nonce = cacheNonce.value
             if (valuesNonce != nonce) {
                 clearValues()
@@ -282,7 +298,7 @@ private class RpcCachedAgentStorage(
             val result = action(nonce)
             // Also cover cancellation/metadata publication racing with the synchronous cache call.
             ensureActive()
-            if (cacheNonce.value != nonce) {
+            if (cacheNonce.value != nonce || (expectedEpoch != null && expectedEpoch !== readEpoch?.invoke())) {
                 clearValues()
                 throw CacheNonceMismatch()
             }

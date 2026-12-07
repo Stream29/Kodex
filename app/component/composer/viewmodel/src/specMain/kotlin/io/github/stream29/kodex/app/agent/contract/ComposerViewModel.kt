@@ -113,6 +113,8 @@ public data class ComposerState(
         ComposerRequestInputPresentation.None,
     public val submission: ComposerSubmissionState = ComposerSubmissionState.Editing,
     public val lifecycle: ComposerLifecycle = ComposerLifecycle.Open,
+    /** Transport freshness gates submission, not local editing. */
+    public val submitEnabled: Boolean = true,
 ) {
     init {
         require(revision >= 0) { "A Composer revision must not be negative." }
@@ -156,6 +158,7 @@ public fun interface ComposerSubmitPort {
 public interface ComposerRuntimePort {
     public val running: StateFlow<Boolean>
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
+    public val submitEnabled: StateFlow<Boolean>? get() = null
 }
 
 /**

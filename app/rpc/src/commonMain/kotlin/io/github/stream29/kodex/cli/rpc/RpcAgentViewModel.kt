@@ -163,6 +163,7 @@ internal class RpcAgentViewModel(
     override val running = binding.running
     override val latestIndex = binding.latestIndex
     override val pendingSteer = binding.pendingSteer
+    override val coreSync = binding.coreSync
     override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local)
     override val tokenCount: StateFlow<Long?> = binding.tokenCount.projectState { it?.totalTokens }
     private val mutableLifecycle = MutableStateFlow<AgentLifecycleState>(AgentLifecycleState.Open)
@@ -187,7 +188,7 @@ internal class RpcAgentViewModel(
         list.associate { it.environmentId.value to it.displayName }
     }
     override val history: AgentHistoryViewModel = createAgentHistoryViewModel(
-        AgentHistorySource(binding.storage, binding.latestIndex, binding.displayState, binding.storage.cacheNonce),
+        AgentHistorySource(binding.storage, binding.latestIndex, binding.displayState, binding.storage.cacheNonce, binding.historyReadEpoch),
         CoroutineScope(local.coroutineContext + Job(owner)),
         binding.running,
         environmentNames,
@@ -286,6 +287,7 @@ internal class RpcAgentViewModel(
     private fun validateHistory(untilExclusive: Int, nonce: Long) {
         owner.ensureActive()
         binding.ensureActive()
+        binding.commandEpoch()
         check(!binding.running.value) { "The Agent is running." }
         check(binding.state.value !is AgentStateValue.RequestResponse &&
             binding.state.value != AgentStateValue.Compacting &&
@@ -294,10 +296,10 @@ internal class RpcAgentViewModel(
         require(untilExclusive > 0 && untilExclusive.toLong() <= binding.latestIndex.value.toLong() + 1)
     }
 
-    private fun operate(action: suspend () -> Unit) {
+    private fun operate(requiresCore: Boolean = true, action: suspend () -> Unit) {
         if (!owner.isActive) return
         binding.ensureActive()
-        command(action)
+        command(requiresCore, action)
     }
 
     private fun report(error: Throwable) {
@@ -305,10 +307,17 @@ internal class RpcAgentViewModel(
         reportUnhandledError(error)
     }
 
-    private fun command(action: suspend () -> Unit) {
+    private fun command(requiresCore: Boolean = true, action: suspend () -> Unit) {
         if (!owner.isActive) return
+        val epoch = try {
+            if (requiresCore) binding.commandEpoch() else null
+        } catch (failure: IllegalStateException) {
+            report(failure)
+            return
+        }
         local.launch {
             try {
+                if (requiresCore) binding.ensureCommandEpoch(epoch)
                 action()
             } catch (cancellation: CancellationException) {
                 throw cancellation
@@ -324,8 +333,9 @@ internal class RpcAgentViewModel(
     ) {
         owner.ensureActive()
         binding.ensureActive()
+        val epoch = binding.commandEpoch()
         check(settings.editField(select(settings.value), select, replace) {
-            owner.ensureActive(); binding.ensureActive()
+            owner.ensureActive(); binding.ensureActive(); binding.ensureCommandEpoch(epoch)
         }) { "The edited field changed. Review the latest value." }
     }
 
@@ -467,7 +477,7 @@ internal class RpcAgentViewModel(
 
         override fun close() {
             if (!isRegistered() || exitCode.value != null) return
-            operate {
+            operate(requiresCore = false) {
                 if (isRegistered() && binding.environmentTerminals.value[sessionId]?.status == EnvironmentTerminalStatus.Running) {
                     try {
                         binding.killEnvironmentTerminal(ref)

@@ -28,6 +28,7 @@ import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
 @Composable
@@ -61,7 +62,7 @@ public actual fun ComposerContent(
                     readOnly = state.submission is ComposerSubmissionState.Submitting,
                     onSubmit = { text, cursor ->
                         composerSubmissionRevision(state.ownerId, text, cursor, viewModel.state.value)?.let { revision ->
-                            scope.launch { viewModel.submit(revision) }
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) { viewModel.submit(revision) }
                         }
                     },
                     onChange = { text, cursor -> viewModel.update(text, cursor) },
@@ -74,10 +75,11 @@ public actual fun ComposerContent(
 internal fun composerSubmissionRevision(
     renderedOwner: ComposerOwnerId, text: String, cursor: Int, current: ComposerState,
 ): Long? = current.revision.takeIf {
-    current.ownerId == renderedOwner && current.text == text && current.cursorOffset == cursor
+    current.submitEnabled && current.ownerId == renderedOwner && current.text == text && current.cursorOffset == cursor
 }
 
 public actual fun composerStatusLine(state: ComposerState): String? = when {
+    !state.submitEnabled -> null
     state.mode == ComposerMode.Closed || state.mode == ComposerMode.Error -> null
 
     state.mode == ComposerMode.RequestInput -> {

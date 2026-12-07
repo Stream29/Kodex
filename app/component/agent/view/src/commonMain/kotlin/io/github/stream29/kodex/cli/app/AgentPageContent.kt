@@ -15,6 +15,8 @@ public actual fun AgentPageContent(
 ) {
     key(AgentPageOwnerKey(viewModel)) {
         val state = viewModel.state.collectAsState().value
+        val coreSync = viewModel.coreSync.collectAsState().value
+        val coreReady = coreSync == AgentCoreSyncState.Ready
         val running = viewModel.running.collectAsState().value
         val pendingSteer = viewModel.pendingSteer.collectAsState().value
         val pendingRequest = viewModel.requestUserInput.state.collectAsState().value as? RequestUserInputState.Pending
@@ -39,16 +41,17 @@ public actual fun AgentPageContent(
             running = running,
             settings = effectiveSettings,
             tokenCount = tokenCount,
-            pendingToolPanelCount = if (pendingRequest != null) 1 else 0,
+            pendingToolPanelCount = if (coreReady && pendingRequest != null) 1 else 0,
             environmentId = environmentId,
             environment = environment,
+            coreSync = coreSync,
         )
         renderer.Frame(inputs) { slots ->
-            slots.History(viewModel.history, viewModel.shellSessions, state.canEditHistory(running))
-            pendingRequest?.let { slots.UserInput(viewModel.requestUserInput, it) }
+            slots.History(viewModel.history, viewModel.shellSessions, coreReady && state.canEditHistory(running))
+            if (coreReady) pendingRequest?.let { slots.UserInput(viewModel.requestUserInput, it) }
             if (pendingSteer.isNotEmpty()) slots.PendingSteer()
-            AgentHistorySeparatorContent(duration, !followsLatest, viewModel.history::requestScrollToLatest, renderer.separator)
-            slots.Composer(viewModel.composer, newLineKey, autoFocus = pendingRequest == null)
+            AgentHistorySeparatorContent(duration.takeIf { coreReady }, !followsLatest, viewModel.history::requestScrollToLatest, renderer.separator)
+            slots.Composer(viewModel.composer, newLineKey, autoFocus = !coreReady || pendingRequest == null)
             AgentRuntimeStatusContent(
                 viewModel, state, running, effectiveSettings, tokenCount, renderer.status,
                 onBrowseWorkingDirectory, onOpenSettings,

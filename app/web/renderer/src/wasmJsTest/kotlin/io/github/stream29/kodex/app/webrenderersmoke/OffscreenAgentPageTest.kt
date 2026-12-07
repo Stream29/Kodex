@@ -34,6 +34,28 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenAgentPageTest by testSuite {
+    test("reconnecting Agent keeps history and composer mounted and hides stale controls") { runtimeScene { _, runtime, owner ->
+        val agent = pageAgent("recovery", runtime, owner)
+        val probe = AgentPageProbe()
+        val scene = OffscreenScene.create { ProbedAgentPage(agent, probe) }
+        try {
+            scene.settle { scene.hasText("History recovery") && scene.hasText("Resume") }
+            agent.coreSync.value = AgentCoreSyncState.Reconnecting
+            scene.settle { scene.hasText("Reconnecting…") && !scene.hasText("Resume") && !probe.canEdit }
+            assertTrue(scene.hasText("History recovery"))
+            assertSame(agent.composer, probe.composer)
+            agent.composer.update("edited while disconnected")
+            agent.coreSync.value = AgentCoreSyncState.Busy
+            scene.settle { scene.hasText("Backend busy; reconnecting…") }
+            agent.coreSync.value = AgentCoreSyncState.Ready
+            scene.settle { scene.hasText("Resume") && probe.canEdit }
+            assertEquals("edited while disconnected", agent.composer.state.value.text)
+            assertSame(agent.history, probe.history)
+            assertPageBorrowed(agent)
+        } finally {
+            try { scene.close() } finally { agent.closeFixture() }
+        }
+    } }
     test("status action preserves keyboard focus and rejects stale disabled callback") { offscreenTest {
         val enabled = mutableStateOf(true)
         var calls = 0
@@ -270,6 +292,7 @@ internal class PageTestAgent(
     owner: CoroutineScope,
 ) : SidebarTestAgent() {
     override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.AssistantMessage)
+    override val coreSync = MutableStateFlow(AgentCoreSyncState.Ready)
     override val running = MutableStateFlow(false)
     override val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
     override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
