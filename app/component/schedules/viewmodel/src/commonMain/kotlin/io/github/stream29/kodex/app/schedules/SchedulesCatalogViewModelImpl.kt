@@ -2,9 +2,9 @@ package io.github.stream29.kodex.app.schedules
 
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -24,13 +24,12 @@ public actual fun createSchedulesCatalogViewModel(
     onOpenSession: (AgentId) -> Unit,
     onOpenAgent: (AgentId) -> Unit,
     onOpenAcpSession: (AcpSessionId) -> Unit,
-): SchedulesCatalogViewModel = SchedulesCatalogViewModelImpl(scope, port, onOpenSession, onOpenAgent, onOpenAcpSession)
+): SchedulesCatalogViewModel = SchedulesCatalogViewModelImpl(scope, port, onOpenSession, onOpenAcpSession)
 
 private class SchedulesCatalogViewModelImpl(
     scope: CoroutineScope,
     private val port: SchedulesCatalogPort,
     private val onOpenSession: (AgentId) -> Unit,
-    private val onOpenAgent: (AgentId) -> Unit,
     private val onOpenAcpSession: (AcpSessionId) -> Unit,
 ) : SchedulesCatalogViewModel {
     private val owner = Job(scope.coroutineContext[Job])
@@ -90,11 +89,9 @@ private class SchedulesCatalogViewModelImpl(
 
     override fun openTarget(entry: ManagedScheduleEntry) {
         if (!owner.isActive) return
-        when (val target = entry.record.target) {
-            is ScheduleTarget.BuiltInAgent -> {
-                if (entry.isSubagent) onOpenAgent(target.agentId) else onOpenSession(requireNotNull(entry.rootAgentId))
-            }
-            is ScheduleTarget.AcpSession -> onOpenAcpSession(target.acpSessionId)
+        when (val ref = entry.sessionRef) {
+            is SessionRef.BuiltIn -> onOpenSession(ref.rootAgentId)
+            is SessionRef.Acp -> onOpenAcpSession(ref.sessionId)
         }
     }
 
@@ -145,9 +142,9 @@ private class SchedulesCatalogViewModelImpl(
         if (filtered) catalog.filter { it.key == focus?.session } else catalog
 }
 
-private fun ManagedScheduleEntry.sessionKey(): ScheduleSessionKey = when (val target = record.target) {
-    is ScheduleTarget.BuiltInAgent -> ScheduleSessionKey.BuiltIn(requireNotNull(rootAgentId))
-    is ScheduleTarget.AcpSession -> ScheduleSessionKey.Acp(target.acpSessionId)
+private fun ManagedScheduleEntry.sessionKey(): ScheduleSessionKey = when (val ref = sessionRef) {
+    is SessionRef.BuiltIn -> ScheduleSessionKey.BuiltIn(ref.rootAgentId)
+    is SessionRef.Acp -> ScheduleSessionKey.Acp(ref.sessionId)
 }
 
 private fun ScheduleSessionKey.numericId(): Int = when (this) {

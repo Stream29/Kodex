@@ -40,7 +40,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     val onlineIds = settings.environments.value.filter { it.status == EnvironmentStatus.Online }
         .mapTo(mutableSetOf()) { it.environmentId.value }
     val recent = if (onlineIds.isEmpty()) null else try {
-        global.listSessionGroups().filter { it.environmentId in onlineIds }
+        global.listSessionGroupHeads().filter { it.environmentId in onlineIds }
             .maxByOrNull { it.latestUpdatedAt?.toEpochMilliseconds() ?: Long.MIN_VALUE }?.environmentId
     } catch (cancelled: CancellationException) {
         throw cancelled

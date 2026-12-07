@@ -37,7 +37,6 @@ import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.schedules.openTargetLabel
 import io.github.stream29.kodex.app.schedules.scheduleTriggerTimeLabel
 import io.github.stream29.kodex.app.schedules.sessionLabel
-import io.github.stream29.kodex.app.schedules.subagentLabel
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
@@ -241,7 +240,6 @@ private fun ScheduleRow(
                 Text(title, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 ScheduleMetadata(record.cron?.let { "Cron: $it" } ?: "One-shot")
                 ScheduleMetadata(scheduleTimestamp(record.triggerAt))
-                entry.subagentLabel()?.let { ScheduleMetadata(it) }
             }
         }
         ToolWindowIconButton("Options for $title", ToolWindowIcon.Options, { openMenu() }, size = 28.dp)

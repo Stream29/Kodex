@@ -4,9 +4,22 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.backend.PostgresAcpStore
+import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -27,7 +40,11 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.ktor.client.request.header
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
@@ -42,6 +59,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +90,134 @@ val globalBusinessLiveTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
+    test("G84-G87 use root-only PG and Redis facts; filter before paging and keep restricted tokens out") {
+        withTimeout(60.seconds) {
+            withGlobalBusinessLiveFixture(useRedisTurns = true) {
+                val sessions = services.sessionRepository as PostgresKodexSessionRepository
+                business(multiplexSubscriptions = true) { g ->
+                    val query = UnifiedSessionGroupQuery(A.value, shared)
+                    val nonces = g.unifiedSessionCatalogNonce().produceIn(this)
+                    try {
+                        nonces.receive()
+                        val (askingRef, acpRef) = daemon(A, "unified") {
+                            val asking = g.createSession(shared, A.value)
+                            val waiting = g.createSession(shared, A.value)
+                            val idle = g.createSession(shared, A.value)
+                            val archived = g.createSession(shared, A.value)
+                            val scheduled = g.createSession(shared, A.value)
+                            val both = g.createSession(shared, A.value)
+                            val child = sessions.createChild(idle).agentId
+                            val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Decision", "Proceed?")))
+                            val pending = AskUserSnapshot(listOf(AskUserEntry(AskId(1), questions, createdAt = Clock.System.now())))
+                            sessions.open(asking).storage.commit(pending)
+                            checkNotNull(sessions.openAgent(child)).storage.commit(pending)
+                            sessions.open(waiting).storage.commit(UnstableSnapshot(listOf(PendingAwait(
+                                "wait", arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(9)), name = "permanent"),
+                            ))))
+                            sessions.turnStore.startTurn(asking, "catalog-root")
+                            sessions.turnStore.startTurn(child, "catalog-child")
+                            // The cold ACP session shares the idle root's numeric ID, environment and cwd.
+                            val store = PostgresAcpStore(CloudAcpDataSource(db))
+                            val client = store.upsertClientConfig(null, "Fixture", A.value, "not-launched", emptyList(), emptyMap())
+                            val acpId = AcpSessionId(idle.value)
+                            store.createSession(client, "fixture-session", shared, "ACP pending", sessionId = acpId)
+                            checkNotNull(cloud.environmentHub.acpSessions).createAcpAskUser(
+                                acpId, AcpAskUserArgs(listOf(AcpAskUserQuestion("q", "Decision", "Continue?"))),
+                            )
+                            val trigger = ScheduleTriggerSpec.DelaySeconds(3_600)
+                            val schedule = g.createSchedule(scheduled, trigger, "future")
+                            g.createSchedule(both, trigger, "archived future")
+                            g.archiveSession(archived)
+                            g.archiveSession(both)
+                            reported(BusinessErrorCode.INVALID_SCHEDULE) { g.createSchedule(child, trigger, "not allowed") }
+                            reported(BusinessErrorCode.INVALID_SCHEDULE) { g.listSchedules(child) }
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(query.copy(limit = -1)) }
+                            val restricted = restricted(asking, A)
+                            business(restricted.plaintextToken, multiplexSubscriptions = true) { cli ->
+                                reported(BusinessErrorCode.FORBIDDEN) { cli.listSessionGroupHeads() }
+                                reported(BusinessErrorCode.FORBIDDEN) { cli.listUnifiedSessionsInGroup(query) }
+                                reported(BusinessErrorCode.FORBIDDEN) { cli.listTaskSessions() }
+                                reported(BusinessErrorCode.FORBIDDEN) { cli.unifiedSessionCatalogNonce().first() }
+                            }
+
+                            val openBefore = sessions.openSessions.value
+                            val builtInAsk = SessionRef.BuiltIn(asking)
+                            val externalAsk = SessionRef.Acp(acpId)
+                            val default = setOf(builtInAsk, externalAsk, SessionRef.BuiltIn(waiting), SessionRef.BuiltIn(idle))
+                            val head = g.listSessionGroupHeads().single()
+                            assertEquals(A.value, head.environmentId)
+                            assertEquals(shared, head.cwd)
+                            assertTrue(head.hasRunning && head.hasDefaultVisible && head.hasArchivedOnly &&
+                                head.hasScheduledOnly && head.hasArchivedAndScheduled)
+                            for (a in listOf(false, true)) for (s in listOf(false, true)) {
+                                val expected = buildSet {
+                                    addAll(default)
+                                    if (a) add(SessionRef.BuiltIn(archived))
+                                    if (s) add(SessionRef.BuiltIn(scheduled))
+                                    if (a && s) add(SessionRef.BuiltIn(both))
+                                }
+                                val q = query.copy(includeArchived = a, includeScheduled = s)
+                                val complete = g.listUnifiedSessionsInGroup(q)
+                                assertEquals(expected, complete.entries.map { it.ref }.toSet())
+                                val page = g.listUnifiedSessionsInGroup(q.copy(limit = 1))
+                                assertEquals(complete.entries.take(1), page.entries)
+                                assertEquals(expected.size - 1, page.hiddenCount)
+                                assertEquals(expected.size, g.listUnifiedSessionsInGroup(q.copy(limit = 0)).hiddenCount)
+                                val tasks = g.listTaskSessions(UnifiedTasksQuery(a, s)).entries
+                                assertEquals(expected, tasks.map { it.ref }.toSet())
+                                assertEquals(complete.entries.sortedBy { it.taskStatus }, tasks)
+                            }
+                            val byRef = g.listTaskSessions(UnifiedTasksQuery(true, true)).entries.associateBy { it.ref }
+                            with(byRef.getValue(builtInAsk)) {
+                                assertTrue(running && hasPendingAsk && environmentOnline)
+                                assertEquals(TaskSessionStatus.AwaitingReply, taskStatus)
+                            }
+                            assertEquals(TaskSessionStatus.AwaitingReply, byRef.getValue(externalAsk).taskStatus)
+                            assertEquals(TaskSessionStatus.AwaitingEvent, byRef.getValue(SessionRef.BuiltIn(waiting)).taskStatus)
+                            assertEquals(TaskSessionStatus.Idle, byRef.getValue(SessionRef.BuiltIn(idle)).taskStatus)
+                            with(byRef.getValue(SessionRef.BuiltIn(scheduled))) {
+                                assertTrue(hasSchedule)
+                                assertFalse(awaitingEvent)
+                                assertEquals(TaskSessionStatus.Idle, taskStatus)
+                            }
+                            assertEquals(openBefore, sessions.openSessions.value)
+                            assertEquals(6, g.queryAgentSql("select root_agent_id from session_catalog_view").rows?.size)
+                            assertNotNull(g.queryAgentSql("select acp_session_id from acp_sessions").error)
+                            val acpSql = io.github.stream29.kodex.acp.backend.AcpSqlQueryService(CloudAcpDataSource(db))
+                            assertEquals(1, runCloudAcpSql(acpSql, "select acp_session_id from acp_sessions").rows?.size)
+                            assertNotNull(runCloudAcpSql(acpSql, "select root_agent_id from session_catalog_view").error)
+                            val askSchedule = g.createSchedule(asking, trigger, "after reply")
+                            val summary = g.listAllSchedules().single { it.record.scheduleId == askSchedule.scheduleId }
+                            assertEquals(builtInAsk, summary.sessionRef)
+                            assertTrue(summary.sessionRunning && summary.sessionHasPendingAsk && summary.environmentOnline)
+                            assertFalse(summary.sessionArchived)
+                            assertTrue(g.deleteSchedule(askSchedule.scheduleId))
+
+                            // Reconnect: fetch a fresh snapshot after the last schedule disappears.
+                            val observed = g.unifiedSessionCatalogNonce().first()
+                            assertTrue(g.deleteSchedule(schedule.scheduleId))
+                            g.unifiedSessionCatalogNonce().first { it > observed }
+                            assertTrue(g.listTaskSessions().entries.any { it.ref == SessionRef.BuiltIn(scheduled) && !it.hasSchedule })
+                            assertTrue(observations.any { it.operation == "G82" })
+                            assertTrue(observations.any { it.operation == "G83" })
+                            assertTrue(observations.none { it.operation == "G87" })
+                            builtInAsk to externalAsk
+                        }
+                        g.getEnvironmentsFlow().first { envs -> envs.none { it.environmentId == A && it.status == EnvironmentStatus.Online } }
+                        val offline = g.listTaskSessions().entries.associateBy { it.ref }
+                        for (ref in listOf(askingRef, acpRef)) {
+                            val entry = offline.getValue(ref)
+                            assertFalse(entry.environmentOnline)
+                            assertEquals(TaskSessionStatus.AwaitingReply, entry.taskStatus)
+                        }
+                    } finally {
+                        nonces.cancel()
+                    }
+                }
+            }
+        }
+    }
+
     test("G08-G10 and G34-G45 G53-G57: old and new domain paths, independent Select, same-cwd groups, real ACK loss") {
         withTimeout(90.seconds) {
             withGlobalBusinessLiveFixture {
@@ -374,7 +520,7 @@ val globalBusinessLiveTest by testSuite(
 
                             // G79 is covered by its own HTTP fixture with both CLI identities.
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27", "G79") }
-                            assertEquals(79, every.size)
+                            assertEquals(83, every.size)
                             val sampleOpaqueRef = "AAAAAAAAAAAAAAAAAAAAAA"
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
@@ -453,7 +599,7 @@ val globalBusinessLiveTest by testSuite(
         }
     }
 
-    test("native kodex CLI exercises environment list, session spawn, restricted agent spawn, and G79 event await") {
+    test("native CLI exercises environment list, session and agent spawn, event await, and root-only schedules") {
         val cliBinary = System.getenv("KODEX_TEST_CLOUD_CLI")?.takeIf(String::isNotBlank) ?: return@test
         val executable = File(cliBinary).canonicalFile
         check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
@@ -470,6 +616,7 @@ val globalBusinessLiveTest by testSuite(
                         val pb = ProcessBuilder(listOf(executable.absolutePath) + args)
                         pb.environment().apply {
                             put("HOME", homeDir.absolutePath)
+                            put("KODEX_HOME", homeDir.absolutePath)
                             put("KODEX_BACKEND_URL", oldHttp)
                             put("KODEX_BACKEND_TOKEN", token)
                             remove("KODEX_AUTH_CONFIG")
@@ -604,6 +751,12 @@ val globalBusinessLiveTest by testSuite(
                             val childEnvelope = Json.parseToJsonElement(childOkOut).jsonObject
                             assertTrue(childEnvelope.getValue("ok").jsonPrimitive.boolean)
                             val childAgentId = AgentId(childEnvelope.getValue("result").jsonObject.getValue("agent_id").jsonPrimitive.int)
+                            val (scheduleExit, scheduleOut, scheduleErr) = execCli(listOf(
+                                "schedule", "create", "--agent", childAgentId.value.toString(), "--delay-seconds", "600", "-d", "not allowed",
+                            ))
+                            assertEquals(1, scheduleExit)
+                            assertTrue(scheduleOut.isBlank(), scheduleOut)
+                            assertContains(scheduleErr, "schedules require a root Session")
                             val childWsResp = http.request("$oldHttp/api/agents/${childAgentId.value}/workspace") {
                                 header(HttpHeaders.Authorization, "Bearer $operator")
                             }

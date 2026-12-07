@@ -37,14 +37,14 @@ import kotlin.time.Instant
 val mosaicSchedulesCatalogTest by testSuite {
     test("renders ordered groups and entries, collapses, filters, and opens the exact target") {
         val first = schedule(10, 1, "Earlier trigger", rootName = "Release")
-        val second = schedule(11, 1, "Later trigger", rootName = "Release", agent = 15, cron = "0 9 * * *")
+        val second = schedule(11, 1, "Later trigger", rootName = "Release", cron = "0 9 * * *")
         val other = schedule(12, 2, "Other trigger")
         val catalog = RecordingSchedulesCatalog(group(first, second), group(other))
         catalog.setFocus(ScheduleCatalogFocus(ScheduleSessionKey.BuiltIn(AgentId(1)), second.record.target))
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             val screen = setContentAndSnapshot { CatalogScene(catalog) }
-            for (label in listOf("Schedules", "(2) Release", "Session #2", "One-shot", "Cron: 0 9 * * *", "Agent #15")) {
+            for (label in listOf("Schedules", "(2) Release", "Session #2", "One-shot", "Cron: 0 9 * * *")) {
                 assertTrue(label in screen, screen)
             }
             val lines = screen.lines()
@@ -224,18 +224,17 @@ private fun schedule(
     root: Int,
     description: String,
     rootName: String? = null,
-    agent: Int = root,
     cron: String? = null,
 ) = ManagedScheduleEntry(
     ScheduleRecord(
-        id, AgentId(agent), Instant.parse("2030-05-01T12:00:00Z") + id.minutes, cron,
+        id, AgentId(root), Instant.parse("2030-05-01T12:00:00Z") + id.minutes, cron,
         description, Instant.parse("2030-01-01T10:00:00Z"),
-    ), AgentId(root), rootName, isSubagent = root != agent,
+    ), sessionName = rootName,
 )
 
 private fun group(vararg items: ManagedScheduleEntry): ScheduleSessionGroup =
     ScheduleSessionGroup(
-        ScheduleSessionKey.BuiltIn(requireNotNull(items[0].rootAgentId)),
+        ScheduleSessionKey.BuiltIn(checkNotNull(items[0].record.agentId)),
         items[0].sessionName, null, "", items.toList(),
     )
 

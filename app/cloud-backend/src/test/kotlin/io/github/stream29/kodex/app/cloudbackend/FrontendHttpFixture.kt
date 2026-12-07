@@ -367,7 +367,7 @@ internal class FrontendHttpFixture(
     }
 
     private suspend fun readManagedSchedules(): List<ManagedScheduleEntry> =
-        schedules.listAll().map { ManagedScheduleEntry(it, it.agentId) }
+        schedules.listAll().map { ManagedScheduleEntry(it) }
 
     private fun requireAgent(id: AgentId) {
         if (id != FixtureAgent) throw BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)

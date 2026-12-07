@@ -68,8 +68,11 @@ public class EnvironmentConnectionHub(
     @Volatile
     internal var terminalStore: EnvironmentTerminalStore? = null
 
-    @Volatile
-    internal var acpSessions: AcpSessionService? = null
+    private val acpSessionServiceState = MutableStateFlow<AcpSessionService?>(null)
+    internal val acpSessionServices = acpSessionServiceState.asStateFlow()
+    internal var acpSessions: AcpSessionService?
+        get() = acpSessionServiceState.value
+        set(value) { acpSessionServiceState.value = value }
 
     private fun currentAcpBridge(live: LiveAgentSession, generation: ConnectionGeneration, bridgeId: String) =
         synchronized(stateLock) {

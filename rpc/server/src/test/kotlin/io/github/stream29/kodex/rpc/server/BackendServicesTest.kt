@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -149,10 +150,21 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertEquals(AgentId(90), ask.rootAgentId)
                 assertEquals(AgentId(91), ask.agentId)
                 val trigger = ScheduleTriggerSpec.At(Instant.parse("2031-01-01T00:00:00Z"))
-                global.createSchedule(AgentId(91), trigger, "child schedule")
+                val invalid = assertFailsWith<IllegalArgumentException> {
+                    services.global.createSchedule(AgentId(91), trigger, "child schedule")
+                }
+                val rejection = generateSequence<Throwable>(invalid) { it.cause }.filterIsInstance<GlobalOperationRejected>().single()
+                assertEquals(BusinessErrorCode.INVALID_SCHEDULE, rejection.code)
+                val wireRejection = assertFailsWith<IllegalArgumentException> {
+                    global.listSchedules(AgentId(91))
+                }
+                assertContains(wireRejection.message.orEmpty(), "Schedules require a root Session")
+                val owned = global.createSchedule(AgentId(90), trigger, "root schedule")
                 val unrelated = global.createSchedule(AgentId(12), trigger, "unrelated schedule")
+                assertEquals(listOf(owned), global.listSchedules(AgentId(90)))
                 assertTrue(global.deleteSession(AgentId(90)))
                 assertTrue(global.listSchedules(AgentId(91)).isEmpty())
+                assertTrue(global.listSchedules(AgentId(90)).isEmpty())
                 assertEquals(listOf(unrelated), global.listSchedules(AgentId(12)))
                 assertFailsWith<AgentNotFound> { runtime.getLatestIndex(AgentId(91)) }
                 assertEquals(listOf(AgentId(12)), global.getSessionCatalog(true).map { it.rootAgentId })

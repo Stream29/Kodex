@@ -7,6 +7,11 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
@@ -104,6 +109,19 @@ val cliScheduleTest by testSuite {
         assertEquals(Triple("G72", Unit, Unit), http.calls.single())
     }
 
+    test("reported INVALID_SCHEDULE explains that a child is not a root target without another RPC") {
+        val http = ScheduleHttp(rejectBuiltIn = true)
+        val diagnostics = mutableListOf<String>()
+        val exit = runCliSafely(reportFailure = {}, output = { diagnostics += it }) {
+            http.runSchedule("create", "--agent", "7", "--delay-seconds", "10", "-d", "wake", env = emptyMap())
+            0
+        }
+        assertEquals(1, exit)
+        assertContains(diagnostics.single(), "Agent 7")
+        assertContains(diagnostics.single(), "require a root Session")
+        assertEquals("G48", http.calls.single().first)
+    }
+
     test("update and delete use the same schedule ID routes for Agent and ACP targets") {
         val http = ScheduleHttp()
         for ((id, env, targetField) in listOf(
@@ -143,7 +161,7 @@ private suspend fun ScheduleHttp.runSchedule(vararg arguments: String, env: Map<
         Json.parseToJsonElement(stdout.single())
     }
 
-private class ScheduleHttp : BusinessHttpClient {
+private class ScheduleHttp(private val rejectBuiltIn: Boolean = false) : BusinessHttpClient {
     val calls = mutableListOf<Triple<String, Any?, Any?>>()
     private val createdAt = Instant.parse("2026-12-06T00:00:00Z")
     private val triggerAt = Instant.parse("2026-12-06T00:00:10Z")
@@ -162,6 +180,9 @@ private class ScheduleHttp : BusinessHttpClient {
         calls += Triple(route.id, parameters, body)
         val result = when (route.id) {
             G.createSchedule.id, G.listSchedules.id -> {
+                if (rejectBuiltIn) throw BusinessCallException(BusinessCallFailure.Reported(
+                    BusinessError(BusinessErrorCode.INVALID_SCHEDULE, "fixture", BusinessEffect.NotApplied),
+                ))
                 val record = schedule(ScheduleTarget.BuiltInAgent(assertIs<BusinessParameters.Agent>(parameters).agentId))
                 if (body is BusinessRequests.CreateSchedule) record else listOf(record)
             }

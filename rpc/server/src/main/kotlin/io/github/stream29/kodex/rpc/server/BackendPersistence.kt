@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
@@ -24,7 +30,6 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
 import kotlin.time.Instant
 
 /** Summary of one session group keyed by `(environmentId, cwd)`. */
@@ -69,14 +74,16 @@ public interface BackendPersistence {
     public suspend fun markChildCompleted(agentId: AgentId): AgentId?
 
     public val sessionGroupsNonce: Flow<Long>
+    public val unifiedSessionCatalogNonce: Flow<Long>
+    public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
+    public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
+    public suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot
     public fun sessionGroupNonce(
         cwd: String?,
         environmentId: String,
     ): Flow<Long>
     public suspend fun listSessionGroups(): List<BackendSessionGroupSummary>
     public suspend fun listManagedSchedules(): List<ManagedScheduleEntry>
-    public val scheduleSessionMetadataChanges: Flow<Unit>
-        get() = sessionGroupsNonce.map { }
     public suspend fun listSessionsInGroup(
         cwd: String?,
         includeArchived: Boolean,

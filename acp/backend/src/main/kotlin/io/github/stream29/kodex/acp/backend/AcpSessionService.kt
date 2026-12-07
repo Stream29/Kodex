@@ -288,11 +288,7 @@ public class AcpSessionService(
         if (rows.isEmpty()) return emptyList()
 
         val hot = hotState.readCatalogHotStates(rows.map { it.session.sessionId })
-        val pendingAsks = buildMap {
-            rows.asSequence().filter { it.latestSeq >= 0 }.chunked(AcpCatalogTailBatchSize).forEach { batch ->
-                putAll(store.deriveTailAwaitingAnswerBatch(batch.associate { it.session.sessionId to it.latestSeq }))
-            }
-        }
+        val pendingAsks = readCatalogAsks(rows.associate { it.session.sessionId to it.latestSeq })
         return rows.map { (session, latestSeq) ->
             val env = environments[session.environmentId]
             val online = env?.online == true
@@ -303,6 +299,24 @@ public class AcpSessionService(
             )
         }
     }
+
+    /** Reads actual turn state, without applying the individual-session view's offline mask. */
+    public suspend fun readCatalogRunning(sessionIds: List<AcpSessionId>): Set<AcpSessionId> =
+        hotState.readCatalogHotStates(sessionIds).filterValues {
+            // Running includes both the Started and Cancelling phases.
+            it.snapshot?.state is AcpSessionStateValue.Running
+        }.keys
+
+    /** Reads unanswered asks independently of attachment and reachability. */
+    public suspend fun readCatalogPendingAskIds(sessionIds: List<AcpSessionId>): Set<AcpSessionId> =
+        readCatalogAsks(sessionIds.associateWith { Int.MAX_VALUE }).keys
+
+    private suspend fun readCatalogAsks(latestSeqBySession: Map<AcpSessionId, Int>): Map<AcpSessionId, AcpAskUserEntry> =
+        buildMap {
+            latestSeqBySession.entries.asSequence().filter { it.value >= 0 }.chunked(AcpCatalogTailBatchSize).forEach { batch ->
+                putAll(store.deriveTailAwaitingAnswerBatch(batch.associate { it.key to it.value }))
+            }
+        }
 
     public suspend fun getSessionSummary(sessionId: AcpSessionId): AcpSessionSummary? {
         val stored = store.getSession(sessionId) ?: return null

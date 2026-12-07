@@ -45,6 +45,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -122,13 +123,15 @@ val cloudAcpScheduleEndToEndTest by testSuite(
                                 val agent = services.sessionRepository.create(environment.value)
                                 val target = ScheduleTarget.AcpSession(sid)
                                 val cron = schedules.create(target, Clock.System.now() + 1.seconds, "* * * * *", "offline tick")
-                                val orphan = schedules.create(
-                                    ScheduleTarget.AcpSession(AcpSessionId(sid.value + 900)),
-                                    Clock.System.now() + 1.seconds, description = "deleted target",
-                                )
+                                assertFailsWith<IllegalArgumentException> {
+                                    schedules.create(
+                                        ScheduleTarget.AcpSession(AcpSessionId(sid.value + 900)),
+                                        Clock.System.now() + 1.seconds, description = "missing target",
+                                    )
+                                }
                                 val builtIn = ports.global.createSchedule(agent, ScheduleTriggerSpec.DelaySeconds(1), "built-in still fires")
                                 while (schedules.list(target).single().triggerAt <= cron.triggerAt ||
-                                    schedules.get(orphan.scheduleId) != null || schedules.list(agent).isNotEmpty()
+                                    schedules.list(agent).isNotEmpty()
                                 ) delay(15)
                                 val control = assertIs<TurnControl.Steer>(turns.peekControl(agent)?.control)
                                 assertEquals(StableScheduleEvent(builtIn.scheduleId, builtIn.description), control.events.single())

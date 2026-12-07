@@ -73,13 +73,13 @@ import kotlin.time.TimeSource
  * the production global extension against that SAME graph, Hub, credentials and PostgreSQL.
  * The test's only shortcuts are the external provider and explicitly named socket fault points.
  */
-internal suspend fun withGlobalBusinessLiveFixture(block: suspend GlobalLiveFixture.() -> Unit) {
+internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = false, block: suspend GlobalLiveFixture.() -> Unit) {
     val env = checkNotNull(loadStage404PgEnvOrNull()) { "Run with a dedicated loopback test PostgreSQL" }
     require(env.host == "127.0.0.1")
     val redisUri = checkNotNull(System.getenv("KODEX_TEST_CLOUD_REDIS_URI"))
     require(URI(redisUri).host == "127.0.0.1")
     SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { redis ->
-        withStage404LiveServer(env) { database, tokens, services, cloud, client, oldHttp, oldWs ->
+        withStage404LiveServer(env, useRedisTurns = useRedisTurns) { database, tokens, services, cloud, client, oldHttp, oldWs ->
             coroutineScope {
                 val config = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true)
                 val proxies = validateTransportConfig(config)
@@ -223,8 +223,13 @@ internal class GlobalLiveFixture(
     val eofGroups: AtomicBoolean,
     val eofGroup: AtomicBoolean,
 ) {
-    suspend fun <R> business(token: String = operator, block: suspend CoroutineScope.(GlobalBusiness) -> R): R =
-        withBearerBusinessHttpClient(origin, token, { HttpClient(CIO, it) }) { block(httpGlobalBusiness(it, NoTestOAuth)) }
+    suspend fun <R> business(
+        token: String = operator,
+        multiplexSubscriptions: Boolean = false,
+        block: suspend CoroutineScope.(GlobalBusiness) -> R,
+    ): R = withBearerBusinessHttpClient(origin, token, { HttpClient(CIO, it) }, multiplexSubscriptions) {
+        block(httpGlobalBusiness(it, NoTestOAuth))
+    }
 
     suspend fun cookie(): String {
         val response = http.post("$origin/api/v1/auth/login") {

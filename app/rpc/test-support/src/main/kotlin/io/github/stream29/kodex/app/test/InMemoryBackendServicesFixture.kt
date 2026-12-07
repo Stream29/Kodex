@@ -2,6 +2,10 @@
 
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryUnifiedSessionCatalog
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryAcpScheduleSession
 import com.sun.net.httpserver.HttpServer
@@ -269,7 +273,10 @@ private class TestInMemoryBackendPersistence(
 
     override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
         ensureAdmission()
-        return sessions.listManagedSchedules(scheduleRepository, acpSessions)
+        return sessions.listManagedSchedules(
+            scheduleRepository, acpSessions,
+            getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet(),
+        )
     }
 
     override fun ensureAdmission() {
@@ -293,6 +300,11 @@ private class TestInMemoryBackendPersistence(
         sessions.markChildCompleted(agentId)
 
     override val sessionGroupsNonce: Flow<Long> = groupsNonceFlow.asStateFlow()
+    private val unifiedCatalog = InMemoryUnifiedSessionCatalog(sessions, scheduleRepository, acpSessions, ::getEnvironments)
+    override val unifiedSessionCatalogNonce: Flow<Long> get() = unifiedCatalog.changes(sessionGroupsNonce, getEnvironmentsFlow())
+    override suspend fun listSessionGroupHeads() = unifiedCatalog.heads()
+    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
+    override suspend fun listTaskSessions(query: UnifiedTasksQuery) = unifiedCatalog.tasks(query)
 
     override fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> = flow {
         val normalizedEnv = environmentId.trim()

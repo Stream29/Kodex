@@ -6,11 +6,8 @@ import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
-import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
-import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleRow
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -20,12 +17,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
-import io.github.stream29.kodex.agentstorage.postgres.AcpClientConfigsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -46,19 +43,21 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.jetbrains.exposed.v1.core.JoinType
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.selectAll
 
 /** Creates a PostgreSQL-backed [BackendPersistence] borrowing caller-owned [database]. */
 public suspend fun createPostgresBackendPersistence(
@@ -189,6 +188,26 @@ internal class PostgresBackendPersistence(
         database = database,
         dispatcher = dispatcher,
     )
+    private val catalog = PostgresUnifiedSessionCatalog(database, dispatcher, sessions, environmentBridge)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override val unifiedSessionCatalogNonce = flow {
+        var nonce = 0L
+        combine(
+            sessions.sessionCatalogNonce,
+            environmentBridge.hubs.flatMapLatest { it?.acpSessionServices ?: flowOf(null) }
+                .flatMapLatest { it?.streamCatalogNonce() ?: flowOf(0L) },
+            schedules.changesNonce,
+            environmentBridge.getEnvironmentsFlow().map { environments ->
+                environments.filter { it.status == EnvironmentStatus.Online }.map { it.environmentId }.toSet()
+            }.distinctUntilChanged(),
+        ) { _, _, _, _ -> }
+            .conflate()
+            .collect {
+                emit(++nonce)
+                delay(25) // Bound refresh frequency but retain the last invalidation of a burst.
+            }
+    }.stateIn(persistenceScope, SharingStarted.Eagerly, 0L)
 
     private fun ensureOpen() {
         persistenceScope.ensureActive()
@@ -233,40 +252,16 @@ internal class PostgresBackendPersistence(
         }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    override val scheduleSessionMetadataChanges: Flow<Unit>
-        get() = combine(
-            sessionGroupsNonce,
-            environmentBridge.hubs.flatMapLatest { hub -> hub?.acpSessions?.streamCatalogNonce() ?: flowOf(0L) },
-        ) { _, _ -> }
+    override suspend fun listManagedSchedules() = admittedRead { catalog.managedSchedules() }
+    override suspend fun listSessionGroupHeads() = admittedRead { catalog.groupHeads() }
+    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = admittedRead {
+        catalog.groupPage(query.copy(environmentId = query.environmentId.trim()))
+    }
+    override suspend fun listTaskSessions(query: UnifiedTasksQuery) = admittedRead { catalog.tasks(query) }
 
-    override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
+    private suspend inline fun <T> admittedRead(read: () -> T): T {
         ensureAdmission()
-        return database.suspendTransaction(dispatcher) {
-            SchedulesTable
-                .join(SessionsTable, JoinType.INNER, SchedulesTable.sessionId, SessionsTable.sessionId)
-                .join(AcpClientConfigsTable, JoinType.LEFT, SessionsTable.clientConfigId, AcpClientConfigsTable.configId)
-                .selectAll()
-                .orderBy(SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST, SchedulesTable.scheduleId to SortOrder.ASC)
-                .map { row ->
-                    val record = decodeScheduleRow(row)
-                    when (val target = record.target) {
-                        is ScheduleTarget.BuiltInAgent -> ManagedScheduleEntry(
-                            record = record,
-                            rootAgentId = target.agentId,
-                            sessionName = row[SessionsTable.name],
-                            cwd = row[SessionsTable.cwd],
-                            environmentId = checkNotNull(row[SessionsTable.environmentId]),
-                        )
-                        is ScheduleTarget.AcpSession -> ManagedScheduleEntry(
-                            record = record,
-                            sessionName = row[SessionsTable.name].orEmpty(),
-                            cwd = row[SessionsTable.cwd],
-                            environmentId = checkNotNull(row.getOrNull(AcpClientConfigsTable.environmentId)),
-                        )
-                    }
-                }
-        }
+        return read()
     }
 
     override suspend fun listSessionsInGroup(

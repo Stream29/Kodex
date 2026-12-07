@@ -27,7 +27,6 @@ import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.schedules.openTargetLabel
 import io.github.stream29.kodex.app.schedules.scheduleTriggerTimeLabel
 import io.github.stream29.kodex.app.schedules.sessionLabel
-import io.github.stream29.kodex.app.schedules.subagentLabel
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.cli.components.EllipsizedText
 import io.github.stream29.kodex.cli.components.LazyColumn
@@ -280,11 +279,6 @@ private fun ScheduleRow(
                     scheduleTriggerTimeLabel(entry.record.triggerAt),
                     color = supporting, textStyle = TuiTheme.typography.supporting,
                 )
-                entry.subagentLabel()?.let {
-                    EllipsizedText(
-                        it, color = supporting, textStyle = TuiTheme.typography.supporting,
-                    )
-                }
             }
         }
         if (columns >= 8) {

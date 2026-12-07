@@ -29,6 +29,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -125,6 +126,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.file.Files
+import java.util.UUID
 import java.util.Base64
 import kotlin.random.Random
 import kotlin.test.assertEquals
@@ -227,6 +229,7 @@ internal suspend fun withStage404LiveServer(
     env: Stage404PgEnv,
     hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
     onTerminalExited: (suspend (EnvironmentTerminalExitedEvent) -> Unit)? = null,
+    useRedisTurns: Boolean = false,
     block: suspend (
         database: PostgresDatabase,
         tokenStore: PostgresDeviceTokenStore,
@@ -246,7 +249,11 @@ internal suspend fun withStage404LiveServer(
                 SharedRedisClient.open(RedisConnectionConfig(uri = it))
             }
             val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedis)
-            val turnStore = InMemoryTurnStore()
+            val turnPrefix = if (useRedisTurns) "kodex:catalog-test:${UUID.randomUUID()}"
+                else CloudBackendServerConfig.DefaultTurnKeyPrefix
+            val turnStore = if (useRedisTurns) {
+                RedisTurnStore(checkNotNull(sharedRedis), keyPrefix = turnPrefix, leaseTtlMs = 60_000)
+            } else InMemoryTurnStore()
             try {
             withBackendServicesWithPersistence(
                 home = Path(File(tempRoot, "home").absolutePath),
@@ -293,6 +300,7 @@ internal suspend fun withStage404LiveServer(
                     port = 0,
                     insecureHttp = true,
                     environmentHub = hubConfig,
+                    turnKeyPrefix = turnPrefix,
                 )
                 withCloudBackendServer(
                     config = serverConfig,

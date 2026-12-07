@@ -80,16 +80,18 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
         withServices(onPersistenceCreated = { persistence = it }) { services, _ ->
             val global = services.global
             val root = global.createSession(".", FixtureDaemonId)
-            val child = persistence.createChild(root).agentId
             val storage = services.sessionRepository.open(root).storage
             val initialSettings = storage.getSettingsAt(storage.latestIndex())
             val updates = Channel<List<ManagedScheduleEntry>>(Channel.UNLIMITED)
             val observer = launch { global.getSchedulesFlow().collect { updates.send(it) } }
             try {
                 assertTrue(updates.receive().isEmpty())
-                val saved = global.createSchedule(child, ScheduleTriggerSpec.DelaySeconds(3_600), "fixture")
+                val saved = global.createSchedule(root, ScheduleTriggerSpec.DelaySeconds(3_600), "fixture")
                 assertEquals(
-                    ManagedScheduleEntry(saved, root, initialSettings.name, initialSettings.cwd, FixtureDaemonId, true),
+                    ManagedScheduleEntry(
+                        saved, sessionName = initialSettings.name, cwd = initialSettings.cwd,
+                        environmentId = FixtureDaemonId, environmentOnline = true,
+                    ),
                     updates.receive().single(),
                 )
                 global.createSession(".", FixtureDaemonId)

@@ -63,6 +63,7 @@ internal class PostgresSessionProjections(
 
     val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>> = mutableAwaitDeadlines.asStateFlow()
     val sessionGroupsNonce: Flow<Long> = groupNonces.groups
+    val sessionCatalogNonce: Flow<Long> = groupNonces.catalog
 
     @Volatile
     var closed: Boolean = false

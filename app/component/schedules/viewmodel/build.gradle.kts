@@ -9,7 +9,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
-            api(project(":agent-schedule-contract"))
+            api(project(":app-rpc-protocol"))
             api(libs.kotlinx.coroutines.core)
         }
         commonMain.dependencies {

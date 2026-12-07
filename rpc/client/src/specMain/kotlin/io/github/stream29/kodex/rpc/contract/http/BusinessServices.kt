@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+
 import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
 import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
 import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
@@ -120,6 +126,10 @@ public interface GlobalBusiness {
     public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
     public suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String
     public fun getSessionGroupsNonceFlow(): Flow<Long>
+    public fun unifiedSessionCatalogNonce(): Flow<Long>
+    public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
+    public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
+    public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot
     public suspend fun listSessionGroups(): List<SessionGroupSummary>
     public fun getSessionGroupNonceFlow(cwd: String?, environmentId: String = ""): Flow<Long>
     public suspend fun listSessionsInGroup(

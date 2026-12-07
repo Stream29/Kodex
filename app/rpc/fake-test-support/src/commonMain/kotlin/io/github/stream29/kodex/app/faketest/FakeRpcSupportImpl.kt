@@ -34,6 +34,20 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRe
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
@@ -143,6 +157,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -339,11 +354,13 @@ public actual class FakeBackendServices internal constructor(
         agent.turnMutex.withLock {
             if (agent.running.value) return
             agent.running.value = true
+            if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
             agent.turnJob = scope.launch {
                 try {
                     runTurnLoop(agent)
                 } finally {
                     agent.running.value = false
+                    if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
                 }
             }
         }
@@ -540,6 +557,61 @@ public actual class FakeBackendServices internal constructor(
         }
 
         override fun getSessionGroupsNonceFlow(): Flow<Long> = groupsNonce.asStateFlow()
+        override fun unifiedSessionCatalogNonce(): Flow<Long> = flow {
+            var nonce = 0L
+            combine(groupsNonce, schedulesNonce, environmentsFlow) { _, _, _ -> }.collect { emit(++nonce) }
+        }
+
+        private suspend fun unifiedEntries(): List<UnifiedSessionEntry> = mutex.withLock {
+            val scheduled = schedules.values.mapNotNullTo(hashSetOf()) { it.agentId }
+            agents.values.filter { it.agentId == it.rootAgentId }.map { root ->
+                val entry = catalogEntry(root)
+                val latest = root.storage.latestIndex()
+                val cwd = if (latest >= 0) root.storage.getSettingsAtOrNull(latest)?.cwd else null
+                val ask = (root.storage.getLastCommitsIn(0..latest, AgentCommitType.AskUserTypes, 1)
+                    .lastOrNull()?.commit as? AskUserSnapshot)?.entries?.any { it.answer == null } == true
+                val wait = (root.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.UnstableSnapshot), 1)
+                    .lastOrNull()?.commit as? UnstableSnapshot)?.events?.any { it is PendingAwait } == true
+                UnifiedSessionEntry(
+                    SessionRef.BuiltIn(root.agentId), entry.name, cwd, root.environmentId, entry.archived,
+                    root.agentId in scheduled, entry.running, ask, wait,
+                    when {
+                        ask -> TaskSessionStatus.AwaitingReply
+                        entry.running -> TaskSessionStatus.Running
+                        wait -> TaskSessionStatus.AwaitingEvent
+                        else -> TaskSessionStatus.Idle
+                    },
+                    environmentsFlow.value.any {
+                        it.environmentId.value == root.environmentId && it.status == EnvironmentStatus.Online
+                    },
+                    entry.createdAt, entry.updatedAt,
+                )
+            }.sortedWith(compareByDescending<UnifiedSessionEntry> { it.updatedAt }
+                .thenByDescending { (it.ref as SessionRef.BuiltIn).rootAgentId })
+        }
+
+        override suspend fun listSessionGroupHeads() = unifiedEntries().groupBy { it.environmentId to it.cwd }.map { (key, rows) ->
+            UnifiedSessionGroupSummary(
+                key.first, key.second, rows.first().updatedAt, rows.any { it.running },
+                rows.any { !it.archived && !it.hasSchedule }, rows.any { it.archived && !it.hasSchedule },
+                rows.any { !it.archived && it.hasSchedule }, rows.any { it.archived && it.hasSchedule },
+            )
+        }
+
+        override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
+            val env = query.environmentId.trim()
+            val matches = unifiedEntries().filter {
+                it.environmentId == env && it.cwd == query.cwd &&
+                    (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule)
+            }
+            val page = matches.take(query.limit ?: matches.size)
+            return UnifiedSessionGroupPage(env, page, matches.size - page.size)
+        }
+
+        override suspend fun listTaskSessions(query: UnifiedTasksQuery) = UnifiedTasksSnapshot(unifiedEntries()
+            .filter { (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule) }
+            .sortedBy { it.taskStatus })
+
         override suspend fun listSessionGroups(): List<SessionGroupSummary> {
             val roots = mutex.withLock {
                 agents.values.filter { it.agentId == it.rootAgentId }
@@ -667,7 +739,8 @@ public actual class FakeBackendServices internal constructor(
             trigger: ScheduleTriggerSpec,
             description: String,
         ): ScheduleRecord = mutex.withLock {
-            if (agentId !in agents) throw AgentNotFound()
+            val agent = agents[agentId] ?: throw AgentNotFound()
+            if (agent.parentAgentId != null) rejectChildSchedule()
             val now = Clock.System.now()
             val (triggerAt, cron) = resolveTrigger(trigger, now)
             val record = ScheduleRecord(
@@ -691,8 +764,14 @@ public actual class FakeBackendServices internal constructor(
             }
 
         override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = mutex.withLock {
+            if (agents[agentId]?.parentAgentId != null) rejectChildSchedule()
             schedules.values.filter { it.agentId == agentId }.sortedBy { it.triggerAt }
         }
+
+        private fun rejectChildSchedule(): Nothing =
+            throw BusinessCallException(BusinessCallFailure.Reported(
+                BusinessError(BusinessErrorCode.INVALID_SCHEDULE, "fixture", BusinessEffect.NotApplied),
+            ))
 
         override suspend fun deleteSchedule(scheduleId: Long): Boolean = mutex.withLock {
             if (schedules.remove(scheduleId) == null) return@withLock false
@@ -700,23 +779,23 @@ public actual class FakeBackendServices internal constructor(
             true
         }
 
-        override suspend fun listAllSchedules(): List<ManagedScheduleEntry> = mutex.withLock {
-            schedules.values.sortedWith(compareBy({ it.triggerAt }, { it.scheduleId })).map { record ->
-                val agentId = record.agentId ?: return@map ManagedScheduleEntry(record)
-                val rootId = agents[agentId]?.rootAgentId ?: agentId
-                val root = agents[rootId]
-                val settings = root?.storage?.let { storage ->
-                    storage.latestIndex().takeIf { it >= 0 }?.let { storage.getSettingsAtOrNull(it) }
+        override suspend fun listAllSchedules(): List<ManagedScheduleEntry> {
+            val sessions = unifiedEntries().associateBy { it.ref }
+            return mutex.withLock {
+                schedules.values.sortedWith(compareBy({ it.triggerAt }, { it.scheduleId })).mapNotNull { record ->
+                    val entry = ManagedScheduleEntry(record)
+                    val session = sessions[entry.sessionRef] ?: return@mapNotNull null
+                    entry.copy(
+                        sessionName = session.name, cwd = session.cwd, environmentId = session.environmentId,
+                        sessionArchived = session.archived, sessionRunning = session.running,
+                        sessionHasPendingAsk = session.hasPendingAsk, environmentOnline = session.environmentOnline,
+                    )
                 }
-                ManagedScheduleEntry(
-                    record, rootId, settings?.name?.takeIf(String::isNotBlank), settings?.cwd,
-                    root?.environmentId.orEmpty(), rootId != agentId,
-                )
             }
         }
 
         override fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>> =
-            combine(schedulesNonce, groupsNonce) { _, _ -> listAllSchedules() }.distinctUntilChanged()
+            unifiedSessionCatalogNonce().map { listAllSchedules() }.distinctUntilChanged()
 
         override suspend fun updateSchedule(
             scheduleId: Long,
@@ -994,6 +1073,7 @@ public actual class FakeBackendServices internal constructor(
                 ),
             )
             agent.updatedAt = answeredAt
+            if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
         }
 
         override suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable> =
@@ -1020,6 +1100,7 @@ public actual class FakeBackendServices internal constructor(
             )
             agent.storage.commit(listOf(AskUserSnapshot(existing + entry)))
             agent.updatedAt = now
+            if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
             return entry
         }
 

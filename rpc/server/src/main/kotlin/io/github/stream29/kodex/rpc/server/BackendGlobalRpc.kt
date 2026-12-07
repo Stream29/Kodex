@@ -2,6 +2,10 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -41,7 +45,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -240,6 +244,22 @@ internal class BackendGlobalRpc(
         emitAll(persistence.sessionGroupsNonce)
     }
 
+    override fun unifiedSessionCatalogNonce(): Flow<Long> = flow {
+        ensureAdmission()
+        emitAll(persistence.unifiedSessionCatalogNonce)
+    }
+
+    override suspend fun listSessionGroupHeads() = inBackend { persistence.listSessionGroupHeads() }
+
+    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = inBackend {
+        if ((query.limit ?: 0) < 0 || query.cwd == "" || query.environmentId.isBlank()) {
+            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Invalid session group query.")
+        }
+        persistence.listUnifiedSessionsInGroup(query)
+    }
+
+    override suspend fun listTaskSessions(query: UnifiedTasksQuery) = inBackend { persistence.listTaskSessions(query) }
+
     override suspend fun listSessionGroups(): List<SessionGroupSummary> {
         ensureAdmission()
         return persistence.listSessionGroups().map {
@@ -298,8 +318,11 @@ internal class BackendGlobalRpc(
         trigger: ScheduleTriggerSpec,
         description: String,
     ): ScheduleRecord = inBackend {
-        sessions.withPersistedAgent(agentId) {
-            createScheduleForTarget(ScheduleTarget.BuiltInAgent(agentId), trigger, description)
+        sessions.withPersistedAgent(agentId) { agent ->
+            rejectNonRootSchedule {
+                if (agent.parentAgentId != null) throw NonRootScheduleTargetException(agentId)
+                createScheduleForTarget(ScheduleTarget.BuiltInAgent(agentId), trigger, description)
+            }
         }
     }
 
@@ -324,7 +347,18 @@ internal class BackendGlobalRpc(
     }
 
     override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {
-        persistence.scheduleRepository.list(agentId)
+        rejectNonRootSchedule {
+            if (persistence.sessionRepository.getAgentRecord(agentId)?.parentAgentId != null) {
+                throw NonRootScheduleTargetException(agentId)
+            }
+            persistence.scheduleRepository.list(agentId)
+        }
+    }
+
+    private suspend inline fun <T> rejectNonRootSchedule(call: () -> T): T = try {
+        call()
+    } catch (failure: NonRootScheduleTargetException) {
+        throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, checkNotNull(failure.message))
     }
 
     override suspend fun listAllSchedules(): List<ManagedScheduleEntry> {
@@ -333,9 +367,7 @@ internal class BackendGlobalRpc(
     }
 
     override fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>> =
-        combine(persistence.scheduleRepository.changesNonce, persistence.scheduleSessionMetadataChanges) { _, _ ->
-            listAllSchedules()
-        }.distinctUntilChanged()
+        unifiedSessionCatalogNonce().map { listAllSchedules() }.distinctUntilChanged()
 
     override suspend fun updateSchedule(
         scheduleId: Long,

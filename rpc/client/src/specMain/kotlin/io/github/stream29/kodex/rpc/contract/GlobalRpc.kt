@@ -2,6 +2,12 @@
 
 package io.github.stream29.kodex.rpc.contract
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -347,6 +353,10 @@ public interface GlobalRpc {
 
     /** Emits the current invalidation token, then conflates changes to the group headers. */
     public fun getSessionGroupsNonceFlow(): Flow<Long>
+    public fun unifiedSessionCatalogNonce(): Flow<Long>
+    public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
+    public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
+    public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot
 
     public suspend fun listSessionGroups(): List<SessionGroupSummary>
 

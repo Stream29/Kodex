@@ -63,11 +63,6 @@ public actual fun ScheduleSessionGroup.sessionLabel(): String {
     }
 }
 
-public actual fun ManagedScheduleEntry.subagentLabel(): String? = when (val target = record.target) {
-    is ScheduleTarget.BuiltInAgent -> if (isSubagent) "Agent #${target.agentId.value}" else null
-    is ScheduleTarget.AcpSession -> null
-}
-
 public actual fun ManagedScheduleEntry.openTargetLabel(): String = when (record.target) {
     is ScheduleTarget.BuiltInAgent -> "Open agent"
     is ScheduleTarget.AcpSession -> "Open ACP session"

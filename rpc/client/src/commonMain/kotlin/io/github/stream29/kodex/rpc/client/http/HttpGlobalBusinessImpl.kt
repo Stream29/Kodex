@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -98,6 +101,10 @@ private class HttpGlobalBusiness(
     override suspend fun getSessionEnvironmentId(rootAgentId: AgentId) =
         http.unary(G.getSessionEnvironmentId, P.Agent(rootAgentId), Unit)
     override fun getSessionGroupsNonceFlow() = watch(G.getSessionGroupsNonceFlow)
+    override fun unifiedSessionCatalogNonce() = watch(G.unifiedSessionCatalogNonce)
+    override suspend fun listSessionGroupHeads() = call(G.listSessionGroupHeads)
+    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = call(G.listUnifiedSessionsInGroup, query)
+    override suspend fun listTaskSessions(query: UnifiedTasksQuery) = call(G.listTaskSessions, query)
     override suspend fun listSessionGroups() = call(G.listSessionGroups)
     // Each connection's first marker (including equal values) is an invalidation for this exact key.
     override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String) =

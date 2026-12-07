@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpSessionService
+import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentsession.postgres.InvalidSessionGroupQuery
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -32,6 +33,22 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     stream(G.getSessionGroupNonceFlow) { _, b -> legacy.global.getSessionGroupNonceFlow(b.cwd, b.environmentId) }
     unary(G.listSessionsInGroup) { _, b ->
         globalOutcome { legacy.global.listSessionsInGroup(b.cwd, b.includeArchived, b.limit, b.environmentId) }
+    }
+    stream(G.unifiedSessionCatalogNonce) { _, _ ->
+        requireCatalogOperator()
+        legacy.global.unifiedSessionCatalogNonce()
+    }
+    unary(G.listSessionGroupHeads) { _, _ ->
+        requireCatalogOperator()
+        legacy.global.listSessionGroupHeads()
+    }
+    unary(G.listUnifiedSessionsInGroup) { _, b ->
+        requireCatalogOperator()
+        globalOutcome { legacy.global.listUnifiedSessionsInGroup(b) }
+    }
+    unary(G.listTaskSessions) { _, b ->
+        requireCatalogOperator()
+        legacy.global.listTaskSessions(b)
     }
 
     unary(G.listDeviceTokens) { _, _ -> legacy.global.listDeviceTokens() }
@@ -93,7 +110,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.queryAgentSql) { _, b -> legacy.global.queryAgentSql(b.sql) }
     unary(G.getAgentSqlSchema) { _, _ -> legacy.global.getAgentSqlSchema() }
     unary(G.createSchedule) { p, b -> globalOutcome { legacy.global.createSchedule(p.agentId, b.trigger, b.description) } }
-    unary(G.listSchedules) { p, _ -> legacy.global.listSchedules(p.agentId) }
+    unary(G.listSchedules) { p, _ -> globalOutcome { legacy.global.listSchedules(p.agentId) } }
     unary(G.deleteSchedule) { _, b -> legacy.global.deleteSchedule(b.scheduleId) }
     unary(G.listAllSchedules) { _, _ -> legacy.global.listAllSchedules() }
     stream(G.getSchedulesFlow) { _, _ -> legacy.global.getSchedulesFlow() }
@@ -125,6 +142,13 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     registerGlobalProviderTools(services.providerTools)
 }
 
+// G87 uses this same handler for direct SSE and G82/G83 subscriptions.
+private fun CloudBusinessCall.requireCatalogOperator() {
+    if (identity.caller != BusinessCaller.OperatorBearer && identity.caller != BusinessCaller.OperatorCookie) {
+        rejectBusiness(BusinessErrorCode.FORBIDDEN)
+    }
+}
+
 internal fun CloudBusinessRoutes.registerGlobalProviderTools(providerTools: GlobalProviderTools) {
     providerTool(G.runGlobalWebSearch) { body -> providerTools.runGlobalWebSearch(body.commands, body.model) }
     providerTool(G.generateGlobalImage) { body -> providerTools.generateGlobalImage(body.arguments) }
@@ -153,6 +177,8 @@ private suspend inline fun <T> globalOutcome(call: () -> T): T = try {
     rejectBusiness(BusinessErrorCode.CACHE_NONCE_MISMATCH)
 } catch (_: SessionHasRunningSubagents) {
     rejectBusiness(BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS)
+} catch (_: NonRootScheduleTargetException) {
+    rejectBusiness(BusinessErrorCode.INVALID_SCHEDULE)
 } catch (failure: IllegalArgumentException) {
     // JVM coroutine stack recovery can copy the exact legacy exception around the original.
     // Follow only this typed chain; do not inspect the diagnostic or classify other failures.

@@ -47,8 +47,7 @@ import kotlin.time.Instant
 private val scheduleRepoLogger = KotlinLogging.logger {}
 
 /** A child agent cannot be the target of a schedule; map this to INVALID_SCHEDULE at ingress. */
-public class NonRootScheduleTargetException(public val agentId: AgentId) :
-    IllegalArgumentException("Agent ${agentId.value} is a child agent. Schedules require a root Session.")
+public typealias NonRootScheduleTargetException = io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 
 private val ScheduleSessions = SchedulesTable.innerJoin(SessionsTable, { sessionId }, { sessionId })
 

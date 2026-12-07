@@ -34,5 +34,4 @@ public expect fun ScheduleEditDraft.changesFrom(record: ScheduleRecord): Schedul
 /** Displays the next scheduled instant in the renderer's local time zone, not the cron time zone. */
 public expect fun scheduleTriggerTimeLabel(instant: Instant): String
 public expect fun ScheduleSessionGroup.sessionLabel(): String
-public expect fun ManagedScheduleEntry.subagentLabel(): String?
 public expect fun ManagedScheduleEntry.openTargetLabel(): String

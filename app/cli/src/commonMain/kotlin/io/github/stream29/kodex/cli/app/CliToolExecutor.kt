@@ -7,7 +7,6 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
 import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -574,7 +573,9 @@ internal suspend fun executeCliToolCommand(
         is ScheduleCreateCommand -> {
             val triggerSpec = command.trigger.toScheduleTriggerSpec()
             val created = when (val target = resolveScheduleTarget(command, env)) {
-                is ScheduleTarget.BuiltInAgent -> services.global.createSchedule(target.agentId, triggerSpec, command.description)
+                is ScheduleTarget.BuiltInAgent -> withRootScheduleTarget(target.agentId) {
+                    services.global.createSchedule(target.agentId, triggerSpec, command.description)
+                }
                 is ScheduleTarget.AcpSession -> services.global.createAcpSessionSchedule(target.acpSessionId, triggerSpec, command.description)
             }
             writeStdout(CliToolJson.encodeToString(ScheduleRecord.serializer(), created))
@@ -582,10 +583,14 @@ internal suspend fun executeCliToolCommand(
         is ScheduleListCommand -> {
             if (command.all) {
                 val records = services.global.listAllSchedules()
-                writeStdout(CliToolJson.encodeToString(ListSerializer(ManagedScheduleEntry.serializer()), records))
+                writeStdout(CliToolJson.encodeToString(ListSerializer(CliManagedScheduleEntry.serializer()), records.map {
+                    CliManagedScheduleEntry(it.record, it.record.agentId, it.sessionName, it.cwd, it.environmentId)
+                }))
             } else {
                 val records = when (val target = resolveScheduleTarget(command, env)) {
-                    is ScheduleTarget.BuiltInAgent -> services.global.listSchedules(target.agentId)
+                    is ScheduleTarget.BuiltInAgent -> withRootScheduleTarget(target.agentId) {
+                        services.global.listSchedules(target.agentId)
+                    }
                     is ScheduleTarget.AcpSession -> services.global.listAcpSessionSchedules(target.acpSessionId)
                 }
                 writeStdout(CliToolJson.encodeToString(ListSerializer(ScheduleRecord.serializer()), records))
@@ -777,6 +782,29 @@ internal suspend fun executeCliToolCommand(
         }
     }
     return 0
+}
+
+// `schedule list --all` keeps its CLI shape even though G72/G73 now use typed session refs.
+@Serializable
+internal data class CliManagedScheduleEntry(
+    val record: ScheduleRecord,
+    @SerialName("root_agent_id") val rootAgentId: AgentId? = null,
+    @SerialName("session_name") val sessionName: String? = null,
+    val cwd: String? = null,
+    @SerialName("environment_id") val environmentId: String = "",
+)
+
+private suspend inline fun <T> withRootScheduleTarget(agentId: AgentId, call: () -> T): T = try {
+    call()
+} catch (failure: BusinessCallException) {
+    val error = (failure.failure as? BusinessCallFailure.Reported)?.error
+    if (error?.code == BusinessErrorCode.INVALID_SCHEDULE && error.effect == BusinessEffect.NotApplied) {
+        throw IllegalArgumentException(
+            "Invalid schedule for Agent ${agentId.value}: schedules require a root Session and a valid trigger.",
+            failure,
+        )
+    }
+    throw failure
 }
 
 private fun writeOperationFailure(

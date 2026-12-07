@@ -101,21 +101,6 @@ public object ScheduleRecordSerializer : KSerializer<ScheduleRecord> {
     }
 }
 
-/** An active schedule with session metadata for grouping and navigation. */
-@Serializable
-public data class ManagedScheduleEntry(
-    public val record: ScheduleRecord,
-    @SerialName("root_agent_id")
-    public val rootAgentId: AgentId? = null,
-    @SerialName("session_name")
-    public val sessionName: String? = null,
-    public val cwd: String? = null,
-    @SerialName("environment_id")
-    public val environmentId: String = "",
-    @SerialName("is_subagent")
-    public val isSubagent: Boolean = false,
-) {
-    init {
-        require((rootAgentId != null) == (record.target is ScheduleTarget.BuiltInAgent))
-    }
-}
+/** The target exists but is a child, not a session. */
+public class NonRootScheduleTargetException(public val agentId: AgentId) :
+    IllegalArgumentException("Agent ${agentId.value} is a child agent. Schedules require a root Session.")

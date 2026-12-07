@@ -7,6 +7,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
@@ -203,7 +208,8 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(AGENT_NOT_FOUND, INVALID_SCHEDULE))
         .post(agentUrl, BusinessRequests.CreateSchedule.serializer(), ScheduleRecord.serializer(), W)
     public val listSchedules: BusinessHttpRoute<BusinessParameters.Agent, Unit, List<ScheduleRecord>> =
-        g("G49", GlobalBusiness::listSchedules, "/agents/{agentId}/schedules", PersistentAgent)
+        g("G49", GlobalBusiness::listSchedules, "/agents/{agentId}/schedules", PersistentAgent,
+        errors = arrayOf(INVALID_SCHEDULE))
         .get(agentUrl, ListSerializer(ScheduleRecord.serializer()), Q)
     public val deleteSchedule: BusinessHttpRoute<Unit, BusinessRequests.DeleteSchedule, Boolean> =
         g("G50", GlobalBusiness::deleteSchedule, "/schedules/delete", BusinessScope.ScheduleRecord)
@@ -333,6 +339,20 @@ public object GlobalBusinessRoutes {
             setOf(INVALID_REQUEST, SUBSCRIPTION_STREAM_NOT_FOUND, BUSY), legacy = null)
         .command(subscriptionStreamUrl, UpdateSubscriptionStreamRequest.serializer(), Q)
 
+    public val listSessionGroupHeads: BusinessHttpRoute<Unit, Unit, List<UnifiedSessionGroupSummary>> =
+        g("G84", GlobalBusiness::listSessionGroupHeads, "/session-catalog/groups", Global, legacy = null)
+        .get(ListSerializer(UnifiedSessionGroupSummary.serializer()), QX)
+    public val listUnifiedSessionsInGroup: BusinessHttpRoute<Unit, UnifiedSessionGroupQuery, UnifiedSessionGroupPage> =
+        g("G85", GlobalBusiness::listUnifiedSessionsInGroup, "/session-catalog/groups/query", Global,
+            legacy = null, errors = arrayOf(INVALID_REQUEST))
+        .post(UnifiedSessionGroupQuery.serializer(), UnifiedSessionGroupPage.serializer(), QX)
+    public val listTaskSessions: BusinessHttpRoute<Unit, UnifiedTasksQuery, UnifiedTasksSnapshot> =
+        g("G86", GlobalBusiness::listTaskSessions, "/session-catalog/tasks/query", Global, legacy = null)
+        .post(UnifiedTasksQuery.serializer(), UnifiedTasksSnapshot.serializer(), QX)
+    public val unifiedSessionCatalogNonce: BusinessHttpRoute<Unit, Unit, Long> =
+        g("G87", GlobalBusiness::unifiedSessionCatalogNonce, "/session-catalog/changes", Global, legacy = null)
+        .watch(noUrl, Long.serializer())
+
     public val getOAuthAttempt: BusinessHttpRoute<BusinessParameters.Attempt, Unit, OAuthAttemptState> =
         g("OA-GET", GlobalBusiness::getOAuthAttempt, "/oauth/attempts/{ref}", OAuthAttempt,
         legacy = null, errors = arrayOf(OAUTH_RESULT_UNAVAILABLE)).get(attemptUrl, OAuthAttemptState.serializer(), Q)
@@ -363,6 +383,7 @@ public object GlobalBusinessRoutes {
         listAllSchedules, getSchedule, updateSchedule,
         runGlobalWebSearch, generateGlobalImage, createAcpSessionSchedule, listAcpSessionSchedules, awaitEvents,
         openSubscriptionStream, updateSubscriptionStream,
+        listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

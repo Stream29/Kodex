@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -135,6 +138,10 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
             mapLegacy { rpc.createEnvironmentConnectCommand(request) }
         override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String = mapLegacy { rpc.getSessionEnvironmentId(rootAgentId) }
         override fun getSessionGroupsNonceFlow(): Flow<Long> = rpc.getSessionGroupsNonceFlow().mapLegacyFlow()
+        override fun unifiedSessionCatalogNonce() = rpc.unifiedSessionCatalogNonce().mapLegacyFlow()
+        override suspend fun listSessionGroupHeads() = mapLegacy { rpc.listSessionGroupHeads() }
+        override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = mapLegacy { rpc.listUnifiedSessionsInGroup(query) }
+        override suspend fun listTaskSessions(query: UnifiedTasksQuery) = mapLegacy { rpc.listTaskSessions(query) }
         override suspend fun listSessionGroups(): List<SessionGroupSummary> = mapLegacy { rpc.listSessionGroups() }
         override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> =
             rpc.getSessionGroupNonceFlow(cwd, environmentId).mapLegacyFlow()

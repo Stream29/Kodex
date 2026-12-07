@@ -193,7 +193,6 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
             val now = Instant.fromEpochSeconds(0)
             val builtIn = ManagedScheduleEntry(
                 ScheduleRecord(1, ScheduleTarget.BuiltInAgent(rootId), now, description = "Built-in", createdAt = now),
-                rootAgentId = rootId,
             )
             val acp = ManagedScheduleEntry(
                 ScheduleRecord(2, ScheduleTarget.AcpSession(acpId), now, description = "ACP", createdAt = now),

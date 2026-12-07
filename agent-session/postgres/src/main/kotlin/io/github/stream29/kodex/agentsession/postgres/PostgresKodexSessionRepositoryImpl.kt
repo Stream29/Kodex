@@ -116,6 +116,8 @@ public class PostgresKodexSessionRepository internal constructor(
     public override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>> = projections.pendingAwaitDeadlines
     public override val stopEvents: Flow<IndexedAgentStopEvent> = mutableStopEvents.asSharedFlow()
     public val sessionGroupsNonce: Flow<Long> = projections.sessionGroupsNonce
+    /** Invalidates root metadata, committed history (including ask/unstable snapshots), and per-root running. */
+    public val sessionCatalogNonce: Flow<Long> = projections.sessionCatalogNonce
 
     init {
         scope.launch { projections.observeRunningGroups() }

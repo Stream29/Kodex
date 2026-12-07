@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepositor
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -406,8 +407,8 @@ val frontendHttpFoundationTest by testSuite(
                     f.http(client, submitPath, HttpMethod.Post, bearer = bearer, json = nonEmptySubmit, commandNonce = nonce) {
                         header(BusinessCommandNonceHeader, nonce)
                     })
-                // G50 uses the real schedule repository and its Agent foreign key in the private schema.
-                f.database.transaction { exec("INSERT INTO agents (agent_id, root_agent_id) VALUES (37, 37), (38, 38)") }
+                // G50 uses the real schedule repository and its Session foreign key.
+                f.seedScheduleSessions()
                 val other = f.schedules.create(AgentId(38), Clock.System.now() + 60.seconds, null, "fixture", Clock.System.now())
                 val own = f.schedules.create(FixtureAgent, Clock.System.now() + 60.seconds, null, "fixture", Clock.System.now())
                 suspend fun delete(id: Long, n: String?) = f.http(client, path, HttpMethod.Post, bearer = cli,
@@ -435,7 +436,7 @@ val frontendHttpFoundationTest by testSuite(
                 val cli = f.cli.plaintextToken
                 val catalogPath = "/api/schedules"
                 val changesPath = "$catalogPath/changes"
-                f.database.transaction { exec("INSERT INTO agents (agent_id, root_agent_id) VALUES (37, 37), (38, 38)") }
+                f.seedScheduleSessions()
                 val now = Clock.System.now()
                 val own = f.schedules.create(FixtureAgent, now + 120.seconds, null, "own", now)
                 val other = f.schedules.create(AgentId(38), now + 60.seconds, null, "other", now)
@@ -530,7 +531,7 @@ val frontendHttpFoundationTest by testSuite(
                                     val future = global.createSchedule(rootId, ScheduleTriggerSpec.At(now + 3_600.seconds), "old description")
                                     val entry = snapshots.receive().single()
                                     assertEquals(
-                                        ManagedScheduleEntry(future, rootId, "Test session", "/fixture/work", "schedule-fixture"),
+                                        ManagedScheduleEntry(future, sessionName = "Test session", cwd = "/fixture/work", environmentId = "schedule-fixture"),
                                         entry,
                                     )
                                     assertEquals(listOf(entry), global.listAllSchedules())
@@ -558,7 +559,7 @@ val frontendHttpFoundationTest by testSuite(
                                     val recurring = scheduleRepository.withHandoffLock {
                                         val saved = scheduleRepository.create(recurringRootId, now, "* * * * *", "recurring", now)
                                         val due = snapshots.receive().single()
-                                        assertFalse(due.isSubagent)
+                                        assertEquals(SessionRef.BuiltIn(recurringRootId), due.sessionRef)
                                         assertEquals(saved, due.record)
                                         saved
                                     }
@@ -1001,6 +1002,13 @@ val frontendHttpFoundationTest by testSuite(
 
 private fun <T> body(serializer: KSerializer<T>, input: T) = BusinessJson.encode(serializer, input)
 private fun newNonce(millis: Long = System.currentTimeMillis()) = "$millis.${UUID.randomUUID()}"
+
+private fun FrontendHttpFixture.seedScheduleSessions() {
+    database.transaction {
+        exec("INSERT INTO agents (agent_id, root_agent_id) VALUES (37, 37), (38, 38)")
+        exec("INSERT INTO sessions (kind, root_agent_id, environment_id) VALUES ('built_in', 37, 'fixture'), ('built_in', 38, 'fixture')")
+    }
+}
 private const val nonEmptySubmit = """{"content":[{"type":"input_text","text":"isolated"}]}"""
 
 private suspend fun FrontendHttpFixture.http(

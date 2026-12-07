@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -73,6 +76,10 @@ private class GlobalBusinessViewPort(private val g: GlobalBusiness) : GlobalRpc 
         g.createEnvironmentConnectCommand(request)
     override suspend fun getSessionEnvironmentId(rootAgentId: AgentId) = knownRejection { g.getSessionEnvironmentId(rootAgentId) }
     override fun getSessionGroupsNonceFlow() = g.getSessionGroupsNonceFlow()
+    override fun unifiedSessionCatalogNonce() = g.unifiedSessionCatalogNonce()
+    override suspend fun listSessionGroupHeads() = g.listSessionGroupHeads()
+    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = g.listUnifiedSessionsInGroup(query)
+    override suspend fun listTaskSessions(query: UnifiedTasksQuery) = g.listTaskSessions(query)
     override suspend fun listSessionGroups() = g.listSessionGroups()
     override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String) = g.getSessionGroupNonceFlow(cwd, environmentId)
     override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String) =

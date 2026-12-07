@@ -72,7 +72,7 @@ internal fun BusinessHttpRoute<*, *, *>.isMultiplexableStream(): Boolean =
         recovery != BusinessRecovery.SingleSnapshot &&
         this != GlobalBusinessRoutes.openSubscriptionStream
 
-private fun BusinessHttpRoute<*, *, *>.isConflatableStream(): Boolean =
+internal fun BusinessHttpRoute<*, *, *>.isConflatableStream(): Boolean =
     response == BusinessHttpResponse.Snapshot &&
         recovery == BusinessRecovery.RefreshSnapshot &&
         this != GlobalBusinessRoutes.followEnvironmentTerminalOutput &&

@@ -24,6 +24,8 @@ internal class SessionGroupNonces {
 
     private val state = MutableStateFlow(Snapshot())
     val groups: Flow<Long> = state.map { it.groupsEpoch }.distinctUntilChanged()
+    // Unlike heads, this includes row-only running changes within an already running group.
+    val catalog: Flow<Long> = state.map { it.epoch }.distinctUntilChanged()
 
     fun group(
         cwd: String?,

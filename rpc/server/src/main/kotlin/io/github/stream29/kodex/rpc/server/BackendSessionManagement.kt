@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentForkSourceChanged
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
+import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -265,10 +266,9 @@ internal class BackendSessionManagement(
         }
     }
 
-    internal suspend fun <T> withPersistedAgent(agentId: AgentId, action: suspend () -> T): T = inBackend {
+    internal suspend fun <T> withPersistedAgent(agentId: AgentId, action: suspend (StoredAgent) -> T): T = inBackend {
         commands.withLock {
-            repository.getAgentRecord(agentId) ?: throw AgentNotFound()
-            action()
+            action(repository.getAgentRecord(agentId) ?: throw AgentNotFound())
         }
     }
 

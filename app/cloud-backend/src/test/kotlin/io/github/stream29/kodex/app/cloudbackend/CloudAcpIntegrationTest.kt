@@ -25,6 +25,7 @@ import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
 import io.github.stream29.kodex.acp.contract.AcpSubmitReason
 import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentruntime.contract.submitUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -666,7 +667,7 @@ private suspend fun verifyAcpBusinessWithLocalLogin(
         assertEquals(created.description, schedule.description)
         val entry = operator.unary(G.listAllSchedules, Unit, Unit).single { it.record.scheduleId == schedule.scheduleId }
         assertEquals(schedule, entry.record)
-        assertNull(entry.rootAgentId)
+        assertEquals(SessionRef.Acp(own), entry.sessionRef)
         assertEquals("work", entry.sessionName)
         assertEquals("/work", entry.cwd)
         assertEquals(acpTestEnv.value, entry.environmentId)

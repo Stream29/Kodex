@@ -10,6 +10,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -39,10 +40,10 @@ val offscreenSchedulesTest by testSuite {
         val other = loadingScheduleTab(84, "Other tab")
         val root = AgentId(70)
         val build = webSchedule(3, root.value, 30, "Start build", session = "Build session")
-        val subagent = webSchedule(4, root.value, 50, "Check build", child.agentId.value, session = "Build session", cron = "*/5 * * * *")
+        val followup = webSchedule(4, root.value, 50, "Check build", session = "Build session", cron = "*/5 * * * *")
         val earliest = webSchedule(1, 8, 10, "Check workspace", session = "Workspace")
         val fallback = webSchedule(2, 84, 20, "Inspect output")
-        val port = WebSchedulesPort(listOf(subagent, build, fallback, earliest))
+        val port = WebSchedulesPort(listOf(followup, build, fallback, earliest))
         val openedSessions = mutableListOf<AgentId>()
         val openedAgents = mutableListOf<AgentId>()
         val model = createSchedulesCatalogViewModel(
@@ -79,17 +80,17 @@ val offscreenSchedulesTest by testSuite {
             scene.settle {
                 prefs.state.value.activeLeft == ToolWindowId.Schedules &&
                     scene.hasText("Schedules") && scene.hasText("Workspace") && scene.hasText("Session #84") &&
-                    scene.hasText(build.record.description) && scene.hasText(subagent.record.description)
+                    scene.hasText(build.record.description) && scene.hasText(followup.record.description)
             }
             assertTrue(scene.text("Workspace").boundsInWindow.top < scene.text("Session #84").boundsInWindow.top)
-            assertTrue(scene.text(build.record.description).boundsInWindow.top < scene.text(subagent.record.description).boundsInWindow.top)
+            assertTrue(scene.text(build.record.description).boundsInWindow.top < scene.text(followup.record.description).boundsInWindow.top)
             assertTrue(scene.hasText("2 schedules"))
             assertTrue(scene.hasText("Next: ${scheduleTriggerTimeLabel(build.record.triggerAt)}"))
             assertTrue(scene.hasText("One-shot"))
             assertTrue(scene.hasText("Cron: */5 * * * *"))
-            assertTrue(scene.hasText("Agent #73"))
+            assertFalse(scene.hasText("Agent #73"))
             assertTrue(scene.scheduleLabelSelected("Build session"))
-            assertTrue(scene.scheduleLabelSelected(subagent.record.description))
+            assertFalse(scene.scheduleLabelSelected(followup.record.description))
             assertFalse(scene.scheduleLabelSelected(build.record.description))
 
             // The third group is open by default because it owns the selected child; it can still be folded.
@@ -98,10 +99,10 @@ val offscreenSchedulesTest by testSuite {
             scene.click("Build session")
             scene.settle { scene.hasText(build.record.description) }
             scene.click(build.record.description)
-            scene.contextText(subagent.record.description)
+            scene.contextText(followup.record.description)
             scene.settle { scene.hasText("Open agent") }
             scene.click("Open agent")
-            scene.settle { openedSessions == listOf(root) && openedAgents == listOf(child.agentId) && !scene.hasText("Open agent") }
+            scene.settle { openedSessions == listOf(root, root) && openedAgents.isEmpty() && !scene.hasText("Open agent") }
 
             scene.chooseSchedulesOption("Refresh")
             scene.settle { port.refreshes == 1 && !scene.hasText("Refresh") }
@@ -134,6 +135,7 @@ val offscreenSchedulesTest by testSuite {
         )
         val namedAcp = acp.copy(
             record = acp.record.copy(scheduleId = 3, target = ScheduleTarget.AcpSession(AcpSessionId(9))),
+            sessionRef = SessionRef.Acp(AcpSessionId(9)),
             sessionName = "Review",
         )
         val opened = mutableListOf<AcpSessionId>()
@@ -317,14 +319,11 @@ private fun webSchedule(
     root: Int,
     seconds: Long,
     description: String,
-    target: Int = root,
     session: String? = null,
     cron: String? = null,
 ) = ManagedScheduleEntry(
-    ScheduleRecord(id, AgentId(target), Instant.fromEpochSeconds(seconds), cron, description, Instant.fromEpochSeconds(0)),
-    rootAgentId = AgentId(root),
+    ScheduleRecord(id, AgentId(root), Instant.fromEpochSeconds(seconds), cron, description, Instant.fromEpochSeconds(0)),
     sessionName = session,
-    isSubagent = target != root,
 )
 
 private data class WebScheduleUpdate(val id: Long, val trigger: ScheduleTriggerSpec?, val description: String?)

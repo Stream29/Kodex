@@ -9,6 +9,9 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.models.AgentSqlError
@@ -24,6 +27,7 @@ import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.SerializationException
 import io.github.stream29.kodex.rpc.client.http.isMultiplexableStream
+import io.github.stream29.kodex.rpc.client.http.isConflatableStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -37,17 +41,17 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(144, routes.size)
-        val expectedIds = ((1..68) + (70..83)).map { "G" + it.toString().padStart(2, '0') } +
+        assertEquals(148, routes.size)
+        val expectedIds = ((1..68) + (70..87)).map { "G" + it.toString().padStart(2, '0') } +
             ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
             (listOf(1) + (4..8) + (10..31)).map { "P" + it.toString().padStart(2, '0') } +
             listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(96, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(144, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(288, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(144, routes.map { it.method to it.pathTemplate }.toSet().size)
-        assertEquals(26, routes.count { it.response.event != null })
+        assertEquals(148, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(296, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(148, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(27, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
         assertEquals(setOf("G41", "G71", "G79", "G82"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
         val await = GlobalBusinessRoutes.awaitEvents
@@ -58,9 +62,10 @@ class BusinessRoutesGoldenTest {
             routes.filter { it.response.event != null }.map { it.id }.toSet() - setOf("G79", "G82"),
             routes.filter { it.isMultiplexableStream() }.map { it.id }.toSet(),
         )
+        assertTrue(GlobalBusinessRoutes.unifiedSessionCatalogNonce.isConflatableStream())
         for (row in routes) {
             assertTrue(row.pathTemplate.startsWith("/api/"), row.id)
-            assertEquals("0.10.2", row.businessProtocol, row.id)
+            assertEquals("0.11.0", row.businessProtocol, row.id)
             val holes = Regex("\\{([a-zA-Z]+)}").findAll(row.pathTemplate).map { it.groupValues[1] }.toList()
             assertEquals(holes, row.url.path.map { it.name }, row.id)
             if (row.method == BusinessHttpMethod.GET) assertNull(row.requestSerializer, row.id)
@@ -229,10 +234,26 @@ class BusinessRoutesGoldenTest {
                     }
                 }
             }
-            val catalogWire = """[{"record":$acpWire}]"""
+            val catalogWire = """[{"record":$acpWire,"sessionRef":{"type":"acp","sessionId":7}}]"""
             for (route in listOf(listAllSchedules, getSchedulesFlow)) {
                 assertEquals(listOf(ManagedScheduleEntry(record)), BusinessJson.decode(route.responseSerializer, catalogWire))
             }
+        }
+    }
+
+    @Test
+    fun unifiedCatalogTypesAndFiltersHaveStableWireShapes() {
+        val root: SessionRef = SessionRef.BuiltIn(AgentId(7))
+        val acp: SessionRef = SessionRef.Acp(AcpSessionId(7))
+        assertEquals("""{"type":"built_in","rootAgentId":7}""", BusinessJson.encode(SessionRef.serializer(), root))
+        assertEquals("""{"type":"acp","sessionId":7}""", BusinessJson.encode(SessionRef.serializer(), acp))
+        assertFalse(root == acp)
+        with(GlobalBusinessRoutes) {
+            assertEquals(UnifiedSessionGroupQuery("env", null), BusinessJson.decode(
+                assertNotNull(listUnifiedSessionsInGroup.requestSerializer), """{"environmentId":"env","cwd":null}""",
+            ))
+            assertEquals(UnifiedTasksQuery(), BusinessJson.decode(assertNotNull(listTaskSessions.requestSerializer), "{}"))
+            assertTrue(BusinessErrorCode.INVALID_SCHEDULE in listSchedules.domainErrors)
         }
     }
 

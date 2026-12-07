@@ -29,6 +29,7 @@ import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -43,6 +44,9 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
@@ -159,37 +163,60 @@ public class InMemoryKodexSessionRepository internal constructor(
     public suspend fun listManagedSchedules(
         schedules: ScheduleRepository,
         acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession> = emptyMap(),
+        online: Set<String> = emptySet(),
     ): List<ManagedScheduleEntry> {
         val records = schedules.listAll()
+        val catalog = unifiedEntries(schedules, acpSessions, online).associateBy { it.ref }
+        return records.map { record ->
+            val entry = ManagedScheduleEntry(record)
+            val session = catalog.getValue(entry.sessionRef)
+            entry.copy(
+                sessionName = session.name, cwd = session.cwd, environmentId = session.environmentId,
+                sessionArchived = session.archived, sessionRunning = session.running,
+                sessionHasPendingAsk = session.hasPendingAsk, environmentOnline = session.environmentOnline,
+            )
+        }
+    }
+
+    internal suspend fun unifiedEntries(
+        schedules: ScheduleRepository,
+        acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession>,
+        online: Set<String>,
+    ): List<UnifiedSessionEntry> {
+        val targets = schedules.listAll().mapTo(hashSetOf()) { it.target }
+        val running = effectiveTurnStore.listActiveAgentIds()
         return entriesMutex.withLock {
             requireOpen()
-            records.map { record ->
-                val target = record.target
-                if (target is ScheduleTarget.AcpSession) {
-                    val session = acpSessions[target.acpSessionId]
-                    return@map ManagedScheduleEntry(
-                        record = record,
-                        sessionName = session?.title,
-                        cwd = session?.cwd,
-                        environmentId = session?.environmentId.orEmpty(),
-                    )
-                }
-                val agentId = (target as ScheduleTarget.BuiltInAgent).agentId
-                val rootId = sessions[agentId]?.rootAgentId ?: agentId
-                val root = sessions[rootId]
-                val settings = root?.storage?.let { storage ->
-                    val latest = storage.latestIndex()
-                    if (latest >= 0) storage.getSettingsAtOrNull(latest) else null
-                }
-                ManagedScheduleEntry(
-                    record = record,
-                    rootAgentId = rootId,
-                    sessionName = settings?.name,
-                    cwd = settings?.cwd,
-                    environmentId = root?.environmentId.orEmpty(),
-                    isSubagent = rootId != agentId,
+            val builtIn = store.entries.value.asReversed().map { id ->
+                val root = requireRootSession(id)
+                val storage = root.storage
+                val latest = storage.latestIndex()
+                val settings = if (latest >= 0) storage.getSettingsAtOrNull(latest) else null
+                val active = id in running || openSessions.value[id]?.runtime?.runningTurn?.value != null
+                val ask = (storage.getCommitAtOrBefore(latest, AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot)
+                    ?.entries?.any { it.answer == null } == true
+                val wait = (storage.getCommitAtOrBefore(latest, setOf(AgentCommitType.UnstableSnapshot))?.commit as? UnstableSnapshot)
+                    ?.events?.any { it is PendingAwait } == true
+                UnifiedSessionEntry(
+                    SessionRef.BuiltIn(id), settings?.name, settings?.cwd, root.environmentId, root.archived,
+                    ScheduleTarget.BuiltInAgent(id) in targets, active, ask, wait,
+                    when {
+                        ask -> TaskSessionStatus.AwaitingReply
+                        active -> TaskSessionStatus.Running
+                        wait -> TaskSessionStatus.AwaitingEvent
+                        else -> TaskSessionStatus.Idle
+                    },
+                    root.environmentId in online, if (latest >= 0) storage.getCommitExact(0)?.createdAt else null,
+                    storage.getCommitAtOrBefore(latest)?.createdAt,
                 )
             }
+            (builtIn + acpSessions.map { (id, session) ->
+                UnifiedSessionEntry(
+                    SessionRef.Acp(id), session.title, session.cwd, session.environmentId, false,
+                    ScheduleTarget.AcpSession(id) in targets, false, false, false, TaskSessionStatus.Idle,
+                    session.environmentId in online, null, null,
+                )
+            }).sortedByDescending { it.updatedAt }
         }
     }
 
@@ -572,7 +599,7 @@ private class RootObservingStorage(
         beforeCwd: String?,
     ) {
         val afterCwd = currentCwd()
-        if (commits.any { it.commitType == AgentCommitType.SettingsSnapshot || it.commitType in AgentCommitType.IndexTypes } || beforeCwd != afterCwd) {
+        if (commits.isNotEmpty() || beforeCwd != afterCwd) {
             onSessionGroupsChanged(setOf(groupKey(beforeCwd), groupKey(afterCwd)))
         }
     }

@@ -4,7 +4,6 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -1117,9 +1116,10 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     val foreign = services.global.createSchedule(
                         archived, ScheduleTriggerSpec.At(delayed.triggerAt + 1.seconds), "Other session",
                     )
-                    val all = CliToolJson.decodeFromString(
-                        ListSerializer(ManagedScheduleEntry.serializer()), runCli(listOf("schedule", "list", "--all")).single(),
-                    )
+                    val allJson = runCli(listOf("schedule", "list", "--all")).single()
+                    assertTrue("\"root_agent_id\"" in allJson)
+                    assertFalse("\"sessionRef\"" in allJson)
+                    val all = CliToolJson.decodeFromString(ListSerializer(CliManagedScheduleEntry.serializer()), allJson)
                     assertEquals(listOf(delayed to rootId, foreign to archived), all.map { it.record to it.rootAgentId })
                     runCli(listOf("schedule", "delete", createdSchedule.scheduleId.toString()))
                     assertTrue(

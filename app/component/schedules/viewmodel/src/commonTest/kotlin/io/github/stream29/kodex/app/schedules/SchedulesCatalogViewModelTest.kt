@@ -35,13 +35,13 @@ class SchedulesCatalogViewModelTest {
         runCurrent()
         assertFalse(vm.state.value.loading)
         val root = entry(id = 9, root = 1)
-        val child = entry(id = 2, root = 1, agent = 7)
+        val second = entry(id = 2, root = 1)
         val other = entry(id = 1, root = 2)
         val late = entry(id = 1, root = 1, minute = 3)
         val acp = acpEntry(id = 10, session = 1)
         val acpLater = acpEntry(id = 11, session = 1, minute = 1)
         val otherAcp = acpEntry(id = 12, session = 2, minute = 2)
-        port.snapshots.value = listOf(otherAcp, acpLater, late, other, acp, root, child)
+        port.snapshots.value = listOf(otherAcp, acpLater, late, other, acp, root, second)
         runCurrent()
         val builtInKey = ScheduleSessionKey.BuiltIn(AgentId(1))
         val acpKey = ScheduleSessionKey.Acp(AcpSessionId(1))
@@ -49,22 +49,22 @@ class SchedulesCatalogViewModelTest {
             listOf(builtInKey, ScheduleSessionKey.BuiltIn(AgentId(2)), acpKey, ScheduleSessionKey.Acp(AcpSessionId(2))),
             vm.state.value.groups.map { it.key },
         )
-        assertEquals(listOf(child, root, late), vm.state.value.groups.first().items)
+        assertEquals(listOf(second, root, late), vm.state.value.groups.first().items)
         assertEquals(listOf(acp, acpLater), vm.state.value.groups.single { it.key == acpKey }.items)
-        vm.setFocus(ScheduleCatalogFocus(builtInKey, child.record.target))
+        vm.setFocus(ScheduleCatalogFocus(builtInKey, second.record.target))
         vm.setFilterCurrentSessionOnly(true)
-        assertEquals(listOf(child, root, late), vm.state.value.groups.single().items)
-        assertEquals(child.record.target, vm.state.value.focus?.target)
+        assertEquals(listOf(second, root, late), vm.state.value.groups.single().items)
+        assertEquals(second.record.target, vm.state.value.focus?.target)
         vm.setFocus(ScheduleCatalogFocus(acpKey, acp.record.target))
         assertEquals(listOf(acp, acpLater), vm.state.value.groups.single().items)
         vm.setFocus(null)
         assertTrue(vm.state.value.groups.isEmpty())
         vm.setFilterCurrentSessionOnly(false)
         vm.openTarget(root)
-        vm.openTarget(child)
+        vm.openTarget(second)
         vm.openTarget(acp)
-        assertEquals(listOf(AgentId(1)), sessions)
-        assertEquals(listOf(AgentId(7)), agents)
+        assertEquals(listOf(AgentId(1), AgentId(1)), sessions)
+        assertTrue(agents.isEmpty())
         assertEquals(listOf(AcpSessionId(1)), acpSessions)
         vm.close()
         vm.openTarget(otherAcp)
@@ -170,13 +170,13 @@ class SchedulesCatalogViewModelTest {
         }
     }
 
-    private fun entry(id: Long, root: Int = 1, agent: Int = root, minute: Int = 0): ManagedScheduleEntry =
+    private fun entry(id: Long, root: Int = 1, minute: Int = 0): ManagedScheduleEntry =
         ManagedScheduleEntry(
             ScheduleRecord(
-                id, AgentId(agent), Instant.parse("2030-02-03T08:0$minute:00Z"),
+                id, AgentId(root), Instant.parse("2030-02-03T08:0$minute:00Z"),
                 description = "Schedule $id", createdAt = Instant.parse("2029-12-31T00:00:00Z"),
             ),
-            AgentId(root), sessionName = "Root $root", isSubagent = agent != root,
+            sessionName = "Root $root",
         )
 
     private fun acpEntry(id: Long, session: Int, minute: Int = 0): ManagedScheduleEntry =
