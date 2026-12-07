@@ -20,7 +20,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.count
@@ -106,6 +106,8 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         child.runtime.submitUserMessage(listOf(ContentItem.InputText("Keep this child running")))
                         withTimeout(5.seconds) { running.await() }
                         val turn = checkNotNull(child.runtime.runningTurn.value)
+                        assertFalse(repository.getEntry(rootId).running)
+                        assertFalse(repository.listSessionGroups().single().hasRunning)
                         assertFailsWith<RunningSubagentsPreventDeletion> { repository.delete(rootId) }
                         assertEquals(childId, repository.getAgentRecord(childId)?.agentId)
                         repository.closeSession(rootId)
@@ -130,9 +132,10 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                     this[AgentsTable.agentId] = id
                     this[AgentsTable.rootAgentId] = id
                 }
-                SessionCatalogViewTable.batchInsert(listOf(12, 90), shouldReturnGeneratedValues = false) { id ->
-                    this[SessionCatalogViewTable.rootAgentId] = id
-                    this[SessionCatalogViewTable.environmentId] = TestDaemonId
+                SessionsTable.batchInsert(listOf(12, 90), shouldReturnGeneratedValues = false) { id ->
+                    this[SessionsTable.kind] = SessionsTable.BuiltInKind
+                    this[SessionsTable.rootAgentId] = id
+                    this[SessionsTable.environmentId] = TestDaemonId
                 }
                 alignAgentIdSequenceForTest()
             }
@@ -197,11 +200,17 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         repository.getEntry(AgentId(90)).archive()
                         assertTrue(repository.getEntry(AgentId(90)).archived)
                         assertFalse(repository.getEntry(AgentId(12)).archived)
+                        assertFalse(checkNotNull(repository.getAgentRecord(AgentId(90))).completed)
+                        assertTrue(checkNotNull(repository.getAgentRecord(AgentId(92))).completed)
+                        assertFalse(repository.listEntries(includeArchived = false).any { it.rootAgentId == AgentId(90) })
                         repository.closeAndJoin()
                     }
                     scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
                         assertEquals(AgentId(90), repository.getEntry(AgentId(90)).rootAgentId)
                         assertEquals("real root", repository.getEntry(AgentId(90)).name)
+                        assertTrue(repository.getEntry(AgentId(90)).archived)
+                        repository.getEntry(AgentId(90)).unarchive()
+                        assertTrue(repository.listEntries(includeArchived = false).any { it.rootAgentId == AgentId(90) })
                         assertEquals("unrelated root", repository.getEntry(AgentId(12)).name)
                         repository.delete(AgentId(90))
                         assertNull(repository.getAgentRecord(AgentId(90)))

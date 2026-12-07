@@ -117,8 +117,8 @@ internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen 
         )
         assertEquals(mapOf("model" to "quality"), renamed.defaults)
         dataSource.executeCatalogSql(
-            "UPDATE acp_sessions SET updated_at = TIMESTAMPTZ '2025-01-01 00:00:00Z'",
-            "UPDATE acp_sessions SET updated_at = TIMESTAMPTZ '2025-01-02 00:00:00Z' WHERE acp_session_id = ${empty.value}",
+            "UPDATE sessions SET updated_at = TIMESTAMPTZ '2025-01-01 00:00:00Z' WHERE kind = 'acp'",
+            "UPDATE sessions SET updated_at = TIMESTAMPTZ '2025-01-02 00:00:00Z' WHERE acp_session_id = ${empty.value}",
         )
 
         val prefix = "acp-catalog:${fixture.admissionNamespace}"
@@ -220,10 +220,10 @@ private fun verifyOldAcpSchemaRejectedBeforeDdl(dataSource: DataSource) {
         try {
             connection.createStatement().use { statement ->
                 statement.execute("CREATE TEMP TABLE acp_sessions (acp_session_id INTEGER) ON COMMIT DROP")
-                statement.execute("CREATE TEMP TABLE acp_client_configs (environment_id TEXT) ON COMMIT DROP")
+                statement.execute("SET LOCAL search_path TO pg_temp")
                 val failure = assertFailsWith<IllegalStateException> { PostgresAcpSchema.ensureSchema(connection) }
-                assertTrue(failure.message.orEmpty().contains("Apply the one-time ACP model migration"))
-                statement.executeQuery("SELECT to_regclass('pg_temp.idx_acp_client_configs_env') IS NULL").use { rows ->
+                assertTrue(failure.message.orEmpty().contains("Apply the one-time unified Sessions migration"))
+                statement.executeQuery("SELECT to_regclass('pg_temp.sessions') IS NULL").use { rows ->
                     assertTrue(rows.next())
                     assertTrue(rows.getBoolean(1))
                 }
@@ -276,9 +276,9 @@ internal suspend fun verifyAcpCatalogQueryBudget() = withFrontendHttpFixture(lis
             AcpSessionService(this, store, hot, env, enableWatchdog = false).use { service ->
                 for ((sessions, expectedQueries) in listOf(16 to 2, 260 to 4)) {
                     for (history in listOf(8, 512)) {
-                        dataSource.executeCatalogSql("TRUNCATE acp_sessions RESTART IDENTITY CASCADE")
+                        dataSource.executeCatalogSql("DELETE FROM sessions WHERE kind = 'acp'")
                         seedCatalog(dataSource, profile, sessions, history)
-                        dataSource.executeCatalogSql("ANALYZE acp_sessions", "ANALYZE acp_session_commits")
+                        dataSource.executeCatalogSql("ANALYZE sessions", "ANALYZE acp_session_runtime", "ANALYZE acp_session_commits")
                         repeat(4) { iteration ->
                             val start = TimeSource.Monotonic.markNow()
                             val result = service.listSessions("Gradient")
@@ -329,14 +329,18 @@ private fun seedCatalog(dataSource: DataSource, profile: AcpClientConfig, sessio
         connection.prepareStatement(
             """
             WITH inserted AS (
-                INSERT INTO acp_sessions(client_config_id, external_session_id, cwd, created_at, updated_at)
-                SELECT ?, 'seed-' || n, '/catalog', now(), TIMESTAMPTZ '2025-01-01 00:00:00Z'
+                INSERT INTO sessions(kind, client_config_id, acp_session_id, cwd, created_at, updated_at)
+                SELECT 'acp', ?, nextval('acp_session_id_seq'), '/catalog', now(), TIMESTAMPTZ '2025-01-01 00:00:00Z'
                 FROM generate_series(1, ?) AS n
+                RETURNING acp_session_id, client_config_id
+            ), runtime AS (
+                INSERT INTO acp_session_runtime(acp_session_id, client_config_id, external_session_id)
+                SELECT acp_session_id, client_config_id, 'seed-' || acp_session_id FROM inserted
                 RETURNING acp_session_id
             )
             INSERT INTO acp_session_commits(acp_session_id, commit_index, type, created_at, payload_json)
             SELECT acp_session_id, i, 'assistant_message', now(), '{}'
-            FROM inserted CROSS JOIN generate_series(0, ?) AS i
+            FROM runtime CROSS JOIN generate_series(0, ?) AS i
             """.trimIndent(),
         ).use { statement ->
             statement.setString(1, profile.id)

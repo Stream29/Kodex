@@ -499,9 +499,9 @@ val frontendHttpFoundationTest by testSuite(
                         },
                     ) { services ->
                         val rootId = services.sessionRepository.create("schedule-fixture")
-                        val childId = persistence.createChild(rootId).agentId
+                        val recurringRootId = services.sessionRepository.create("schedule-fixture")
                         f.database.transaction {
-                            exec("UPDATE session_catalog_view SET name = 'Test session', cwd = '/fixture/work' WHERE root_agent_id = ${rootId.value}")
+                            exec("UPDATE sessions SET name = 'Test session', cwd = '/fixture/work' WHERE root_agent_id = ${rootId.value}")
                         }
                         withCloudBackendServer(
                             config = CloudBackendServerConfig(
@@ -527,14 +527,14 @@ val frontendHttpFoundationTest by testSuite(
                                 val observer = launch { global.getSchedulesFlow().collect { snapshots.send(it) } }
                                 try {
                                     assertTrue(snapshots.receive().isEmpty())
-                                    val future = global.createSchedule(childId, ScheduleTriggerSpec.At(now + 3_600.seconds), "old description")
+                                    val future = global.createSchedule(rootId, ScheduleTriggerSpec.At(now + 3_600.seconds), "old description")
                                     val entry = snapshots.receive().single()
                                     assertEquals(
-                                        ManagedScheduleEntry(future, rootId, "Test session", "/fixture/work", "schedule-fixture", isSubagent = true),
+                                        ManagedScheduleEntry(future, rootId, "Test session", "/fixture/work", "schedule-fixture"),
                                         entry,
                                     )
                                     assertEquals(listOf(entry), global.listAllSchedules())
-                                    assertTrue(turns.listPendingSteers(childId).isEmpty())
+                                    assertTrue(turns.listPendingSteers(rootId).isEmpty())
 
                                     val renamed = global.updateSchedule(future.scheduleId, description = "updated description")
                                     assertEquals(future.copy(description = "updated description"), renamed)
@@ -551,12 +551,12 @@ val frontendHttpFoundationTest by testSuite(
                                     assertTrue(afterFire.isEmpty())
                                     assertEquals(
                                         listOf(StableScheduleEvent(future.scheduleId, "updated description")),
-                                        turns.listPendingSteers(childId),
+                                        turns.listPendingSteers(rootId),
                                     )
 
                                     // Observe a due recurring record, then its runner advancement after Redis handoff.
                                     val recurring = scheduleRepository.withHandoffLock {
-                                        val saved = scheduleRepository.create(rootId, now, "* * * * *", "recurring", now)
+                                        val saved = scheduleRepository.create(recurringRootId, now, "* * * * *", "recurring", now)
                                         val due = snapshots.receive().single()
                                         assertFalse(due.isSubagent)
                                         assertEquals(saved, due.record)
@@ -567,8 +567,8 @@ val frontendHttpFoundationTest by testSuite(
                                     assertTrue(advanced.record.triggerAt > now)
                                     assertTrue(global.deleteSchedule(recurring.scheduleId))
                                     assertTrue(snapshots.receive().isEmpty())
-                                    assertEquals(listOf(StableScheduleEvent(recurring.scheduleId, "recurring")), turns.listPendingSteers(rootId))
-                                    assertEquals(1, turns.listPendingSteers(childId).size)
+                                    assertEquals(listOf(StableScheduleEvent(recurring.scheduleId, "recurring")), turns.listPendingSteers(recurringRootId))
+                                    assertEquals(1, turns.listPendingSteers(rootId).size)
                                 } finally {
                                     observer.cancelAndJoin()
                                 }

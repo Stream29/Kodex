@@ -12,7 +12,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.jetbrains.exposed.v1.core.VarCharColumnType
+import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.select
 import kotlin.io.encoding.Base64
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -47,7 +49,8 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                     it[agentId] = 12
                     it[rootAgentId] = 12
                 }
-                SessionCatalogViewTable.insert {
+                SessionsTable.insert {
+                    it[kind] = BuiltInKind
                     it[rootAgentId] = 12
                     it[environmentId] = StorageTestDaemonId
                     it[name] = "demo"
@@ -60,8 +63,10 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                     it[createdAt] = Instant.parse("2026-11-27T00:00:00Z")
                     it[payloadJson] = """{"model":"gpt-5","name":"demo","cwd":"/work"}"""
                 }
+                val session = SessionsTable.select(SessionsTable.sessionId)
+                    .where { SessionsTable.rootAgentId eq 12 }.single()[SessionsTable.sessionId]
                 SchedulesTable.insert {
-                    it[agentId] = 12
+                    it[sessionId] = session
                     it[triggerAt] = Instant.parse("2026-11-28T00:00:00Z")
                     it[description] = "private-schedule"
                     it[createdAt] = Instant.parse("2026-11-27T00:00:00Z")
@@ -93,6 +98,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             // Reject private tables (schedules, agent_await_deadlines)
             assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM schedules").error?.code)
             assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM agent_await_deadlines").error?.code)
+            assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM sessions").error?.code)
 
             // Reject DML writes & DDL
             assertEquals(

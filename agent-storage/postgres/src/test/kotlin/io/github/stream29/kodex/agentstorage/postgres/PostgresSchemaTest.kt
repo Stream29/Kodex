@@ -2,28 +2,13 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import kotlinx.io.files.Path
 import org.jetbrains.exposed.v1.core.LongColumnType
-import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.count
@@ -52,7 +37,8 @@ private fun JdbcTransaction.rootAgent(id: Int) {
         it[rootAgentId] = id
         it[parentAgentId] = null
     }
-    SessionCatalogViewTable.insert {
+    SessionsTable.insert {
+        it[kind] = BuiltInKind
         it[rootAgentId] = id
         it[environmentId] = StorageTestDaemonId
     }
@@ -133,13 +119,13 @@ val postgresSchemaTest by testSuite {
                 setOf(
                     "agents",
                     "agent_commits",
-                    "session_catalog_view",
+                    "acp_client_configs",
+                    "sessions",
                     "schedules",
                     "agent_await_deadlines",
                 ),
                 tables,
             )
-            assertFalse("sessions" in tables)
 
             val compression = db.transaction {
                 exec(
@@ -327,7 +313,7 @@ val postgresSchemaTest by testSuite {
         }
     }
 
-    test("fresh and existing schemas accept ACP stop commits while rejecting unknown types") {
+    test("current schema accepts ACP stop commits and refuses to rewrite a stale type check") {
         withIsolatedPostgresDatabase { db ->
             val stop = StableAcpSessionStoppedEvent(5, "turn-1", "end_turn", timestamp = Instant.fromEpochSeconds(1234))
             val legacyTypes = (AgentCommitType.entries - stop.commitType).joinToString(", ") { "'${it.wireName}'" }
@@ -348,88 +334,43 @@ val postgresSchemaTest by testSuite {
                 db.transaction { put(1, stop.commitType.wireName, 1, stop.encodePayloadJson()) }
             }.sqlState)
 
-            ensureKodexPostgresSchema(db)
-            db.transaction { put(1, stop.commitType.wireName, 1, stop.encodePayloadJson()) }
-            ensureKodexPostgresSchema(db)
-            assertEquals(listOf("settings_snapshot", stop.commitType.wireName), db.transaction {
-                AgentCommitsTable.select(AgentCommitsTable.type)
-                    .orderBy(AgentCommitsTable.commitIndex to SortOrder.ASC)
-                    .map { it[AgentCommitsTable.type] }
-            })
+            assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
             assertEquals("23514", assertFailsWith<PostgresFailure> {
                 db.transaction { put(1, "unknown_commit", 2, "{}") }
             }.sqlState)
         }
     }
 
-    test("ensureKodexPostgresSchema idempotently upgrades legacy single-column session_groups and preserves read-only denial") {
-        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+    test("startup refuses either legacy physical catalog before creating any objects") {
+        for (legacy in listOf("session_catalog_view", "acp_sessions")) {
+            withIsolatedPostgresDatabase(initializeSchema = false) { db ->
+                db.transaction {
+                    exec("CREATE TABLE $legacy (id INTEGER)")
+                    exec("INSERT INTO $legacy VALUES (7)")
+                }
+                val failure = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+                assertTrue(failure.message.orEmpty().contains("'$legacy' is not a compatibility view"))
+                db.transaction {
+                    assertEquals(7, exec("SELECT id FROM $legacy") { rs -> check(rs.next()); rs.getInt(1) })
+                    assertEquals(true, exec("SELECT to_regclass('sessions') IS NULL") { rs -> check(rs.next()); rs.getBoolean(1) })
+                }
+            }
+        }
+    }
+
+    test("database enforces root-only membership, child-only completion and read-only compatibility") {
+        withIsolatedPostgresDatabase { db ->
             db.transaction {
-                for (id in listOf(1, 2, 3)) {
-                    AgentsTable.insert {
-                        it[agentId] = id
-                        it[rootAgentId] = id
-                        it[parentAgentId] = null
-                    }
-                }
-                SessionCatalogViewTable.insert {
-                    it[rootAgentId] = 1
-                    it[environmentId] = "env-a"
-                    it[name] = "Alpha Repo"
-                    it[cwd] = "/workspace/repo"
-                }
-                SessionCatalogViewTable.insert {
-                    it[rootAgentId] = 2
-                    it[environmentId] = "env-b"
-                    it[name] = "Beta Repo"
-                    it[cwd] = "/workspace/repo"
-                }
-                SessionCatalogViewTable.insert {
-                    it[rootAgentId] = 3
-                    it[environmentId] = StorageTestDaemonId
-                    it[name] = "Unset Daemon Directory"
-                    it[cwd] = null
-                }
-                // Simulate legacy retired session_groups and pending_ask_user_deliveries tables present before upgrade.
-                exec(
-                    """
-                    CREATE TABLE session_groups (
-                        cwd_key TEXT PRIMARY KEY,
-                        cwd TEXT UNIQUE,
-                        group_nonce BIGINT NOT NULL DEFAULT 1 CHECK (group_nonce >= 1)
-                    )
-                    """.trimIndent(),
-                )
-                exec("INSERT INTO session_groups (cwd_key, cwd, group_nonce) VALUES ('/workspace/repo', '/workspace/repo', 9), ('', NULL, 3)")
-                exec(
-                    """
-                    CREATE TABLE pending_ask_user_deliveries (
-                        agent_id INTEGER NOT NULL,
-                        ask_id INTEGER NOT NULL,
-                        PRIMARY KEY (agent_id, ask_id)
-                    )
-                    """.trimIndent(),
-                )
+                rootAgent(1)
+                exec("INSERT INTO agents (agent_id, root_agent_id, parent_agent_id, completed) VALUES (9, 1, 1, TRUE)")
             }
-
-            // ensureKodexPostgresSchema idempotently drops retired session_groups & pending_ask_user_deliveries tables
-            ensureKodexPostgresSchema(db)
-            // Calling ensureKodexPostgresSchema a second time is a clean idempotent no-op
-            ensureKodexPostgresSchema(db)
-
-            val survivingTables = db.transaction {
-                exec(
-                    """
-                    SELECT c.relname FROM pg_catalog.pg_class AS c
-                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
-                    WHERE n.nspname = '${db.config.schema}' AND c.relkind = 'r'
-                    """.trimIndent(),
-                ) { rs ->
-                    buildSet { while (rs.next()) add(rs.getString(1)) }
-                }.orEmpty()
-            }
-            assertTrue("session_groups" !in survivingTables)
-            assertTrue("pending_ask_user_deliveries" !in survivingTables)
+            fun reject(sql: String, state: String) =
+                assertEquals(state, assertFailsWith<PostgresFailure> { db.transaction { exec(sql) } }.sqlState)
+            reject("INSERT INTO sessions (kind, root_agent_id, environment_id) VALUES ('built_in', 9, 'env')", "23503")
+            reject("INSERT INTO schedules (session_id, description, created_at) VALUES (9, 'child', now())", "23503")
+            reject("UPDATE agents SET completed = TRUE WHERE agent_id = 1", "23514")
+            reject("UPDATE session_catalog_view SET name = 'forbidden' WHERE root_agent_id = 1", "55000")
+            db.transaction { assertEquals(1, SessionCatalogViewTable.selectAll().single()[SessionCatalogViewTable.rootAgentId]) }
         }
     }
 
@@ -532,84 +473,24 @@ val postgresSchemaTest by testSuite {
         }
     }
 
-    test("ensureKodexPostgresSchema backfills missing projection tables from agent_commits, revokes kodex_sql_ro, and configures HikariCP/pgjdbc") {
-        // Verify default HikariCP fixed-size pool + keepalive + pgjdbc reWriteBatchedInserts & tcpKeepAlive.
+    test("startup validates missing indexes and constraints without silently repairing them") {
         val defaultPoolCfg = PostgresPoolConfig(poolName = "verify-defaults", maximumPoolSize = 6)
         assertEquals(6, defaultPoolCfg.minimumIdle)
         assertEquals(120_000L, defaultPoolCfg.keepaliveTimeMillis)
 
-        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+        withIsolatedPostgresDatabase(initializeSchema = false) { db ->
             assertEquals("true", db.appDataSource.dataSourceProperties.getProperty("reWriteBatchedInserts"))
             assertEquals("true", db.appDataSource.dataSourceProperties.getProperty("tcpKeepAlive"))
             assertEquals(120_000L, db.appDataSource.keepaliveTime)
 
-            val q1 = RequestUserInputArgs(
-                questions = listOf(RequestUserInputQuestion(id = "q1", header = "H1", question = "Proceed?")),
-            )
-            val q2 = RequestUserInputArgs(
-                questions = listOf(RequestUserInputQuestion(id = "q2", header = "H2", question = "Deploy?")),
-            )
-            val resp1 = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
-            val resp2 = RequestUserInputResponse(answers = mapOf("q2" to RequestUserInputAnswer(listOf("ship"))))
-            val t0 = Instant.parse("2026-12-01T10:00:00Z")
-            val deadlineAt = Instant.parse("2026-12-01T10:05:00Z")
-            val entry1 = AskUserEntry(AskId(1), q1, AskUserAnswer(resp1, t0), t0)
-            val entry2 = AskUserEntry(AskId(2), q2, AskUserAnswer(resp2, t0), t0)
-
-            db.transaction {
-                rootAgent(7)
-                // Simulate a pre-10-03 database that lacked agent_await_deadlines and idx_agents_roots.
-                exec("DROP TABLE agent_await_deadlines")
-                exec("DROP INDEX idx_agents_roots")
-
-                put(7, "settings_snapshot", 0, settingsPayload("legacy", "/legacy"), t0)
-                put(7, "ask_user_snapshot", 1, AskUserSnapshot(listOf(entry1, entry2)).encodePayloadJson(OpenAiJsonCodec), t0)
-                put(7, "event_ask_user", 2, StableAskUserEvent(AskId(1), q1, resp1).encodePayloadJson(OpenAiJsonCodec), t0)
-                put(
-                    7,
-                    "unstable_snapshot",
-                    3,
-                    UnstableSnapshot(
-                        listOf(
-                            PendingAwait(
-                                callId = "legacy-await",
-                                arguments = AwaitEventArguments(
-                                    listOf(AwaitEventInput.Timeout(300_000L)),
-                                    name = "wait",
-                                ),
-                                timeoutAt = deadlineAt,
-                                armedForAgentId = AgentId(7),
-                            ),
-                        ),
-                    ).encodePayloadJson(OpenAiJsonCodec),
-                    t0,
-                )
-            }
-
-            assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
-
-            // Upgrade & backfill!
             ensureKodexPostgresSchema(db)
-            requireKodexPostgresSchema(db)
-
-            assertEquals(
-                listOf(
-                    StoredAgentAwaitDeadline(
-                        agentId = AgentId(7),
-                        snapshotCommitIndex = 3,
-                        callId = "legacy-await",
-                        deadline = deadlineAt,
-                    ),
-                ),
-                db.transaction { queryAllAgentAwaitDeadlines() },
-            )
-
-            // Recreated agent_await_deadlines table must be strictly DENIED to kodex_sql_ro!
-            val sqlEngine = PostgresAgentSql(db)
-            assertEquals(
-                PostgresAgentSqlError.DENIED,
-                sqlEngine.query("SELECT * FROM agent_await_deadlines").error?.code,
-            )
+            ensureKodexPostgresSchema(db)
+            db.transaction { exec("DROP INDEX idx_schedules_session_id") }
+            val missingIndex = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+            assertTrue(missingIndex.message.orEmpty().contains("idx_schedules_session_id"))
+            db.transaction { exec("ALTER TABLE sessions DROP CONSTRAINT sessions_kind_shape_check") }
+            val missingCheck = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+            assertTrue(missingCheck.message.orEmpty().contains("sessions_kind_shape_check"))
         }
     }
 }

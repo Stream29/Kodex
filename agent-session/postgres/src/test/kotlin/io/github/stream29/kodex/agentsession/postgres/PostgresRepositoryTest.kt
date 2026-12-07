@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentWorkspace
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import io.github.stream29.kodex.openai.ContentItem
@@ -252,7 +253,8 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     it[agentId] = 0
                     it[rootAgentId] = 0
                 }
-                SessionCatalogViewTable.insert {
+                SessionsTable.insert {
+                    it[kind] = BuiltInKind
                     it[rootAgentId] = 0
                     it[environmentId] = TestDaemonId
                 }
@@ -298,7 +300,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             $$
                             """.trimIndent(),
                         )
-                        exec("CREATE TRIGGER reject_catalog BEFORE UPDATE ON session_catalog_view FOR EACH ROW EXECUTE FUNCTION reject_catalog_fn()")
+                        exec("CREATE TRIGGER reject_catalog BEFORE UPDATE ON sessions FOR EACH ROW EXECUTE FUNCTION reject_catalog_fn()")
                     }
                     fun readCatalogSnapshot() = db.transaction {
                         SessionCatalogViewTable.selectAll().map { row ->
@@ -321,7 +323,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(0, observable.latestIndexFlow.value)
                     assertNull(session.storage.getCommitAtOrBefore(Int.MAX_VALUE, AgentCommitType.IndexTypes))
                     assertEquals(originalCatalog, readCatalogSnapshot())
-                    db.transaction { exec("DROP TRIGGER reject_catalog ON session_catalog_view") }
+                    db.transaction { exec("DROP TRIGGER reject_catalog ON sessions") }
 
                     assertEquals(1, session.storage.commit(listOf(renamed, message), timestamp))
                     assertEquals("catalog batch", repository.getEntry(AgentId(0)).name)

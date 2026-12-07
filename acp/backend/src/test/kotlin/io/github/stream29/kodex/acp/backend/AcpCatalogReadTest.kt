@@ -195,7 +195,7 @@ class AcpCatalogReadTest {
                                     "created_at" to Timestamp(0),
                                     "updated_at" to Timestamp(0),
                                     "client_config_id" to "${row.environmentId}-client",
-                                    "name" to "${row.environmentId} client",
+                                    "client_name" to "${row.environmentId} client",
                                     "command" to "fixture-acp",
                                     "args_json" to "[]",
                                     "latest_seq" to row.latestSeq,

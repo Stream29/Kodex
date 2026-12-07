@@ -59,7 +59,8 @@ private fun PostgresDatabase.seedRootZero() {
             it[agentId] = 0
             it[rootAgentId] = 0
         }
-        SessionCatalogViewTable.insert {
+        SessionsTable.insert {
+            it[kind] = BuiltInKind
             it[rootAgentId] = 0
             it[environmentId] = StorageTestDaemonId
         }
@@ -135,7 +136,8 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                     }
                 }
                 for (root in listOf(12, 90)) {
-                    SessionCatalogViewTable.insert {
+                    SessionsTable.insert {
+                        it[kind] = BuiltInKind
                         it[rootAgentId] = root
                         it[environmentId] = StorageTestDaemonId
                     }

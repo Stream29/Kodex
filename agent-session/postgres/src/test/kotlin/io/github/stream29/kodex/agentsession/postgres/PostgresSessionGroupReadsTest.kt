@@ -3,7 +3,7 @@ package io.github.stream29.kodex.agentsession.postgres
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.update
@@ -24,10 +24,9 @@ val postgresSessionGroupReadsTest by testSuite {
                     15 to false,
                     16 to false,
                 )
-                AgentsTable.batchInsert(agentsSeed, shouldReturnGeneratedValues = false) { (id, completed) ->
+                AgentsTable.batchInsert(agentsSeed, shouldReturnGeneratedValues = false) { (id, _) ->
                     this[AgentsTable.agentId] = id
                     this[AgentsTable.rootAgentId] = id
-                    this[AgentsTable.completed] = completed
                 }
 
                 data class CatalogSeed(
@@ -46,13 +45,16 @@ val postgresSessionGroupReadsTest by testSuite {
                     CatalogSeed(15, TestDaemonId, "unset", null, Instant.parse("2026-11-21T01:00:00.003000Z")),
                     CatalogSeed(16, "env-b", "other-a", "/a", Instant.parse("2026-11-21T01:00:00.004000Z")),
                 )
-                SessionCatalogViewTable.batchInsert(catalogSeed, shouldReturnGeneratedValues = false) { seed ->
-                    this[SessionCatalogViewTable.rootAgentId] = seed.rootId
-                    this[SessionCatalogViewTable.environmentId] = seed.env
-                    this[SessionCatalogViewTable.name] = seed.name
-                    this[SessionCatalogViewTable.cwd] = seed.cwd
-                    this[SessionCatalogViewTable.createdAt] = null
-                    this[SessionCatalogViewTable.updatedAt] = seed.updatedAt
+                val archived = agentsSeed.toMap()
+                SessionsTable.batchInsert(catalogSeed, shouldReturnGeneratedValues = false) { seed ->
+                    this[SessionsTable.kind] = SessionsTable.BuiltInKind
+                    this[SessionsTable.rootAgentId] = seed.rootId
+                    this[SessionsTable.environmentId] = seed.env
+                    this[SessionsTable.name] = seed.name
+                    this[SessionsTable.cwd] = seed.cwd
+                    this[SessionsTable.archived] = archived.getValue(seed.rootId)
+                    this[SessionsTable.createdAt] = null
+                    this[SessionsTable.updatedAt] = seed.updatedAt
                 }
             }
 
@@ -75,9 +77,9 @@ val postgresSessionGroupReadsTest by testSuite {
                     ),
                     readSessionGroupHeads().associate { (it.environmentId to it.cwd) to it.hasUnarchived },
                 )
-                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completed] = true }
+                SessionsTable.update({ SessionsTable.rootAgentId eq 15 }) { it[archived] = true }
                 assertEquals(false, readSessionGroupHeads().single { it.cwd == null }.hasUnarchived)
-                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completed] = false }
+                SessionsTable.update({ SessionsTable.rootAgentId eq 15 }) { it[archived] = false }
 
                 val limited = readSessionGroupPage("/a", false, 2, environmentId = TestDaemonId)
                 assertEquals(listOf(11, 10), limited.entries.map { it.rootAgentId.value })

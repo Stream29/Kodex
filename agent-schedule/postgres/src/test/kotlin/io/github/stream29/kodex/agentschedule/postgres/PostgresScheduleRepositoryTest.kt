@@ -11,11 +11,10 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresChannelBinding
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -25,6 +24,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteAll
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
@@ -80,66 +80,59 @@ private suspend fun <T> withIsolatedSchedulePostgres(block: suspend (PostgresDat
     }
 }
 
+private fun JdbcTransaction.seedRoot(id: Int) {
+    AgentsTable.insert {
+        it[agentId] = id
+        it[rootAgentId] = id
+    }
+    SessionsTable.insert {
+        it[kind] = BuiltInKind
+        it[rootAgentId] = id
+        it[environmentId] = "test"
+    }
+}
+
 val postgresScheduleRepositoryTest by testSuite {
-    test("legacy schedules migrate in place and ACP schedules share the due queue without sharing ownership") {
+    test("AgentId(1) and AcpSessionId(1) share the due queue but not schedule ownership or cascades") {
         runTest {
             withIsolatedSchedulePostgres { db ->
                 db.transaction {
-                    AgentsTable.insert {
-                        it[agentId] = 7
-                        it[rootAgentId] = 7
-                    }
+                    seedRoot(1)
+                    exec("INSERT INTO acp_client_configs (config_id, name, environment_id, command, updated_at) VALUES ('client', 'test', 'env', 'command', now())")
                     exec(
                         """
-                        ALTER TABLE schedules
-                            DROP CONSTRAINT schedules_target_check,
-                            DROP COLUMN target_type,
-                            DROP COLUMN acp_session_id,
-                            ALTER COLUMN agent_id SET NOT NULL
+                        INSERT INTO sessions (kind, acp_session_id, client_config_id, cwd, created_at, updated_at)
+                        VALUES ('acp', nextval('acp_session_id_seq'), 'client', '/work', now(), now())
                         """.trimIndent(),
                     )
-                    exec("INSERT INTO schedules (agent_id, trigger_at, description, created_at) VALUES (7, to_timestamp(20), 'legacy', to_timestamp(0))")
                 }
-                ensureKodexPostgresSchema(db)
-                ensureKodexPostgresSchema(db)
 
                 val repo = backgroundScope.PostgresScheduleRepository(db)
-                val agent = ScheduleTarget.BuiltInAgent(AgentId(7))
-                val acp = ScheduleTarget.AcpSession(AcpSessionId(7))
+                val agent = ScheduleTarget.BuiltInAgent(AgentId(1))
+                val acp = ScheduleTarget.AcpSession(AcpSessionId(1))
                 val created = Instant.fromEpochSeconds(0)
                 val early = Instant.fromEpochSeconds(10)
                 val late = Instant.fromEpochSeconds(20)
-                val legacy = repo.list(AgentId(7)).single()
-                assertEquals(1L, legacy.scheduleId)
-                assertEquals(agent, legacy.target)
-                assertEquals(late, legacy.triggerAt)
+                val builtIn = repo.create(agent, late, description = "root", createdAt = created)
+                assertEquals(1L, builtIn.scheduleId)
 
                 val acpSchedule = repo.create(acp, early, description = "ACP", createdAt = created)
                 assertEquals(2L, acpSchedule.scheduleId)
                 assertEquals(acpSchedule, repo.get(acpSchedule.scheduleId))
-                assertEquals(listOf(legacy), repo.list(agent))
+                assertEquals(listOf(builtIn), repo.list(agent))
                 assertEquals(listOf(acpSchedule), repo.list(acp))
-                assertEquals(listOf(acpSchedule, legacy), repo.listDue(late))
+                assertEquals(listOf(acpSchedule, builtIn), repo.listDue(late))
+                assertEquals(listOf(acpSchedule, builtIn), repo.listAll())
                 assertEquals(early, repo.nextTriggerAt.value)
 
-                for (values in listOf("7, 'agent', 7", "NULL, 'agent', NULL", "7, 'acp_session', NULL", "NULL, 'unknown', 7")) {
-                    val failure = assertFailsWith<PostgresFailure> {
-                        db.transaction {
-                            exec(
-                                "INSERT INTO schedules (agent_id, target_type, acp_session_id, description, created_at) " +
-                                    "VALUES ($values, 'invalid', to_timestamp(0))",
-                            )
-                        }
-                    }
-                    assertEquals(PostgresErrorKind.CheckViolation, failure.kind)
-                }
-
-                db.transaction { AgentsTable.deleteWhere { agentId eq 7 } }
-                assertNull(repo.get(legacy.scheduleId))
-                assertEquals(listOf(acpSchedule), repo.list(acp))
-                repo.deleteForAcpSession(acp.acpSessionId)
-                repo.deleteForAcpSession(acp.acpSessionId)
+                db.transaction { exec("DELETE FROM sessions WHERE acp_session_id = 1") }
                 assertNull(repo.get(acpSchedule.scheduleId))
+                assertEquals(listOf(builtIn), repo.list(agent))
+                repo.deleteForAcpSession(acp.acpSessionId)
+                assertEquals(late, repo.nextTriggerAt.value)
+                db.transaction { AgentsTable.deleteWhere { agentId eq 1 } }
+                repo.refreshNextTriggerAt()
+                assertNull(repo.get(builtIn.scheduleId))
                 assertNull(repo.nextTriggerAt.value)
             }
         }
@@ -148,12 +141,7 @@ val postgresScheduleRepositoryTest by testSuite {
     test("persists schedules in PostgreSQL, preserves sub-second TIMESTAMPTZ ordering, and reloads earliest trigger on reopen") {
         runTest {
             withIsolatedSchedulePostgres { db ->
-                db.transaction {
-                    AgentsTable.insert {
-                        it[agentId] = 7
-                        it[rootAgentId] = 7
-                    }
-                }
+                db.transaction { seedRoot(7) }
                 val dispatcher = StandardTestDispatcher(testScheduler)
                 val repo = backgroundScope.PostgresScheduleRepository(db, dispatcher)
                 assertNull(repo.nextTriggerAt.value)
@@ -200,12 +188,7 @@ val postgresScheduleRepositoryTest by testSuite {
         runTest {
             withIsolatedSchedulePostgres { db ->
                 db.transaction {
-                    for (id in 7..8) {
-                        AgentsTable.insert {
-                            it[agentId] = id
-                            it[rootAgentId] = id
-                        }
-                    }
+                    for (id in 7..8) seedRoot(id)
                 }
                 val repo = backgroundScope.PostgresScheduleRepository(db, StandardTestDispatcher(testScheduler))
                 val created = Instant.parse("2026-11-15T10:00:00Z")
@@ -259,25 +242,15 @@ val postgresScheduleRepositoryTest by testSuite {
         }
     }
 
-    test("deleteForSessionInTransaction and FK ON DELETE CASCADE remove root and child agent schedules cleanly") {
+    test("child create and list reject the target, and root deletion cascades only its own schedules") {
         runTest {
             withIsolatedSchedulePostgres { db ->
                 db.transaction {
-                    for (root in listOf(20, 10, 30)) {
-                        AgentsTable.insert {
-                            it[agentId] = root
-                            it[rootAgentId] = root
-                        }
-                    }
+                    for (root in listOf(20, 10)) seedRoot(root)
                     AgentsTable.insert {
                         it[agentId] = 11
                         it[rootAgentId] = 20
                         it[parentAgentId] = 20
-                    }
-                    AgentsTable.insert {
-                        it[agentId] = 31
-                        it[rootAgentId] = 30
-                        it[parentAgentId] = 30
                     }
                 }
 
@@ -289,30 +262,23 @@ val postgresScheduleRepositoryTest by testSuite {
                 val t3 = Instant.parse("2026-11-15T10:03:00Z")
 
                 repo.create(agentId = AgentId(20), triggerAt = t1, cron = null, description = "root", createdAt = created)
-                repo.create(agentId = AgentId(11), triggerAt = t2, cron = null, description = "child", createdAt = created)
+                val invalid = assertFailsWith<NonRootScheduleTargetException> {
+                    repo.create(agentId = AgentId(11), triggerAt = t2, cron = null, description = "child", createdAt = created)
+                }
+                assertEquals(AgentId(11), invalid.agentId)
+                assertFailsWith<NonRootScheduleTargetException> { repo.list(AgentId(11)) }
+                assertEquals(1, repo.listAll().size)
                 val survivor = repo.create(agentId = AgentId(10), triggerAt = t3, cron = null, description = "other-session", createdAt = created)
                 assertEquals(t1, repo.nextTriggerAt.value)
 
-                val afterCommit = db.transaction {
-                    repo.deleteForSessionInTransaction(this, AgentId(20)).also {
-                        AgentsTable.deleteWhere { agentId eq 20 }
-                    }
-                }
-                afterCommit()
+                db.transaction { AgentsTable.deleteWhere { agentId eq 20 } }
+                repo.refreshNextTriggerAt()
 
                 assertTrue(repo.list(AgentId(20)).isEmpty())
                 assertTrue(repo.list(AgentId(11)).isEmpty())
                 assertEquals(listOf(survivor), repo.list(AgentId(10)))
                 assertEquals(t3, repo.nextTriggerAt.value)
 
-                // Direct DELETE FROM agents cascades to schedules via FK ON DELETE CASCADE.
-                repo.create(agentId = AgentId(30), triggerAt = t3, cron = null, description = "cascade-root", createdAt = created)
-                repo.create(agentId = AgentId(31), triggerAt = t3, cron = null, description = "cascade-child", createdAt = created)
-                db.transaction {
-                    AgentsTable.deleteWhere { agentId eq 30 }
-                }
-                assertTrue(repo.list(AgentId(30)).isEmpty())
-                assertTrue(repo.list(AgentId(31)).isEmpty())
             }
         }
     }
@@ -321,10 +287,7 @@ val postgresScheduleRepositoryTest by testSuite {
         runTest {
             withIsolatedSchedulePostgres { db ->
                 db.transaction {
-                    AgentsTable.insert {
-                        it[agentId] = 7
-                        it[rootAgentId] = 7
-                    }
+                    seedRoot(7)
                     exec(
                         """
                         CREATE FUNCTION reject_sched_fn() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -367,15 +330,10 @@ val postgresScheduleRepositoryTest by testSuite {
         }
     }
 
-    test("deleteForSessionInTransaction updates local projection only after commit") {
+    test("root cascade updates local projection only on the after-commit refresh") {
         runTest {
             withIsolatedSchedulePostgres { db ->
-                db.transaction {
-                    AgentsTable.insert {
-                        it[agentId] = 7
-                        it[rootAgentId] = 7
-                    }
-                }
+                db.transaction { seedRoot(7) }
                 val dispatcher = StandardTestDispatcher(testScheduler)
                 val writer = backgroundScope.PostgresScheduleRepository(db, dispatcher)
                 val first = Instant.fromEpochSeconds(10)
@@ -383,17 +341,17 @@ val postgresScheduleRepositoryTest by testSuite {
                 runCurrent()
                 assertFailsWith<IllegalStateException> {
                     db.transaction {
-                        writer.deleteForSessionInTransaction(this, AgentId(7))
+                        AgentsTable.deleteWhere { agentId eq 7 }
                         error("outer transaction rolls back")
                     }
                 }
                 assertEquals(first, writer.nextTriggerAt.value)
                 assertEquals(1L, writer.changesNonce.value)
 
-                val afterCommit = db.transaction { writer.deleteForSessionInTransaction(this, AgentId(7)) }
+                db.transaction { AgentsTable.deleteWhere { agentId eq 7 } }
                 assertEquals(first, writer.nextTriggerAt.value, "Do not mutate before after-commit runs")
                 assertEquals(1L, writer.changesNonce.value)
-                afterCommit()
+                writer.refreshNextTriggerAt()
                 assertNull(writer.nextTriggerAt.value, "Local projection updates synchronously after commit")
                 assertEquals(2L, writer.changesNonce.value)
             }
@@ -403,12 +361,7 @@ val postgresScheduleRepositoryTest by testSuite {
     test("conditional deleteIfAt and advanceIfAt match exact (scheduleId, triggerAt) and refresh nextTriggerAt under projectionMutex") {
         runTest {
             withIsolatedSchedulePostgres { db ->
-                db.transaction {
-                    AgentsTable.insert {
-                        it[agentId] = 7
-                        it[rootAgentId] = 7
-                    }
-                }
+                db.transaction { seedRoot(7) }
                 val repo = backgroundScope.PostgresScheduleRepository(db)
                 val created = Instant.parse("2026-11-15T10:00:00Z")
                 val dueAt = Instant.parse("2026-11-15T10:05:00Z")
