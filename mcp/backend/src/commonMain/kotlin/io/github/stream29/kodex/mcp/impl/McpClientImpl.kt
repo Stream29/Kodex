@@ -220,7 +220,7 @@ internal class McpClientOwner(
             .getOrElse { failure ->
                 return ConnectionAttempt.Failed(McpClientFailureReason.Transport, failure)
             }
-        val client = Client(Implementation(name = "kodex", version = "0.11.3"))
+        val client = Client(Implementation(name = "kodex", version = "0.11.4"))
         val transportClosed = MutableStateFlow(false)
         transport.onClose {
             transportClosed.value = true
