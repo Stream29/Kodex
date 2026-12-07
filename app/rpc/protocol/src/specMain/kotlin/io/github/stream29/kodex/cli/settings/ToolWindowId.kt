@@ -2,11 +2,22 @@ package io.github.stream29.kodex.cli.settings
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.KeepGeneratedSerializer
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 
 public enum class ToolWindowSide { Left, Right }
 
 /** The side also determines scope: application on the left, focused Agent on the right. */
-@Serializable
+@OptIn(ExperimentalSerializationApi::class)
+@KeepGeneratedSerializer
+@Serializable(with = ToolWindowIdSerializer::class)
 public enum class ToolWindowId(public val side: ToolWindowSide) {
     @SerialName("sessions")
     Sessions(ToolWindowSide.Left),
@@ -14,8 +25,8 @@ public enum class ToolWindowId(public val side: ToolWindowSide) {
     HistoryIndex(ToolWindowSide.Right),
     @SerialName("terminal_sessions")
     TerminalSessions(ToolWindowSide.Right),
-    @SerialName("acp_sessions")
-    AcpSessions(ToolWindowSide.Left),
+    @SerialName("tasks")
+    Tasks(ToolWindowSide.Left),
     @SerialName("schedules")
     Schedules(ToolWindowSide.Left);
 
@@ -23,5 +34,22 @@ public enum class ToolWindowId(public val side: ToolWindowSide) {
     public fun toggle(current: ToolWindowId?): ToolWindowId? {
         require(current == null || current.side == side)
         return if (current == this) null else this
+    }
+}
+
+/** Settings are persisted in YAML and also travel over JSON. Both use the same legacy alias. */
+@OptIn(ExperimentalSerializationApi::class)
+public object ToolWindowIdSerializer : KSerializer<ToolWindowId> {
+    private val names = ToolWindowId.generatedSerializer().descriptor
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor(names.serialName, PrimitiveKind.STRING)
+
+    override fun serialize(encoder: Encoder, value: ToolWindowId): Unit =
+        encoder.encodeString(names.getElementName(value.ordinal))
+
+    override fun deserialize(decoder: Decoder): ToolWindowId {
+        val name = decoder.decodeString()
+        if (name == "acp_sessions") return ToolWindowId.Sessions
+        return ToolWindowId.entries.getOrNull(names.getElementIndex(name))
+            ?: throw SerializationException("Unknown tool window: $name")
     }
 }

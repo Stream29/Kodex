@@ -98,7 +98,7 @@ public actual fun SessionTreeCliScreen(
     val rightContent = when (activeRight) {
         ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
         ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
-        null, ToolWindowId.Sessions, ToolWindowId.AcpSessions, ToolWindowId.Schedules -> SidebarContent.None
+        null, ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules -> SidebarContent.None
     }
     val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
@@ -331,7 +331,8 @@ public actual fun SessionTreeCliScreen(
                                     }
                                 },
                             ) { panelColumns ->
-                                if (leftPanelVisible && activeLeft == ToolWindowId.AcpSessions) {
+                                // Keep legacy ACP access until the unified Sessions renderer lands.
+                                if (leftPanelVisible && activeLeft == ToolWindowId.Tasks) {
                                     val catalog = viewModel.acpCatalog
                                     if (catalog == null) Text("ACP Sessions unavailable", Modifier.width(panelColumns))
                                     else MosaicAcpCatalog(catalog, selectedAcpTab?.sessionId, panelColumns)

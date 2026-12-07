@@ -253,7 +253,8 @@ private fun GraphicalApplication(
                     }
                     val leftPanel: @Composable (Modifier) -> Unit = { modifier ->
                         Box(modifier.semantics { contentDescription = "Left sidebar" }) {
-                            if (configuration.activeLeft == ToolWindowId.AcpSessions) {
+                            // Keep legacy ACP access until the unified Sessions renderer lands.
+                            if (configuration.activeLeft == ToolWindowId.Tasks) {
                                 val catalog = viewModel.acpCatalog
                                 if (catalog != null) {
                                     ComposeAcpCatalog(catalog, selectedAcp?.tab?.sessionId, leftControlInset)

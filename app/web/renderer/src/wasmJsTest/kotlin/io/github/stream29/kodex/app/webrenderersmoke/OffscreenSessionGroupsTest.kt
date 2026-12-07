@@ -163,7 +163,7 @@ val offscreenSessionGroupsTest by testSuite {
             val neutralSurface = "Neutral test surface"
             val controls = mapOf(
                 "Sessions" to ToolWindowId.Sessions,
-                "ACP Sessions" to ToolWindowId.AcpSessions,
+                "ACP Sessions" to ToolWindowId.Tasks,
                 "Schedules" to ToolWindowId.Schedules,
                 "History Index" to ToolWindowId.HistoryIndex,
                 "Terminal" to ToolWindowId.TerminalSessions,
@@ -215,7 +215,7 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.key(Key.Enter)
                 expectSelection("Enter on History Index", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
                 scene.clickDescription("ACP Sessions")
-                expectSelection("Click ACP Sessions", ToolWindowId.AcpSessions, ToolWindowId.HistoryIndex)
+                expectSelection("Click ACP Sessions", ToolWindowId.Tasks, ToolWindowId.HistoryIndex)
                 scene.clickDescription("Schedules")
                 expectSelection("Click Schedules", ToolWindowId.Schedules, ToolWindowId.HistoryIndex)
                 scene.clickDescription("Sessions")

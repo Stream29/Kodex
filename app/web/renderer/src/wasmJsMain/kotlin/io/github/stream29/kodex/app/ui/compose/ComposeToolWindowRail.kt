@@ -57,14 +57,14 @@ internal fun ComposeToolWindowRail(
             if (id.side != side) continue
             val label = when (id) {
                 ToolWindowId.Sessions -> "Sessions"
-                ToolWindowId.AcpSessions -> "ACP Sessions"
+                ToolWindowId.Tasks -> "ACP Sessions"
                 ToolWindowId.Schedules -> "Schedules"
                 ToolWindowId.HistoryIndex -> "History Index"
                 ToolWindowId.TerminalSessions -> "Terminal"
             }
             val icon = when (id) {
                 ToolWindowId.Sessions -> ToolWindowIcon.Sessions
-                ToolWindowId.AcpSessions -> ToolWindowIcon.AcpSessions
+                ToolWindowId.Tasks -> ToolWindowIcon.AcpSessions
                 ToolWindowId.Schedules -> ToolWindowIcon.Schedules
                 ToolWindowId.HistoryIndex -> ToolWindowIcon.History
                 ToolWindowId.TerminalSessions -> ToolWindowIcon.Terminal

@@ -16,4 +16,7 @@ kotlin {
         api(project(":openai-models"))
         api(project(":openai-account-usage"))
     }
+    sourceSets.jvmTest.dependencies {
+        implementation(libs.kaml)
+    }
 }

@@ -197,7 +197,7 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 clickText(awaitRootText("[+]"), "[+]")
                 val launcherScreen = awaitRootText("Start a new ACP session")
                 assertTrue("[New ACP Session]" in launcherScreen.lineSequence().first(), launcherScreen)
-                assertEquals(ToolWindowId.AcpSessions, app.sidebarSettings.state.value.activeLeft)
+                assertEquals(ToolWindowId.Tasks, app.sidebarSettings.state.value.activeLeft)
                 assertTrue("Describe a task to work on together." in launcherScreen)
                 sendKeyEvent(KeyboardEvent(codepoint = 'X'.code))
                 awaitRootText("X")

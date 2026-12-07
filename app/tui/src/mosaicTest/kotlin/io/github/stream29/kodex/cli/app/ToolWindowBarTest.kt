@@ -32,7 +32,7 @@ val toolWindowBarTest by testSuite {
             if (columns >= 5) assertEquals(ToolWindowId.entries.toSet(), buttons.map { it.id }.toSet())
         }
         assertEquals(
-            ToolWindowId.AcpSessions, toolWindowBarButtons(1, ToolWindowId.AcpSessions, null).single().id,
+            ToolWindowId.Tasks, toolWindowBarButtons(1, ToolWindowId.Tasks, null).single().id,
         )
         assertEquals(
             listOf(ToolWindowId.Sessions, ToolWindowId.TerminalSessions),
@@ -74,7 +74,7 @@ val toolWindowBarTest by testSuite {
             awaitSnapshot()
             assertEquals(
                 listOf(
-                    ToolWindowId.Sessions, ToolWindowId.AcpSessions, ToolWindowId.Schedules,
+                    ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules,
                     ToolWindowId.TerminalSessions, ToolWindowId.TerminalSessions,
                 ),
                 toggles,

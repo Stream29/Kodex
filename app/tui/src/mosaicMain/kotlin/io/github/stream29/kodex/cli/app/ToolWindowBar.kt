@@ -82,7 +82,7 @@ internal fun toolWindowBarButtons(
     }
     val left = listOf(
         ToolWindowBarItem(ToolWindowId.Sessions, labels[0]),
-        ToolWindowBarItem(ToolWindowId.AcpSessions, labels[1]),
+        ToolWindowBarItem(ToolWindowId.Tasks, labels[1]),
         ToolWindowBarItem(ToolWindowId.Schedules, labels[2]),
     )
     val right = listOf(
