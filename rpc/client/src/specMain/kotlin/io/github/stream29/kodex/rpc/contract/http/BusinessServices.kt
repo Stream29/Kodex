@@ -40,6 +40,8 @@ import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
@@ -84,6 +86,8 @@ public interface GlobalBusiness {
     public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
     public suspend fun getModels(): List<ModelInfo>
     public fun getModelsFlow(): Flow<List<ModelInfo>>
+    public suspend fun getModelCatalogStatus(): ModelCatalogStatus
+    public suspend fun refreshModelCatalog(): ModelCatalogRefreshResult
     public suspend fun getAuthentication(): SettingsAuthenticationState
     public fun getAuthenticationFlow(): Flow<SettingsAuthenticationState>
     public suspend fun getAccountUsage(): SettingsAccountUsageState

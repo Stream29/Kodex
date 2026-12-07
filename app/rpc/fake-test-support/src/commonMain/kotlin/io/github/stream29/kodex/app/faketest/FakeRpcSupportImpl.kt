@@ -56,6 +56,10 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -461,6 +465,14 @@ public actual class FakeBackendServices internal constructor(
 
         override suspend fun getModels(): List<ModelInfo> = modelsFlow.value
         override fun getModelsFlow(): Flow<List<ModelInfo>> = modelsFlow.asStateFlow()
+        override suspend fun getModelCatalogStatus(): ModelCatalogStatus = ModelCatalogStatus(
+            source = ModelCatalogSource.BuiltIn,
+            modelCount = modelsFlow.value.size,
+        )
+        override suspend fun refreshModelCatalog(): ModelCatalogRefreshResult = ModelCatalogRefreshResult(
+            outcome = ModelCatalogRefreshOutcome.Succeeded,
+            status = getModelCatalogStatus(),
+        )
         override suspend fun getAuthentication(): SettingsAuthenticationState = authFlow.value
         override fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> = authFlow.asStateFlow()
         override suspend fun getAccountUsage(): SettingsAccountUsageState = usageFlow.value

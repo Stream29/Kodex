@@ -17,6 +17,7 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.SearchRequest
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import kotlinx.coroutines.flow.Flow
 
@@ -30,6 +31,8 @@ import kotlinx.coroutines.flow.Flow
  */
 public interface MockOpenAiClientBuilder {
     public fun listModels(handler: suspend () -> OpenAiResponseResult<ModelsResponse>)
+
+    public fun fetchModelCatalog(handler: suspend () -> OpenAiModelCatalogFetchResult)
 
     public fun getCodexAccountUsage(handler: suspend () -> OpenAiResponseResult<CodexAccountUsageResponse>)
 

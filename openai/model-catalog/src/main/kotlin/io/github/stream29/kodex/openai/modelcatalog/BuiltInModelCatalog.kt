@@ -48,9 +48,13 @@ private val ultrafastServiceTier: ModelServiceTier = ModelServiceTier(
 )
 
 /**
- * Relevant metadata mirrored from Codex's bundled `models.json`, supplemented
- * with GPT 6.2 metadata from the Codex `/models` endpoint (client 0.169.0,
- * 2026-11-17) and documented Ultrafast capabilities.
+ * Relevant metadata mirrored from Codex's bundled `models.json`
+ * (`604061ce51`), supplemented with live Codex `/models?client_version=0.169.0`
+ * metadata verified on 2026-12-07 (`gpt-6.2-sol`, `gpt-6.2-astra`,
+ * `gpt-6.1-terra`, and `gpt-6.1-sol`'s 500,000 nominal context window) plus
+ * documented Ultrafast capabilities. `gpt-5.5` is retained from Codex's bundled
+ * catalog because its absence on one account does not prove global retirement.
+ *
  * Ultra is a delegation mode, not a Responses reasoning effort; retain Max
  * as the highest single-agent effort.
  * This fallback describes model capability, not account entitlement. A remote
@@ -76,6 +80,15 @@ internal val BuiltInModelCatalog: List<ModelInfo> = listOf(
         maxContextWindow = 872_000L,
     ),
     ModelInfo(
+        slug = OpenAiModelId("gpt-6.1-terra"),
+        displayName = "GPT-6.1 Terra",
+        defaultReasoningLevel = ReasoningEffort.Low,
+        supportedReasoningLevels = maxReasoningLevels,
+        serviceTiers = fastServiceTier,
+        contextWindow = 500_000L,
+        maxContextWindow = 872_000L,
+    ),
+    ModelInfo(
         slug = OpenAiModelId("gpt-6-astra"),
         displayName = "GPT-6-Astra",
         defaultReasoningLevel = ReasoningEffort.Low,
@@ -90,7 +103,7 @@ internal val BuiltInModelCatalog: List<ModelInfo> = listOf(
         defaultReasoningLevel = ReasoningEffort.Low,
         supportedReasoningLevels = maxReasoningLevels,
         serviceTiers = fastTwoXServiceTier + ultrafastServiceTier,
-        contextWindow = 272_000L,
+        contextWindow = 500_000L,
         maxContextWindow = 872_000L,
     ),
     ModelInfo(

@@ -18,6 +18,8 @@ import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.mcp.impl.McpOAuthLoginPreparer
 import io.github.stream29.kodex.mcp.impl.McpServiceImpl
 import io.github.stream29.kodex.mcp.impl.validateMcpConfigurationUpdate
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
@@ -140,6 +142,8 @@ public class BackendGlobalState internal constructor(
     internal val store: BackendSettingsStore get() = unified.backendStore
     internal val settings: StateFlow<BackendSettings> get() = store.settings
     internal val models: StateFlow<List<ModelInfo>> get() = modelCatalog.models
+    internal fun modelCatalogStatus(): ModelCatalogStatus = modelCatalog.status.value
+    internal suspend fun refreshModelCatalog(): ModelCatalogRefreshResult = modelCatalog.refresh()
     internal val mcpServers: StateFlow<List<McpManagedServerState>> get() = mcpManager.servers
 
     /** Synchronously projects configured-not-yet-ready servers in the same generation. */

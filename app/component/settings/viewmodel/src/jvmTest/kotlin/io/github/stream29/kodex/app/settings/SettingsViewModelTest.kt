@@ -68,8 +68,18 @@ val settingsViewModelTest by testSuite {
     test("initial OpenAI refresh is single and closed navigation cannot refresh or retarget children") {
         withRpcFrontend {
             val refreshes = MutableStateFlow(0)
+            val catalogStatusReads = MutableStateFlow(0)
+            val catalogRefreshes = MutableStateFlow(0)
             val rpc = object : io.github.stream29.kodex.rpc.contract.GlobalRpc by services.global {
                 override suspend fun refreshAccountUsage() { refreshes.value++ }
+                override suspend fun getModelCatalogStatus(): ModelCatalogStatus {
+                    catalogStatusReads.value++
+                    return services.global.getModelCatalogStatus()
+                }
+                override suspend fun refreshModelCatalog(): ModelCatalogRefreshResult {
+                    catalogRefreshes.value++
+                    return services.global.refreshModelCatalog()
+                }
             }
             val global = RpcGlobalSettings.open(rpc, this, 120)
             val editor = RpcGlobalEditor(global, rpc, this, root.toString())
@@ -79,8 +89,12 @@ val settingsViewModelTest by testSuite {
             val vm = createSettingsViewModel(SettingsPage.OpenAi, editor, session, defaults)
             try {
                 refreshes.first { it == 1 }
+                catalogStatusReads.first { it == 1 }
+                assertEquals(0, catalogRefreshes.value)
                 vm.selectPage(SettingsPage.OpenAi)
                 assertEquals(1, refreshes.value)
+                assertEquals(1, catalogStatusReads.value)
+                assertEquals(0, catalogRefreshes.value)
                 assertSame(editor, vm.global)
                 assertSame(session, vm.session)
                 assertSame(defaults, vm.newSession)

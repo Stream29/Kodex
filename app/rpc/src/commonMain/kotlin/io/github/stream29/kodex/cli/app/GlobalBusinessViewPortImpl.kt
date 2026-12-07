@@ -41,6 +41,8 @@ private class GlobalBusinessViewPort(private val g: GlobalBusiness) : GlobalRpc 
         g.compareAndSetSettings(expect, update)
     override suspend fun getModels() = g.getModels()
     override fun getModelsFlow() = g.getModelsFlow()
+    override suspend fun getModelCatalogStatus() = g.getModelCatalogStatus()
+    override suspend fun refreshModelCatalog() = g.refreshModelCatalog()
     override suspend fun getAuthentication() = g.getAuthentication()
     override fun getAuthenticationFlow() = g.getAuthenticationFlow()
     override suspend fun getAccountUsage() = g.getAccountUsage()

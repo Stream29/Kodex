@@ -52,6 +52,8 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.compareAndSetSettings) { _, b -> globalOutcome { legacy.global.compareAndSetSettings(b.expect, b.update) } }
     unary(G.getModels) { _, _ -> legacy.global.getModels() }
     stream(G.getModelsFlow) { _, _ -> legacy.global.getModelsFlow() }
+    unary(G.getModelCatalogStatus) { _, _ -> legacy.global.getModelCatalogStatus() }
+    unary(G.refreshModelCatalog) { _, _ -> legacy.global.refreshModelCatalog() }
 
     unary(G.getAuthentication) { _, _ -> legacy.global.getAuthentication() }
     stream(G.getAuthenticationFlow) { _, _ -> legacy.global.getAuthenticationFlow() }

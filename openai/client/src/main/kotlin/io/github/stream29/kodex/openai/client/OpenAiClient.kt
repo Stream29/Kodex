@@ -38,8 +38,10 @@ import io.github.stream29.kodex.openai.unavailableMessage
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as OpenAiClientContract
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
+import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.utils.ktorclientext.ChatGptAccountId
 import io.github.stream29.kodex.utils.ktorclientext.CodexOriginator
@@ -51,7 +53,10 @@ import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import io.ktor.client.call.body
 import io.ktor.client.call.replaceResponse
+import io.ktor.client.network.sockets.ConnectTimeoutException
+import io.ktor.client.network.sockets.SocketTimeoutException
 import io.ktor.client.plugins.HttpRequestRetry
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.api.createClientPlugin
 import io.ktor.client.plugins.api.Send
@@ -104,16 +109,24 @@ import kotlinx.io.IOException
 import kotlinx.io.InternalIoApi
 import kotlinx.io.readByteArray
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.Json
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 private val OpenAiStreamingRequestKey = AttributeKey<Unit>("OpenAiStreamingRequest")
+private val ModelCatalogRequestKey = AttributeKey<Unit>("OpenAiModelCatalogRequest")
 internal const val MaxOpenAiErrorBodyBytes: Long = 1024 * 1024
 private const val MaxOpenAiErrorJsonDepth: Int = 64
 
@@ -195,12 +208,19 @@ internal fun HttpClientConfig<*>.installOpenAiRetry(retry: OpenAiClientRetryConf
     install(HttpRequestRetry) {
         maxRetries = retry.maxRetries
         retryIf { request, response ->
-            val state = request.attributes.getOrNull(RemoteCompactionRetryBudgetKey)
-            val retryable = response.status.isRetryableOpenAiStatus(retry)
-            if (retryable && state != null) {
-                state.reserveRetry(termination = "http_status", httpStatus = response.status.value)
+            if (request.attributes.contains(ModelCatalogRequestKey) &&
+                response.status.value == HttpStatusCode.TooManyRequests.value &&
+                parseRetryAfterHeader(response.headers[HttpHeaders.RetryAfter]) != null
+            ) {
+                false
             } else {
-                retryable
+                val state = request.attributes.getOrNull(RemoteCompactionRetryBudgetKey)
+                val retryable = response.status.isRetryableOpenAiStatus(retry)
+                if (retryable && state != null) {
+                    state.reserveRetry(termination = "http_status", httpStatus = response.status.value)
+                } else {
+                    retryable
+                }
             }
         }
         retryOnExceptionIf { request, cause ->
@@ -259,6 +279,54 @@ public class OpenAiClient(
             parameter("client_version", config.clientVersion)
         }
         return response.openAiResponseResult(ModelsResponse.serializer())
+    }
+
+    override suspend fun fetchModelCatalog(): OpenAiModelCatalogFetchResult {
+        if (authStore.state.value !is OpenAiAuthState.Authenticated) {
+            return OpenAiModelCatalogFetchResult.AuthUnavailable
+        }
+        val response = try {
+            httpClient.get {
+                attributes.put(ModelCatalogRequestKey, Unit)
+                authenticate()
+                url {
+                    appendPathSegments("models")
+                }
+                accept(ContentType.Application.Json)
+                parameter("client_version", config.clientVersion)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: IllegalStateException) {
+            return if (authStore.state.value !is OpenAiAuthState.Authenticated) {
+                OpenAiModelCatalogFetchResult.AuthUnavailable
+            } else {
+                OpenAiModelCatalogFetchResult.TransportFailure(timedOut = failure.isModelCatalogTimeout())
+            }
+        } catch (failure: Exception) {
+            return OpenAiModelCatalogFetchResult.TransportFailure(timedOut = failure.isModelCatalogTimeout())
+        }
+
+        if (response.status.value !in 200..299) {
+            val retryAfter = if (response.status.value == HttpStatusCode.TooManyRequests.value) {
+                parseRetryAfterHeader(response.headers[HttpHeaders.RetryAfter])
+            } else {
+                null
+            }
+            return OpenAiModelCatalogFetchResult.HttpFailure(
+                statusCode = response.status.value,
+                retryAfter = retryAfter,
+            )
+        }
+
+        val rawBody = try {
+            response.bodyAsText()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            return OpenAiModelCatalogFetchResult.TransportFailure(timedOut = failure.isModelCatalogTimeout())
+        }
+        return decodeModelCatalogSuccessBody(rawBody)
     }
 
     override suspend fun getCodexAccountUsage(): OpenAiResponseResult<CodexAccountUsageResponse> {
@@ -1232,4 +1300,54 @@ private fun Throwable.openAiRootCause(): Throwable {
         current = nested.unwrapCancellationException()
     }
     return current
+}
+
+internal fun decodeModelCatalogSuccessBody(rawBody: String): OpenAiModelCatalogFetchResult {
+    if (rawBody.isBlank()) return OpenAiModelCatalogFetchResult.DecodeFailure
+    val element = try {
+        OpenAiJsonCodec.parseToJsonElement(rawBody)
+    } catch (_: SerializationException) {
+        return OpenAiModelCatalogFetchResult.DecodeFailure
+    } catch (_: IllegalArgumentException) {
+        return OpenAiModelCatalogFetchResult.DecodeFailure
+    }
+    val obj = element as? JsonObject ?: return OpenAiModelCatalogFetchResult.DecodeFailure
+    if (obj["models"] !is JsonArray) return OpenAiModelCatalogFetchResult.DecodeFailure
+    val decoded = try {
+        OpenAiJsonCodec.decodeFromJsonElement(ModelsResponse.serializer(), obj)
+    } catch (_: SerializationException) {
+        return OpenAiModelCatalogFetchResult.DecodeFailure
+    } catch (_: IllegalArgumentException) {
+        return OpenAiModelCatalogFetchResult.DecodeFailure
+    }
+    return OpenAiModelCatalogFetchResult.Success(decoded)
+}
+
+internal fun parseRetryAfterHeader(rawHeader: String?): OpenAiRetryAfter? {
+    val trimmed = rawHeader?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    if (trimmed.all(Char::isDigit)) {
+        val seconds = trimmed.toLongOrNull() ?: return null
+        return OpenAiRetryAfter.Delay(seconds.seconds)
+    }
+    return try {
+        val instant = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()
+        OpenAiRetryAfter.Until(Instant.fromEpochSeconds(instant.epochSecond, instant.nano))
+    } catch (_: DateTimeParseException) {
+        null
+    }
+}
+
+private fun Throwable.isModelCatalogTimeout(): Boolean {
+    var current: Throwable? = this
+    while (current != null) {
+        if (current is HttpRequestTimeoutException ||
+            current is SocketTimeoutException ||
+            current is ConnectTimeoutException ||
+            current is java.net.SocketTimeoutException
+        ) {
+            return true
+        }
+        current = current.cause?.takeIf { it !== current }
+    }
+    return false
 }

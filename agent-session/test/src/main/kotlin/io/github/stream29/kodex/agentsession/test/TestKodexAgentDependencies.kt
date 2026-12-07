@@ -4,6 +4,10 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
@@ -73,6 +77,12 @@ private class TestModelCatalogStore(
 ) : OpenAiModelCatalogStore {
     override val models: StateFlow<List<ModelInfo>> =
         MutableStateFlow(listOf(model))
+
+    override val status: StateFlow<ModelCatalogStatus> =
+        MutableStateFlow(ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 1))
+
+    override suspend fun refresh(): ModelCatalogRefreshResult =
+        ModelCatalogRefreshResult(outcome = ModelCatalogRefreshOutcome.Succeeded, status = status.value)
 
     override fun resolve(model: OpenAiModelId): ModelInfo =
         models.value.first().copy(slug = model)

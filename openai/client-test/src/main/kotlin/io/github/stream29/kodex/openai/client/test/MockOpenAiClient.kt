@@ -26,6 +26,7 @@ import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import kotlinx.coroutines.flow.Flow
 
@@ -36,6 +37,7 @@ public fun mockOpenAiClient(
 
 internal class MockOpenAiClientBuilderImpl : MockOpenAiClientBuilder {
     private var listModelsHandler: suspend () -> OpenAiResponseResult<ModelsResponse> = { missingHandler("listModels") }
+    private var fetchModelCatalogHandler: (suspend () -> OpenAiModelCatalogFetchResult)? = null
     private var getCodexAccountUsageHandler: suspend () -> OpenAiResponseResult<CodexAccountUsageResponse> = {
         missingHandler("getCodexAccountUsage")
     }
@@ -76,6 +78,10 @@ internal class MockOpenAiClientBuilderImpl : MockOpenAiClientBuilder {
 
     override fun listModels(handler: suspend () -> OpenAiResponseResult<ModelsResponse>): Unit {
         listModelsHandler = handler
+    }
+
+    override fun fetchModelCatalog(handler: suspend () -> OpenAiModelCatalogFetchResult): Unit {
+        fetchModelCatalogHandler = handler
     }
 
     override fun getCodexAccountUsage(
@@ -150,6 +156,7 @@ internal class MockOpenAiClientBuilderImpl : MockOpenAiClientBuilder {
         }
         return MockOpenAiClient(
             listModelsHandler = listModelsHandler,
+            fetchModelCatalogHandler = fetchModelCatalogHandler,
             getCodexAccountUsageHandler = getCodexAccountUsageHandler,
             listCodexRateLimitResetCreditsHandler = listCodexRateLimitResetCreditsHandler,
             consumeCodexRateLimitResetCreditHandler = consumeCodexRateLimitResetCreditHandler,
@@ -165,6 +172,7 @@ internal class MockOpenAiClientBuilderImpl : MockOpenAiClientBuilder {
 
 private class MockOpenAiClient(
     private val listModelsHandler: suspend () -> OpenAiResponseResult<ModelsResponse>,
+    private val fetchModelCatalogHandler: (suspend () -> OpenAiModelCatalogFetchResult)?,
     private val getCodexAccountUsageHandler: suspend () -> OpenAiResponseResult<CodexAccountUsageResponse>,
     private val listCodexRateLimitResetCreditsHandler:
         suspend () -> OpenAiResponseResult<CodexRateLimitResetCreditsResponse>,
@@ -187,6 +195,9 @@ private class MockOpenAiClient(
 ) : OpenAiClient {
     override suspend fun listModels(): OpenAiResponseResult<ModelsResponse> =
         listModelsHandler()
+
+    override suspend fun fetchModelCatalog(): OpenAiModelCatalogFetchResult =
+        fetchModelCatalogHandler?.invoke() ?: super.fetchModelCatalog()
 
     override suspend fun getCodexAccountUsage(): OpenAiResponseResult<CodexAccountUsageResponse> =
         getCodexAccountUsageHandler()

@@ -11,6 +11,7 @@ import io.github.stream29.kodex.openai.ImageResponse
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponseResult
+import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
@@ -27,7 +28,28 @@ import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2ProtocolException
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2StreamFailureException
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2StreamIncompleteException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlin.time.Duration
+import kotlin.time.Instant
+
+/** Parsed HTTP `Retry-After` directive for `/models` rate-limit backoff. */
+public sealed interface OpenAiRetryAfter {
+    public data class Delay(public val duration: Duration) : OpenAiRetryAfter
+    public data class Until(public val instant: Instant) : OpenAiRetryAfter
+}
+
+/** Structured `/models` transport outcome that preserves HTTP status and separates decode failures. */
+public sealed interface OpenAiModelCatalogFetchResult {
+    public data class Success(public val response: ModelsResponse) : OpenAiModelCatalogFetchResult
+    public data object AuthUnavailable : OpenAiModelCatalogFetchResult
+    public data class HttpFailure(
+        public val statusCode: Int,
+        public val retryAfter: OpenAiRetryAfter? = null,
+    ) : OpenAiModelCatalogFetchResult
+    public data class TransportFailure(public val timedOut: Boolean) : OpenAiModelCatalogFetchResult
+    public data object DecodeFailure : OpenAiModelCatalogFetchResult
+}
 
 /**
  * Bearer-authenticated OpenAI transport for one currently selected account.
@@ -54,6 +76,28 @@ public interface OpenAiClient : AutoCloseable {
      * @throws IllegalStateException if authentication is unavailable.
      */
     public suspend fun listModels(): OpenAiResponseResult<ModelsResponse>
+
+    /**
+     * Fetches `/models` for the currently selected account with explicit status-first error
+     * classification (auth unavailable, HTTP status + optional `Retry-After`, transport/timeout,
+     * or decode failure).
+     */
+    public suspend fun fetchModelCatalog(): OpenAiModelCatalogFetchResult = try {
+        when (val result = listModels()) {
+            is OpenAiResult.Success -> OpenAiModelCatalogFetchResult.Success(result.value)
+            is OpenAiResult.Failure -> OpenAiModelCatalogFetchResult.HttpFailure(statusCode = 500)
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: IllegalStateException) {
+        if (failure.message?.contains("authentication", ignoreCase = true) == true) {
+            OpenAiModelCatalogFetchResult.AuthUnavailable
+        } else {
+            OpenAiModelCatalogFetchResult.TransportFailure(timedOut = false)
+        }
+    } catch (_: Exception) {
+        OpenAiModelCatalogFetchResult.TransportFailure(timedOut = false)
+    }
 
     /**
      * Reads rate-limit usage for the selected Codex account.

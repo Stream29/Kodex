@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.accountusage.AccountUsageComponent
 import io.github.stream29.kodex.cli.authenticationsettings.AuthenticationLogoutHost
 import io.github.stream29.kodex.cli.authenticationsettings.AuthenticationSettingsPage
+import io.github.stream29.kodex.cli.modelcatalog.ModelCatalogStatusComponent
 import io.github.stream29.kodex.cli.newsessiondefaults.NewSessionDefaultsContent
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsChildren
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsContent
@@ -50,6 +51,7 @@ public actual fun SettingsContent(
                 } else UiText("Context source path editing is unavailable in this host.")
                 SettingsPage.OpenAi -> fields.authentication.Section("Account") {
                     AuthenticationSettingsPage(viewModel.global.authenticationSettings, fields.authentication, capabilities.providerLogin)
+                    ModelCatalogStatusComponent(viewModel.global.modelCatalog)
                     AccountUsageComponent(viewModel.global.accountUsage)
                 }
                 SettingsPage.Access -> if (access != null && accessPresentation != null) {

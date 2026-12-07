@@ -51,6 +51,8 @@ private class HttpGlobalBusiness(
         call(G.compareAndSetSettings, B.CompareAndSet(expect, update))
     override suspend fun getModels() = call(G.getModels)
     override fun getModelsFlow() = watch(G.getModelsFlow)
+    override suspend fun getModelCatalogStatus() = call(G.getModelCatalogStatus)
+    override suspend fun refreshModelCatalog() = call(G.refreshModelCatalog)
 
     override suspend fun getAuthentication() = call(G.getAuthentication)
     override fun getAuthenticationFlow() = watch(G.getAuthenticationFlow)

@@ -30,6 +30,8 @@ import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -135,6 +137,15 @@ public interface GlobalRpc {
 
     /** Includes the current catalog in provider order, followed by updates; it is not editable. */
     public fun getModelsFlow(): Flow<List<ModelInfo>>
+
+    /** Reads read-only diagnostics for the backend's active single-account model catalog. */
+    public suspend fun getModelCatalogStatus(): ModelCatalogStatus
+
+    /**
+     * Triggers or joins a model catalog refresh for the backend's currently selected OpenAI account
+     * and waits for the outcome. Successful results guarantee the refreshed list is already published.
+     */
+    public suspend fun refreshModelCatalog(): ModelCatalogRefreshResult
 
     /** Reads the initial authentication summary for the currently selected settings.authSource. */
     public suspend fun getAuthentication(): SettingsAuthenticationState

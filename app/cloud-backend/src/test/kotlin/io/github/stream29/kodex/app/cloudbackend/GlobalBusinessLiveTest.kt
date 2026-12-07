@@ -374,7 +374,7 @@ val globalBusinessLiveTest by testSuite(
 
                             // G79 is covered by its own HTTP fixture with both CLI identities.
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27", "G79") }
-                            assertEquals(75, every.size)
+                            assertEquals(77, every.size)
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
                                 val path = route.pathTemplate.replace(Regex("\\{[^}]+}"), owner.value.toString())

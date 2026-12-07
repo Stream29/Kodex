@@ -108,6 +108,7 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 listOf(
                     "gpt-6.2-sol",
                     "gpt-6.2-astra",
+                    "gpt-6.1-terra",
                     "gpt-6-astra",
                     "gpt-6.1-sol",
                     "gpt-6-sol",
@@ -120,6 +121,10 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 ),
                 catalog.models.value.map { it.slug.value },
             )
+            assertEquals(500_000L, catalog.resolve(OpenAiModelId("gpt-6.1-terra")).contextWindow)
+            assertEquals(872_000L, catalog.resolve(OpenAiModelId("gpt-6.1-terra")).maxContextWindow)
+            assertEquals(ReasoningEffort.Low, catalog.resolve(OpenAiModelId("gpt-6.1-terra")).defaultReasoningLevel)
+            assertEquals(500_000L, catalog.resolve(OpenAiModelId("gpt-6.1-sol")).contextWindow)
             assertEquals(872_000L, catalog.resolve(OpenAiModelId("gpt-6.1-sol")).maxContextWindow)
             assertEquals(ReasoningEffort.Low, catalog.resolve(OpenAiModelId("gpt-6.1-sol")).defaultReasoningLevel)
             assertEquals(

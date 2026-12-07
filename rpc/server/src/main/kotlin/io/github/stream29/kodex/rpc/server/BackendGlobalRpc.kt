@@ -23,6 +23,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.SearchCommands
@@ -155,6 +157,8 @@ internal class BackendGlobalRpc(
 
     override suspend fun getModels(): List<ModelInfo> = observation { settings.models.value }
     override fun getModelsFlow(): Flow<List<ModelInfo>> = observation { settings.models }
+    override suspend fun getModelCatalogStatus(): ModelCatalogStatus = observation { settings.modelCatalogStatus() }
+    override suspend fun refreshModelCatalog(): ModelCatalogRefreshResult = inBackend { settings.refreshModelCatalog() }
     override suspend fun getAuthentication(): SettingsAuthenticationState = observation { account.authentication.value }
     override fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> = observation { account.authentication }
     override suspend fun getAccountUsage(): SettingsAccountUsageState = observation { account.accountUsage.value }

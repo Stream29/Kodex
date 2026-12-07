@@ -25,6 +25,11 @@ import io.github.stream29.kodex.app.contextsourcesettings.*
 import io.github.stream29.kodex.app.environmentsettings.*
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.mcpsettings.*
+import io.github.stream29.kodex.app.modelcatalog.*
+import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.sessiontitlesettings.createSessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.*
@@ -907,6 +912,14 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         override fun reportFailure(failure: Throwable) { operationFailure.value = true }
         override fun dismissFailure() { operationFailure.value = false }
     }, owner)
+    override val modelCatalog = createModelCatalogSettingsViewModel(object : ModelCatalogSettingsDependencies {
+        private val status = ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 12)
+        override suspend fun getStatus(): ModelCatalogStatus = status
+        override suspend fun refresh(): ModelCatalogRefreshResult =
+            ModelCatalogRefreshResult(outcome = ModelCatalogRefreshOutcome.Succeeded, status = status)
+        override fun reportFailure(failure: Throwable) { operationFailure.value = true }
+        override fun dismissFailure() { operationFailure.value = false }
+    }, owner)
     val intents = Channel<GlobalSettingsEffect>(Channel.BUFFERED)
     override val effects = intents.receiveAsFlow()
     var closes = 0
@@ -915,7 +928,7 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         if (closes != 0) return
         closes++
         environmentSettings.close(); contextSourceSettings.close(); sessionTitleSettings.close(); applicationPreferences.close()
-        authenticationSettings.close(); accountUsage.close(); usageReset.close()
+        authenticationSettings.close(); accountUsage.close(); modelCatalog.close(); usageReset.close()
         mcpSettings.close(); hookSettings.close(); frontendErrorHooks.close(); intents.close()
     }
 }

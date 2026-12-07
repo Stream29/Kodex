@@ -16,6 +16,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -88,6 +90,12 @@ public object GlobalBusinessRoutes {
     public val getModelsFlow: BusinessHttpRoute<Unit, Unit, List<ModelInfo>> =
         g("G18", GlobalBusiness::getModelsFlow, "/models/changes", Global)
         .watch(noUrl, ListSerializer(ModelInfo.serializer()))
+    public val getModelCatalogStatus: BusinessHttpRoute<Unit, Unit, ModelCatalogStatus> =
+        g("G80", GlobalBusiness::getModelCatalogStatus, "/models/status", Account)
+        .get(ModelCatalogStatus.serializer(), Q)
+    public val refreshModelCatalog: BusinessHttpRoute<Unit, Unit, ModelCatalogRefreshResult> =
+        g("G81", GlobalBusiness::refreshModelCatalog, "/models/refresh", Account)
+        .post(noUrl, ModelCatalogRefreshResult.serializer(), W)
     public val getAuthentication: BusinessHttpRoute<Unit, Unit, SettingsAuthenticationState> =
         g("G19", GlobalBusiness::getAuthentication, "/accounts/authentication", Account)
         .get(SettingsAuthenticationState.serializer(), Q)
@@ -331,7 +339,7 @@ public object GlobalBusinessRoutes {
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
         logoutAllBrowserSessions, validateDirectory, listDirectories, evaluateContextPaths, getFrontendSettings,
         getFrontendSettingsFlow, compareAndSetFrontendSettings, getSettings, getSettingsFlow, compareAndSetSettings,
-        getModels, getModelsFlow, getAuthentication, getAuthenticationFlow, getAccountUsage, getAccountUsageFlow,
+        getModels, getModelsFlow, getModelCatalogStatus, refreshModelCatalog, getAuthentication, getAuthenticationFlow, getAccountUsage, getAccountUsageFlow,
         refreshAccountUsage, consumeUsageReset, startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
         removeAuthentication, getMcpServers, getMcpServersFlow, setMcpServerEnabled, reconnectMcpServer, logoutMcpServer,
         getSessionCatalog, getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment,

@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsV
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
+import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsViewModel
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
@@ -54,6 +55,8 @@ public interface GlobalSettingsViewModel : AutoCloseable {
     public val authenticationSettings: AuthenticationSettingsViewModel
     /** Independent usage summary/refresh and a one-way intent to open the reset child. */
     public val accountUsage: AccountUsageViewModel
+    /** Read-only model catalog status and explicit manual refresh for the active OpenAI account. */
+    public val modelCatalog: ModelCatalogSettingsViewModel
     /** Sole authority for credit selection, exact second confirmation and consumption dialogs. */
     public val usageReset: UsageResetViewModel
     /** MCP management dialogs/drafts; shared backend clients are not child-owned. */

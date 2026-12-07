@@ -29,6 +29,8 @@ import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
@@ -92,6 +94,8 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
             mapLegacy { rpc.compareAndSetSettings(expect, update) }
         override suspend fun getModels(): List<ModelInfo> = mapLegacy { rpc.getModels() }
         override fun getModelsFlow(): Flow<List<ModelInfo>> = rpc.getModelsFlow().mapLegacyFlow()
+        override suspend fun getModelCatalogStatus(): ModelCatalogStatus = mapLegacy { rpc.getModelCatalogStatus() }
+        override suspend fun refreshModelCatalog(): ModelCatalogRefreshResult = mapLegacy { rpc.refreshModelCatalog() }
         override suspend fun getAuthentication(): SettingsAuthenticationState = mapLegacy { rpc.getAuthentication() }
         override fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> = rpc.getAuthenticationFlow().mapLegacyFlow()
         override suspend fun getAccountUsage(): SettingsAccountUsageState = mapLegacy { rpc.getAccountUsage() }

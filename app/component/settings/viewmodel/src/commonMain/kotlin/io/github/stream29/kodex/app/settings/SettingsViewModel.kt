@@ -27,7 +27,10 @@ private class SettingsViewModelImpl(
     private var closed = false
     init {
         acp?.observeEnvironments(global.environmentSettings.environments)
-        if (initialPage == SettingsPage.OpenAi) global.accountUsage.refresh()
+        if (initialPage == SettingsPage.OpenAi) {
+            global.accountUsage.refresh()
+            global.modelCatalog.loadStatus()
+        }
         if (initialPage == SettingsPage.Access) access?.showPage()
     }
     override fun selectPage(page: SettingsPage) {
@@ -43,7 +46,10 @@ private class SettingsViewModelImpl(
         if (this.page.value == SettingsPage.Access) access?.hidePage()
         if (page != SettingsPage.OpenAi) global.usageReset.dismiss()
         this.page.value = page
-        if (page == SettingsPage.OpenAi) global.accountUsage.refresh()
+        if (page == SettingsPage.OpenAi) {
+            global.accountUsage.refresh()
+            global.modelCatalog.loadStatus()
+        }
         if (page == SettingsPage.Access) access?.showPage()
     }
     override fun close() {

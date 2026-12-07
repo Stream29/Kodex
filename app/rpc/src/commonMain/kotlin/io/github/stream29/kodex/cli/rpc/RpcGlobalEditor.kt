@@ -9,6 +9,7 @@ import io.github.stream29.kodex.app.contextsourcesettings.*
 import io.github.stream29.kodex.app.environmentsettings.*
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.mcpsettings.*
+import io.github.stream29.kodex.app.modelcatalog.*
 import io.github.stream29.kodex.app.sessiontitlesettings.*
 import io.github.stream29.kodex.app.settings.SettingsUpdateQueue
 import io.github.stream29.kodex.app.settings.contract.*
@@ -136,6 +137,14 @@ public actual class RpcGlobalEditor internal constructor(
             override fun dismissFailure() { global.dismissOperationFailure() }
         }, scope,
     )
+    actual override val modelCatalog: ModelCatalogSettingsViewModel = createModelCatalogSettingsViewModel(
+        object : ModelCatalogSettingsDependencies {
+            override suspend fun getStatus() = rpc.getModelCatalogStatus()
+            override suspend fun refresh() = rpc.refreshModelCatalog()
+            override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
+            override fun dismissFailure() { global.dismissOperationFailure() }
+        }, scope,
+    )
     actual override val mcpSettings: McpSettingsViewModel = createMcpSettingsViewModel(
         RpcMcpSettingsDependencies(global, startLogin, mcp, ::acceptWrite), scope,
     )
@@ -161,6 +170,7 @@ public actual class RpcGlobalEditor internal constructor(
         applicationPreferences.close()
         authenticationSettings.close()
         accountUsage.close()
+        modelCatalog.close()
         usageReset.close()
         mcpSettings.close()
         hookSettings.close()

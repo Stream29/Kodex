@@ -18,6 +18,7 @@ import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsV
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
+import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -107,6 +108,7 @@ public expect class RpcGlobalEditor(
     override val applicationPreferences: ApplicationPreferencesViewModel
     override val authenticationSettings: AuthenticationSettingsViewModel
     override val accountUsage: AccountUsageViewModel
+    override val modelCatalog: ModelCatalogSettingsViewModel
     override val usageReset: UsageResetViewModel
     override val mcpSettings: McpSettingsViewModel
     override val hookSettings: HookSettingsViewModel
