@@ -230,7 +230,7 @@ internal class ClientSubscriptionMultiplexer(
                         serverFinished = true
                         when (val term = step.terminal) {
                             MuxTerminal.Eof -> {
-                                if (!ready) throw BusinessTransportUnavailable()
+                                if (!finite) throw BusinessTransportUnavailable()
                                 return true
                             }
                             is MuxTerminal.SubError -> throw validateSubError(route, sub.requestId, term.error)

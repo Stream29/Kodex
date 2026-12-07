@@ -55,6 +55,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -70,10 +71,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 private fun testStreams(
     stateFlow: MutableStateFlow<AgentStateSnapshot>,
@@ -104,6 +107,10 @@ private fun testStreams(
     RegisteredBusinessStream(AcpBusinessRoutes.followText) { p, _ ->
         flow {
             if (p.textKey == "AAAAAAAAAAAAAAAAAAAAAQ") return@flow
+            if (p.textKey == "AAAAAAAAAAAAAAAAAAAAAg") {
+                emit("x".repeat(GlobalBusinessRoutes.openSubscriptionStream.budget.responseBytes))
+                return@flow
+            }
             emit("ACP-")
             emit("流完成")
         }
@@ -115,8 +122,13 @@ private fun testStreams(
     RegisteredBusinessStream(AgentBusinessRoutes.followText) { p, _ ->
         if (p.agentId != AgentId(37)) rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
         flow {
-            val full = "多路复用文本流验证".encodeToByteArray()
-            emit(full.decodeToString(p.offset.toInt()))
+            if (p.offset == 0u) {
+                emit("多路复用")
+                return@flow // Unexpected SubEof; the client must resume at the last applied byte.
+            }
+            assertEquals(12u, p.offset)
+            emit("文本流验证")
+            awaitCancellation()
         }
     },
 ).associateBy { it.spec.id }
@@ -289,6 +301,18 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                                 ).toList(),
                             )
 
+                            val limited = runCatching {
+                                http.snapshots(
+                                    AcpBusinessRoutes.followText,
+                                    BusinessParameters.AcpText("AAAAAAAAAAAAAAAAAAAAAg"),
+                                    Unit,
+                                ).toList()
+                            }.exceptionOrNull()
+                            assertEquals(
+                                BusinessErrorCode.RESPONSE_LIMIT,
+                                assertIs<BusinessCallFailure.Reported>(assertIs<BusinessCallException>(limited).failure).error.code,
+                            )
+
                             // Invalid Opaque128 token in AcpText is rejected by server spec.url.decode with INVALID_REQUEST.
                             val badToken = runCatching {
                                 http.snapshots(
@@ -316,13 +340,20 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                                 assertIs<BusinessCallFailure.Reported>(callEx.failure).error.code,
                             )
 
-                            // Active text streams cleanly over the same single multiplexed SSE connection.
+                            // Unexpected SubEof resumes only this subscription at its UTF-8 cursor.
                             val textOut = StringBuilder()
-                            http.followText(
-                                BusinessParameters.Output(AgentId(37), 1L, TextKey("AAAAAAAAAAAAAAAAAAAAAA"), 0u),
-                                isCurrent = { true },
-                            ) { _, chunk -> textOut.append(chunk) }
-                            assertEquals("多路复用文本流验证", textOut.toString())
+                            val textReceived = CompletableDeferred<String>()
+                            val textReader = launch {
+                                http.followText(
+                                    BusinessParameters.Output(AgentId(37), 1L, TextKey("AAAAAAAAAAAAAAAAAAAAAA"), 0u),
+                                    isCurrent = { true },
+                                ) { offset, chunk ->
+                                    textOut.append(chunk)
+                                    if (offset != 0u) textReceived.complete(textOut.toString())
+                                }
+                            }
+                            assertEquals("多路复用文本流验证", textReceived.await())
+                            textReader.cancelAndJoin()
 
                             // Live state update reaches stateHistory over the open stream.
                             stateFlow.value = AgentStateSnapshot.AssistantMessage
@@ -389,11 +420,12 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                 streamScope = this,
                 context = ctx,
                 lookupStreamById = streams::get,
-                outbound = outbound,
+                sendFrame = outbound::send,
                 onSubCompletedInRedis = null,
             )
             try {
                 withTimeout(5.seconds) {
+                    assertFalse(session.reconcileFromRedis { null })
                     // 1. Handcrafted invalid Opaque128 textKey is rejected by server spec.url.decode with INVALID_REQUEST.
                     val badItem = BusinessSubscriptionItem(
                         subId = 1L,
@@ -491,6 +523,7 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                 val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
                 val streams = testStreams(stateFlow)
                 val capturedStreamRef = AtomicReference<SubscriptionStreamRef?>(null)
+                val nodeAOpens = AtomicInteger(0)
                 val nodeBUpdates = AtomicInteger(0)
 
                 fun identityFor(tokenHeader: String?): CloudBusinessIdentity {
@@ -510,7 +543,7 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                     )
                 }
 
-                // Node B handles ONLY G81 update calls; Node A handles G80 SSE stream, forwarding G81 to Node B!
+                // Node A owns G82 SSE and forwards G83 updates to node B.
                 val nodeB = embeddedServer(
                     Netty,
                     configure = { connector { host = "127.0.0.1"; port = 0 } },
@@ -549,6 +582,7 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                 ) {
                     routing {
                         post("/api/subscriptions/streams") {
+                            nodeAOpens.incrementAndGet()
                             val reqId = call.request.headers[HttpHeaders.XRequestId] ?: UUID.randomUUID().toString()
                             call.response.header(HttpHeaders.XRequestId, reqId)
                             call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
@@ -617,14 +651,14 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                             withTimeout(10.seconds) {
                                 while (busyFrames.get() < 3) delay(20.milliseconds)
 
-                                // Dynamic G81 routed to Node B wakes Node A via Redis PubSub and delivers snapshot!
+                                // Dynamic G83 routed to node B wakes node A via Redis Pub/Sub.
                                 assertEquals(
                                     listOf(emptyList()),
                                     http.snapshots(GlobalBusinessRoutes.getModelsFlow, Unit, Unit).take(1).toList(),
                                 )
                                 assertTrue(nodeBUpdates.get() >= 1)
 
-                                // Cross-credential G81 sent directly to Node B by intruder must return 403 FORBIDDEN!
+                                // Cross-credential G83 sent directly to node B must return 403.
                                 val ref = checkNotNull(capturedStreamRef.get())
                                 val intruderResp = proxyClient.post("http://127.0.0.1:$nodeBPort/api/subscriptions/streams/${ref.value}/update") {
                                     bearerAuth("token-intruder")
@@ -638,11 +672,15 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                                 }
                                 assertEquals(HttpStatusCode.Forbidden, intruderResp.status)
 
-                                // Hold busy stream continuously active for 2,600ms (> 2x the 1,200ms Redis TTL)!
-                                delay(2_600.milliseconds)
-                                assertTrue(busyFrames.get() >= 40, "Stream was continuously busy without idle gaps")
+                                // Keep sending data past 2x TTL. Conflation and scheduling can reduce the
+                                // client's observed rate, so wait for both elapsed time and progress.
+                                val busySince = TimeSource.Monotonic.markNow()
+                                val enoughFrames = busyFrames.get() + 40
+                                while (busySince.elapsedNow() < 2_600.milliseconds || busyFrames.get() < enoughFrames) {
+                                    delay(20.milliseconds)
+                                }
 
-                                // Subsequent G81 on Node B must STILL succeed because periodic TTL refresh kept Redis key alive!
+                                // G83 on node B still succeeds because periodic TTL refresh kept the Redis key alive.
                                 assertEquals(
                                     listOf(110L),
                                     http.snapshots(
@@ -651,9 +689,11 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                                         BusinessRequests.SessionGroup("/keptalive", "env"),
                                     ).take(1).toList(),
                                 )
+                                assertEquals(ref, capturedStreamRef.get())
+                                assertEquals(1, nodeAOpens.get(), "The original stream must survive without reconnecting")
                             }
                         } finally {
-                            busyJob.cancel()
+                            busyJob.cancelAndJoin()
                         }
                     }
                 } finally {

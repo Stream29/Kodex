@@ -37,6 +37,7 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -285,12 +286,17 @@ internal class CloudSubscriptionMultiplexer(
         val idle = checkNotNull(spec.budget.streamIdleTimeout)
         val streamRef = nextSubscriptionStreamRef()
         val credDigest = credentialDigest(checkNotNull(context.identity.credential).key)
-        val outbound = Channel<SubscriptionStreamFrame>(OutboundFrameBufferCapacity)
+        val outbound = Channel<ByteArray>(OutboundFrameBufferCapacity)
 
-        fun encodePacket(packet: SubscriptionStreamFrame): BusinessFrame {
+        fun encodePacket(packet: SubscriptionStreamFrame): ByteArray {
             val sseText = BusinessSse.frame(BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer(), packet)
-            return subscriptions.encodeFrame(sseText, spec.budget.responseBytes)
+            if (BusinessUtf8.byteCount(sseText) > spec.budget.responseBytes.toUInt()) {
+                throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
+            }
+            return sseText.encodeToByteArray()
         }
+
+        fun reservePacket(bytes: ByteArray) = BusinessFrame(bytes, subscriptions.reserveFrame(bytes.size))
 
         val session = LocalMultiplexedSession(
             ref = streamRef,
@@ -298,7 +304,7 @@ internal class CloudSubscriptionMultiplexer(
             streamScope = this,
             context = context,
             lookupStreamById = lookupStreamById,
-            outbound = outbound,
+            sendFrame = { outbound.send(encodePacket(it)) },
             onSubCompletedInRedis = if (sharedRedis != null) { subId ->
                 withContext(NonCancellable) {
                     runCatching {
@@ -310,7 +316,7 @@ internal class CloudSubscriptionMultiplexer(
             } else null,
         )
 
-        val openedFrame = encodePacket(SubscriptionStreamFrame.Opened(streamRef))
+        val openedFrame = reservePacket(encodePacket(SubscriptionStreamFrame.Opened(streamRef)))
         localSessions[streamRef] = session
         var wakeupJob: Job? = null
         var ttlRefreshJob: Job? = null
@@ -342,22 +348,26 @@ internal class CloudSubscriptionMultiplexer(
                 }
                 if (created != 1L) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
 
-                val readyGate = Channel<Unit>(1)
+                val readyGate = CompletableDeferred<Boolean>()
                 wakeupJob = launch {
                     bus().withSubscription(
                         channelName = wakeupChannel(streamRef),
                         capacity = 64,
                         onBufferOverflow = BufferOverflow.DROP_OLDEST,
                     ) { events ->
-                        readyGate.trySend(Unit)
-                        session.reconcileFromRedis { loadRedisDesired(streamRef) }
+                        // Listen before loading so no update can fall between the snapshot and subscription.
+                        val ready = session.reconcileFromRedis { loadRedisDesired(streamRef) }
+                        readyGate.complete(ready)
+                        if (!ready) return@withSubscription
                         for (ignored in events) {
                             session.reconcileFromRedis { loadRedisDesired(streamRef) }
                         }
                     }
                 }
-                if (withTimeoutOrNull(observation.remaining(spec.wait)) { readyGate.receive() } == null) {
-                    throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+                when (withTimeoutOrNull(observation.remaining(spec.wait)) { readyGate.await() }) {
+                    null -> throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+                    false -> rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+                    true -> Unit
                 }
                 ttlRefreshJob = launch {
                     while (isActive) {
@@ -414,8 +424,8 @@ internal class CloudSubscriptionMultiplexer(
                                 observation.finish(BusinessOutcome.Eof, 200)
                                 break
                             } else {
-                                // Encode and reserve frame quota only immediately prior to socket write (at most 1 frame in flight).
-                                encodePacket(next.getOrThrow()).use { write(it.bytes) }
+                                // Only the frame being written holds socket write quota.
+                                reservePacket(next.getOrThrow()).use { write(it.bytes) }
                             }
                         }
                     } catch (failure: BusinessInterruptedFrame) {
@@ -456,14 +466,14 @@ internal class CloudSubscriptionMultiplexer(
                 }
             })
         } finally {
-            localSessions.remove(streamRef)
-            ttlRefreshJob?.cancel()
-            wakeupJob?.cancel()
-            session.closeAll()
-            outbound.close()
-            openedFrame.close()
-            if (sharedRedis != null) {
-                withContext(NonCancellable) {
+            withContext(NonCancellable) {
+                localSessions.remove(streamRef)
+                ttlRefreshJob?.cancel()
+                wakeupJob?.cancel()
+                session.closeAll()
+                outbound.cancel()
+                openedFrame.close()
+                if (sharedRedis != null) {
                     runCatching {
                         withTimeoutOrNull(2.seconds) {
                             conn().async().unlink(streamKey(streamRef)).awaitRedisCancellable()
@@ -502,7 +512,7 @@ internal class LocalMultiplexedSession(
     private val streamScope: CoroutineScope,
     private val context: CloudBusinessCall,
     private val lookupStreamById: (String) -> RegisteredBusinessStream<*, *, *>?,
-    private val outbound: Channel<SubscriptionStreamFrame>,
+    private val sendFrame: suspend (SubscriptionStreamFrame) -> Unit,
     private val onSubCompletedInRedis: (suspend (Long) -> Unit)?,
 ) {
     private val mutex = Mutex()
@@ -554,10 +564,11 @@ internal class LocalMultiplexedSession(
         }
     }
 
-    suspend fun reconcileFromRedis(load: suspend () -> RedisDesiredSnapshot?) {
-        val snapshot = load() ?: return
+    suspend fun reconcileFromRedis(load: suspend () -> RedisDesiredSnapshot?): Boolean {
+        val snapshot = load() ?: return false
         mutex.withLock {
-            if (closed || snapshot.revision <= appliedRedisRevision) return
+            if (closed) return false
+            if (snapshot.revision <= appliedRedisRevision) return true
             appliedRedisRevision = snapshot.revision
             desired.clear()
             for ((subId, item) in snapshot.items) {
@@ -567,6 +578,7 @@ internal class LocalMultiplexedSession(
             }
             reconcileLocked()
         }
+        return true
     }
 
     suspend fun closeAll() {
@@ -591,23 +603,24 @@ internal class LocalMultiplexedSession(
     }
 
     private fun startSubscriptionJob(item: BusinessSubscriptionItem): Job = streamScope.launch {
+        val job = coroutineContext[Job]
         var naturalCompletion = false
         try {
             runSubscription(item)
             naturalCompletion = true
-            outbound.send(SubscriptionStreamFrame.SubEof(item.subId))
+            sendFrame(SubscriptionStreamFrame.SubEof(item.subId))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             naturalCompletion = true
             val error = classifyBusinessException(failure, item.requestId)
-            runCatching { outbound.send(SubscriptionStreamFrame.SubError(item.subId, error)) }
+            runCatching { sendFrame(SubscriptionStreamFrame.SubError(item.subId, error)) }
         } finally {
             if (naturalCompletion) {
                 withContext(NonCancellable) {
                     mutex.withLock {
                         completedSubIds.add(item.subId)
-                        if (activeJobs[item.subId] === coroutineContext[Job]) {
+                        if (activeJobs[item.subId] === job) {
                             activeJobs.remove(item.subId)
                             desired.remove(item.subId)
                         }
@@ -681,12 +694,12 @@ internal class LocalMultiplexedSession(
                 if (BusinessUtf8.byteCount(chunk) > ActiveTextMaxChunkBytes.toUInt()) {
                     throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
                 }
-                outbound.send(SubscriptionStreamFrame.Text(subId, chunk))
+                sendFrame(SubscriptionStreamFrame.Text(subId, chunk))
             }
         } else {
             flow.collect { value ->
                 val element = BusinessJson.encodeToElement(spec.responseSerializer, value)
-                outbound.send(SubscriptionStreamFrame.Snapshot(subId, element))
+                sendFrame(SubscriptionStreamFrame.Snapshot(subId, element))
             }
         }
     }

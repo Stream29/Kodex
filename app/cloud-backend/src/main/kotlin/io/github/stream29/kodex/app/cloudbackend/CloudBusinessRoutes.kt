@@ -77,7 +77,7 @@ internal class CloudBusinessCall(
     val identity: CloudBusinessIdentity,
     legacyServices: () -> BusinessLegacyServices,
 ) {
-    val legacy by lazy(LazyThreadSafetyMode.NONE, legacyServices)
+    val legacy by lazy(LazyThreadSafetyMode.SYNCHRONIZED, legacyServices)
 
     /** A directory adapter may time the real daemon operation (not the HTTP caller's path). */
     suspend fun <T> daemon(block: suspend () -> T): T = observation.measure(BusinessStage.Daemon, block)

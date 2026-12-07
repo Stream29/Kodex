@@ -25,6 +25,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
@@ -94,7 +95,6 @@ class MultiplexedBusinessHttpClientTest {
                 AgentBusinessRoutes.followText.id -> {
                     emitMux(SubscriptionStreamFrame.Text(item.subId, "你好"))
                     emitMux(SubscriptionStreamFrame.Text(item.subId, "世界"))
-                    emitMux(SubscriptionStreamFrame.SubEof(item.subId))
                 }
                 AcpBusinessRoutes.followText.id -> {
                     if (item.target.path["textKey"] != "AAAAAAAAAAAAAAAAAAAAAQ") {
@@ -186,11 +186,17 @@ class MultiplexedBusinessHttpClientTest {
                 http.snapshots(AgentBusinessRoutes.getCacheNonceFlow, BusinessParameters.Agent(agentId), Unit).first(),
             )
 
-            // Active text and FiniteStream ACP text stream cleanly on the same connection.
+            // Cancel active text explicitly; finite ACP text completes on SubEof.
             val chunks = mutableListOf<Pair<UInt, String>>()
-            http.followText(BusinessParameters.Output(agentId, 1L, textKey, 0u), { true }) { off, text ->
-                chunks += off to text
+            val receivedText = CompletableDeferred<Unit>()
+            val textReader = launch {
+                http.followText(BusinessParameters.Output(agentId, 1L, textKey, 0u), { true }) { off, text ->
+                    chunks += off to text
+                    if (chunks.size == 2) receivedText.complete(Unit)
+                }
             }
+            receivedText.await()
+            textReader.cancelAndJoin()
             assertEquals(listOf(0u to "你好", 6u to "世界"), chunks)
             assertEquals(
                 listOf("ACP文本"),
@@ -287,11 +293,11 @@ class MultiplexedBusinessHttpClientTest {
                 assertEquals(1, openCount)
                 assertEquals(0, updateCount)
 
-                // Drop the physical SSE connection; all 6 subscriptions must coalesce into a single G80 open!
+                // Drop the physical SSE connection; all 6 subscriptions must coalesce into a single G82 open.
                 currentFrames.close()
                 assertEquals(List(6) { 20L }, secondWaveValues.awaitAll())
                 assertEquals(2, openCount)
-                assertEquals(0, updateCount, "Reconnect of existing subscriptions must coalesce into G80 without G81 storm")
+                assertEquals(0, updateCount, "Reconnect of existing subscriptions must coalesce into G82 without G83 storm")
             } finally {
                 jobs.forEach { it.cancel() }
             }
