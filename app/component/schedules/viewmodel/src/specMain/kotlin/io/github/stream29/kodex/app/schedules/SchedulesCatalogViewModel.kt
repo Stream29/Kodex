@@ -1,46 +1,52 @@
 package io.github.stream29.kodex.app.schedules
 
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRowActions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.time.Instant
 
-/** A built-in root or an ACP session. Numeric IDs are scoped to their own kind. */
-public sealed interface ScheduleSessionKey {
-    public data class BuiltIn(public val rootAgentId: AgentId) : ScheduleSessionKey
-    public data class Acp(public val sessionId: AcpSessionId) : ScheduleSessionKey
+public data class ScheduleItem(
+    public val scheduleId: Long,
+    public val description: String,
+    public val cron: String?,
+    public val nextTriggerAt: Instant,
+) {
+    public val periodLabel: String get() = cron?.let(::schedulePeriodLabel) ?: "Once"
 }
 
-/** The session used for filtering and the exact tab used to highlight schedule rows. */
-public data class ScheduleCatalogFocus(
-    public val session: ScheduleSessionKey,
-    public val target: ScheduleTarget,
-)
-
-/** A session and its schedules in trigger-time order, using ID to break ties. */
 public data class ScheduleSessionGroup(
-    public val key: ScheduleSessionKey,
-    public val sessionName: String?,
-    public val cwd: String?,
+    public val ref: SessionRef,
+    public val title: String,
+    public val expanded: Boolean,
+    public val running: Boolean,
+    public val hasPendingAsk: Boolean,
+    public val archived: Boolean,
+    public val environmentOnline: Boolean,
+    public val items: List<ScheduleItem>,
+) {
+    public val scheduleCount: Int get() = items.size
+}
+
+public data class ScheduleDirectoryGroup(public val cwd: String?, public val sessions: List<ScheduleSessionGroup>)
+public data class ScheduleEnvironmentGroup(
     public val environmentId: String,
-    public val items: List<ManagedScheduleEntry>,
+    public val directories: List<ScheduleDirectoryGroup>,
 )
 
-/** [groups] contains only the current session when [filterCurrentSessionOnly] is enabled. */
 public data class SchedulesCatalogState(
-    public val groups: List<ScheduleSessionGroup> = emptyList(),
-    public val filterCurrentSessionOnly: Boolean = false,
+    public val groups: List<ScheduleEnvironmentGroup> = emptyList(),
+    public val showArchived: Boolean = false,
     public val loading: Boolean = true,
     public val loadError: String? = null,
     public val actionError: String? = null,
-    public val focus: ScheduleCatalogFocus? = null,
 )
 
-/** Renderer-independent operations. A fresh subscription emits a complete catalog first. */
+/** A fresh subscription emits a complete snapshot first. */
 public interface SchedulesCatalogPort {
     public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
     public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>>
@@ -48,22 +54,18 @@ public interface SchedulesCatalogPort {
     public suspend fun deleteSchedule(scheduleId: Long)
 }
 
-/** Owns the live catalog and serializes edits and deletes. Closing cancels local work only. */
-public interface SchedulesCatalogViewModel : AutoCloseable {
+/** Session commands use the parent ref; schedule mutations use only the child ID. */
+public interface SchedulesCatalogViewModel : SessionRowActions, AutoCloseable {
     public val state: StateFlow<SchedulesCatalogState>
     public fun refresh()
-    public fun setFilterCurrentSessionOnly(enabled: Boolean)
-    public fun setFocus(focus: ScheduleCatalogFocus?)
-    public fun openTarget(entry: ManagedScheduleEntry)
+    public fun setShowArchived(enabled: Boolean)
+    public fun toggleSession(ref: SessionRef)
     public fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?)
     public fun deleteSchedule(scheduleId: Long)
 }
 
-/** Use from the serial application scope. The returned owner starts loading immediately. */
 public expect fun createSchedulesCatalogViewModel(
     scope: CoroutineScope,
     port: SchedulesCatalogPort,
-    onOpenSession: (AgentId) -> Unit,
-    onOpenAgent: (AgentId) -> Unit,
-    onOpenAcpSession: (AcpSessionId) -> Unit,
+    actions: SessionGroupActions,
 ): SchedulesCatalogViewModel

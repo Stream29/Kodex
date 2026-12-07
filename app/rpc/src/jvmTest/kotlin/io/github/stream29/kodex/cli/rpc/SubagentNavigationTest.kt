@@ -176,7 +176,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
                 withTimeout(5_000) { entered.await() }
                 when (change) {
                     "tab" -> {
-                        application.selectNewSession()
+                        application.openNewSession()
                         application.selectTab(view) // ABA: selected handle alone is not a sufficient guard.
                     }
                     "history" -> {

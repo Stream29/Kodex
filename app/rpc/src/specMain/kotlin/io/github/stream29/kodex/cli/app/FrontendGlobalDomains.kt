@@ -4,7 +4,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatal
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.settings.contract.AccessSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -29,13 +29,13 @@ public class FrontendGlobalDomains internal constructor(
     public val sidebarSettings: SidebarSettingsViewModel,
     public val recentEnvironment: String,
     private val catalog: (
-        suspend (SessionCatalogEntry) -> PersistedSessionViewModel,
-        suspend (SessionCatalogEntry, String) -> Unit,
+        suspend (AgentId, String?, String) -> PersistedSessionViewModel,
+        suspend (AgentId, String) -> Unit,
     ) -> ApplicationSessionCatalog,
 ) {
     public fun sessionGroups(
-        open: suspend (SessionCatalogEntry) -> PersistedSessionViewModel,
-        rename: suspend (SessionCatalogEntry, String) -> Unit,
+        open: suspend (AgentId, String?, String) -> PersistedSessionViewModel,
+        rename: suspend (AgentId, String) -> Unit,
     ): ApplicationSessionCatalog = catalog(open, rename)
 }
 

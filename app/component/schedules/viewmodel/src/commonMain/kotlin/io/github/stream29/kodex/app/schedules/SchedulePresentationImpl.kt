@@ -1,8 +1,5 @@
 package io.github.stream29.kodex.app.schedules
 
-import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
-import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import kotlinx.datetime.TimeZone
@@ -10,10 +7,10 @@ import kotlinx.datetime.toLocalDateTime
 import kotlin.time.Clock
 import kotlin.time.Instant
 
-public actual fun ScheduleEditDraft.Companion.from(record: ScheduleRecord): ScheduleEditDraft = ScheduleEditDraft(
+public actual fun ScheduleEditDraft.Companion.from(record: ScheduleItem): ScheduleEditDraft = ScheduleEditDraft(
     description = record.description,
     mode = if (record.cron == null) ScheduleEditMode.At else ScheduleEditMode.Cron,
-    at = record.triggerAt.toString(),
+    at = record.nextTriggerAt.toString(),
     delaySeconds = "",
     cron = record.cron.orEmpty(),
 )
@@ -26,10 +23,10 @@ public actual fun ScheduleEditDraft.validationError(): String? =
         failure.message ?: "Invalid schedule trigger."
     }
 
-public actual fun ScheduleEditDraft.changesFrom(record: ScheduleRecord): ScheduleEditChanges {
+public actual fun ScheduleEditDraft.changesFrom(record: ScheduleItem): ScheduleEditChanges {
     val trigger = parseTrigger().takeUnless {
         when (it) {
-            is ScheduleTriggerSpec.At -> record.cron == null && it.triggerAt == record.triggerAt
+            is ScheduleTriggerSpec.At -> record.cron == null && it.triggerAt == record.nextTriggerAt
             is ScheduleTriggerSpec.Cron -> it.expression == record.cron
             is ScheduleTriggerSpec.DelaySeconds -> false
         }
@@ -55,15 +52,23 @@ private fun ScheduleEditDraft.parseTrigger(): ScheduleTriggerSpec = when (mode) 
 public actual fun scheduleTriggerTimeLabel(instant: Instant): String =
     instant.toLocalDateTime(TimeZone.currentSystemDefault()).toString().replace('T', ' ')
 
-public actual fun ScheduleSessionGroup.sessionLabel(): String {
-    val name = sessionName?.takeIf { it.isNotBlank() }
-    return when (val session = key) {
-        is ScheduleSessionKey.BuiltIn -> name ?: "Session #${session.rootAgentId.value}"
-        is ScheduleSessionKey.Acp -> name?.let { "ACP: $it" } ?: "ACP session #${session.sessionId.value}"
+public actual fun schedulePeriodLabel(cron: String): String {
+    val fields = cron.trim().split(Regex("\\s+"))
+    if (fields.size == 5) {
+        val (minute, hour, day, month, weekday) = fields
+        val m = minute.toIntOrNull()?.takeIf { it in 0..59 }
+        val h = hour.toIntOrNull()?.takeIf { it in 0..23 }
+        if (m != null && day == "*" && month == "*") {
+            if (hour == "*" && weekday == "*") return if (m == 0) "Hourly" else "Hourly at :${minute.padStart(2, '0')}"
+            if (h != null) {
+                val time = "${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}"
+                if (weekday == "*") return "Daily $time"
+                val days = listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+                val weekdayLabel = weekday.toIntOrNull()?.let(days::getOrNull)
+                    ?: days.firstOrNull { it.equals(weekday, ignoreCase = true) }
+                if (weekdayLabel != null) return "$weekdayLabel $time"
+            }
+        }
     }
-}
-
-public actual fun ManagedScheduleEntry.openTargetLabel(): String = when (record.target) {
-    is ScheduleTarget.BuiltInAgent -> "Open agent"
-    is ScheduleTarget.AcpSession -> "Open ACP session"
+    return "Cron: $cron"
 }

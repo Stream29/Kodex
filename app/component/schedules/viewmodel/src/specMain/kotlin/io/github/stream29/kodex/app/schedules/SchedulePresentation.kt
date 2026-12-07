@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.app.schedules
 
-import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
-import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import kotlin.time.Instant
 
@@ -26,12 +24,11 @@ public data class ScheduleEditDraft(
     public companion object
 }
 
-public expect fun ScheduleEditDraft.Companion.from(record: ScheduleRecord): ScheduleEditDraft
+public expect fun ScheduleEditDraft.Companion.from(record: ScheduleItem): ScheduleEditDraft
 public expect fun ScheduleEditDraft.validationError(): String?
 /** @throws IllegalArgumentException when this draft has an invalid trigger. */
-public expect fun ScheduleEditDraft.changesFrom(record: ScheduleRecord): ScheduleEditChanges
+public expect fun ScheduleEditDraft.changesFrom(record: ScheduleItem): ScheduleEditChanges
 
 /** Displays the next scheduled instant in the renderer's local time zone, not the cron time zone. */
 public expect fun scheduleTriggerTimeLabel(instant: Instant): String
-public expect fun ScheduleSessionGroup.sessionLabel(): String
-public expect fun ManagedScheduleEntry.openTargetLabel(): String
+public expect fun schedulePeriodLabel(cron: String): String

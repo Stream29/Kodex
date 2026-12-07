@@ -2,9 +2,7 @@ package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.acp.AcpCatalogViewModel
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
-import io.github.stream29.kodex.app.acp.NewAcpSessionViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -15,6 +13,7 @@ import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
 import kotlinx.coroutines.flow.StateFlow
 
 /** An already selected Agent under its exact tab. Selection lifetime is supplied by the page host. */
@@ -59,12 +58,9 @@ public interface ApplicationViewModel : AutoCloseable {
     public val newSession: NewSessionViewModel
     /** Stable, lazy grouped catalog; independent of selected Agents and exclusive popups. */
     public val sessionCatalog: SessionGroupsViewModel? get() = null
-    /** Stable ACP catalog when the host supplies ACP access. */
-    public val acpCatalog: AcpCatalogViewModel? get() = null
+    public val tasksCatalog: TasksCatalogViewModel? get() = null
     /** Lazily owned global schedules catalog when the host supplies a schedules port. */
     public val schedulesCatalog: SchedulesCatalogViewModel? get() = null
-    /** Stable ACP creation draft, separate from both persisted tabs and [newSession]. */
-    public val newAcpSession: NewAcpSessionViewModel? get() = null
     /** The exclusive overlay; children are borrowed by its renderer. */
     public val popup: StateFlow<ApplicationPopupState>
 
@@ -82,12 +78,6 @@ public interface ApplicationViewModel : AutoCloseable {
 
     /** Opens or selects the ACP session by ID without attaching it. Returns null without ACP access. */
     public suspend fun openAcpSession(sessionId: AcpSessionId): AcpSessionTabViewModel? = null
-
-    /** Selects the ACP draft without spawning a session. Does nothing without ACP access. */
-    public suspend fun openNewAcpSession(): Unit = Unit
-
-    /** Browses the selected ACP daemon without changing the built-in draft. */
-    public suspend fun openNewAcpWorkingDirectoryPopup(): ApplicationPopupState.WorkingDirectory? = null
 
     /** Selects the exact open child, never a replacement with the same ID. */
     public suspend fun selectAcpTab(target: AcpSessionTabViewModel): Boolean = false
@@ -108,7 +98,7 @@ public interface ApplicationViewModel : AutoCloseable {
     public suspend fun openRenameAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.RenameSession? = null
 
     /** Captures the exact loaded non-running tab and rechecks it at confirmation. */
-    public suspend fun openDeleteAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.DeleteAcpSession? = null
+    public suspend fun openDeleteAcpSessionPopup(target: AcpSessionTabViewModel): ApplicationPopupState.DeleteSession? = null
 
     /** Validates the exact creation row both before and after opening its child. */
     public suspend fun enterChild(
@@ -137,18 +127,7 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws IllegalStateException if closed.
      * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
      */
-    public suspend fun selectNewSession(): Unit
-
-    /** Selects the existing draft and changes only its own working directory. */
-    public suspend fun selectNewSessionInDirectory(cwd: String): Unit
-
-    /** Selects the existing draft and changes its bound environment and working directory. */
-    public suspend fun selectNewSessionInDirectory(cwd: String, environmentId: String): Unit =
-        selectNewSessionInDirectory(cwd)
-
-    /** Selects the existing draft and changes its bound environment, resolving its default directory. */
-    public suspend fun selectNewSessionInEnvironment(environmentId: String): Unit =
-        selectNewSession()
+    public suspend fun openNewSession(environmentId: String? = null, cwd: String? = null): Unit
 
     /**
      * Closes one child handle without deleting persisted Session data.
@@ -195,7 +174,7 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled;
      * backend work already accepted is not cancelled or automatically retried.
      */
-    public suspend fun submitNewSession(expectedRevision: Long): PersistedSessionViewModel?
+    public suspend fun submitNewSession(expectedRevision: Long): ApplicationTab?
 
     /**
      * Opens Settings for the exact currently-owned [target], or no Session for null.

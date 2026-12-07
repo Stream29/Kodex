@@ -30,7 +30,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
         withCommandApplication {
             assertTrue(application.navigation.value.tabs.isEmpty())
             assertEquals(ApplicationTabSelection.NewSession, application.navigation.value.selection)
-            repeat(3) { application.selectNewSession() }
+            repeat(3) { application.openNewSession() }
             assertSame(first, application.newSession)
             assertEquals(1, drafts.size)
             assertTrue(backend.services.global.getSessionCatalog(true).isEmpty())
@@ -66,7 +66,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertNull(application.submitNewSession(revision))
             assertEquals(1, first.submissions)
             gate.proceed.complete(Unit)
-            val persisted = assertNotNull(accepted.await())
+            val persisted = assertNotNull(accepted.await()).builtInSession()
             assertSame(persisted, application.navigation.value.selectedSession)
             assertEquals(listOf(persisted), application.navigation.value.builtInTabs)
             assertEquals("", first.composer.state.value.text)
@@ -74,7 +74,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val next = input("second")
             assertNull(application.submitNewSession(revision), "A delayed renderer callback cannot consume the next input.")
             assertEquals("second", first.composer.state.value.text)
-            val second = assertNotNull(application.submitNewSession(next))
+            val second = assertNotNull(application.submitNewSession(next)).builtInSession()
             assertNotSame(persisted, second)
             assertEquals(listOf(persisted, second), application.navigation.value.builtInTabs)
             assertSame(second, application.navigation.value.selectedSession)
@@ -86,7 +86,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
     for ((label, text) in listOf("spaces" to "   ", "newlines" to "\n\n", "padded" to " \n original \t\n")) {
         test("Application submits nonzero $label text unchanged through real RPC") {
             withCommandApplication {
-                val persisted = assertNotNull(application.submitNewSession(input(text)))
+                val persisted = assertNotNull(application.submitNewSession(input(text))).builtInSession()
                 val message = readFirstUserMessage(persisted.agentId)
                 assertEquals(listOf(ContentItem.InputText(text)), message.content)
                 assertEquals("", first.composer.state.value.text)
@@ -98,7 +98,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
         withCommandApplication {
             val gate = commandGate()
             beforeOpen = gate::wait
-            val tmpDir = SystemTemporaryDirectory.toString()
+            val tmpDir = Fs.resolve(SystemTemporaryDirectory).toString()
             first.updateWorkingDirectory(tmpDir)
             val original = input("captured text")
             val renderer = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(original) }
@@ -221,7 +221,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(1, backend.services.global.getSessionCatalog(true).size)
             assertEquals(1, first.submissions)
             // A failed command must not cancel the frontend command owner.
-            application.selectNewSession()
+            application.openNewSession()
         }
     }
     test("queued select and close find a persisted target moved by removal") {
@@ -318,7 +318,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertTrue(backend.services.global.getSessionCatalog(true).single().isActive)
             assertTrue(reports.value.isEmpty())
             assertFailsWith<IllegalStateException> { application.submitNewSession(revision) }
-            assertFailsWith<IllegalStateException> { application.selectNewSession() }
+            assertFailsWith<IllegalStateException> { application.openNewSession() }
             application.shutdown()
             assertEquals(1, first.closes)
         }
@@ -365,7 +365,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertFalse(popup.viewModel.isActive)
             assertEquals(listOf(tab), application.navigation.value.builtInTabs)
             assertTrue(reports.value.isEmpty())
-            assertFailsWith<IllegalStateException> { application.selectNewSession() }
+            assertFailsWith<IllegalStateException> { application.openNewSession() }
         }
     }
 }
@@ -381,7 +381,7 @@ private class ObservedDraft(private val delegate: NewSessionViewModel) : NewSess
     var submissions = 0
     var closes = 0
     var beforeSubmit: suspend () -> Unit = {}
-    override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? {
+    override suspend fun submit(expectedRevision: Long): CreatedSession? {
         submissions++
         beforeSubmit()
         return delegate.submit(expectedRevision)

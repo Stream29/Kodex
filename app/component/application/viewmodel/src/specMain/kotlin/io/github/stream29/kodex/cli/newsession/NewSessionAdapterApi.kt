@@ -14,6 +14,8 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
+import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
@@ -26,6 +28,7 @@ public expect class DefaultNewSessionViewModelFactory(
     sessions: PersistedSessionViewModelRegistry,
     createRuntimeConfiguration: (AgentSettingsViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
     scope: CoroutineScope,
+    acp: AcpBusiness? = null,
 ) : NewSessionViewModelFactory {
     override fun create(arguments: NewSessionViewModelArguments): NewSessionViewModel
 }
@@ -52,6 +55,11 @@ public interface NewSessionDraftPort : AutoCloseable {
         updateWorkingDirectory(path)
     }
     public suspend fun selectEnvironment(environmentId: String): Unit = Unit
+    public suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?) {
+        require(target is WorkspaceTarget.BuiltIn)
+        if (directory == null) selectEnvironment(target.environmentId)
+        else updateEnvironmentAndDirectory(target.environmentId, directory)
+    }
     public suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T?
     override fun close()
 }

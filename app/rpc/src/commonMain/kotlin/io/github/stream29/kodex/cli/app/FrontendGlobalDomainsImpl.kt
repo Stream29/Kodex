@@ -3,7 +3,9 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
+import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.createAccessSettingsViewModel
@@ -28,6 +30,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
 ): FrontendGlobalDomains {
     val port = globalBusinessViewPort(global)
     val settings = RpcGlobalSettings.open(port, scope, applicationWidth ?: 0)
+    val reads = RpcCatalogReads(scope, port, settings.environments)
     onClose { settings.close() }
     val accessBackendUrl = backendUrl?.let { url ->
         try {
@@ -70,17 +73,10 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         sidebarSettings = createSidebarSettingsViewModel(settings, scope, applicationWidth != null),
         recentEnvironment = recent.orEmpty(),
         catalog = { openEntry, renameEntry ->
-            object : ApplicationSessionCatalog {
-                override val environments = settings.environments
-                override fun getSessionGroupsNonceFlow() = global.getSessionGroupsNonceFlow()
-                override suspend fun listSessionGroups() = global.listSessionGroups()
-                override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String) =
-                    global.getSessionGroupNonceFlow(cwd, environmentId)
-                override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String) =
-                    global.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
-                override suspend fun isCurrentRoot(entry: SessionCatalogEntry) = global.isRootAgent(entry.rootAgentId)
-                override suspend fun open(entry: SessionCatalogEntry) = openEntry(entry)
-                override suspend fun rename(entry: SessionCatalogEntry, name: String) = renameEntry(entry, name)
+            object : ApplicationSessionCatalog, SessionGroupReads by reads {
+                override suspend fun isCurrentRoot(id: AgentId) = global.isRootAgent(id)
+                override suspend fun open(id: AgentId, name: String?, environmentId: String) = openEntry(id, name, environmentId)
+                override suspend fun rename(id: AgentId, name: String) = renameEntry(id, name)
             }
         },
     )

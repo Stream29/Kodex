@@ -13,11 +13,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupTarget
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -88,8 +84,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                         .pages.getValue(key).entries.single()
                 }
-                val target = SessionGroupTarget(key, entry)
-                catalog.requestOpen(target)
+                catalog.open(entry.ref)
                 val tab = assertNotNull(root.navigation.value.selectedSession)
                 val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
                 val history = agent.history
@@ -100,7 +95,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 val resyncRead = http.gate("A04")
                 http.disconnectStateStream()
                 withTimeout(5.seconds) { agent.coreSync.first { it == AgentCoreSyncState.Reconnecting } }
-                root.selectNewSession()
+                root.openNewSession()
                 withTimeout(5.seconds) { resyncRead.entered.await() }
 
                 composer.submit(revision)
@@ -154,10 +149,10 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                         .pages.getValue(key).entries.single()
                 }
-                val target = SessionGroupTarget(key, entry)
+                val target = entry.ref
 
                 // Click immediately selects a Loading tab before A03 even responds.
-                catalog.requestOpen(target)
+                catalog.open(target)
                 val tab = assertNotNull(root.navigation.value.selectedSession)
                 assertEquals(SessionAId, tab.rootAgentId)
                 assertEquals(PersistedSessionLifecycleState.Loading, tab.lifecycle.value)
@@ -166,7 +161,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
 
                 withTimeout(5.seconds) { a03Gate.entered.await() }
                 // Re-clicking while loading reuses the exact same tab and does not issue a second A03 or G54.
-                catalog.requestOpen(target)
+                catalog.open(target)
                 assertSame(tab, root.navigation.value.selectedSession)
                 assertEquals(1, root.navigation.value.tabs.size)
 
@@ -262,7 +257,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
             try {
                 withTimeout(5.seconds) {
                     val entries = catalog.state.first { it.pages[key]?.entries?.size == 2 }.pages.getValue(key).entries
-                    catalog.requestOpen(SessionGroupTarget(key, entries.single { it.rootAgentId == SessionAId }))
+                    catalog.open(entries.single { it.ref == SessionRef.BuiltIn(SessionAId) }.ref)
                     val left = assertNotNull(root.navigation.value.selectedSession).rootAgent.first { it != null }!!
                     left.latestResponseTpsSample.first { it == firstSample }
 
@@ -272,7 +267,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
 
                     http.appendMetadata(LlmRequestMeta.Response(25_000, 1_000_000_000, 0))
                     left.latestResponseTpsSample.first { it == zeroSample }
-                    catalog.requestOpen(SessionGroupTarget(key, entries.single { it.rootAgentId == SessionBId }))
+                    catalog.open(entries.single { it.ref == SessionRef.BuiltIn(SessionBId) }.ref)
                     val right = assertNotNull(root.navigation.value.selectedSession).rootAgent.first { it != null }!!
                     right.latestResponseTpsSample.first { it == otherSample }
                     assertEquals(zeroSample, left.latestResponseTpsSample.value)
@@ -304,13 +299,13 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                         .pages.getValue(key).entries.single()
                 }
-                val target = SessionGroupTarget(key, entry)
+                val target = entry.ref
 
                 // Open tab -> immediately switch away to NewSession while A03 is stalled.
-                catalog.requestOpen(target)
+                catalog.open(target)
                 val firstTab = assertNotNull(root.navigation.value.selectedSession)
                 withTimeout(5.seconds) { firstA03.entered.await() }
-                root.selectNewSession()
+                root.openNewSession()
                 assertEquals(ApplicationTabSelection.NewSession, root.navigation.value.selection)
 
                 // Complete load: firstTab becomes Ready in background, MUST NOT steal focus!
@@ -328,7 +323,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
 
                 // Now test closing while STILL loading, then reopening cleanly without stale overwrite.
                 val secondA04 = http.gate("A04")
-                catalog.requestOpen(target)
+                catalog.open(target)
                 val loadingTab = assertNotNull(root.navigation.value.selectedSession)
                 assertNotSame(firstTab, loadingTab)
                 withTimeout(5.seconds) { secondA04.entered.await() }
@@ -341,7 +336,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 // Clear gate and reopen: fresh handle opens cleanly.
                 http.clearGate("A04")
                 secondA04.release.complete(Unit)
-                catalog.requestOpen(target)
+                catalog.open(target)
                 val reopened = assertNotNull(root.navigation.value.selectedSession)
                 assertNotSame(loadingTab, reopened)
                 withTimeout(5.seconds) { reopened.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
@@ -371,7 +366,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                         catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                             .pages.getValue(key).entries.single()
                     }
-                    catalog.requestOpen(SessionGroupTarget(key, entry))
+                    catalog.open(entry.ref)
                     val tab = assertNotNull(root.navigation.value.selectedSession)
                     val failed = withTimeout(5.seconds) {
                         tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
@@ -409,7 +404,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                         catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                             .pages.getValue(key).entries.single()
                     }
-                    catalog.requestOpen(SessionGroupTarget(key, entry))
+                    catalog.open(entry.ref)
                     val tab = assertNotNull(root.navigation.value.selectedSession)
                     val failed = withTimeout(5.seconds) {
                         tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
@@ -446,7 +441,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                         catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                             .pages.getValue(key).entries.single()
                     }
-                    catalog.requestOpen(SessionGroupTarget(key, entry))
+                    catalog.open(entry.ref)
                     val tab = assertNotNull(root.navigation.value.selectedSession)
                     val failed = withTimeout(5.seconds) {
                         tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
@@ -476,7 +471,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                         .pages.getValue(key).entries.single()
                 }
-                catalog.requestOpen(SessionGroupTarget(key, entry))
+                catalog.open(entry.ref)
                 val tab = assertNotNull(root.navigation.value.selectedSession)
                 withTimeout(5.seconds) { http.mismatchTriggered.await() }
                 assertEquals(PersistedSessionLifecycleState.Loading, tab.lifecycle.value)
@@ -622,22 +617,26 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
             G.getAccountUsage -> SettingsAccountUsageState.Unavailable
             G.getModels, G.listOpenAiCredentials, G.getMcpServers -> emptyList<Nothing>()
             G.getEnvironments -> listOf(env)
-            G.listSessionGroups -> listOf(
-                SessionGroupSummary(cwd = "/workspace", latestUpdatedAt = ts, hasRunning = false, hasUnarchived = true, environmentId = "local"),
+            G.listSessionGroupHeads -> listOf(
+                UnifiedSessionGroupSummary("local", "/workspace", ts, false, true, false, false, false),
             )
-            G.listSessionsInGroup -> SessionGroupPage(
-                cwd = "/workspace",
-                entries = SessionCatalogEntry(
-                    rootAgentId = SessionAId,
+            G.listUnifiedSessionsInGroup -> UnifiedSessionGroupPage(
+                entries = UnifiedSessionEntry(
+                    ref = SessionRef.BuiltIn(SessionAId),
                     name = "Alpha Session",
+                    cwd = "/workspace",
                     createdAt = ts,
                     updatedAt = ts,
                     archived = false,
                     running = false,
-                    isActive = false,
+                    hasSchedule = false,
+                    hasPendingAsk = false,
+                    awaitingEvent = false,
+                    taskStatus = TaskSessionStatus.Idle,
+                    environmentOnline = true,
                     environmentId = "local",
                 ).let { entry ->
-                    if (includeSecondSession) listOf(entry, entry.copy(rootAgentId = SessionBId, name = "Beta Session"))
+                    if (includeSecondSession) listOf(entry, entry.copy(ref = SessionRef.BuiltIn(SessionBId), name = "Beta Session"))
                     else listOf(entry)
                 },
                 hiddenCount = 0,
@@ -676,7 +675,10 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
         if (isAgentStream) activeStreamsState.update { it + 1 }
         try {
             when (route) {
-                G.getSessionGroupsNonceFlow, G.getSessionGroupNonceFlow -> emit(1L as R)
+                G.unifiedSessionCatalogNonce -> {
+                    emit(1L as R)
+                    awaitCancellation()
+                }
                 A.getCacheNonceFlow -> if ((parameters as BusinessParameters.Agent).agentId == SessionAId) {
                     nonceFlow.collect { emit(it as R) }
                 } else emit(100L as R)

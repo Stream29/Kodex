@@ -6,9 +6,11 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
+import io.github.stream29.kodex.app.session.contract.CreatedSession
 import io.github.stream29.kodex.cli.rpc.RpcNewSessionSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.io.files.Path
@@ -53,7 +55,7 @@ val newSessionViewModelTest by testSuite {
             val sibling = draft()
             try {
                 sibling.composer.update("still usable")
-                val persisted = assertNotNull(sibling.submit(sibling.composer.state.value.revision))
+                val persisted = assertIs<CreatedSession.BuiltIn>(sibling.submit(sibling.composer.state.value.revision)).session
                 assertSame(persisted, sessions.open(persisted.rootAgentId))
             } finally { sibling.close() }
         }
@@ -123,12 +125,12 @@ val newSessionViewModelTest by testSuite {
         withRpcFrontend {
             val draft = draft()
             try {
-                val tmpDir = SystemTemporaryDirectory.toString()
+                val tmpDir = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateWorkingDirectory(tmpDir)
                 draft.updateModel(OpenAiModelId("shared-model"))
                 global.settings.first { it.newSession.model == OpenAiModelId("shared-model") }
                 val revision = draft.composer.update("first message")
-                val first = assertNotNull(draft.submit(revision))
+                val first = assertIs<CreatedSession.BuiltIn>(draft.submit(revision)).session
                 assertSame(first, sessions.open(first.rootAgentId))
                 assertEquals("Session ${first.rootAgentId}", first.settings.value.name)
                 assertEquals(OpenAiModelId("shared-model"), first.settings.value.model)
@@ -140,7 +142,7 @@ val newSessionViewModelTest by testSuite {
                 val next = draft.composer.update("second message")
                 assertNull(draft.submit(revision))
                 assertEquals("second message", draft.composer.state.value.text)
-                val second = assertNotNull(draft.submit(next))
+                val second = assertIs<CreatedSession.BuiltIn>(draft.submit(next)).session
                 assertNotEquals(first.rootAgentId, second.rootAgentId)
                 assertEquals(root.toString(), second.settings.value.cwd)
                 assertEquals(2, services.global.getSessionCatalog(true).size)
@@ -156,13 +158,13 @@ val newSessionViewModelTest by testSuite {
                 assertEquals(listOf(fixtureDaemon), draft.environments.value.map { it.environmentId.value })
                 draft.selectEnvironment("unregistered")
                 assertEquals(fixtureDaemon, draft.environmentId.value)
-                val tmpDir = SystemTemporaryDirectory.toString()
+                val tmpDir = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateEnvironmentAndDirectory(fixtureDaemon, tmpDir)
                 assertEquals(fixtureDaemon, draft.environmentId.value)
                 draft.settings.first { it.cwd == tmpDir }
 
                 val rev = draft.composer.update("run on remote mac")
-                val created = assertNotNull(draft.submit(rev))
+                val created = assertIs<CreatedSession.BuiltIn>(draft.submit(rev)).session
                 assertEquals(fixtureDaemon, services.global.getSessionEnvironmentId(created.rootAgentId))
                 assertEquals(fixtureDaemon, created.environmentId.value)
                 assertEquals(fixtureDaemon, assertNotNull(created.rootAgent.value).environmentId.value)

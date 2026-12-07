@@ -68,7 +68,7 @@ val sessionTabRegistryStateTest by testSuite {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val tab = vm.submitTestSession()
-            vm.selectNewSession()
+            vm.openNewSession()
             vm.newSession.composer.update("unsent", 6)
             val input = vm.newSession.composer.state.value
             assertTrue(vm.closeTab(tab))

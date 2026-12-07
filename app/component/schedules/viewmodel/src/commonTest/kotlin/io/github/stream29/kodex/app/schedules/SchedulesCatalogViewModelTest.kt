@@ -6,6 +6,9 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,63 +30,57 @@ class SchedulesCatalogViewModelTest {
     @Test
     fun snapshotsSortFilterAndOpenTheExactTarget() = runTest {
         val port = RecordingPort()
-        val sessions = mutableListOf<AgentId>()
-        val agents = mutableListOf<AgentId>()
-        val acpSessions = mutableListOf<AcpSessionId>()
-        val vm = createSchedulesCatalogViewModel(backgroundScope, port, sessions::add, agents::add, acpSessions::add)
+        val actions = RecordingSessionActions()
+        val vm = createSchedulesCatalogViewModel(backgroundScope, port, actions)
         assertTrue(vm.state.value.loading)
         runCurrent()
         assertFalse(vm.state.value.loading)
-        val root = entry(id = 9, root = 1)
-        val second = entry(id = 2, root = 1)
-        val other = entry(id = 1, root = 2)
-        val late = entry(id = 1, root = 1, minute = 3)
-        val acp = acpEntry(id = 10, session = 1)
-        val acpLater = acpEntry(id = 11, session = 1, minute = 1)
-        val otherAcp = acpEntry(id = 12, session = 2, minute = 2)
-        port.snapshots.value = listOf(otherAcp, acpLater, late, other, acp, root, second)
+        val root = entry(id = 9).copy(environmentId = "dev", cwd = "/repo", sessionRunning = true, sessionHasPendingAsk = true)
+        val second = root.copy(record = root.record.copy(scheduleId = 2))
+        val archived = entry(id = 1, root = 2).copy(environmentId = "other", cwd = "/repo", sessionArchived = true)
+        val acp = acpEntry(id = 10, session = 1).copy(environmentId = "dev", cwd = "/repo", environmentOnline = true)
+        port.snapshots.value = listOf(archived, acp, root, second)
         runCurrent()
-        val builtInKey = ScheduleSessionKey.BuiltIn(AgentId(1))
-        val acpKey = ScheduleSessionKey.Acp(AcpSessionId(1))
-        assertEquals(
-            listOf(builtInKey, ScheduleSessionKey.BuiltIn(AgentId(2)), acpKey, ScheduleSessionKey.Acp(AcpSessionId(2))),
-            vm.state.value.groups.map { it.key },
-        )
-        assertEquals(listOf(second, root, late), vm.state.value.groups.first().items)
-        assertEquals(listOf(acp, acpLater), vm.state.value.groups.single { it.key == acpKey }.items)
-        vm.setFocus(ScheduleCatalogFocus(builtInKey, second.record.target))
-        vm.setFilterCurrentSessionOnly(true)
-        assertEquals(listOf(second, root, late), vm.state.value.groups.single().items)
-        assertEquals(second.record.target, vm.state.value.focus?.target)
-        vm.setFocus(ScheduleCatalogFocus(acpKey, acp.record.target))
-        assertEquals(listOf(acp, acpLater), vm.state.value.groups.single().items)
-        vm.setFocus(null)
-        assertTrue(vm.state.value.groups.isEmpty())
-        vm.setFilterCurrentSessionOnly(false)
-        vm.openTarget(root)
-        vm.openTarget(second)
-        vm.openTarget(acp)
-        assertEquals(listOf(AgentId(1), AgentId(1)), sessions)
-        assertTrue(agents.isEmpty())
-        assertEquals(listOf(AcpSessionId(1)), acpSessions)
+        val environment = vm.state.value.groups.single()
+        assertEquals("dev", environment.environmentId)
+        val directory = environment.directories.single()
+        assertEquals("/repo", directory.cwd)
+        val (builtIn, client) = directory.sessions
+        assertEquals(listOf(root.sessionRef, acp.sessionRef), directory.sessions.map { it.ref })
+        assertTrue(builtIn.running && builtIn.hasPendingAsk && builtIn.expanded)
+        assertEquals(listOf(2L, 9L), builtIn.items.map { it.scheduleId })
+        assertEquals(2, builtIn.scheduleCount)
+        assertTrue(client.environmentOnline && client.expanded)
+        assertEquals(10L, client.items.single().scheduleId)
+        vm.toggleSession(builtIn.ref)
+        vm.setShowArchived(true)
+        assertEquals(setOf("dev", "other"), vm.state.value.groups.map { it.environmentId }.toSet())
+        vm.setShowArchived(false)
+        assertFalse(vm.state.value.groups.single().directories.single().sessions.first().expanded)
+        vm.open(root.sessionRef)
+        vm.open(acp.sessionRef)
+        vm.rename(acp.sessionRef)
+        vm.setArchived(root.sessionRef, true)
+        vm.requestDelete(root.sessionRef) // Running rows cannot request deletion.
+        vm.requestDelete(acp.sessionRef)
+        assertEquals(listOf("open" to root.sessionRef, "open" to acp.sessionRef, "rename" to acp.sessionRef,
+            "archive" to root.sessionRef, "delete" to acp.sessionRef), actions.calls)
         vm.close()
-        vm.openTarget(otherAcp)
         runCurrent()
-        assertEquals(listOf(AcpSessionId(1)), acpSessions)
         assertEquals(0, port.snapshots.subscriptionCount.value)
     }
 
     @Test
     fun reconnectsAfterFailureAndRefreshPullsAFreshSnapshot() = runTest {
         val port = RecordingPort().apply { failNextSubscription = true }
-        val vm = createSchedulesCatalogViewModel(backgroundScope, port, {}, {}, {})
+        val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
         runCurrent()
         assertEquals("stream failed", vm.state.value.loadError)
         port.snapshots.value = listOf(entry(7))
         advanceTimeBy(1_000)
         runCurrent()
         assertNull(vm.state.value.loadError)
-        assertEquals(7L, vm.state.value.groups.single().items.single().record.scheduleId)
+        assertEquals(7L, vm.state.value.groups.single().directories.single().sessions.single().items.single().scheduleId)
         vm.refresh()
         runCurrent()
         assertEquals(1, port.listReads)
@@ -94,7 +91,7 @@ class SchedulesCatalogViewModelTest {
     @Test
     fun editsAndDeletesAreSerializedAndActionErrorsAreRecoverable() = runTest {
         val port = RecordingPort().apply { snapshots.value = listOf(entry(4)) }
-        val vm = createSchedulesCatalogViewModel(backgroundScope, port, {}, {}, {})
+        val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
         runCurrent()
         vm.updateSchedule(4, null, "Edited")
         runCurrent()
@@ -115,7 +112,7 @@ class SchedulesCatalogViewModelTest {
 
     @Test
     fun draftKeepsTheExistingTriggerUnlessChangedAndValidatesActiveMode() {
-        val oneShot = entry(5).record
+        val oneShot = ScheduleItem(5, "Schedule 5", null, entry(5).record.triggerAt)
         val draft = ScheduleEditDraft.from(oneShot)
         assertFalse(draft.changesFrom(oneShot).changed)
         assertEquals(ScheduleEditChanges(null, ""), draft.copy(description = "").changesFrom(oneShot))
@@ -125,13 +122,26 @@ class SchedulesCatalogViewModelTest {
         val recurring = oneShot.copy(cron = "0 8 * * *")
         val recurringDraft = ScheduleEditDraft.from(recurring)
         assertEquals(
-            ScheduleTriggerSpec.At(oneShot.triggerAt),
+            ScheduleTriggerSpec.At(oneShot.nextTriggerAt),
             recurringDraft.copy(mode = ScheduleEditMode.At).changesFrom(recurring).trigger,
         )
         assertEquals(
             ScheduleTriggerSpec.DelaySeconds(12),
             recurringDraft.copy(mode = ScheduleEditMode.DelaySeconds, delaySeconds = "12").changesFrom(recurring).trigger,
         )
+        assertEquals("Once", oneShot.periodLabel)
+        assertEquals("Daily 08:00", recurring.periodLabel)
+        assertEquals("Fri 18:00", schedulePeriodLabel("0 18 * * 5"))
+        assertEquals("Hourly", schedulePeriodLabel("0 * * * *"))
+    }
+
+    private class RecordingSessionActions : SessionGroupActions {
+        val calls = mutableListOf<Pair<String, SessionRef>>()
+        override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.ref }
+        override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.ref }
+        override suspend fun setArchived(ref: SessionRef, archived: Boolean) { calls += "archive" to ref }
+        override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.ref }
+        override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
     }
 
     private class RecordingPort : SchedulesCatalogPort {

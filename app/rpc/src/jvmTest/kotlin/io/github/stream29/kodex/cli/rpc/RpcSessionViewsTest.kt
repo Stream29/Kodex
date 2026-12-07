@@ -1056,6 +1056,7 @@ internal class FrontendFixture(
     val home: Path,
     val failures: StateFlow<List<Throwable>>,
 ) : CoroutineScope {
+    private val catalogScope = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
     private val navigationApp = lazy {
         createApplicationViewModel(
             views, DefaultNewSessionViewModelFactory(views, views, global, this),
@@ -1064,11 +1065,14 @@ internal class FrontendFixture(
             { error("Fixture did not install a directory picker.") },
             NewSessionViewModelArguments(home.toString()),
             this,
-            sessionGroups = RpcApplicationSessionCatalog(services, views),
+            sessionGroups = RpcApplicationSessionCatalog(services, views, RpcCatalogReads(catalogScope, services.global, global.environments)),
         )
     }
     val application: ApplicationViewModel get() = navigationApp.value
-    fun releaseApplication() { if (navigationApp.isInitialized()) application.close() }
+    fun releaseApplication() {
+        if (navigationApp.isInitialized()) application.close()
+        catalogScope.cancel()
+    }
 
     suspend fun create(name: String = "Test Session"): RpcSessionView {
         val session = views.open(services.global.createSession(home.toString()))

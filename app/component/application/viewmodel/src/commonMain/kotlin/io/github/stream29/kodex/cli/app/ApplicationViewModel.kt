@@ -2,13 +2,9 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
-import io.github.stream29.kodex.app.application.contract.AcpSessionDeleteViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
-import io.github.stream29.kodex.app.acp.createAcpCatalogViewModel
 import io.github.stream29.kodex.app.acp.createAcpSessionTabViewModel
-import io.github.stream29.kodex.app.acp.createNewAcpSessionViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -26,15 +22,15 @@ import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameDependencies
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.application.contract.RenameSessionPopupViewModel
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
-import io.github.stream29.kodex.app.schedules.ScheduleCatalogFocus
-import io.github.stream29.kodex.app.schedules.ScheduleSessionKey
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.schedules.createSchedulesCatalogViewModel
 import io.github.stream29.kodex.app.workingdirectory.createWorkingDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.createTargetDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
+import io.github.stream29.kodex.app.session.contract.CreatedSession
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
@@ -42,27 +38,21 @@ import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.sessioncatalog.contract.createSessionGroupsViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.createTasksCatalogViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -142,89 +132,94 @@ internal class ApplicationViewModelImpl(
     override val newSession: NewSessionViewModel = newSessionFactory.create(newSessionArguments)
     private val commandOwner = SupervisorJob(parent)
     private val commands = CoroutineScope(ownerScope.coroutineContext + commandOwner)
-    private val lazyCatalog = lazy {
-        sessionGroups?.let { reads ->
-            createSessionGroupsViewModel(commands, reads, object : SessionGroupActions {
-                override suspend fun open(entry: SessionCatalogEntry) = commandMutex.withLock {
+    private val closed = MutableStateFlow(false)
+    private val catalogActions = object : SessionGroupActions {
+        override suspend fun open(row: SessionCatalogRow) {
+            when (val ref = row.ref) {
+                is SessionRef.BuiltIn -> commandMutex.withLock {
                     ensureOpen()
-                    val tab = reads.open(entry)
+                    val tab = sessionGroups?.open(ref.rootAgentId, row.name, row.environmentId)
+                        ?: sessions.open(ref.rootAgentId)
                     ensureOpen()
                     selectOpened(tab)
-                    Unit
                 }
+                is SessionRef.Acp -> openAcpSession(ref.sessionId)
+            }
+        }
 
-                override suspend fun rename(entry: SessionCatalogEntry) = commandMutex.withLock {
-                    ensureOpen()
-                    check(reads.isCurrentRoot(entry)) { "The original Session no longer exists." }
-                    val tabOwner = navigation.value.builtInTabs.filterIsInstance<PersistedSessionViewModel>()
-                        .firstOrNull { it.agentId == entry.rootAgentId }
-                    val child = createSessionRenameViewModel(entry.name.orEmpty(), SessionRenameDependencies { name ->
-                        reads.rename(entry, name)
-                    })
-                    val adapter = object : RenameSessionPopupViewModel, SessionRenameViewModel by child {
-                        override val target: PersistedSessionViewModel? = tabOwner
+        override suspend fun rename(row: SessionCatalogRow) {
+            commandMutex.withLock {
+                ensureOpen()
+                val ref = row.ref
+                val tab = if (ref is SessionRef.BuiltIn) {
+                    check(sessionGroups?.isCurrentRoot(ref.rootAgentId) != false) { "The original Session no longer exists." }
+                    navigation.value.builtInTabs.filterIsInstance<PersistedSessionViewModel>()
+                        .firstOrNull { it.agentId == ref.rootAgentId }
+                } else null
+                lateinit var popup: ApplicationPopupState.RenameSession
+                val child = createSessionRenameViewModel(row.name.orEmpty(), SessionRenameDependencies { name ->
+                    commandMutex.withLock {
+                        ensureOpen()
+                        if (mutablePopup.value !== popup) throw CancellationException("Rename is no longer current.")
+                        when (ref) {
+                            is SessionRef.BuiltIn -> sessionGroups?.rename(ref.rootAgentId, name) ?: checkNotNull(tab).rename(name)
+                            is SessionRef.Acp -> {
+                                val updated = checkNotNull(acpBusiness).renameSession(ref.sessionId, name)
+                                findAcpTab(ref.sessionId)?.applySessionMetadata(updated.updatedAt, title = updated.title)
+                            }
+                        }
                     }
-                    installPopup(ApplicationPopupState.RenameSession(adapter))
-                    Unit
-                }
-
-                override suspend fun setArchived(entry: SessionCatalogEntry, archived: Boolean) = commandMutex.withLock {
-                    ensureOpen()
-                    check(reads.isCurrentRoot(entry)) { "The original Session no longer exists." }
-                    if (archived) sessions.archive(entry.rootAgentId) else sessions.unarchive(entry.rootAgentId)
-                }
-
-                override suspend fun delete(entry: SessionCatalogEntry): Boolean = commandMutex.withLock {
-                    ensureOpen()
-                    reads.isCurrentRoot(entry) && deleteSessionLocked(entry.rootAgentId)
-                }
-            })
+                })
+                popup = ApplicationPopupState.RenameSession(object : RenameSessionPopupViewModel, SessionRenameViewModel by child {
+                    override val target = tab
+                })
+                installPopup(popup)
+            }
         }
-    }
-    override val sessionCatalog: SessionGroupsViewModel? get() = lazyCatalog.value
-    private val closed = MutableStateFlow(false)
-    private val lazyAcpCatalog = lazy {
-        acpBusiness?.takeUnless { closed.value }?.let { business ->
-            createAcpCatalogViewModel(
-                commands, business,
-                onOpenSession = { sessionId -> commands.launch { openAcpSession(sessionId) } },
-                onNewSession = { commands.launch { openNewAcpSession() } },
-                onNewSessionForClient = { clientConfigId, cwd ->
-                    commands.launch { selectNewAcpSessionForClient(clientConfigId, cwd) }
-                },
-            )
-        }
-    }
-    private val lazyNewAcpSession = lazy {
-        acpBusiness?.takeUnless { closed.value }?.let { business ->
-            createNewAcpSessionViewModel(
-                commands, business, resolveDefaultDirectory = { client -> resolveAcpDefaultDirectory(client.environmentId) },
-                onCreated = { sessionId ->
-                    commands.launch {
-                        openAcpSession(sessionId)
-                        if (lazyAcpCatalog.isInitialized()) acpCatalog?.refresh()
+
+        override suspend fun setArchived(ref: SessionRef, archived: Boolean) {
+            commandMutex.withLock {
+                ensureOpen()
+                when (ref) {
+                    is SessionRef.BuiltIn -> {
+                        check(sessionGroups?.isCurrentRoot(ref.rootAgentId) != false) { "The original Session no longer exists." }
+                        if (archived) sessions.archive(ref.rootAgentId) else sessions.unarchive(ref.rootAgentId)
                     }
-                },
-            )
-        }
-    }
-    override val acpCatalog get() = lazyAcpCatalog.value
-    override val newAcpSession get() = lazyNewAcpSession.value
-
-    private val lazySchedules = lazy {
-        schedules?.takeUnless { closed.value }?.let { port ->
-            createSchedulesCatalogViewModel(
-                commands, port,
-                onOpenSession = { id -> commands.launch { openSession(id) } },
-                onOpenAgent = { id -> commands.launch { openAgent(id) } },
-                onOpenAcpSession = { id -> commands.launch { openAcpSession(id) } },
-            ).also { catalog ->
-                catalog.setFocus(navigation.value.scheduleFocus())
-                commands.launch {
-                    navigation.map { it.scheduleFocus() }.distinctUntilChanged()
-                        .collect(catalog::setFocus)
+                    is SessionRef.Acp -> {
+                        val updated = checkNotNull(acpBusiness).setArchived(ref.sessionId, archived)
+                        findAcpTab(ref.sessionId)?.applySessionMetadata(updated.updatedAt, archived = updated.archived)
+                    }
                 }
             }
+        }
+
+        override suspend fun requestDelete(row: SessionCatalogRow) {
+            commandMutex.withLock {
+                ensureOpen()
+                if (row.running) return@withLock
+                installDeleteSessionPopup(row.ref, row.name) { ref ->
+                    when (ref) {
+                        is SessionRef.BuiltIn -> sessionGroups?.isCurrentRoot(ref.rootAgentId) != false &&
+                            deleteSessionLocked(ref.rootAgentId)
+                        is SessionRef.Acp -> deleteAcpLocked(ref.sessionId)
+                    }
+                }
+            }
+        }
+
+        override suspend fun requestNewSession(environmentId: String?, cwd: String?) = openNewSession(environmentId, cwd)
+    }
+    private val lazyCatalog = lazy { sessionGroups?.takeUnless { closed.value }?.let {
+        createSessionGroupsViewModel(commands, it, catalogActions)
+    } }
+    private val lazyTasks = lazy { sessionGroups?.takeUnless { closed.value }?.let {
+        createTasksCatalogViewModel(commands, it, catalogActions)
+    } }
+    override val sessionCatalog: SessionGroupsViewModel? get() = lazyCatalog.value
+    override val tasksCatalog get() = lazyTasks.value
+    private val lazySchedules = lazy {
+        schedules?.takeUnless { closed.value }?.let { port ->
+            createSchedulesCatalogViewModel(commands, port, catalogActions)
         }
     }
     override val schedulesCatalog get() = lazySchedules.value
@@ -299,107 +294,27 @@ internal class ApplicationViewModelImpl(
 
     override suspend fun openAcpSession(sessionId: AcpSessionId): AcpSessionTabViewModel? = commandMutex.withLock {
         ensureOpen()
-        val business = acpBusiness ?: return@withLock null
+        selectAcpLocked(sessionId)?.tab
+    }
+
+    private fun selectAcpLocked(sessionId: AcpSessionId): ApplicationTab.AcpSession? {
+        val business = acpBusiness ?: return null
         val current = mutableNavigation.value
         val index = current.tabs.indexOfFirst { it is ApplicationTab.AcpSession && it.tab.sessionId == sessionId }
         if (index >= 0) {
             mutableNavigation.value = current.copy(selection = ApplicationTabSelection.SelectedTab(index))
-            return@withLock (current.tabs[index] as ApplicationTab.AcpSession).tab
+            return current.tabs[index] as ApplicationTab.AcpSession
         }
-        val opened = createAcpSessionTabViewModel(commands, business, sessionId)
+        val opened = ApplicationTab.AcpSession(createAcpSessionTabViewModel(commands, business, sessionId))
         mutableNavigation.value = current.copy(
-            tabs = current.tabs + ApplicationTab.AcpSession(opened),
+            tabs = current.tabs + opened,
             selection = ApplicationTabSelection.SelectedTab(current.tabs.size),
         )
-        opened
+        return opened
     }
 
-    override suspend fun openNewAcpSession(): Unit = commandMutex.withLock {
-        ensureOpen()
-        val draft = newAcpSession ?: return@withLock
-        if (!draft.state.value.loading) draft.refresh()
-        mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewAcpSession)
-    }
-
-    private suspend fun selectNewAcpSessionForClient(clientConfigId: String, cwd: String?): Unit = commandMutex.withLock {
-        ensureOpen()
-        val draft = newAcpSession ?: return@withLock
-        draft.openForClient(clientConfigId, cwd)
-        mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewAcpSession)
-    }
-
-    private fun acpInitialDirectory(environmentId: String): String {
-        val workspace = newSession.workspace?.value
-        val builtInDirectory = if (workspace != null) workspace.directory.takeIf { workspace.environmentId == environmentId }
-        else newSession.settings.value.cwd.takeIf { newSession.environmentId.value == environmentId }
-        return builtInDirectory?.takeIf(String::isNotBlank) ?: "~"
-    }
-
-    private suspend fun resolveAcpDefaultDirectory(environmentId: String): String? {
-        val initialDirectory = acpInitialDirectory(environmentId)
-        if (initialDirectory != "~") return initialDirectory
-        // Resolve home on the selected daemon, not on the client or the built-in draft's daemon.
-        return createDirectoryPicker("~", environmentId).use { picker ->
-            val loaded = picker.state.first { it.loadState !is DirectoryPickerLoadState.Loading }.loadState
-            (loaded as? DirectoryPickerLoadState.Ready)?.directory
-        }
-    }
-
-    override suspend fun openNewAcpWorkingDirectoryPopup(): ApplicationPopupState.WorkingDirectory? = commandMutex.withLock {
-        ensureOpen()
-        val navigation = mutableNavigation.value
-        if (navigation.selection != ApplicationTabSelection.NewAcpSession) return@withLock null
-        val draft = newAcpSession ?: return@withLock null
-        val opening = draft.state.value
-        if (opening.loading || opening.submitting) return@withLock null
-        val openingClient = opening.selectedClient
-        val targets = opening.clients.map { client ->
-            val label = "ACP Client: ${client.name}" + if (client.online) " · Online" else ""
-            val choice = EnvironmentDescriptor(
-                EnvironmentId(client.id), label, OsPlatform.Linux, "",
-                EnvironmentCapabilities(), if (client.online) EnvironmentStatus.Online else EnvironmentStatus.Offline,
-            )
-            choice to client.environmentId
-        }
-        val currentKey = openingClient?.id
-        val initial = targets.firstOrNull { (choice, _) ->
-            choice.environmentId.value == currentKey && choice.status == EnvironmentStatus.Online
-        } ?: targets.firstOrNull { it.first.status == EnvironmentStatus.Online }
-            ?: targets.firstOrNull() ?: return@withLock null
-        val initialKey = initial.first.environmentId.value
-        val initialDirectory = opening.cwd.takeIf { initialKey == currentKey && it.isNotBlank() }
-            ?: acpInitialDirectory(initial.second)
-        // The picker keys configured clients by profile ID, even when two share a daemon.
-        // Filesystem requests always use the actual daemon ID.
-        val daemonIds = targets.associate { (choice, id) -> choice.environmentId.value to id }
-        lateinit var popup: ApplicationPopupState.WorkingDirectory
-        popup = ApplicationPopupState.WorkingDirectory(createWorkspaceDirectoryViewModel(
-            initialEnvironmentId = initialKey,
-            initialDirectory = initialDirectory,
-            environments = MutableStateFlow(targets.map { it.first }),
-            canChangeEnvironment = true,
-            createPicker = { path, key ->
-                val daemonId = daemonIds.getValue(key)
-                createDirectoryPicker(if (path == "~") acpInitialDirectory(daemonId) else path, daemonId)
-            },
-        ) { key, cwd ->
-            commandMutex.withLock confirm@{
-                val current = draft.state.value
-                val currentClient = current.selectedClient
-                val sameTarget = currentClient?.id == openingClient?.id
-                if (mutablePopup.value !== popup || mutableNavigation.value !== navigation) return@confirm
-                check(sameTarget && (opening.cwd.isBlank() || current.cwd == opening.cwd) &&
-                    !current.loading && !current.submitting) { "The workspace changed. Open the picker again." }
-                val daemonId = daemonIds.getValue(key)
-                val client = checkNotNull(current.clients.find { it.id == key && it.environmentId == daemonId && it.online }) {
-                    "The selected ACP client is no longer online."
-                }
-                draft.selectClient(client)
-                draft.setWorkingDirectory(cwd)
-            }
-        })
-        installPopup(popup)
-    }
+    private fun findAcpTab(sessionId: AcpSessionId): AcpSessionTabViewModel? =
+        navigation.value.tabs.filterIsInstance<ApplicationTab.AcpSession>().firstOrNull { it.tab.sessionId == sessionId }?.tab
 
     override suspend fun enterChild(
         source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
@@ -496,26 +411,11 @@ internal class ApplicationViewModelImpl(
         true
     }
 
-    override suspend fun selectNewSession(): Unit = commandMutex.withLock {
+    override suspend fun openNewSession(environmentId: String?, cwd: String?): Unit = commandMutex.withLock {
         ensureOpen()
-        mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
-    }
-
-    override suspend fun selectNewSessionInDirectory(cwd: String): Unit = commandMutex.withLock {
-        ensureOpen()
-        newSession.updateWorkingDirectory(cwd)
-        mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
-    }
-
-    override suspend fun selectNewSessionInDirectory(cwd: String, environmentId: String): Unit = commandMutex.withLock {
-        ensureOpen()
-        newSession.updateEnvironmentAndDirectory(environmentId, cwd)
-        mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
-    }
-
-    override suspend fun selectNewSessionInEnvironment(environmentId: String): Unit = commandMutex.withLock {
-        ensureOpen()
-        newSession.selectEnvironment(environmentId)
+        if (environmentId != null) newSession.selectWorkspace(WorkspaceTarget.BuiltIn(environmentId), cwd)
+        else if (cwd != null) newSession.updateWorkingDirectory(cwd)
+        newSession.refreshWorkspaceTargets()
         mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
     }
 
@@ -566,12 +466,7 @@ internal class ApplicationViewModelImpl(
         } else {
             target.applySessionMetadata(updated.updatedAt, archived = updated.archived)
         }
-        refreshAcpCatalog()
         true
-    }
-
-    private fun refreshAcpCatalog() {
-        if (lazyAcpCatalog.isInitialized()) acpCatalog?.refresh()
     }
 
     override suspend fun closeAndArchiveSession(
@@ -588,12 +483,7 @@ internal class ApplicationViewModelImpl(
         true
     }
 
-    private suspend fun deleteSession(rootAgentId: AgentId): Boolean = commandMutex.withLock {
-        ensureOpen()
-        deleteSessionLocked(rootAgentId)
-    }
-
-    override suspend fun submitNewSession(expectedRevision: Long): PersistedSessionViewModel? {
+    override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? {
         ensureOpen()
         currentCoroutineContext().ensureActive()
         if (!submissionGate.tryLock()) return null
@@ -607,8 +497,10 @@ internal class ApplicationViewModelImpl(
                 val persisted = newSession.submit(expectedRevision) ?: return@withLock null
                 currentCoroutineContext().ensureActive()
                 ensureOpen()
-                selectOpened(persisted)
-                persisted
+                when (persisted) {
+                    is CreatedSession.BuiltIn -> selectOpened(persisted.session).selectedApplicationTab
+                    is CreatedSession.Acp -> checkNotNull(selectAcpLocked(persisted.sessionId))
+                }
             }
         }
         accepted.invokeOnCompletion { submissionGate.unlock() }
@@ -726,7 +618,6 @@ internal class ApplicationViewModelImpl(
                 }
                 val updated = business.renameSession(target.sessionId, title)
                 target.applySessionMetadata(updated.updatedAt, title = updated.title)
-                refreshAcpCatalog()
             }
         })
         popup = ApplicationPopupState.RenameSession(object : RenameSessionPopupViewModel, SessionRenameViewModel by child {
@@ -737,32 +628,32 @@ internal class ApplicationViewModelImpl(
 
     override suspend fun openDeleteAcpSessionPopup(
         target: AcpSessionTabViewModel,
-    ): ApplicationPopupState.DeleteAcpSession? = commandMutex.withLock {
+    ): ApplicationPopupState.DeleteSession? = commandMutex.withLock {
         ensureOpen()
-        val business = acpBusiness ?: return@withLock null
+        if (acpBusiness == null) return@withLock null
         if (!ownsAcpTab(target)) return@withLock null
         val summary = target.state.value.session ?: return@withLock null
-        if (summary.state is AcpSessionStateValue.Running) return@withLock null
-        lateinit var popup: ApplicationPopupState.DeleteAcpSession
-        val child = ApplicationAcpSessionDelete(target.sessionId, summary.title.takeUnless { it.isBlank() }) {
-            commandMutex.withLock confirm@{
-                ensureOpen()
-                if (mutablePopup.value !== popup || !ownsAcpTab(target)) return@confirm false
-                val state = target.state.value.session?.state ?: return@confirm false
-                if (state is AcpSessionStateValue.Running || !business.deleteSession(target.sessionId)) return@confirm false
-                closeAcpTabLocked { it === target }
-                refreshAcpCatalog()
-                true
-            }
-        }
-        popup = ApplicationPopupState.DeleteAcpSession(child)
-        installAcpPopup(popup, target)
+        if (summary.state.isBusy()) return@withLock null
+        installDeleteSessionPopup(SessionRef.Acp(target.sessionId), summary.title.takeUnless { it.isBlank() }) {
+            ownsAcpTab(target) && deleteAcpLocked(target.sessionId)
+        }.also { acpPopupOwner = it to target }
     }
 
-    private fun <T : ApplicationPopupState.Open> installAcpPopup(popup: T, target: AcpSessionTabViewModel): T {
-        acpPopupOwner = popup to target
-        return installPopup(popup)
+    private suspend fun deleteAcpLocked(sessionId: AcpSessionId): Boolean {
+        val business = acpBusiness ?: return false
+        if (findAcpTab(sessionId)?.state?.value?.session?.state?.isBusy() == true) return false
+        // The backend guards the actual running/attaching state, including unopened tabs.
+        if (!business.deleteSession(sessionId)) return false
+        closeAcpTabLocked { it.sessionId == sessionId }
+        closeDeletePopupFor(SessionRef.Acp(sessionId))
+        return true
     }
+
+    private fun AcpSessionStateValue.isBusy() =
+        this is AcpSessionStateValue.Running || this is AcpSessionStateValue.Attaching
+
+    private fun <T : ApplicationPopupState.Open> installAcpPopup(popup: T, target: AcpSessionTabViewModel): T =
+        installPopup(popup).also { acpPopupOwner = it to target }
 
     override suspend fun openDeleteSessionPopup(
         rootAgentId: AgentId,
@@ -771,7 +662,7 @@ internal class ApplicationViewModelImpl(
         val target = mutableNavigation.value.builtInTabs
             .filterIsInstance<PersistedSessionViewModel>()
             .firstOrNull { child -> child.rootAgentId == rootAgentId }
-        installDeleteSessionPopup(rootAgentId, target?.name?.value, ::deleteSession)
+        installDeleteSessionPopup(SessionRef.BuiltIn(rootAgentId), target?.name?.value) { deleteSessionLocked(rootAgentId) }
     }
 
     override suspend fun openDeleteSessionPopup(
@@ -779,27 +670,24 @@ internal class ApplicationViewModelImpl(
     ): ApplicationPopupState.DeleteSession? = commandMutex.withLock {
         ensureOpen()
         if (navigation.value.builtInTabs.none { it === target }) return@withLock null
-        installDeleteSessionPopup(target.rootAgentId, target.name.value) { rootAgentId ->
-            commandMutex.withLock confirm@{
-                ensureOpen()
-                if (navigation.value.builtInTabs.none { it === target }) return@confirm false
-                deleteSessionLocked(rootAgentId)
-            }
+        installDeleteSessionPopup(SessionRef.BuiltIn(target.rootAgentId), target.name.value) {
+            navigation.value.builtInTabs.any { it === target } && deleteSessionLocked(target.rootAgentId)
         }
     }
 
     private fun installDeleteSessionPopup(
-        rootAgentId: AgentId, name: String?, delete: suspend (AgentId) -> Boolean,
-    ): ApplicationPopupState.DeleteSession =
-        installPopup(
-            ApplicationPopupState.DeleteSession(
-                createSessionDeleteViewModel(
-                    rootAgentId = rootAgentId,
-                    name = name,
-                    dependencies = SessionDeleteDependencies(delete),
-                ),
-            ),
-        )
+        ref: SessionRef, name: String?, delete: suspend (SessionRef) -> Boolean,
+    ): ApplicationPopupState.DeleteSession {
+        lateinit var popup: ApplicationPopupState.DeleteSession
+        popup = ApplicationPopupState.DeleteSession(createSessionDeleteViewModel(ref, name, SessionDeleteDependencies {
+            commandMutex.withLock {
+                ensureOpen()
+                if (mutablePopup.value !== popup) return@withLock false
+                delete(it)
+            }
+        }))
+        return installPopup(popup)
+    }
 
     override suspend fun openLoginPopup(
         returnTo: ApplicationPopupState.Settings,
@@ -839,24 +727,25 @@ internal class ApplicationViewModelImpl(
         }
         val initialCwd = draftWorkspace?.directory ?: target.settings.value.cwd
         val selection = if (target === newSession) {
-            createWorkspaceDirectoryViewModel(
-                initialEnvironmentId = envId,
-                initialDirectory = initialCwd,
-                environments = newSession.environments,
-                canChangeEnvironment = true,
+            newSession.refreshWorkspaceTargets()
+            lateinit var popup: ApplicationPopupState.WorkingDirectory
+            val picker = createTargetDirectoryViewModel(
+                initialTarget = draftWorkspace?.selectedTarget ?: WorkspaceTarget.BuiltIn(envId),
+                initialDirectory = initialCwd.ifBlank { "~" },
+                targets = newSession.workspaceTargets,
                 createPicker = createDirectoryPicker,
-            ) { environmentId, cwd ->
-                // In-memory/test callers can be unbound. Cloud changes are always paired.
-                if (environmentId.isEmpty()) newSession.updateWorkingDirectory(cwd)
-                else {
-                    newSession.updateEnvironmentAndDirectory(environmentId, cwd)
-                    newSession.workspace?.value?.let { committed ->
-                        check(committed.environmentId == environmentId && committed.directory == cwd) {
-                            "The selected workspace is no longer available."
-                        }
+            ) { selectedTarget, cwd ->
+                commandMutex.withLock {
+                    ensureOpen()
+                    check(mutablePopup.value === popup && newSession.workspace?.value == draftWorkspace) {
+                        "The workspace changed. Open the picker again."
                     }
+                    if (selectedTarget == WorkspaceTarget.BuiltIn("")) newSession.updateWorkingDirectory(cwd)
+                    else newSession.selectWorkspace(selectedTarget, cwd)
                 }
             }
+            popup = ApplicationPopupState.WorkingDirectory(picker)
+            return@withLock installPopup(popup)
         } else {
             createWorkingDirectoryViewModel(
                 picker = createDirectoryPicker(initialCwd, envId),
@@ -906,6 +795,7 @@ internal class ApplicationViewModelImpl(
             is ApplicationPopupState.Login -> current.viewModel.close()
             else -> closePopupChild(current)
         }
+        if (current is ApplicationPopupState.Settings) newSession.refreshWorkspaceTargets()
         return true
     }
 
@@ -946,7 +836,7 @@ internal class ApplicationViewModelImpl(
                 workingDirectoryOwner?.let { (popup, owner) -> popup === current && owner === target } == true
 
             is ApplicationPopupState.Login -> current.returnTo.owner === target
-            is ApplicationPopupState.DeleteSession, is ApplicationPopupState.DeleteAcpSession -> false
+            is ApplicationPopupState.DeleteSession -> false
         }
         if (ownsTarget) {
             mutablePopup.value = ApplicationPopupState.Closed
@@ -954,9 +844,9 @@ internal class ApplicationViewModelImpl(
         }
     }
 
-    private fun closeDeletePopupFor(rootAgentId: AgentId) {
+    private fun closeDeletePopupFor(ref: SessionRef) {
         val current = mutablePopup.value as? ApplicationPopupState.DeleteSession ?: return
-        if (current.viewModel.rootAgentId == rootAgentId) {
+        if (current.viewModel.ref == ref) {
             mutablePopup.value = ApplicationPopupState.Closed
             closePopupChild(current)
         }
@@ -971,7 +861,7 @@ internal class ApplicationViewModelImpl(
         if (!deleted) return false
         val remaining = current.tabs - removed.toSet()
         mutableNavigation.value = current.afterRemoval(remaining)
-        closeDeletePopupFor(rootAgentId)
+        closeDeletePopupFor(SessionRef.BuiltIn(rootAgentId))
         return true
     }
 
@@ -979,7 +869,7 @@ internal class ApplicationViewModelImpl(
         remaining: List<ApplicationTab>,
     ): ApplicationNavigationState {
         val next = when (val selected = selection) {
-            ApplicationTabSelection.NewSession, ApplicationTabSelection.NewAcpSession -> selected
+            ApplicationTabSelection.NewSession -> selected
             is ApplicationTabSelection.SelectedTab -> {
                 val surviving = remaining.indexOfFirst { it === selectedApplicationTab }
                 when {
@@ -1020,8 +910,7 @@ internal class ApplicationViewModelImpl(
         if (!closed.compareAndSet(false, true)) return
         commandOwner.cancel()
         if (lazyCatalog.isInitialized()) lazyCatalog.value?.close()
-        if (lazyAcpCatalog.isInitialized()) acpCatalog?.close()
-        if (lazyNewAcpSession.isInitialized()) newAcpSession?.close()
+        if (lazyTasks.isInitialized()) lazyTasks.value?.close()
         if (lazySchedules.isInitialized()) lazySchedules.value?.close()
         (mutablePopup.value as? ApplicationPopupState.Open)?.let(::closePopupChild)
         mutablePopup.value = ApplicationPopupState.Closed
@@ -1041,7 +930,6 @@ internal class ApplicationViewModelImpl(
         if (acpPopupOwner?.first === popup) acpPopupOwner = null
         when (popup) {
             is ApplicationPopupState.DeleteSession -> popup.viewModel.close()
-            is ApplicationPopupState.DeleteAcpSession -> popup.viewModel.close()
             is ApplicationPopupState.Login -> {
                 popup.viewModel.close()
                 popup.returnTo.viewModel.close()
@@ -1058,18 +946,6 @@ internal class ApplicationViewModelImpl(
     }
 }
 
-private fun ApplicationNavigationState.scheduleFocus(): ScheduleCatalogFocus? =
-    when (val selected = selectedApplicationTab) {
-        is ApplicationTab.BuiltInAgent -> selectedRootAgentId?.let { rootAgentId ->
-            ScheduleCatalogFocus(ScheduleSessionKey.BuiltIn(rootAgentId), ScheduleTarget.BuiltInAgent(selected.tab.agentId))
-        }
-        is ApplicationTab.AcpSession -> {
-            val sessionId = selected.tab.sessionId
-            ScheduleCatalogFocus(ScheduleSessionKey.Acp(sessionId), ScheduleTarget.AcpSession(sessionId))
-        }
-        null -> null
-    }
-
 private class ApplicationSessionRenameAdapter(
     override val target: PersistedSessionViewModel,
     private val child: SessionRenameViewModel = createSessionRenameViewModel(
@@ -1077,21 +953,3 @@ private class ApplicationSessionRenameAdapter(
         SessionRenameDependencies(target::rename),
     ),
 ) : RenameSessionPopupViewModel, SessionRenameViewModel by child
-
-private class ApplicationAcpSessionDelete(
-    override val sessionId: AcpSessionId,
-    override val name: String?,
-    private val deleteRecord: suspend () -> Boolean,
-) : AcpSessionDeleteViewModel {
-    override var isActive: Boolean = true
-        private set
-
-    override suspend fun delete(): Boolean {
-        check(isActive) { "Delete ACP Session popup is closed." }
-        return deleteRecord()
-    }
-
-    override fun close() {
-        isActive = false
-    }
-}

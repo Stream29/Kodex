@@ -1,117 +1,201 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
-import io.github.stream29.kodex.app.sessioncatalog.SessionGroupFeed
-import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
-import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 
-private val DefaultSessionCatalogEnvironmentsFlow: StateFlow<List<EnvironmentDescriptor>> =
-    MutableStateFlow(emptyList<EnvironmentDescriptor>()).asStateFlow()
+private val EmptyEnvironments = MutableStateFlow(emptyList<EnvironmentDescriptor>()).asStateFlow()
 
-public actual fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<EnvironmentDescriptor>> =
-    DefaultSessionCatalogEnvironmentsFlow
+public actual fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<EnvironmentDescriptor>> = EmptyEnvironments
 
 public actual fun createSessionGroupsViewModel(
     scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions,
-): SessionGroupsViewModel = GroupedSessionCatalogViewModel(scope, reads, actions)
+): SessionGroupsViewModel = GroupedCatalog(scope, reads, actions)
 
-private class GroupedSessionCatalogViewModel(
-    scope: CoroutineScope, reads: SessionGroupReads, private val actions: SessionGroupActions,
-) : SessionGroupsViewModel {
+public actual fun createTasksCatalogViewModel(
+    scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions,
+): TasksCatalogViewModel = TasksCatalog(scope, reads, actions)
+
+private abstract class CatalogOwner(
+    scope: CoroutineScope,
+    protected val reads: SessionGroupReads,
+    protected val actions: SessionGroupActions,
+) : SessionRowActions, AutoCloseable {
     private val owner = Job(scope.coroutineContext[Job])
     private val dispatcher = scope.coroutineContext.minusKey(Job)
-    private val commands = Mutex()
-    private val feed = SessionGroupFeed(reads)
-    override val state = feed.state
-    override val environments = reads.environments
-    private val pendingDelete = MutableStateFlow<SessionCatalogDeleteHandle?>(null)
-    override val deleteTarget = pendingDelete.asStateFlow()
+    private val mounted = Mutex()
+    private val refresh = MutableStateFlow(0L)
+    protected abstract fun row(ref: SessionRef): SessionCatalogRow?
 
-    override suspend fun observeGroups(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit) = owned {
-        feed.observe(focus, onFailure)
-    }
+    protected fun invalidate() = refresh.update { it + 1 }
 
-    override fun refresh() = feed.refresh()
-    override fun toggleArchivedDirectories() = feed.toggleArchivedDirectories()
-    override fun toggleEnvironmentArchived(environmentId: String) = feed.toggleEnvironmentArchived(environmentId)
-    override fun toggleEnvironment(environmentId: String, focus: SessionGroupFocus?) =
-        feed.toggleEnvironment(environmentId, focus)
-    override fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) = feed.toggleGroup(key, focus)
-    override fun toggleArchived(key: SessionGroupKey) = feed.toggleArchived(key)
-    override fun toggleLimit(key: SessionGroupKey) = feed.toggleLimit(key)
-
-    override suspend fun requestOpen(target: SessionGroupTarget) = command {
-        if (contains(target)) actions.open(target.entry)
-    }
-
-    override suspend fun requestRename(target: SessionGroupTarget) = command {
-        if (contains(target)) actions.rename(target.entry)
-    }
-
-    override suspend fun requestArchive(target: SessionGroupTarget) = command {
-        if (contains(target)) actions.setArchived(target.entry, archived = !target.entry.archived)
-    }
-
-    override fun requestDelete(target: SessionGroupTarget): SessionCatalogDeleteHandle? {
-        owner.ensureActive()
-        if (!contains(target)) return null
-        pendingDelete.value?.let(::dismissDelete)
-        lateinit var handle: SessionCatalogDeleteHandle
-        val child = createSessionDeleteViewModel(
-            target.entry.rootAgentId,
-            target.entry.name,
-            SessionDeleteDependencies {
-                command {
-                    check(pendingDelete.value === handle) { "The catalog Delete handle is no longer active." }
-                    val deleted = actions.delete(target.entry)
-                    if (deleted) dismissDelete(handle)
-                    deleted
-                }
-            },
-        )
-        handle = SessionCatalogDeleteHandle(target.entry, child)
-        pendingDelete.value = handle
-        return handle
-    }
-
-    override fun dismissDelete(handle: SessionCatalogDeleteHandle) {
-        if (pendingDelete.value !== handle) return
-        pendingDelete.value = null
-        handle.viewModel.close()
-    }
-
-    private fun contains(target: SessionGroupTarget): Boolean {
-        val snapshot = state.value
-        return target.entry in snapshot.visibleEntries(target.key)
-    }
-
-    private suspend fun <T> command(action: suspend () -> T): T = owned {
-        commands.withLock { action() }
-    }
-
-    private suspend fun <T> owned(action: suspend () -> T): T = coroutineScope {
-        val cancellation = owner.invokeOnCompletion { cancel() }
+    protected suspend fun <T> owned(block: suspend () -> T): T = coroutineScope {
+        val binding = owner.invokeOnCompletion { cancel() }
         try {
-            withContext(dispatcher) { owner.ensureActive(); action() }
+            withContext(dispatcher) { owner.ensureActive(); block() }
         } finally {
-            cancellation.dispose()
+            binding.dispose()
         }
     }
 
-    override fun close() {
-        pendingDelete.value?.let(::dismissDelete)
-        owner.cancel()
+    /** Local query changes cancel old reads; nonces conflate without cancelling reads in flight. */
+    protected suspend fun <Q> observe(
+        queries: Flow<Q>,
+        onFailure: (Throwable) -> Unit,
+        load: suspend (Q) -> Unit,
+    ): Unit = owned {
+        mounted.withLock {
+            coroutineScope {
+                val nonce = MutableStateFlow(0L)
+                launch {
+                    var backoff = 1_000L
+                    while (isActive) {
+                        report(onFailure) {
+                            reads.unifiedSessionCatalogNonce().collect {
+                                backoff = 1_000L
+                                nonce.update { it + 1 }
+                            }
+                        }
+                        delay(backoff)
+                        backoff = (backoff * 2).coerceAtMost(8_000L)
+                    }
+                }
+                queries.distinctUntilChanged().collectLatest { query ->
+                    combine(nonce, refresh) { signal, local -> signal to local }.conflate().collect {
+                        report(onFailure) { load(query) }
+                    }
+                }
+            }
+        }
+    }
+
+    override suspend fun open(ref: SessionRef) = owned { row(ref)?.let { actions.open(it) }; Unit }
+    override suspend fun rename(ref: SessionRef) = owned { row(ref)?.let { actions.rename(it) }; Unit }
+    override suspend fun setArchived(ref: SessionRef, archived: Boolean) = owned {
+        if (row(ref) != null) actions.setArchived(ref, archived)
+    }
+    override suspend fun requestDelete(ref: SessionRef) = owned {
+        row(ref)?.takeUnless { it.running }?.let { actions.requestDelete(it) }; Unit
+    }
+    override fun close() = owner.cancel()
+}
+
+private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions) :
+    CatalogOwner(scope, reads, actions), SessionGroupsViewModel {
+    private val model = MutableStateFlow(SessionGroupsState())
+    override val state = model.asStateFlow()
+    override val environments = reads.environments
+
+    override fun refresh() = invalidate()
+    override fun setShowArchived(enabled: Boolean) = model.update {
+        if (it.showArchived == enabled) it else it.copy(showArchived = enabled, pages = emptyMap())
+    }
+    override fun setShowScheduled(enabled: Boolean) = model.update {
+        if (it.showScheduled == enabled) it else it.copy(showScheduled = enabled, pages = emptyMap())
+    }
+    override fun toggleEnvironment(environmentId: String, focus: SessionGroupFocus?) = model.update {
+        it.copy(manualEnvironmentExpansion = it.manualEnvironmentExpansion +
+            (environmentId to !it.isEnvironmentExpanded(environmentId, focus)))
+    }
+    override fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?) = model.update {
+        it.copy(manualExpansion = it.manualExpansion + (key to !it.isDirectoryExpanded(key, focus)))
+    }
+    override fun toggleLimit(key: SessionGroupKey) = model.update {
+        it.copy(expandedLimitGroups = if (key in it.expandedLimitGroups) it.expandedLimitGroups - key
+        else it.expandedLimitGroups + key)
+    }
+    override suspend fun requestNewSession(environmentId: String?, cwd: String?) = owned {
+        actions.requestNewSession(environmentId, cwd)
+    }
+    override fun row(ref: SessionRef): SessionCatalogRow? {
+        val snapshot = state.value
+        return snapshot.pages.keys.asSequence().flatMap { snapshot.visibleEntries(it) }.find { it.ref == ref }
+    }
+
+    override suspend fun observeGroups(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit) =
+        observe(combine(state, focus) { snapshot, selected -> GroupQuery(snapshot.choices(), selected) }, onFailure) { query ->
+            val groups = reads.listSessionGroups().sortedWith(
+                compareBy<UnifiedSessionGroupSummary> { it.cwd == null }.thenByDescending { it.latestUpdatedAt }
+                    .thenBy { it.environmentId }.thenBy { it.cwd },
+            )
+            currentCoroutineContext().ensureActive()
+            model.update { it.copy(groups = groups) }
+            val snapshot = state.value
+            if (snapshot.choices() != query.choices) return@observe
+            val expanded = snapshot.visibleGroups.orEmpty().map { it.key }.filter {
+                snapshot.isEnvironmentExpanded(it.environmentId, query.focus) && snapshot.isDirectoryExpanded(it, query.focus)
+            }
+            model.update { it.copy(pages = it.pages.filterKeys { key -> key in expanded }) }
+            coroutineScope {
+                expanded.map { key ->
+                    launch {
+                        report(onFailure) {
+                            val page = reads.listSessionsInGroup(UnifiedSessionGroupQuery(
+                                key.environmentId, key.cwd, snapshot.showArchived, snapshot.showScheduled,
+                                if (key in snapshot.expandedLimitGroups) null else 5,
+                            ))
+                            check(page.environmentId == key.environmentId &&
+                                page.entries.all { it.environmentId == key.environmentId && it.cwd == key.cwd })
+                            currentCoroutineContext().ensureActive()
+                            model.update {
+                                if (it.choices() != query.choices) it
+                                else it.copy(pages = it.pages + (key to SessionGroupRows(
+                                    page.entries.map { row -> row.toCatalogRow() }, page.hiddenCount,
+                                )))
+                            }
+                        }
+                    }
+                }.joinAll()
+            }
+        }
+}
+
+private data class GroupChoices(
+    val archived: Boolean, val scheduled: Boolean, val expanded: Map<SessionGroupKey, Boolean>,
+    val environments: Map<String, Boolean>, val limits: Set<SessionGroupKey>,
+)
+private data class GroupQuery(val choices: GroupChoices, val focus: SessionGroupFocus?)
+private fun SessionGroupsState.choices() =
+    GroupChoices(showArchived, showScheduled, manualExpansion, manualEnvironmentExpansion, expandedLimitGroups)
+
+private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, actions: SessionGroupActions) :
+    CatalogOwner(scope, reads, actions), TasksCatalogViewModel {
+    private val model = MutableStateFlow(TasksCatalogState())
+    override val state = model.asStateFlow()
+    override val environments = reads.environments
+    override fun refresh() = invalidate()
+    override fun setShowArchived(enabled: Boolean) = model.update {
+        if (it.showArchived == enabled) it else it.copy(showArchived = enabled, groups = null)
+    }
+    override fun setShowScheduled(enabled: Boolean) = model.update {
+        if (it.showScheduled == enabled) it else it.copy(showScheduled = enabled, groups = null)
+    }
+    override fun row(ref: SessionRef) = state.value.groups.orEmpty().asSequence().flatMap { it.rows }.find { it.ref == ref }
+    override suspend fun observeTasks(onFailure: (Throwable) -> Unit) =
+        observe(state.map { it.query() }, onFailure) { query ->
+            val entries = reads.listTaskSessions(query).entries.groupBy { it.taskStatus }
+            val groups = TaskSessionStatus.entries.map { status ->
+                TaskSessionGroup(status, entries[status].orEmpty().map { it.toCatalogRow() })
+            }
+            currentCoroutineContext().ensureActive()
+            model.update { if (it.query() == query) it.copy(groups = groups) else it }
+        }
+}
+
+private fun TasksCatalogState.query() = UnifiedTasksQuery(showArchived, showScheduled)
+
+private fun UnifiedSessionEntry.toCatalogRow() =
+    SessionCatalogRow(ref, name, cwd, environmentId, archived, hasSchedule, running, hasPendingAsk,
+        !environmentOnline, updatedAt, createdAt)
+
+private suspend inline fun report(onFailure: (Throwable) -> Unit, work: () -> Unit) {
+    try {
+        work()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        onFailure(failure)
     }
 }

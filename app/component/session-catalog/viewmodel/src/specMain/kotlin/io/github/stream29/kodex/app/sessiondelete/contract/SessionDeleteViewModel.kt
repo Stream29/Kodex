@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.sessiondelete.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -16,20 +16,19 @@ public fun interface SessionDeleteDependencies {
      * @throws CancellationException if the caller or operation is cancelled.
      * @throws Exception if deletion fails.
      */
-    public suspend fun delete(rootAgentId: AgentId): Boolean
+    public suspend fun delete(ref: SessionRef): Boolean
 }
 
 /**
  * One confirmation interaction for a captured persisted session. Construction
- * binds [rootAgentId], [name] and [SessionDeleteDependencies]; no live
+ * binds the typed reference, name and [SessionDeleteDependencies]; no live
  * Application/Catalog lookup or mutable target selection occurs in the component.
  *
  * Render "Delete <title>?" using [name], or "Session <index>" when null,
  * and warn that persisted data will be removed. Cancel is initially focused;
  * Delete is a destructive action. Cancel/dismiss performs no deletion.
  *
- * The host decides navigation after [delete]: Application dismisses after either
- * Boolean outcome, whereas Catalog dismisses only on true. The renderer reports
+ * The host decides navigation after [delete]. The renderer reports
  * the unchanged result rather than interpreting false as an exception or closing
  * a parent itself. Do not deliver a completion callback from an already closed
  * child to a replacement confirmation. Failures/cancellation do not imply
@@ -41,7 +40,7 @@ public fun interface SessionDeleteDependencies {
  */
 public interface SessionDeleteViewModel : AutoCloseable {
     /** Stable identity captured when the confirmation opened. */
-    public val rootAgentId: AgentId
+    public val ref: SessionRef
 
     /** Optional title snapshot; does not track subsequent external renames. */
     public val name: String?
@@ -50,7 +49,7 @@ public interface SessionDeleteViewModel : AutoCloseable {
     public val isActive: Boolean
 
     /**
-     * Calls the bound capability once for [rootAgentId] and returns its result.
+     * Calls the bound capability once for [ref] and returns its result.
      * Does not dismiss or close this child, change parent state or retry failures.
      *
      * @throws IllegalStateException if this child was already closed.

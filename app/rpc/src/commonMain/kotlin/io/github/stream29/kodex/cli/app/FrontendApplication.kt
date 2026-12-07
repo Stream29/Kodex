@@ -86,19 +86,14 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             environments = domains.settings.environments,
         )
         context.onClose { views.close() }
-        val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope)
+        val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acp)
+        val catalog = domains.sessionGroups(
+            open = { id, name, environmentId -> views.openImmediate(id, initialName = name, initialEnvironmentId = environmentId) },
+            rename = { id, name -> renameHttpRootSession(global, agent, id, name) },
+        )
         FrontendApplicationBinding(
             sessions = views,
-            sessionGroups = domains.sessionGroups(
-                open = { entry ->
-                    views.openImmediate(
-                        entry.rootAgentId,
-                        initialName = entry.name,
-                        initialEnvironmentId = entry.environmentId,
-                    )
-                },
-                rename = { entry, name -> renameHttpRootSession(global, agent, entry.rootAgentId, name) },
-            ),
+            sessionGroups = catalog,
             newSession = draftFactory,
             settings = frontendSettingsFactory(
                 settings = domains.settings,
@@ -115,13 +110,16 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
             acp = acp,
-            schedules = RpcSchedulesCatalog(globalBusinessViewPort(global)),
+            schedules = RpcSchedulesCatalog(globalBusinessViewPort(global), catalog),
         )
     }
 
-private class RpcSchedulesCatalog(private val global: GlobalRpc) : SchedulesCatalogPort {
+private class RpcSchedulesCatalog(
+    private val global: GlobalRpc,
+    private val reads: io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads,
+) : SchedulesCatalogPort {
     override suspend fun listAllSchedules() = global.listAllSchedules()
-    override fun getSchedulesFlow() = global.getSchedulesFlow()
+    override fun getSchedulesFlow() = reads.unifiedSessionCatalogNonce().conflate().map { listAllSchedules() }
     override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
         global.updateSchedule(scheduleId, trigger, description)
     }
@@ -247,7 +245,7 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
         val onlineIds = settings.environments.value.filter { it.status == EnvironmentStatus.Online }
             .mapTo(mutableSetOf()) { it.environmentId.value }
         val recentEnvironment = if (onlineIds.isEmpty()) null else try {
-            services.global.listSessionGroups()
+            services.global.listSessionGroupHeads()
                 .filter { it.environmentId in onlineIds }
                 .maxByOrNull { it.latestUpdatedAt?.toEpochMilliseconds() ?: Long.MIN_VALUE }?.environmentId
         } catch (cancelled: CancellationException) {
@@ -256,9 +254,10 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
             ApplicationLogger.debug(failure) { "Couldn't read recent session environment; using online inventory." }
             null
         }
+        val reads = RpcCatalogReads(frontendScope, services.global, settings.environments)
         FrontendApplicationBinding(
             sessions = sessionViews,
-            sessionGroups = RpcApplicationSessionCatalog(services, sessionViews, settings.environments),
+            sessionGroups = RpcApplicationSessionCatalog(services, sessionViews, reads),
             newSession = draftFactory,
             settings = frontendSettingsFactory(
                 settings = settings,
@@ -280,7 +279,7 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
             sidebarSettings = createSidebarSettingsViewModel(settings, frontendScope, applicationWidth != null),
             recentEnvironment = recentEnvironment.orEmpty(),
             reportFrontendError = services.global::reportFrontendError,
-            schedules = RpcSchedulesCatalog(services.global),
+            schedules = RpcSchedulesCatalog(services.global, reads),
         )
     }
 

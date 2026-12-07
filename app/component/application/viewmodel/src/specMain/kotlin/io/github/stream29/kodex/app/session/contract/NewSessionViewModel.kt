@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.session.contract
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
@@ -7,13 +9,37 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTargetOption
 import kotlinx.coroutines.flow.StateFlow
 
 /** Paired location from one committed New Session draft revision. */
 public data class NewSessionWorkspace(
-    public val environmentId: String,
+    public val selectedTarget: WorkspaceTarget,
     public val directory: String,
-)
+) {
+    public constructor(environmentId: String, directory: String) : this(WorkspaceTarget.BuiltIn(environmentId), directory)
+    public val environmentId: String get() = selectedTarget.environmentId
+}
+
+public data class AcpNewSessionConfiguration(
+    public val target: WorkspaceTarget.AcpClient,
+    public val configOptions: List<AcpConfigOption> = emptyList(),
+    public val configOverrides: Map<String, String> = emptyMap(),
+    public val defaults: Map<String, String> = emptyMap(),
+    public val probingOptions: Boolean = false,
+    public val probeError: String? = null,
+    public val online: Boolean = false,
+) {
+    public fun effectiveValue(option: AcpConfigOption): String =
+        configOverrides[option.id] ?: defaults[option.id] ?: option.currentValue
+}
+
+/** The persisted result; Application alone owns opening the corresponding page. */
+public sealed interface CreatedSession {
+    public data class BuiltIn(public val session: PersistedSessionViewModel) : CreatedSession
+    public data class Acp(public val sessionId: AcpSessionId) : CreatedSession
+}
 
 /**
  * Application-owned, reusable New Session surface, independent of persisted tabs.
@@ -33,6 +59,15 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
         get() = defaultAgentEnvironmentIdState()
     public val workspace: StateFlow<NewSessionWorkspace>?
         get() = null
+    public val workspaceTargets: StateFlow<List<WorkspaceTargetOption>>
+    /** Whether this frontend can manage registered ACP profiles, even when none exist yet. */
+    public val supportsAcp: Boolean get() = false
+    public val acpConfiguration: StateFlow<AcpNewSessionConfiguration?>
+    public fun refreshWorkspaceTargets()
+    public fun setAcpConfigOverride(target: WorkspaceTarget.AcpClient, configId: String, value: String?)
+
+    /** Commits one pair. Null directory selects the current path on the same daemon or its default on a different daemon. */
+    public suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?)
     /** Live inventory of execution environments from the connected Backend. */
     public val environments: StateFlow<List<EnvironmentDescriptor>>
         get() = defaultSessionCatalogEnvironmentsState()
@@ -58,8 +93,8 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
      * and admits its resume. Empty (length zero), stale and in-flight duplicate calls return null
      * without queueing another creation. Nonzero whitespace is valid input.
      *
-     * Success clears only the consumed revision and resets an unedited directory to the selected
-     * daemon's default. This child remains usable for another creation. Later edits are
+     * Success clears only the consumed revision. Built-in creation resets an unedited directory
+     * to the selected daemon's default; ACP creation keeps the selected workspace. Later edits are
      * never consumed by an old callback. Failure propagates, without replay, compensation,
      * deletion or forced navigation.
      *
@@ -73,7 +108,7 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
      * @throws Exception if creation, opening, initial append or synchronous resume admission fails.
      * An exception does not establish whether an entity or message was already persisted.
      */
-    public suspend fun submit(expectedRevision: Long): PersistedSessionViewModel?
+    public suspend fun submit(expectedRevision: Long): CreatedSession?
 }
 
 /** Optional initial path and preferred daemon, plus the public endpoint used for onboarding. */

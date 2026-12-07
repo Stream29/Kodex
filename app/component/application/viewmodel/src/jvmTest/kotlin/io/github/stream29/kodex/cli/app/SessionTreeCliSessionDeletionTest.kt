@@ -4,7 +4,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupTarget
 import kotlinx.coroutines.flow.first
 import kotlin.test.*
 
@@ -18,9 +17,10 @@ val sessionTreeCliSessionDeletionTest by testSuite {
                 val cwd = session.settings.value.cwd
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
-                val delete = assertNotNull(catalog.requestDelete(SessionGroupTarget(key, row)))
+                catalog.requestDelete(row.ref)
+                val delete = assertIs<ApplicationPopupState.DeleteSession>(vm.popup.value)
                 assertTrue(delete.viewModel.delete())
-                assertNull(catalog.deleteTarget.value)
+                assertFalse(delete.viewModel.isActive)
                 catalog.state.first { it.groups?.isEmpty() == true }
             }
             assertEquals(ApplicationPopupState.Closed, vm.popup.value)
@@ -52,7 +52,7 @@ val sessionTreeCliSessionDeletionTest by testSuite {
             val vm = app.viewModel
             val deleted = vm.submitTestSession()
             val archived = vm.submitTestSession()
-            vm.selectNewSession()
+            vm.openNewSession()
             vm.newSession.composer.update("keep on plus")
             val input = vm.newSession.composer.state.value
             assertTrue(vm.openDeleteSessionPopup(deleted.rootAgentId).viewModel.delete())

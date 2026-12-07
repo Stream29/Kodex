@@ -14,7 +14,7 @@ val workingDirectoryComponentOwnershipTest by testSuite {
             val session = application.submitTestSession()
             val agent = assertNotNull(session.rootAgent.value)
             val popup = application.openWorkingDirectoryPopup(agent)
-            application.selectNewSession()
+            application.openNewSession()
             val other = application.newSession
             val otherCwd = other.settings.value.cwd
             val chosenPath = Path(home, "agent-chosen")

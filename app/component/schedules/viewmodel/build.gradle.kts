@@ -10,6 +10,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":app-rpc-protocol"))
+            api(project(":app-component-session-catalog-viewmodel"))
             api(libs.kotlinx.coroutines.core)
         }
         commonMain.dependencies {

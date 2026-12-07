@@ -273,6 +273,10 @@ public expect class RpcSessionDraft(
      * supply [RpcSessionViews.open]. Creation and submit remain distinct commits. The caller
      * owns accepted work and errors, so this suspends directly rather than launching hidden work.
      */
+    override suspend fun selectWorkspace(
+        target: io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget,
+        directory: String?,
+    )
     override suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T?
 
     override fun close(): Unit

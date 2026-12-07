@@ -14,6 +14,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerRuntimePort
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmitPort
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.agent.createComposerViewModel
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -53,13 +54,16 @@ public actual class RpcSessionDraft actual constructor(
     private val seedEnvironmentId = chooseEnvironment(global.environments.value.onlineIds(), preferredEnvironmentId)
     private val submission = Mutex()
     private data class DraftLocation(
-        val environmentId: String,
+        val target: WorkspaceTarget,
         val path: String,
         val revision: Long,
         val lastEnvironmentId: String,
-    )
+    ) {
+        val environmentId: String get() = target.environmentId
+    }
     private val location = MutableStateFlow(
-        DraftLocation(seedEnvironmentId, defaultPath(seedEnvironmentId), 0, seedEnvironmentId.ifEmpty { preferredEnvironmentId }),
+        DraftLocation(WorkspaceTarget.BuiltIn(seedEnvironmentId), defaultPath(seedEnvironmentId), 0,
+            seedEnvironmentId.ifEmpty { preferredEnvironmentId }),
     )
     private val owner = SupervisorJob(requireNotNull(ownerScope.coroutineContext[Job]) {
         "A draft requires an explicit coroutine owner."
@@ -67,7 +71,7 @@ public actual class RpcSessionDraft actual constructor(
     private val composerScope = CoroutineScope(ownerScope.coroutineContext + owner)
     actual override val environmentId: StateFlow<String> = location.projectState { it.environmentId }
     actual override val workspace: StateFlow<NewSessionWorkspace> = location.projectState {
-        NewSessionWorkspace(it.environmentId, it.path)
+        NewSessionWorkspace(it.target, it.path)
     }
     actual override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
     actual override val settings: StateFlow<KodexAgentSettings> =
@@ -115,9 +119,10 @@ public actual class RpcSessionDraft actual constructor(
     private fun reconcileEnvironment(online: List<String>): DraftLocation {
         while (true) {
             val before = location.value
+            if (before.target is WorkspaceTarget.AcpClient) return before
             val target = chooseEnvironment(online, before.lastEnvironmentId)
             if (target == before.environmentId) return before
-            val next = before.next(target, defaultPath(target))
+            val next = before.next(WorkspaceTarget.BuiltIn(target), defaultPath(target))
             if (location.compareAndSet(before, next)) return next
         }
     }
@@ -129,9 +134,9 @@ public actual class RpcSessionDraft actual constructor(
         else -> "~"
     }
 
-    private fun DraftLocation.next(environmentId: String, path: String): DraftLocation {
+    private fun DraftLocation.next(target: WorkspaceTarget, path: String): DraftLocation {
         check(revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
-        return DraftLocation(environmentId, path, revision + 1, environmentId.ifEmpty { lastEnvironmentId })
+        return DraftLocation(target, path, revision + 1, target.environmentId.ifEmpty { lastEnvironmentId })
     }
 
     private fun checkOpen() {
@@ -153,24 +158,32 @@ public actual class RpcSessionDraft actual constructor(
 
     actual override fun updateWorkingDirectory(path: String) {
         checkOpen()
-        location.update { it.next(it.environmentId, path) }
+        location.update { it.next(it.target, path) }
     }
 
     actual override fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         checkOpen()
         val normalized = environmentId.trim()
         if (normalized !in environments.value.onlineIds()) return
-        location.update { it.next(normalized, path) }
+        location.update { it.next(WorkspaceTarget.BuiltIn(normalized), path) }
     }
 
     actual override suspend fun selectEnvironment(environmentId: String) {
-        checkOpen()
         val normalized = environmentId.trim()
         if (normalized !in environments.value.onlineIds()) return
-        val current = location.value
-        if (current.environmentId == normalized) return
-        val next = current.next(normalized, "~")
-        if (location.compareAndSet(current, next)) resolveHome(next)
+        selectWorkspace(WorkspaceTarget.BuiltIn(normalized), null)
+    }
+
+    actual override suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?) {
+        checkOpen()
+        if (target is WorkspaceTarget.AcpClient) check(target.environmentId in environments.value.onlineIds()) {
+            "The selected environment is not online."
+        }
+        val previous = location.value
+        val path = directory ?: if (previous.environmentId == target.environmentId) previous.path else "~"
+        if (previous.target == target && previous.path == path) return
+        val next = previous.next(target, path)
+        if (location.compareAndSet(previous, next)) resolveHome(next)
     }
 
     private suspend fun resolveHome(expected: DraftLocation) {
@@ -206,7 +219,8 @@ public actual class RpcSessionDraft actual constructor(
                 captured.revision != expectedRevision || captured.text.length == 0
             ) return null
             val capturedLocation = location.value
-            if (capturedLocation.environmentId !in environments.value.onlineIds() || capturedLocation.path.isBlank()) {
+            if (capturedLocation.target !is WorkspaceTarget.BuiltIn ||
+                capturedLocation.environmentId !in environments.value.onlineIds() || capturedLocation.path.isBlank()) {
                 return null
             }
             val index = views.createSession(capturedLocation.path, capturedLocation.environmentId)
@@ -222,7 +236,7 @@ public actual class RpcSessionDraft actual constructor(
             // Compare revisions: A -> B -> A is still a later user edit.
             val current = location.value
             if (current.revision == capturedLocation.revision) {
-                val next = current.next(current.environmentId, defaultPath(current.environmentId))
+                val next = current.next(current.target, defaultPath(current.environmentId))
                 if (location.compareAndSet(current, next)) composerScope.launch { resolveHome(next) }
             }
             return persisted

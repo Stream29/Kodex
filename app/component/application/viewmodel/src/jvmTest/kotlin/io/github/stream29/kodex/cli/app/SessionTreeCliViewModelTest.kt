@@ -6,7 +6,6 @@ import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupTarget
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -37,12 +36,13 @@ val sessionTreeCliViewModelTest by testSuite {
                 val cwd = session.settings.value.cwd
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
-                catalog.toggleArchivedDirectories()
-                catalog.requestArchive(SessionGroupTarget(key, row))
+                catalog.setShowArchived(true)
+                catalog.state.first { it.pages[key]?.entries?.size == 1 }
+                catalog.setArchived(row.ref, true)
                 val archived = catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.archived == true }
                     .pages.getValue(key).entries.single()
-                vm.selectNewSession()
-                catalog.requestOpen(SessionGroupTarget(key, archived))
+                vm.openNewSession()
+                catalog.open(archived.ref)
                 assertSame(session, vm.navigation.value.selectedSession)
                 catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.archived == false }
                 assertSame(catalog, vm.sessionCatalog)
@@ -58,10 +58,9 @@ val sessionTreeCliViewModelTest by testSuite {
             vm.withMountedCatalog { catalog ->
                 val cwd = catalog.state.value.groups!!.single().cwd
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
-                catalog.toggleArchivedDirectories()
+                catalog.setShowArchived(true)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 assertTrue(row.archived)
-                assertTrue(row.isActive)
             }
             assertFalse(vm.closeAndArchiveSession(session))
         }
@@ -80,13 +79,13 @@ val sessionTreeCliViewModelTest by testSuite {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val session = vm.submitTestSession()
-            vm.selectNewSession()
+            vm.openNewSession()
             val popup = vm.openDeleteSessionPopup(AgentId(92))
             vm.withMountedCatalog { catalog ->
                 val cwd = session.settings.value.cwd
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
-                catalog.requestOpen(SessionGroupTarget(key, row))
+                catalog.open(row.ref)
                 assertSame(session, vm.navigation.value.selectedSession)
                 assertSame(catalog, vm.sessionCatalog)
                 assertSame(popup, vm.popup.value)
@@ -114,7 +113,7 @@ val sessionTreeCliViewModelTest by testSuite {
             val vm = app.viewModel
             val second = vm.submitTestSession()
             val first = vm.newSession
-            vm.selectNewSession()
+            vm.openNewSession()
             val popup = vm.openWorkingDirectoryPopup(first)
             vm.selectTab(second)
             val chosenPath = Path(home, "chosen")

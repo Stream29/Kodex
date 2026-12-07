@@ -3,6 +3,8 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.acp.AcpClientDialog
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
@@ -19,6 +21,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
@@ -30,7 +34,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val httpFrontendAcpTest by testSuite {
-    test("the HTTP application binds ACP catalog, creation, and independent Settings to the client") {
+    test("the HTTP application binds the unified catalogs and workspace options, with ACP Settings independent") {
         val requests = mutableListOf<String>()
         var profile = AcpClientConfig(
             id = "test-client", name = "Test client", environmentId = "desktop", environmentName = "desktop",
@@ -48,10 +52,8 @@ val httpFrontendAcpTest by testSuite {
                 Global.getAccountUsage -> SettingsAccountUsageState.Unavailable
                 Global.getModels, Global.listOpenAiCredentials, Global.getMcpServers, Global.getEnvironments -> emptyList<Nothing>()
                 Global.listDirectories -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
-                Acp.listSessions -> {
-                    requests += "catalog"
-                    emptyList<Nothing>()
-                }
+                Global.listSessionGroupHeads -> emptyList<Nothing>()
+                Global.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
                 Acp.listClientConfigs -> listOf(profile)
                 Acp.upsertClientConfig -> {
                     val update = body as BusinessRequests.UpsertAcpClientConfig
@@ -63,7 +65,10 @@ val httpFrontendAcpTest by testSuite {
 
             @Suppress("UNCHECKED_CAST")
             override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
-                if (route === Acp.streamCatalogNonce) emit(0L as R)
+                if (route === Global.unifiedSessionCatalogNonce) {
+                    requests += "catalog changes"
+                    emit(0L as R)
+                }
                 awaitCancellation()
             }
 
@@ -74,15 +79,21 @@ val httpFrontendAcpTest by testSuite {
 
         withFrontendApplication(httpFrontendServices(client), workingDirectory = "/workspace") { app ->
             val root = app.viewModel
-            val catalog = assertNotNull(root.acpCatalog).state.first { !it.loading }
-            assertEquals(listOf("catalog"), requests)
-            assertEquals(profile.id, catalog.groups.single().clientConfigId)
-            assertTrue(catalog.groups.single().directories.isEmpty())
-
-            root.openNewAcpSession()
-            val creation = assertNotNull(root.newAcpSession).state.first { !it.loading }
-            assertEquals(listOf(profile), creation.clients)
-            assertEquals(profile, creation.selectedClient)
+            val sessions = assertNotNull(root.sessionCatalog)
+            val tasks = assertNotNull(root.tasksCatalog)
+            val observeSessions = launch { sessions.observeGroups(flow { emit(null) }) { throw it } }
+            val observeTasks = launch { tasks.observeTasks { throw it } }
+            try {
+                assertTrue(sessions.state.first { it.groups != null }.groups.orEmpty().isEmpty())
+                assertEquals(4, tasks.state.first { it.groups != null }.groups?.size)
+                val targets = root.newSession.workspaceTargets.first { it.isNotEmpty() }
+                assertEquals(WorkspaceTarget.AcpClient(profile.id, profile.environmentId), targets.single().target)
+                assertEquals(false, targets.single().online)
+            } finally {
+                observeSessions.cancelAndJoin()
+                observeTasks.cancelAndJoin()
+            }
+            assertEquals(listOf("catalog changes"), requests)
 
             val popup = root.openSettingsPopup(null, SettingsPage.Acp)
             val child = assertNotNull(popup.viewModel.acp)

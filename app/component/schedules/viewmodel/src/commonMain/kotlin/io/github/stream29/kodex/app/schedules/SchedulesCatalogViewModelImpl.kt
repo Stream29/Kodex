@@ -1,14 +1,15 @@
 package io.github.stream29.kodex.app.schedules
 
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -21,16 +22,13 @@ import kotlinx.coroutines.sync.withLock
 public actual fun createSchedulesCatalogViewModel(
     scope: CoroutineScope,
     port: SchedulesCatalogPort,
-    onOpenSession: (AgentId) -> Unit,
-    onOpenAgent: (AgentId) -> Unit,
-    onOpenAcpSession: (AcpSessionId) -> Unit,
-): SchedulesCatalogViewModel = SchedulesCatalogViewModelImpl(scope, port, onOpenSession, onOpenAcpSession)
+    actions: SessionGroupActions,
+): SchedulesCatalogViewModel = SchedulesCatalogViewModelImpl(scope, port, actions)
 
 private class SchedulesCatalogViewModelImpl(
     scope: CoroutineScope,
     private val port: SchedulesCatalogPort,
-    private val onOpenSession: (AgentId) -> Unit,
-    private val onOpenAcpSession: (AcpSessionId) -> Unit,
+    private val actions: SessionGroupActions,
 ) : SchedulesCatalogViewModel {
     private val owner = Job(scope.coroutineContext[Job])
     private val commands = CoroutineScope(scope.coroutineContext + owner)
@@ -38,7 +36,8 @@ private class SchedulesCatalogViewModelImpl(
     private val requests = MutableStateFlow(0L)
     private val mutableState = MutableStateFlow(SchedulesCatalogState())
     override val state = mutableState.asStateFlow()
-    private var catalog: List<ScheduleSessionGroup> = emptyList()
+    private var catalog: Map<SessionRef, List<ManagedScheduleEntry>> = emptyMap()
+    private val collapsed = mutableSetOf<SessionRef>()
     private var streamReady = false
 
     init {
@@ -79,20 +78,31 @@ private class SchedulesCatalogViewModelImpl(
         requests.update { it + 1 }
     }
 
-    override fun setFilterCurrentSessionOnly(enabled: Boolean) {
-        mutableState.update { it.copy(filterCurrentSessionOnly = enabled, groups = visibleGroups(enabled, it.focus)) }
+    override fun setShowArchived(enabled: Boolean) {
+        mutableState.update { it.copy(showArchived = enabled, groups = visibleGroups(enabled)) }
     }
 
-    override fun setFocus(focus: ScheduleCatalogFocus?) {
-        mutableState.update { it.copy(focus = focus, groups = visibleGroups(it.filterCurrentSessionOnly, focus)) }
+    override fun toggleSession(ref: SessionRef) {
+        if (row(ref) == null) return
+        if (!collapsed.add(ref)) collapsed.remove(ref)
+        mutableState.update { it.copy(groups = visibleGroups(it.showArchived)) }
     }
 
-    override fun openTarget(entry: ManagedScheduleEntry) {
-        if (!owner.isActive) return
-        when (val ref = entry.sessionRef) {
-            is SessionRef.BuiltIn -> onOpenSession(ref.rootAgentId)
-            is SessionRef.Acp -> onOpenAcpSession(ref.sessionId)
-        }
+    private fun row(ref: SessionRef): SessionCatalogRow? {
+        owner.ensureActive()
+        val entry = catalog[ref]?.first() ?: return null
+        if (entry.sessionArchived && !state.value.showArchived) return null
+        return SessionCatalogRow(ref, entry.sessionName, entry.cwd, entry.environmentId, entry.sessionArchived,
+            true, entry.sessionRunning, entry.sessionHasPendingAsk, !entry.environmentOnline, null, null)
+    }
+
+    override suspend fun open(ref: SessionRef) { row(ref)?.let { actions.open(it) } }
+    override suspend fun rename(ref: SessionRef) { row(ref)?.let { actions.rename(it) } }
+    override suspend fun setArchived(ref: SessionRef, archived: Boolean) {
+        if (row(ref) != null) actions.setArchived(ref, archived)
+    }
+    override suspend fun requestDelete(ref: SessionRef) {
+        row(ref)?.takeUnless { it.running }?.let { actions.requestDelete(it) }
     }
 
     override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
@@ -119,17 +129,10 @@ private class SchedulesCatalogViewModelImpl(
     }
 
     private fun publish(entries: List<ManagedScheduleEntry>) {
-        catalog = entries.groupBy { it.sessionKey() }.map { (key, entriesInSession) ->
-            val items = entriesInSession.sortedWith(compareBy({ it.record.triggerAt }, { it.record.scheduleId }))
-            val session = items.first()
-            ScheduleSessionGroup(key, session.sessionName, session.cwd, session.environmentId, items)
-        }.sortedWith(compareBy(
-            { it.items.first().record.triggerAt },
-            { it.key is ScheduleSessionKey.Acp },
-            { it.key.numericId() },
-        ))
+        catalog = entries.sortedWith(compareBy({ it.record.triggerAt }, { it.record.scheduleId })).groupBy { it.sessionRef }
+        collapsed.retainAll(catalog.keys)
         mutableState.update {
-            it.copy(groups = visibleGroups(it.filterCurrentSessionOnly, it.focus), loading = false, loadError = null)
+            it.copy(groups = visibleGroups(it.showArchived), loading = false, loadError = null)
         }
     }
 
@@ -138,16 +141,23 @@ private class SchedulesCatalogViewModelImpl(
         mutableState.update { it.copy(loading = false, loadError = message) }
     }
 
-    private fun visibleGroups(filtered: Boolean, focus: ScheduleCatalogFocus?): List<ScheduleSessionGroup> =
-        if (filtered) catalog.filter { it.key == focus?.session } else catalog
-}
-
-private fun ManagedScheduleEntry.sessionKey(): ScheduleSessionKey = when (val ref = sessionRef) {
-    is SessionRef.BuiltIn -> ScheduleSessionKey.BuiltIn(ref.rootAgentId)
-    is SessionRef.Acp -> ScheduleSessionKey.Acp(ref.sessionId)
-}
-
-private fun ScheduleSessionKey.numericId(): Int = when (this) {
-    is ScheduleSessionKey.BuiltIn -> rootAgentId.value
-    is ScheduleSessionKey.Acp -> sessionId.value
+    private fun visibleGroups(showArchived: Boolean): List<ScheduleEnvironmentGroup> =
+        catalog.values.filter { showArchived || !it.first().sessionArchived }
+            .groupBy { it.first().environmentId }.map { (environment, sessions) ->
+                ScheduleEnvironmentGroup(environment, sessions.groupBy { it.first().cwd }.map { (cwd, directorySessions) ->
+                    ScheduleDirectoryGroup(cwd, directorySessions.map { entries ->
+                        val session = entries.first()
+                        val ref = session.sessionRef
+                        val id = when (ref) {
+                            is SessionRef.BuiltIn -> ref.rootAgentId.value
+                            is SessionRef.Acp -> ref.sessionId.value
+                        }
+                        ScheduleSessionGroup(ref, session.sessionName?.takeIf { it.isNotBlank() } ?: "Session #$id",
+                            ref !in collapsed, session.sessionRunning, session.sessionHasPendingAsk, session.sessionArchived,
+                            session.environmentOnline, entries.map {
+                                ScheduleItem(it.record.scheduleId, it.record.description, it.record.cron, it.record.triggerAt)
+                            })
+                    })
+                })
+            }
 }

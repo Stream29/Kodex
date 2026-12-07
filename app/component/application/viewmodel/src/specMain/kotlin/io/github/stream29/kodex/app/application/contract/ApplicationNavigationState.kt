@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 
 /** One locally owned tab. Each opening has its own handle, even when reopening the same ID. */
 public sealed interface ApplicationTab {
@@ -14,7 +15,6 @@ public sealed interface ApplicationTab {
 
 public sealed interface ApplicationTabSelection {
     public data object NewSession : ApplicationTabSelection
-    public data object NewAcpSession : ApplicationTabSelection
     public data class SelectedTab(public val index: Int) : ApplicationTabSelection
 }
 
@@ -52,7 +52,7 @@ public data class ApplicationNavigationState(
 
     public val selectedApplicationTab: ApplicationTab?
         get() = when (selection) {
-            ApplicationTabSelection.NewSession, ApplicationTabSelection.NewAcpSession -> null
+            ApplicationTabSelection.NewSession -> null
             is ApplicationTabSelection.SelectedTab -> tabs[selection.index]
         }
 
@@ -67,6 +67,13 @@ public data class ApplicationNavigationState(
     /** Session management is available only on a root Agent's Session handle. */
     public val selectedSession: PersistedSessionViewModel?
         get() = selectedTab as? PersistedSessionViewModel
+
+    public val selectedSessionRef: SessionRef?
+        get() = when (val tab = selectedApplicationTab) {
+            is ApplicationTab.AcpSession -> SessionRef.Acp(tab.tab.sessionId)
+            is ApplicationTab.BuiltInAgent -> selectedRootAgentId?.let { SessionRef.BuiltIn(it) }
+            null -> null
+        }
 
     /** Resolves a selected Agent's session through its direct parent chain. */
     public val selectedRootAgentId: AgentId?

@@ -31,6 +31,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
 import kotlinx.rpc.RpcCall
 import kotlinx.rpc.RpcClient
 import kotlinx.rpc.registerService
@@ -217,7 +218,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 assertTrue(services.global.compareAndSetSettings(old, actual))
                 assertEquals(OpenAiModelId("test-model"), observed.settings.value.newSession.model)
                 assertEquals(OpenAiModelId("test-model"), draft.settings.value.model)
-                val cwd = SystemTemporaryDirectory.toString()
+                val cwd = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateWorkingDirectory(cwd)
                 val view = assertNotNull(withTimeout(5.seconds) {
                     draft.submit(draft.composer.update("no defaults barrier"), views::open)
@@ -268,7 +269,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 }
             }) {
                 val draft = RpcSessionDraft(home.toString(), views, global, this)
-                val capturedCwd = SystemTemporaryDirectory.toString()
+                val capturedCwd = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateWorkingDirectory(capturedCwd)
                 val revision = draft.composer.update("captured")
                 val submitting = async {
@@ -311,7 +312,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
         }) {
             val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
-                draft.updateWorkingDirectory(SystemTemporaryDirectory.toString())
+                draft.updateWorkingDirectory(Fs.resolve(SystemTemporaryDirectory).toString())
                 val revision = draft.composer.update("accepted")
                 val view = assertNotNull(withTimeout(5.seconds) { draft.submit(revision, views::open) })
                 running.await()
@@ -379,7 +380,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             }) {
                 val draft = RpcSessionDraft(home.toString(), views, global, this)
                 try {
-                    val cwd = SystemTemporaryDirectory.toString()
+                    val cwd = Fs.resolve(SystemTemporaryDirectory).toString()
                     draft.updateWorkingDirectory(cwd)
                     val revision = draft.composer.update("keep exact input")
                     assertFailsWith<IllegalStateException> {
@@ -516,7 +517,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals("/Users/alice", workspace.value.directory)
                     assertEquals(listOf(DirectoryQuery("~", "", "remote-mac")), validateQueries)
 
-                    val session = assertNotNull(vm.submit(rev))
+                    val session = assertIs<io.github.stream29.kodex.app.session.contract.CreatedSession.BuiltIn>(vm.submit(rev)).session
                     assertEquals("/Users/alice" to "remote-mac", createdEnvs[session.rootAgentId])
                     assertEquals("remote-mac", session.environmentId.value)
                     val agent = assertNotNull(session.rootAgent.value)

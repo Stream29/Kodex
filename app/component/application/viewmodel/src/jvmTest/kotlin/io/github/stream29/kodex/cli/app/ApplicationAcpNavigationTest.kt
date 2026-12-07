@@ -7,7 +7,9 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
+import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
@@ -15,14 +17,21 @@ import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
+import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.test.withRpcFrontend
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
+import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlin.test.*
 import kotlin.time.Instant
 
@@ -31,8 +40,6 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
         withAcpTabCommands { vm, acp ->
             val tab = assertNotNull(vm.openAcpSession(acp.existingId))
             tab.state.first { it.session != null }
-            val catalog = assertNotNull(vm.acpCatalog)
-            catalog.state.first { !it.loading }
             acp.beforeWrite = {
                 assertSame(tab, assertIs<ApplicationTab.AcpSession>(vm.navigation.value.tabs.single()).tab)
                 error("archive failed")
@@ -43,12 +50,9 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
             acp.beforeWrite = {
                 assertSame(tab, assertIs<ApplicationTab.AcpSession>(vm.navigation.value.tabs.single()).tab)
             }
-            val readsBeforeArchive = acp.catalogReads.value
             assertTrue(vm.closeAndArchiveAcpSession(tab))
             assertTrue(vm.navigation.value.tabs.isEmpty())
             acp.streamCancelled.await()
-            acp.catalogReads.first { it > readsBeforeArchive }
-            catalog.state.first { it.groups.flatMap { g -> g.directories }.flatMap { d -> d.sessions }.isEmpty() }
             val replacement = assertNotNull(vm.openAcpSession(acp.existingId))
             replacement.state.first { it.session?.archived == true }
             assertFalse(vm.closeAndArchiveAcpSession(tab))
@@ -60,18 +64,13 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
             assertTrue(vm.unarchiveAcpSession(replacement))
             assertFalse(replacement.state.value.session!!.archived)
             assertSame(replacement, assertIs<ApplicationTab.AcpSession>(vm.navigation.value.selectedApplicationTab).tab)
-            catalog.state.first { state ->
-                state.groups.flatMap { it.directories }.flatMap { it.sessions }.any { !it.archived }
-            }
             assertEquals(listOf("archive:true", "archive:false"), acp.writes)
             assertEquals(0, acp.stopCalls)
         }
     }
 
-    test("ACP Rename surfaces failures, updates tab and catalog synchronously with the command, and expires on tab closure") {
+    test("ACP Rename surfaces failures, updates its tab and expires on tab closure") {
         withAcpTabCommands { vm, acp ->
-            val catalog = assertNotNull(vm.acpCatalog)
-            catalog.state.first { !it.loading }
             val tab = assertNotNull(vm.openAcpSession(acp.existingId))
             tab.state.first { it.session != null }
             val popup = assertNotNull(vm.openRenameAcpSessionPopup(tab))
@@ -86,7 +85,6 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
             acp.beforeWrite = {}
             popup.viewModel.rename()
             assertEquals("Renamed ACP", tab.state.value.session!!.title)
-            catalog.state.first { it.groups.flatMap { g -> g.directories }.flatMap { d -> d.sessions }.any { it.title == "Renamed ACP" } }
             assertTrue(vm.dismissPopup(popup))
             val replacement = assertNotNull(vm.openRenameAcpSessionPopup(tab))
             assertTrue(vm.closeAcpTab(tab))
@@ -97,10 +95,8 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
         }
     }
 
-    test("ACP Delete checks Running on open and confirm, closes only its owner, and refreshes the catalog after success") {
+    test("ACP Delete checks Running on open and confirm and closes only its owner") {
         withAcpTabCommands { vm, acp ->
-            val catalog = assertNotNull(vm.acpCatalog)
-            catalog.state.first { !it.loading }
             val tab = assertNotNull(vm.openAcpSession(acp.existingId))
             tab.state.first { it.session != null }
             val retired = assertNotNull(vm.openDeleteAcpSessionPopup(tab))
@@ -116,7 +112,7 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
             acp.runtime.value = AcpSessionStateValue.Idle
             reopened.state.first { it.session?.state == AcpSessionStateValue.Idle }
             val popup = assertNotNull(vm.openDeleteAcpSessionPopup(reopened))
-            assertEquals(acp.existingId, popup.viewModel.sessionId)
+            assertEquals(SessionRef.Acp(acp.existingId), popup.viewModel.ref)
             acp.runtime.value = AcpSessionStateValue.Running("turn2", AcpRunningPhase.Started)
             reopened.state.first { it.session?.state is AcpSessionStateValue.Running }
             assertFalse(popup.viewModel.delete())
@@ -128,7 +124,6 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
             assertFalse(popup.viewModel.isActive)
             assertSame(ApplicationPopupState.Closed, vm.popup.value)
             assertTrue(vm.navigation.value.tabs.isEmpty())
-            catalog.state.first { it.groups.all { group -> group.directories.all { dir -> dir.sessions.isEmpty() } } }
             assertEquals(listOf("delete"), acp.writes)
         }
     }
@@ -185,7 +180,88 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
         }
     }
 
-    test("schedule navigation selects the correct tab kind and tracks current-session filtering") {
+    test("unified Sessions and Tasks dispatch same-number rename, archive and delete to the captured kind") {
+        withRpcFrontend {
+            create("Earlier session")
+            val builtIn = create("Built-in")
+            val id = builtIn.rootAgentId
+            val acp = NavigationAcpBusiness(AcpSessionId(id.value))
+            val builtinRef = SessionRef.BuiltIn(id)
+            val acpRef = SessionRef.Acp(acp.existingId)
+            val environmentId = builtIn.environmentId.value
+            val cwd = builtIn.settings.value.cwd
+            val nonce = MutableStateFlow(0L)
+            fun row(ref: SessionRef, name: String) = UnifiedSessionEntry(ref, name, cwd, environmentId,
+                false, false, false, false, false, TaskSessionStatus.Idle, true, null, null)
+            val rows = listOf(row(builtinRef, "Built-in"), row(acpRef, "ACP"))
+            val reads = object : ApplicationSessionCatalog {
+                override val environments = global.environments
+                override fun unifiedSessionCatalogNonce() = nonce
+                override suspend fun listSessionGroups() =
+                    listOf(UnifiedSessionGroupSummary(environmentId, cwd, null, false, true, false, false, false))
+                override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery) =
+                    UnifiedSessionGroupPage(environmentId, rows, 0)
+                override suspend fun listTaskSessions(query: UnifiedTasksQuery) = UnifiedTasksSnapshot(rows)
+                override suspend fun isCurrentRoot(id: AgentId) =
+                    services.global.isRootAgent(id)
+                override suspend fun open(id: AgentId, name: String?, environmentId: String) =
+                    sessions.open(id)
+                override suspend fun rename(id: AgentId, name: String) {
+                    assertEquals(builtIn.rootAgentId, id)
+                    builtIn.rename(name)
+                }
+            }
+            val vm = createApplicationViewModel(
+                sessions, drafts, { error("Unused Settings") }, { error("Unused Login") },
+                { _, _ -> error("Unused picker") }, NewSessionViewModelArguments(root.toString()), this,
+                sessionGroups = reads, acpBusiness = acp,
+            )
+            val catalog = assertNotNull(vm.sessionCatalog)
+            val tasks = assertNotNull(vm.tasksCatalog)
+            val sessionsJob = launch { catalog.observeGroups(flowOf(null)) { throw it } }
+            val tasksJob = launch { tasks.observeTasks { throw it } }
+            try {
+                catalog.state.first { it.visibleEntries(SessionGroupKey(environmentId, cwd)).size == 2 }
+                tasks.state.first { it.groups != null }
+                catalog.open(builtinRef)
+                tasks.open(acpRef)
+                assertEquals(acpRef, vm.navigation.value.selectedSessionRef)
+                tasks.rename(acpRef)
+                val renameAcp = assertIs<ApplicationPopupState.RenameSession>(vm.popup.value)
+                renameAcp.viewModel.updateDraftName("ACP renamed")
+                renameAcp.viewModel.rename()
+                assertEquals("Built-in", builtIn.name.value)
+                catalog.rename(builtinRef)
+                val renameBuiltIn = assertIs<ApplicationPopupState.RenameSession>(vm.popup.value)
+                renameBuiltIn.viewModel.updateDraftName("Built-in renamed")
+                renameBuiltIn.viewModel.rename()
+                builtIn.name.first { it == "Built-in renamed" }
+                tasks.setArchived(acpRef, true)
+                assertFalse(services.global.getSessionCatalog(true).single { it.rootAgentId == id }.archived)
+                catalog.setArchived(builtinRef, true)
+                assertTrue(services.global.getSessionCatalog(true).single { it.rootAgentId == id }.archived)
+                catalog.requestDelete(builtinRef)
+                val replaced = assertIs<ApplicationPopupState.DeleteSession>(vm.popup.value)
+                tasks.requestDelete(acpRef)
+                val delete = assertIs<ApplicationPopupState.DeleteSession>(vm.popup.value)
+                assertEquals(builtinRef, replaced.viewModel.ref)
+                assertEquals(acpRef, delete.viewModel.ref)
+                assertFailsWith<IllegalStateException> { replaced.viewModel.delete() }
+                assertTrue(delete.viewModel.delete())
+                assertTrue(services.global.isRootAgent(id))
+                catalog.requestDelete(builtinRef)
+                assertTrue(assertIs<ApplicationPopupState.DeleteSession>(vm.popup.value).viewModel.delete())
+                assertFalse(services.global.isRootAgent(id))
+                assertEquals(listOf("rename:ACP renamed", "archive:true", "delete"), acp.writes)
+            } finally {
+                sessionsJob.cancelAndJoin()
+                tasksJob.cancelAndJoin()
+                vm.shutdown()
+            }
+        }
+    }
+
+    test("schedule navigation selects the correct tab kind even when session IDs collide") {
         withRpcFrontend {
             create("Earlier built-in session")
             val rootId = create("Built-in").rootAgentId
@@ -213,121 +289,54 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val builtInTab = vm.openSession(rootId)
                 val catalog = assertNotNull(vm.schedulesCatalog)
-                catalog.setFilterCurrentSessionOnly(true)
                 val builtInState = catalog.state.first { !it.loading }
-                assertEquals(listOf(builtIn), builtInState.groups.single().items)
-                assertEquals(builtIn.record.target, builtInState.focus?.target)
+                assertEquals(listOf(builtIn.sessionRef, acp.sessionRef),
+                    builtInState.groups.single().directories.single().sessions.map { it.ref })
 
-                catalog.setFilterCurrentSessionOnly(false)
-                catalog.openTarget(acp)
+                catalog.open(acp.sessionRef)
                 val acpNavigation = vm.navigation.first { it.selectedApplicationTab is ApplicationTab.AcpSession }
                 assertEquals(acpId, assertIs<ApplicationTab.AcpSession>(acpNavigation.selectedApplicationTab).tab.sessionId)
-                catalog.setFilterCurrentSessionOnly(true)
-                val acpState = catalog.state.first { it.focus?.target == acp.record.target }
-                assertEquals(listOf(acp), acpState.groups.single().items)
-
-                assertTrue(vm.selectTab(builtInTab))
-                val back = catalog.state.first { it.focus?.target == builtIn.record.target }
-                assertEquals(listOf(builtIn), back.groups.single().items)
-
-                vm.openNewAcpSession()
-                assertTrue(catalog.state.first { it.focus == null }.groups.isEmpty())
+                catalog.open(builtIn.sessionRef)
+                assertSame(builtInTab, vm.navigation.value.selectedSession)
             } finally {
                 vm.shutdown()
             }
         }
     }
 
-    test("the catalog opens the reusable ACP draft, whose successful spawn opens the real tab") {
-        withRpcFrontend {
-            val acp = NavigationAcpBusiness(AcpSessionId(1))
+    test("the singleton draft submits exactly once to ACP and preserves text after failure") {
+        withRpcFrontend(additionalDaemons = listOf("remote-linux")) {
+            val acp = NavigationAcpBusiness(AcpSessionId(1), environmentId = "remote-linux")
             val vm = createApplicationViewModel(
-                sessions, drafts, { error("Unused Settings") }, { error("Unused Login") },
+                sessions, DefaultNewSessionViewModelFactory(views, sessions, global, this, acp),
+                { error("Unused Settings") }, { error("Unused Login") },
                 { _, _ -> error("Unused picker") }, NewSessionViewModelArguments(root.toString()), this,
                 acpBusiness = acp,
             )
             try {
-                val catalog = assertNotNull(vm.acpCatalog)
-                catalog.state.first { !it.loading }
-                catalog.requestNewSession()
-                vm.navigation.first { it.selection == ApplicationTabSelection.NewAcpSession }
-                val draft = assertNotNull(vm.newAcpSession)
-                draft.state.first { !it.loading && it.selectedClient?.id == acp.defaultClientId }
-                draft.setWorkingDirectory("/workspace")
-                draft.setInitialPrompt("pending prompt")
-
-                catalog.openSession(acp.existingId)
-                vm.navigation.first { (it.selectedApplicationTab as? ApplicationTab.AcpSession)?.tab?.sessionId == acp.existingId }
-                vm.openNewAcpSession()
-                assertSame(draft, vm.newAcpSession)
-                assertSame(catalog, vm.acpCatalog)
-                assertEquals("pending prompt", draft.state.value.initialPrompt)
-                assertEquals(0, acp.spawnCalls)
-                assertTrue(vm.closeAcpTab(acp.existingId))
-                assertEquals(ApplicationTabSelection.NewAcpSession, vm.navigation.value.selection)
-
-                draft.state.first { it.canSend }
-                draft.submit(draft.state.value.revision)
-                val nav = vm.navigation.first { it.selectedApplicationTab is ApplicationTab.AcpSession }
-                val tab = assertIs<ApplicationTab.AcpSession>(nav.tabs.single()).tab
-                assertEquals(acp.spawnedId, tab.sessionId)
+                val draft = vm.newSession
+                val target = WorkspaceTarget.AcpClient(acp.defaultClientId, "remote-linux")
+                draft.workspaceTargets.first { options -> options.any { it.target == target && it.online } }
+                draft.selectWorkspace(target, "/workspace")
+                draft.acpConfiguration.first { it?.online == true }
+                draft.setAcpConfigOverride(target, "model", "review")
+                val stale = draft.composer.update("stale")
+                val current = draft.composer.update(" pending prompt ")
+                assertNull(vm.submitNewSession(stale))
+                acp.spawnFailure = IllegalStateException("spawn rejected")
+                assertEquals("spawn rejected", assertFailsWith<IllegalStateException> { vm.submitNewSession(current) }.message)
+                assertEquals(" pending prompt ", draft.composer.state.value.text)
+                assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
+                acp.spawnFailure = null
+                val accepted = assertIs<ApplicationTab.AcpSession>(vm.submitNewSession(current))
+                assertSame(accepted, vm.navigation.value.selectedApplicationTab)
+                assertEquals(acp.spawnedId, accepted.tab.sessionId)
+                assertEquals(listOf(AcpPromptPart.Text(" pending prompt ")), acp.spawnParts)
+                assertEquals(mapOf("model" to "review"), acp.spawnOverrides)
+                assertEquals("/workspace", acp.spawnedCwd)
+                assertEquals("", draft.composer.state.value.text)
+                assertNull(vm.submitNewSession(current))
                 assertEquals(1, acp.spawnCalls)
-                catalog.state.first { state ->
-                    state.groups.any { group ->
-                        group.directories.any { directory -> directory.sessions.any { it.sessionId == acp.spawnedId } }
-                    }
-                }
-            } finally {
-                vm.shutdown()
-            }
-        }
-    }
-
-    test("the ACP launcher resolves home on its daemon and the shared picker changes only the ACP draft") {
-        withRpcFrontend(additionalDaemons = listOf("remote-linux")) {
-            val acp = NavigationAcpBusiness(
-                AcpSessionId(1), environmentName = "Fixture daemon remote-linux", environmentId = "remote-linux",
-            )
-            val picked = mutableListOf<Pair<String, String>>()
-            val daemonBrowser = object : DirectoryPickerBrowser {
-                override suspend fun validate(directory: String) = DirectoryPickerValidationResult.Success(directory)
-                override suspend fun load(directory: String): DirectoryPickerLoadResult =
-                    DirectoryPickerLoadResult.Success(DirectoryPickerListing(
-                        if (directory == "~") "/remote/home" else directory,
-                        emptyList(), parentDirectory = null, childNames = emptyMap(),
-                    ))
-            }
-            val vm = createApplicationViewModel(
-                sessions, drafts, { error("Unused Settings") }, { error("Unused Login") },
-                { directory, id ->
-                    picked += directory to id
-                    createDirectoryPickerViewModel(directory, object : DirectoryPickerDependencies {
-                        override val browser = daemonBrowser
-                    }, this, environmentId = id)
-                },
-                NewSessionViewModelArguments(root.toString()), this, acpBusiness = acp,
-            )
-            try {
-                val builtInCwd = vm.newSession.settings.value.cwd
-                vm.openNewAcpSession()
-                val draft = assertNotNull(vm.newAcpSession)
-                draft.state.first { !it.loading && it.cwd == "/remote/home" }
-                val catalog = assertNotNull(vm.acpCatalog)
-                catalog.state.first { !it.loading }
-                catalog.requestNewSessionForClient(acp.defaultClientId, "/workspace")
-                draft.state.first { it.cwd == "/workspace" }
-                val popup = assertNotNull(vm.openNewAcpWorkingDirectoryPopup())
-                assertEquals("/workspace" to "remote-linux", picked.last())
-                assertTrue(("~" to "remote-linux") in picked)
-                assertTrue(picked.all { (_, daemon) -> daemon == "remote-linux" })
-                popup.viewModel.select("/picked")
-                assertEquals("/picked", draft.state.value.cwd)
-                assertEquals(builtInCwd, vm.newSession.settings.value.cwd)
-
-                val stale = assertNotNull(vm.openNewAcpWorkingDirectoryPopup())
-                vm.selectNewSession()
-                stale.viewModel.select("/stale")
-                assertEquals("/picked", draft.state.value.cwd)
             } finally {
                 vm.shutdown()
             }
@@ -335,18 +344,20 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
     }
 
     test("configured ACP workspace picker switches daemon browsers and commits only on confirm") {
-        withRpcFrontend {
+        withRpcFrontend(additionalDaemons = listOf("primary", "remote")) {
             fun profile(id: String, daemon: String, online: Boolean = true) = AcpClientConfig(
                 id, id, daemon, daemon, "agy", online = online, updatedAt = Instant.fromEpochMilliseconds(0),
             )
-            val daily = profile("daily", "local")
+            val daily = profile("daily", "primary")
             val review = profile("review", "remote")
             val sameDaemon = profile("alternate", "remote")
-            val offline = profile("offline", "offline", online = false)
-            val acp = NavigationAcpBusiness(AcpSessionId(1), clients = listOf(daily, review, sameDaemon, offline))
+            val offline = profile("offline", "primary", online = false)
+            val profiles = mutableListOf(daily, review, sameDaemon, offline)
+            val acp = NavigationAcpBusiness(AcpSessionId(1), clients = profiles)
             val browsed = mutableListOf<Pair<String, String>>()
             val vm = createApplicationViewModel(
-                sessions, drafts, { error("Unused Settings") }, { error("Unused Login") },
+                sessions, DefaultNewSessionViewModelFactory(views, sessions, global, this, acp),
+                { error("Unused Settings") }, { error("Unused Login") },
                 { path, id ->
                     browsed += path to id
                     createDirectoryPickerViewModel(path, object : DirectoryPickerDependencies {
@@ -361,33 +372,54 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
                 NewSessionViewModelArguments(root.toString()), this, acpBusiness = acp,
             )
             try {
-                vm.openNewAcpSession()
-                val draft = assertNotNull(vm.newAcpSession)
-                draft.state.first { !it.loading && it.selectedClient == daily && it.cwd.isNotBlank() }
-                draft.setWorkingDirectory("/original")
-                val cancelled = assertNotNull(vm.openNewAcpWorkingDirectoryPopup())
-                val browse = assertIs<WorkspaceDirectoryViewModel>(cancelled.viewModel)
-                val original = browse.picker
-                assertEquals("/original" to "local", browsed.last())
-                browse.chooseEnvironment(offline.id)
-                assertSame(original, browse.picker)
-                browse.chooseEnvironment(review.id)
+                vm.openNewSession("primary", "/original")
+                val draft = vm.newSession
+                val revision = draft.composer.update("preserved")
+                val originalWorkspace = draft.workspace!!.value
+                val dailyTarget = WorkspaceTarget.AcpClient(daily.id, "primary")
+                val remoteTarget = WorkspaceTarget.AcpClient(review.id, "remote")
+                val alternateTarget = WorkspaceTarget.AcpClient(sameDaemon.id, "remote")
+                draft.workspaceTargets.first { choices -> choices.any { it.target == dailyTarget && it.online } }
+                val cancelled = vm.openWorkingDirectoryPopup(draft)
+                val browse = assertIs<TargetDirectoryViewModel>(cancelled.viewModel)
+                val original = browse.draft.value
+                assertEquals("/original" to "primary", browsed.last())
+                browse.chooseTarget(WorkspaceTarget.AcpClient(offline.id, "primary"))
+                assertSame(original, browse.draft.value)
+                browse.chooseTarget(dailyTarget)
+                assertEquals("/original" to "primary", browsed.last())
+                browse.chooseTarget(remoteTarget)
                 assertEquals("~" to "remote", browsed.last())
                 assertFalse(browse.select(original, "/stale"))
                 assertTrue(vm.dismissPopup(cancelled))
-                assertEquals(daily, draft.state.value.selectedClient)
-                assertEquals("/original", draft.state.value.cwd)
+                assertEquals(originalWorkspace, draft.workspace!!.value)
 
-                val confirm = assertNotNull(vm.openNewAcpWorkingDirectoryPopup())
-                val picker = assertIs<WorkspaceDirectoryViewModel>(confirm.viewModel)
-                picker.chooseEnvironment(review.id)
-                picker.chooseEnvironment(sameDaemon.id)
-                assertEquals(sameDaemon.id, picker.draft.value.environmentId)
-                assertEquals("remote", picker.picker.environmentId)
-                assertEquals(daily, draft.state.value.selectedClient)
-                assertTrue(picker.select(picker.picker, "/remote/home/project"))
-                assertEquals(sameDaemon.id, draft.state.value.selectedClient?.id)
-                assertEquals("/remote/home/project", draft.state.value.cwd)
+                val confirm = vm.openWorkingDirectoryPopup(draft)
+                val picker = assertIs<TargetDirectoryViewModel>(confirm.viewModel)
+                picker.chooseTarget(remoteTarget)
+                picker.picker.state.first { it.loadState is DirectoryPickerLoadState.Ready }
+                picker.chooseTarget(alternateTarget)
+                assertEquals("/remote/home" to "remote", browsed.last())
+                assertEquals(originalWorkspace, draft.workspace!!.value)
+                val selection = picker.draft.value
+                selection.picker.navigateTo("/remote/home/project")
+                val validated = kotlinx.coroutines.coroutineScope {
+                    val effect = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                        assertIs<DirectoryPickerEffect.DirectorySelected>(selection.picker.effects.first()).directory
+                    }
+                    selection.picker.confirm()
+                    effect.await()
+                }
+                assertTrue(picker.select(selection, validated))
+                vm.dismissPopup(confirm)
+                assertEquals(alternateTarget, draft.workspace!!.value.selectedTarget)
+                assertEquals("/remote/home/project", draft.workspace!!.value.directory)
+                assertEquals("preserved", draft.composer.state.value.text)
+                profiles[2] = profiles[2].copy(online = false)
+                draft.refreshWorkspaceTargets()
+                draft.acpConfiguration.first { it?.target == alternateTarget && !it.online }
+                assertNull(vm.submitNewSession(revision))
+                assertEquals(0, acp.spawnCalls)
             } finally {
                 vm.shutdown()
             }
@@ -437,6 +469,10 @@ private class NavigationAcpBusiness(
     val streamCancelled = CompletableDeferred<Unit>()
     var spawnCalls = 0
         private set
+    var spawnFailure: Exception? = null
+    var spawnParts: List<AcpPromptPart>? = null
+    var spawnOverrides = emptyMap<String, String>()
+    var spawnedCwd: String? = null
     var stopCalls = 0
         private set
     private val environment = AcpEnvironmentSummary(environmentName, online = true)
@@ -450,7 +486,7 @@ private class NavigationAcpBusiness(
     var beforeWrite: suspend () -> Unit = {}
 
     override suspend fun listEnvironments() = listOf(environment)
-    override suspend fun listClientConfigs() = clients
+    override suspend fun listClientConfigs() = clients.toList()
     override suspend fun listSessions(environmentName: String?, includeArchived: Boolean) = buildList {
         catalogReads.value++
         if (!deleted) add(getSession(existingId))
@@ -470,6 +506,10 @@ private class NavigationAcpBusiness(
         clientConfigId: String, cwd: String,
         configOverrides: Map<String, String>, initialParts: List<AcpPromptPart>?,
     ): AcpSessionSummary {
+        spawnFailure?.let { throw it }
+        spawnParts = initialParts
+        spawnOverrides = configOverrides
+        spawnedCwd = cwd
         spawnedClient = clients.single { it.id == clientConfigId }
         spawnCalls++
         return getSession(spawnedId)

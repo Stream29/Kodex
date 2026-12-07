@@ -33,12 +33,11 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertTrue(vm.navigation.value.tabs.isEmpty())
             assertNull(vm.navigation.value.selectedSession)
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
-            assertNull(vm.acpCatalog)
-            assertNull(vm.newAcpSession)
-            vm.openNewAcpSession()
+            assertNotNull(vm.tasksCatalog)
+            assertNull(singleton.acpConfiguration.value)
             assertNull(vm.openAcpSession(AcpSessionId(1)))
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
-            repeat(3) { vm.selectNewSession() }
+            repeat(3) { vm.openNewSession() }
             assertNull(vm.submitNewSession(singleton.composer.state.value.revision))
             vm.withMountedCatalog { catalog -> assertTrue(catalog.state.value.groups.orEmpty().isEmpty()) }
             assertSame(singleton, vm.newSession)
@@ -60,13 +59,13 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             composer.update(" \n unsent draft \n ", 4)
             val input = composer.state.value
             vm.selectTab(tab)
-            vm.selectNewSession()
+            vm.openNewSession()
             assertSame(singleton, vm.newSession)
             assertSame(composer, singleton.composer)
             assertSame(configuration, singleton.runtimeConfiguration)
             assertEquals(input, composer.state.value)
             assertEquals(cwd, singleton.settings.value.cwd)
-            val created = assertNotNull(vm.submitNewSession(input.revision))
+            val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
             assertSame(created, vm.navigation.value.selectedSession)
             assertEquals(listOf(tab, created), vm.navigation.value.builtInTabs)
             assertEquals(cwd, created.settings.value.cwd)
@@ -87,14 +86,14 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             Fs.createDirectories(targetPath)
             val target = Fs.resolve(targetPath).toString()
             val originalCwd = root.settings.value.cwd
-            vm.selectNewSessionInDirectory(target)
+            vm.openNewSession(cwd = target)
             draft.settings.first { it.cwd == target }
             assertSame(draft, vm.newSession)
             assertEquals(input, draft.composer.state.value)
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             assertEquals(listOf(root), vm.navigation.value.builtInTabs)
             assertEquals(originalCwd, root.settings.value.cwd)
-            val created = assertNotNull(vm.submitNewSession(input.revision))
+            val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
             assertEquals(target, created.settings.value.cwd)
             // The same draft resets to the launch directory, not the selected group's directory.
             draft.settings.first { it.cwd == Fs.resolve(home).toString() }
@@ -132,7 +131,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                 draft.composer.update("remote group prompt")
                 val input = draft.composer.state.value
 
-                vm.selectNewSessionInDirectory(target, "remote-linux")
+                vm.openNewSession("remote-linux", target)
                 assertEquals("remote-linux", draft.environmentId.value)
                 draft.settings.first { it.cwd == target }
                 assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
@@ -143,15 +142,14 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                 assertEquals("remote-linux", pickerPopup.viewModel.picker.environmentId)
                 assertTrue(vm.dismissPopup(pickerPopup))
 
-                val created = assertNotNull(vm.submitNewSession(input.revision))
+                val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
                 assertEquals("remote-linux", created.environmentId.value)
                 assertEquals(target, created.settings.value.cwd)
 
                 assertEquals("remote-linux", draft.environmentId.value)
                 draft.settings.first { it.cwd == "/home/remote-linux" }
 
-                // selectNewSessionInEnvironment resolves the remote environment's home directory!
-                vm.selectNewSessionInEnvironment("remote-mac")
+                vm.openNewSession("remote-mac")
                 assertEquals("remote-mac", draft.environmentId.value)
                 draft.settings.first { it.cwd == "/home/remote-mac" }
             } finally {
@@ -237,7 +235,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val singleton = vm.newSession
             singleton.composer.update("accepted")
             try {
-                val tab = assertNotNull(vm.submitNewSession(singleton.composer.state.value.revision))
+                val tab = assertNotNull(vm.submitNewSession(singleton.composer.state.value.revision)).builtInSession()
                 running.await()
                 val settings = vm.openSettingsPopup(null, SettingsPage.NewSession)
                 val login = vm.openLoginPopup(settings)

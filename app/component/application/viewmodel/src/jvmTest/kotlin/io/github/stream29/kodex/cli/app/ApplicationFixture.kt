@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
@@ -57,7 +58,8 @@ internal suspend fun <T> ApplicationViewModel.withMountedCatalog(
 /** Real singleton submission; ordinary ownership tests start from an idle persisted Session. */
 internal suspend fun ApplicationViewModel.submitTestSession(text: String = "fixture first message"): PersistedSessionViewModel {
     newSession.composer.update(text, text.length)
-    val session = checkNotNull(submitNewSession(newSession.composer.state.value.revision))
+    val session = (submitNewSession(newSession.composer.state.value.revision) as ApplicationTab.BuiltInAgent)
+        .tab as PersistedSessionViewModel
     val agent = checkNotNull(session.rootAgent.value)
     // running initially projects false before the asynchronous resume request arrives.
     // Observe this fixture's answer first instead of racing that initial value.
@@ -65,6 +67,9 @@ internal suspend fun ApplicationViewModel.submitTestSession(text: String = "fixt
     agent.running.first { !it }
     return session
 }
+
+internal fun ApplicationTab.builtInSession(): PersistedSessionViewModel =
+    (this as ApplicationTab.BuiltInAgent).tab as PersistedSessionViewModel
 
 internal fun applicationClient(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
