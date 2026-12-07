@@ -351,10 +351,12 @@ val offscreenSessionGroupsTest by testSuite {
             fun indicators() = scene.nodes().count {
                 it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo) == ProgressBarRangeInfo.Indeterminate
             }
-            scene.settle(waitForIdle = false) { scene.hasDescription("Mac") && indicators() == 1 }
+            scene.settle(waitForIdle = false) { scene.hasText("Mac") && indicators() == 1 }
+            val collapsedTitleLeft = scene.text("Mac").boundsInWindow.left
             assertEquals("Collapsed; Running", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
             scene.clickDescription("Mac")
             scene.settle(waitForIdle = false) { scene.hasDescription("/running (Mac)") && indicators() == 1 }
+            assertEquals(collapsedTitleLeft, scene.text("Mac").boundsInWindow.left, "Running indicator must not shift the device title")
             assertEquals("Expanded; Running", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
             assertEquals("Collapsed; Running", scene.control("/running (Mac)").config.getOrNull(SemanticsProperties.StateDescription))
             scene.clickDescription("/running (Mac)")
@@ -470,7 +472,7 @@ val offscreenSessionGroupsTest by testSuite {
             val rows = listOf(
                 SessionGroupRow.EnvironmentHeader(
                     environmentId = "local",
-                    title = "local (localhost)",
+                    title = "local",
                     status = EnvironmentStatus.Online,
                     expanded = true,
                     hasRunning = false,
@@ -484,7 +486,7 @@ val offscreenSessionGroupsTest by testSuite {
                     showArchived = false,
                     hasRunning = false,
                     environmentId = "local",
-                    environmentLabel = "local (localhost)",
+                    environmentLabel = "local",
                     environmentStatus = EnvironmentStatus.Online,
                 ),
                 SessionGroupRow.Entry(
@@ -540,7 +542,7 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.settle {
                     scene.hasText("Local build") &&
                         scene.hasText("Mac iOS test") &&
-                        scene.hasText("local (localhost)") &&
+                        scene.hasText("local") &&
                         scene.hasText("MacBook Pro") &&
                         scene.hasText("(offline)")
                 }
@@ -552,14 +554,19 @@ val offscreenSessionGroupsTest by testSuite {
                     "Expanded; Offline",
                     scene.control("$sharedPath (MacBook Pro)").config.getOrNull(SemanticsProperties.StateDescription),
                 )
-                val localHeader = scene.control("local (localhost)").boundsInWindow
+                val localHeader = scene.control("local").boundsInWindow
                 val macHeader = scene.control("MacBook Pro").boundsInWindow
                 val macDirectory = scene.control("$sharedPath (MacBook Pro)").boundsInWindow
                 assertEquals(localHeader.left, macHeader.left)
+                assertEquals(
+                    scene.text("local").boundsInWindow.left,
+                    scene.text("MacBook Pro").boundsInWindow.left,
+                    "Device titles must start at the same x even when their lengths and statuses differ",
+                )
                 assertTrue(macHeader.left < macDirectory.left)
                 assertTrue(macDirectory.left < scene.control("Mac iOS test").boundsInWindow.left)
-                scene.clickDescription("New session in local (localhost)")
-                scene.clickDescription("New session in $sharedPath (local (localhost))")
+                scene.clickDescription("New session in local")
+                scene.clickDescription("New session in $sharedPath (local)")
                 scene.clickDescription("New session in $sharedPath (MacBook Pro)")
                 assertEquals(listOf("local"), createdInEnvs)
                 assertEquals(

@@ -239,13 +239,10 @@ private fun SessionEnvironmentHeader(
             Spacer(Modifier.width(4.dp))
             EnvironmentStatusDot(environmentStatusDotColor(header.status, colors))
             Spacer(Modifier.width(6.dp))
-            if (!header.expanded && header.hasRunning) {
-                RunningSpinner()
-                Spacer(Modifier.width(4.dp))
-            }
+            // Fill the remaining width so the button cannot center short titles and shift the leading icons.
             Text(
                 header.title,
-                Modifier.weight(1f, fill = false),
+                Modifier.weight(1f),
                 color = if (isWarningStatus) colors.error else colors.onSurface,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
@@ -261,8 +258,12 @@ private fun SessionEnvironmentHeader(
                     maxLines = 1,
                 )
             }
-            Spacer(Modifier.weight(1f))
             if (!header.expanded) {
+                if (header.hasRunning) {
+                    Spacer(Modifier.width(4.dp))
+                    RunningSpinner()
+                }
+                Spacer(Modifier.width(4.dp))
                 Text(
                     header.directoryCount.toString(),
                     color = colors.outline,
