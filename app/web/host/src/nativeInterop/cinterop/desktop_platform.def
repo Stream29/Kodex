@@ -3,6 +3,7 @@ linkerOpts.mingw = -lbcrypt
 ---
 #include <stdint.h>
 #include <signal.h>
+#include <stdlib.h>
 
 static volatile sig_atomic_t kodex_desktop_signal_value;
 static void kodex_desktop_signal_handler(int value) { kodex_desktop_signal_value = value; }
@@ -40,9 +41,31 @@ static inline void kodex_desktop_install_signals(void) {
 static inline int kodex_desktop_random(void *data, int count) {
     return BCryptGenRandom(NULL, (PUCHAR)data, (ULONG)count, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 ? 0 : -1;
 }
+static inline intptr_t kodex_desktop_cache_lock(const char *path) {
+    int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (units == 0) return -1;
+    WCHAR *wide = (WCHAR *)malloc(units * sizeof(WCHAR));
+    if (!wide) return -1;
+    int converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, units);
+    HANDLE file = converted == 0 ? INVALID_HANDLE_VALUE : CreateFileW(
+        wide, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    OVERLAPPED offset = {0};
+    if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset)) return (intptr_t)file;
+    CloseHandle(file);
+    return -1;
+}
+
+static inline void kodex_desktop_cache_unlock(intptr_t handle) {
+    CloseHandle((HANDLE)handle);
+}
+
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 static inline void kodex_desktop_install_signals(void) {
@@ -64,5 +87,18 @@ static inline int kodex_desktop_random(void *data, int count) {
     }
     close(fd);
     return 0;
+}
+static inline intptr_t kodex_desktop_cache_lock(const char *path) {
+    int fd = open(path, O_CREAT | O_CLOEXEC | O_RDWR, 0600);
+    if (fd < 0) return -1;
+    int result;
+    do { result = flock(fd, LOCK_EX); } while (result < 0 && errno == EINTR);
+    if (result == 0) return fd;
+    close(fd);
+    return -1;
+}
+
+static inline void kodex_desktop_cache_unlock(intptr_t handle) {
+    close((int)handle);
 }
 #endif

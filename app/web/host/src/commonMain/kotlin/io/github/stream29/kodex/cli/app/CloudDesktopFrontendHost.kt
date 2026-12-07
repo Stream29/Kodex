@@ -4,6 +4,7 @@ import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.header as clientHeader
@@ -18,14 +19,12 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.request.path
+import io.ktor.server.request.uri
 import io.ktor.server.response.header
 import io.ktor.server.response.respondRedirect
-import io.ktor.server.response.respondSource
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.RoutingHandler
 import io.ktor.server.routing.get
-import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import kotlinx.coroutines.CancellationException
@@ -42,7 +41,6 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.io.Source
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -71,9 +69,12 @@ private class RelayBackend(backendUrl: String, token: String, backendLabel: Stri
     val sessionUrl = "${endpoint.httpBaseUrl}/api/v1/auth/session"
 }
 
+private class VerifiedRelayBackend(val backend: RelayBackend, val businessProtocol: String)
+
 internal fun frontendAssetPath(path: String): Boolean =
     path.isNotEmpty() &&
         !path.startsWith('/') &&
+        ".." !in path &&
         '\u0000' !in path &&
         '\\' !in path &&
         path.split('/').all { AssetSegmentPattern.matches(it) && it != "." && it != ".." }
@@ -118,7 +119,7 @@ private fun parseUpstreamSessionObject(body: String): JsonObject {
         ?: error("Upstream session response is not a valid JSON object.")
 }
 
-private fun validatePreflightSession(root: JsonObject) {
+private fun validatePreflightSession(root: JsonObject): String {
     val authenticated = (root["authenticated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
     if (authenticated == false) throw DesktopFrontendAuthenticationRequiredException(
         "Cloud backend rejected host authentication.",
@@ -128,9 +129,10 @@ private fun validatePreflightSession(root: JsonObject) {
     check(protocol == BackendBusinessProtocol) {
         "Cloud backend business protocol (${protocol ?: "missing"}) is incompatible with this client ($BackendBusinessProtocol)."
     }
+    return protocol
 }
 
-private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBackend) {
+private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBackend): VerifiedRelayBackend {
     val response = withContext(Dispatchers.Default) {
         try {
             http.clientRequest(backend.sessionUrl) {
@@ -151,7 +153,7 @@ private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBacken
     check(response.status.value in 200..299) {
         "Cloud backend preflight failed (HTTP ${response.status.value})."
     }
-    validatePreflightSession(parseUpstreamSessionObject(response.bodyAsText()))
+    return VerifiedRelayBackend(backend, validatePreflightSession(parseUpstreamSessionObject(response.bodyAsText())))
 }
 
 private fun mergeHostManagedSessionJson(
@@ -174,23 +176,20 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
     backendUrl: String,
     token: String,
     backendLabel: String,
-    openResource: (String) -> Source?,
     newSecret: () -> String,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
-): R = withDesktopRelay(RelayBackend(backendUrl, token, backendLabel), null, openResource, newSecret, block)
+): R = withDesktopRelay(RelayBackend(backendUrl, token, backendLabel), null, newSecret, block)
 
 public actual suspend fun <R> withCloudDesktopConnectHost(
     defaultBackendUrl: String?,
     login: DesktopConnectLogin,
-    openResource: (String) -> Source?,
     newSecret: () -> String,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
-): R = withDesktopRelay(null, DesktopConnectOptions(defaultBackendUrl, login), openResource, newSecret, block)
+): R = withDesktopRelay(null, DesktopConnectOptions(defaultBackendUrl, login), newSecret, block)
 
 private suspend fun <R> withDesktopRelay(
     configuredBackend: RelayBackend?,
     connectOptions: DesktopConnectOptions?,
-    openResource: (String) -> Source?,
     newSecret: () -> String,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
 ): R = coroutineScope {
@@ -200,11 +199,9 @@ private suspend fun <R> withDesktopRelay(
         "Desktop host secrets must be 64-character lowercase hex strings."
     }
     require(ticket != sessionSecret) { "Desktop host launch ticket and session secret must differ." }
-    check(openResource("index.html")?.use { true } == true) { "Embedded website unavailable." }
-
     val relayLaunchRoute = if (connectOptions == null) DesktopRelayLaunchRoute else DesktopConnectRelayPath
     val relayLaunchPath = "$relayLaunchRoute?ticket=$ticket"
-    val relayBackend = MutableStateFlow(configuredBackend)
+    val relayBackend = MutableStateFlow<VerifiedRelayBackend?>(null)
     val connectSecrets = connectOptions?.let {
         List(3) { newSecret() }.also { secrets ->
             require(secrets.all(SecretHexPattern::matches) && (secrets + ticket + sessionSecret).toSet().size == 5) {
@@ -214,14 +211,16 @@ private suspend fun <R> withDesktopRelay(
     }
 
     // Short-lived HTTP client for session probes.
-    val probeHttp = HttpClient {
+    val probeHttp = createPlatformHttpClient {
         followRedirects = false
         install(HttpTimeout) {
             connectTimeoutMillis = 10_000
             requestTimeoutMillis = 15_000
         }
     }
-    val businessHttp = newDesktopBusinessHttpClient()
+    val businessHttp = newDesktopUpstreamHttpClient()
+    val staticHttp = newDesktopStaticHttpClient()
+    val staticProxy = DesktopStaticProxy(staticHttp, ::desktopWebCacheRoot)
 
     val connectJob = connectOptions?.let { Job(coroutineContext.job) }
     val connect = if (connectOptions != null) {
@@ -235,9 +234,9 @@ private suspend fun <R> withDesktopRelay(
             relayLaunchPath = relayLaunchPath,
             activateRelay = { endpoint, token ->
                 val backend = RelayBackend(endpoint, token, parseNormalizedBackendEndpoint(endpoint).authority)
-                preflightRelayBackend(probeHttp, backend)
+                val verified = preflightRelayBackend(probeHttp, backend)
                 connectOptions.login.save(backend.endpoint.httpBaseUrl, backend.token)
-                relayBackend.value = backend
+                relayBackend.value = verified
             },
         )
     } else {
@@ -253,14 +252,15 @@ private suspend fun <R> withDesktopRelay(
     val engine = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
         routing {
             connect?.installRoutes(this) { effectivePort() }
-            installDesktopBusinessRoutes(businessHttp, ::newDesktopBusinessHttpClient) {
+            installDesktopBusinessRoutes(
+                businessHttp, ::newDesktopUpstreamHttpClient,
+                secureResponse = { desktopSecurityHeaders(effectivePort()) },
+            ) {
                 val port = effectivePort()
-                desktopSecurityHeaders(port)
                 val post = request.local.method == HttpMethod.Post
                 if (!acceptsLoopbackRequest(port, originRequired = post) ||
                     (!post && request.headers[HttpHeaders.Origin] == null &&
-                        request.headers.getAll("Sec-Fetch-Site")?.singleOrNull() != "same-origin") ||
-                    (post && request.headers.getAll("X-Kodex-Protocol")?.singleOrNull() != BackendBusinessProtocol)
+                        request.headers.getAll("Sec-Fetch-Site")?.singleOrNull() != "same-origin")
                 ) {
                     respondDesktopJson(HttpStatusCode.Forbidden, desktopErrorJson("Loopback request rejected."))
                     null
@@ -270,7 +270,9 @@ private suspend fun <R> withDesktopRelay(
                         respondDesktopJson(HttpStatusCode.Unauthorized, desktopErrorJson("Desktop host session required."))
                         null
                     } else {
-                        DesktopBusinessUpstream(backend.endpoint.httpBaseUrl, backend.token)
+                        DesktopBusinessUpstream(
+                            backend.backend.endpoint.httpBaseUrl, backend.backend.token, backend.businessProtocol,
+                        )
                     }
                 }
             }
@@ -321,6 +323,10 @@ private suspend fun <R> withDesktopRelay(
             get("/api/v1/auth/session") {
                 val port = call.effectivePort()
                 call.desktopSecurityHeaders(port)
+                if (call.request.uri.substringBefore('?') != "/api/v1/auth/session") {
+                    call.respondText("Not found.", status = HttpStatusCode.NotFound)
+                    return@get
+                }
                 if (!call.acceptsLoopbackRequest(port, originRequired = false)) {
                     call.respondDesktopJson(
                         HttpStatusCode.Forbidden,
@@ -328,7 +334,7 @@ private suspend fun <R> withDesktopRelay(
                     )
                     return@get
                 }
-                val backend = relayBackend.value
+                val backend = relayBackend.value?.backend
                 if (backend == null || !call.hasValidDesktopSession(sessionSecret)) {
                     call.respondDesktopJson(
                         HttpStatusCode.Unauthorized,
@@ -399,26 +405,15 @@ private suspend fun <R> withDesktopRelay(
                 )
             }
 
-            post("/api/v1/auth/login") {
-                call.desktopSecurityHeaders(call.effectivePort())
-                call.respondDesktopJson(
-                    HttpStatusCode.Forbidden,
-                    desktopErrorJson("Authentication is managed by the Kodex desktop host."),
-                )
-            }
-
-            post("/api/v1/auth/logout") {
-                call.desktopSecurityHeaders(call.effectivePort())
-                call.respondDesktopJson(
-                    HttpStatusCode.Forbidden,
-                    desktopErrorJson("Authentication is managed by the Kodex desktop host."),
-                )
-            }
-            // Never serve frontend assets or a SPA fallback for an unregistered API target.
-            route("/api/{unregistered...}") {
-                handle {
-                    call.desktopSecurityHeaders(call.effectivePort())
-                    call.respondText("Not found.", status = HttpStatusCode.NotFound)
+            for (path in listOf("/api/v1/auth/login", "/api/v1/auth/logout")) {
+                route(path) {
+                    handle {
+                        call.desktopSecurityHeaders(call.effectivePort())
+                        call.respondDesktopJson(
+                            HttpStatusCode.Forbidden,
+                            desktopErrorJson("Authentication is managed by the Kodex desktop host."),
+                        )
+                    }
                 }
             }
 
@@ -434,38 +429,37 @@ private suspend fun <R> withDesktopRelay(
                 }
             }
 
-            get("/") {
-                if (relayBackend.value == null) {
-                    call.desktopSecurityHeaders(call.effectivePort())
-                    call.respondText("Connect and sign in first.", status = HttpStatusCode.Forbidden)
-                    return@get
-                }
-                call.serveEmbeddedAsset(call.effectivePort(), "index.html", openResource)
-            }
-
-            get("/{path...}") {
+            val serveAsset: RoutingHandler = asset@{
                 val port = call.effectivePort()
-                val rawPath = call.request.path()
-                if (relayBackend.value == null || ".." in rawPath || '\\' in rawPath || '\u0000' in rawPath) {
-                    call.desktopSecurityHeaders(port)
-                    call.respondText("Not found.", status = HttpStatusCode.NotFound)
-                    return@get
+                call.desktopSecurityHeaders(port, cacheControl = "no-cache")
+                if (!call.acceptsLoopbackRequest(port, originRequired = false)) {
+                    call.respondDesktopJson(HttpStatusCode.Forbidden, desktopErrorJson("Loopback request rejected."))
+                    return@asset
                 }
-                val assetPath = call.parameters.getAll("path")?.joinToString("/").orEmpty().ifEmpty { "index.html" }
-                if (assetPath.substringBefore('/') == "api") {
-                    call.desktopSecurityHeaders(port)
+                val rawPath = call.request.uri.substringBefore('?')
+                val assetPath = if (rawPath == "/") "index.html" else rawPath.removePrefix("/")
+                if (!rawPath.startsWith('/') || !frontendAssetPath(assetPath) ||
+                    assetPath.substringBefore('/').equals("api", ignoreCase = true)
+                ) {
                     call.respondText("Not found.", status = HttpStatusCode.NotFound)
-                    return@get
+                    return@asset
                 }
-                call.serveEmbeddedAsset(port, assetPath, openResource)
+                val backend = relayBackend.value?.backend
+                if (backend == null || !call.hasValidDesktopSession(sessionSecret)) {
+                    call.respondDesktopJson(HttpStatusCode.Forbidden, desktopErrorJson("Desktop host session required."))
+                    return@asset
+                }
+                staticProxy.serve(call, backend.endpoint.httpBaseUrl, assetPath)
             }
+            get("/", serveAsset)
+            get("/{path...}", serveAsset)
         }
     }
 
     var primary: Throwable? = null
     try {
         // With configured credentials, preflight before listening or opening the window.
-        if (configuredBackend != null) preflightRelayBackend(probeHttp, configuredBackend)
+        if (configuredBackend != null) relayBackend.value = preflightRelayBackend(probeHttp, configuredBackend)
         engine.startSuspend()
         val port = engine.engine.resolvedConnectors().single().port
         resolvedPort = port
@@ -485,35 +479,11 @@ private suspend fun <R> withDesktopRelay(
             cleanup { connectJob?.cancelAndJoin() }
             cleanup { engine.stopSuspend() }
             cleanup { businessHttp.close() }
+            cleanup { staticHttp.close() }
             cleanup { probeHttp.close() }
         }
         if (primary != null && currentCoroutineContext().isActive) throw requireNotNull(primary)
     }
-}
-
-private suspend fun ApplicationCall.serveEmbeddedAsset(
-    port: Int,
-    path: String,
-    openResource: (String) -> Source?,
-) {
-    desktopSecurityHeaders(port)
-    if (!acceptsLoopbackRequest(port, originRequired = false)) {
-        respondDesktopJson(
-            HttpStatusCode.Forbidden,
-            desktopErrorJson("Loopback request rejected."),
-        )
-        return
-    }
-    if (!frontendAssetPath(path)) {
-        respondText("Not found.", status = HttpStatusCode.NotFound)
-        return
-    }
-    val resource = openResource(path)
-    if (resource == null) {
-        respondText("Not found.", status = HttpStatusCode.NotFound)
-        return
-    }
-    resource.use { respondSource(it, frontendAssetType(path)) }
 }
 
 internal fun ApplicationCall.acceptsLoopbackRequest(port: Int, originRequired: Boolean): Boolean {
@@ -522,7 +492,9 @@ internal fun ApplicationCall.acceptsLoopbackRequest(port: Int, originRequired: B
     val origins = request.headers.getAll(HttpHeaders.Origin)
     if (origins == null && originRequired) return false
     if (origins != null && origins.singleOrNull() != "http://$expectedHost") return false
-    return request.headers["Sec-Fetch-Site"] != "cross-site"
+    return request.headers.getAll("Sec-Fetch-Site")?.let {
+        it.size == 1 && it.single() in setOf("same-origin", "same-site", "none")
+    } ?: true
 }
 
 private fun ApplicationCall.hasValidDesktopSession(sessionSecret: String): Boolean {
@@ -530,8 +502,8 @@ private fun ApplicationCall.hasValidDesktopSession(sessionSecret: String): Boole
     return constantTimeEquals(cookie, sessionSecret)
 }
 
-private fun ApplicationCall.desktopSecurityHeaders(port: Int) {
-    response.header(HttpHeaders.CacheControl, "no-store")
+private fun ApplicationCall.desktopSecurityHeaders(port: Int, cacheControl: String = "no-store") {
+    response.header(HttpHeaders.CacheControl, cacheControl)
     response.header("X-Content-Type-Options", "nosniff")
     response.header("Referrer-Policy", "no-referrer")
     response.header("X-Frame-Options", "DENY")
@@ -545,20 +517,4 @@ private fun ApplicationCall.desktopSecurityHeaders(port: Int) {
 
 private suspend fun ApplicationCall.respondDesktopJson(status: HttpStatusCode, body: String) {
     respondText(text = body, contentType = ContentType.Application.Json, status = status)
-}
-
-private fun frontendAssetType(path: String): ContentType = when (path.substringAfterLast('.').lowercase()) {
-    "html" -> ContentType.Text.Html
-    "js", "mjs" -> ContentType.Application.JavaScript
-    "wasm" -> ContentType("application", "wasm")
-    "css" -> ContentType.Text.CSS
-    "json" -> ContentType.Application.Json
-    "svg" -> ContentType.Image.SVG
-    "png" -> ContentType.Image.PNG
-    "ico" -> ContentType("image", "x-icon")
-    "ttf" -> ContentType("font", "ttf")
-    "woff" -> ContentType("font", "woff")
-    "woff2" -> ContentType("font", "woff2")
-    "txt", "md" -> ContentType.Text.Plain
-    else -> ContentType.Application.OctetStream
 }

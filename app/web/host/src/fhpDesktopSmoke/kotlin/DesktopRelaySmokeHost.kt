@@ -20,7 +20,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.Buffer
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -41,12 +40,14 @@ val desktopRelaySmokeHost by testSuite {
                     it.readString().lineSequence().first { line -> line.startsWith("url=") }.substringAfter('=')
                 }
                 check(Regex("http://127\\.0\\.0\\.1:[0-9]+").matches(cloud))
-                val assets = smokeEnv("KODEX_FHP_DESKTOP_WEB")
                 var saved = false
                 val redirectToken = newDesktopSecret()
                 val redirectArrival = MutableStateFlow(0)
                 val redirectServer = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
                     routing {
+                        get("/index.html") {
+                            call.respondText("<title>Redirect smoke</title>", ContentType.Text.Html)
+                        }
                         get("/api/v1/auth/session") {
                             call.respondText("""{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""",
                                 ContentType.Application.Json)
@@ -77,13 +78,6 @@ val desktopRelaySmokeHost by testSuite {
                         requestApproval = { error("Use isolated password sign-in for this smoke") },
                         save = { url, token -> saved = url == cloud && token.isNotBlank() },
                     ),
-                    openResource = { path ->
-                        if (path == "index.html") Buffer().apply { writeString("<!doctype html><title>Desktop relay smoke</title>") }
-                        else if (path.startsWith("test/")) {
-                            val file = Path("$assets/${path.removePrefix("test/")}")
-                            if (SystemFileSystem.exists(file)) SystemFileSystem.source(file).buffered() else null
-                        } else null
-                    },
                     newSecret = ::newDesktopSecret,
                 ) {
                     val connectLaunch = it
@@ -92,7 +86,6 @@ val desktopRelaySmokeHost by testSuite {
                         val port = redirectServer.engine.resolvedConnectors().single().port
                         withCloudDesktopFrontendHost(
                             "http://127.0.0.1:$port", redirectToken, "test redirect endpoint",
-                            { path -> if (path == "index.html") Buffer().apply { writeString("<title>Redirect smoke</title>") } else null },
                             ::newDesktopSecret,
                         ) { redirectLaunch ->
                             SystemFileSystem.sink(Path("$scratch/redirect-launch")).buffered().use { out ->

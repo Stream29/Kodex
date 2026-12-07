@@ -5,8 +5,6 @@ import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO as ClientCIO
 import io.ktor.client.plugins.ResponseException
@@ -38,9 +36,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.Buffer
-import kotlinx.io.Source
-import kotlinx.io.writeString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -56,14 +51,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
-private fun textSource(content: String): Source = Buffer().apply { writeString(content) }
-
-private fun openFixtureResource(path: String): Source? = when (path) {
-    "index.html" -> textSource("<!doctype html><html><body>Kodex Desktop</body></html>")
-    "app.js" -> textSource("console.log('kodex');")
-    else -> null
-}
-
 private fun parseJsonObject(text: String): JsonObject =
     Json.parseToJsonElement(text) as JsonObject
 
@@ -75,7 +62,7 @@ private fun extractSessionCookie(setCookieHeader: String?): String {
 }
 
 val desktopBusinessRelayBoundaryTest by testSuite {
-    test("canonical routes, bounded bodies, strict headers and upstream redirect refusal") {
+    test("existing business routes, bounded bodies, strict headers and upstream redirect refusal") {
         withContext(Dispatchers.Default) {
             val redirect = MutableStateFlow(false)
             val overBudget = MutableStateFlow(false)
@@ -97,7 +84,7 @@ val desktopBusinessRelayBoundaryTest by testSuite {
                         check(headers[HttpHeaders.Authorization] == "Bearer $token")
                         check(headers[HttpHeaders.Cookie] == null && headers[HttpHeaders.Origin] == null)
                         check(headers["X-Forwarded-Host"] == null && headers["X-Unapproved"] == null)
-                        check(headers[BusinessCommandNonceHeader] == null)
+                        check(headers[BusinessCommandNonceHeader] == nonce)
                         check(headers[HttpHeaders.Accept] == "application/json")
                         check(call.request.local.version == "HTTP/1.1")
                         if (redirect.value) {
@@ -110,7 +97,7 @@ val desktopBusinessRelayBoundaryTest by testSuite {
                             call.response.header(BusinessCommandNonceHeader, nonce)
                             call.response.header("X-Unapproved", token)
                             call.respondText(if (overBudget.value)
-                                "\"${"x".repeat(AgentBusinessRoutes.getState.budget.responseBytes)}\"" else "\"ok\"",
+                                "\"${"x".repeat(DesktopBusinessMaxBodyBytes)}\"" else "\"ok\"",
                                 ContentType.Application.Json)
                         }
                     }
@@ -135,7 +122,7 @@ val desktopBusinessRelayBoundaryTest by testSuite {
                 val http = HttpClient(ClientCIO) { followRedirects = false }
                 try {
                     withCloudDesktopFrontendHost(
-                        "http://127.0.0.1:$port/vendor", token, "test", ::openFixtureResource, ::newDesktopSecret,
+                        "http://127.0.0.1:$port/vendor", token, "test", ::newDesktopSecret,
                     ) { launch ->
                         val origin = launch.substringBefore("/launch")
                         val cookie = extractSessionCookie(http.get(launch).headers[HttpHeaders.SetCookie])
@@ -152,8 +139,8 @@ val desktopBusinessRelayBoundaryTest by testSuite {
                         assertEquals(HttpStatusCode.Forbidden, http.get(state) {
                             browser(); header(HttpHeaders.Host, "else.invalid")
                         }.status)
-                        for (route in listOf("/api/agents/37/state/extra", "/api/agents/037/state", "/api/agents/37/state/",
-                            "/api/agents/37/state?agentId=37", "/api/agents/37/%73tate", "/api/v1/unknown", "/__fixture/status")) {
+                        for (route in listOf("/api/agents/37/state/", "/api/agents/37/../state",
+                            "/api/agents/37/%2Fstate", "/api/v1/unknown", "/__fixture/status")) {
                             assertTrue(http.get(origin + route) { browser() }.status.value in 400..499)
                         }
                         assertTrue(http.post(state) { browser() }.status.value in 400..499)
@@ -196,12 +183,14 @@ val desktopBusinessRelayBoundaryTest by testSuite {
                             browser()
                             header("X-Kodex-Protocol", BackendBusinessProtocol)
                             contentType(ContentType.Application.Json)
-                            setBody("x".repeat(256 * 1024 + 1))
+                            setBody("x".repeat(DesktopBusinessMaxBodyBytes + 1))
                         }.status)
                         overBudget.value = true
-                        assertEquals(HttpStatusCode.BadGateway, http.get(state) { browser() }.status, "response budget")
+                        assertEquals(HttpStatusCode.BadGateway, http.get(state) {
+                            browser(); header(BusinessCommandNonceHeader, nonce)
+                        }.status, "response budget")
                         redirect.value = true
-                        val refused = http.get(state) { browser() }
+                        val refused = http.get(state) { browser(); header(BusinessCommandNonceHeader, nonce) }
                         assertEquals(HttpStatusCode.BadGateway, refused.status)
                         assertNull(refused.headers[HttpHeaders.Location])
                         assertFalse(refused.bodyAsText().contains(token))
@@ -215,14 +204,18 @@ val desktopBusinessRelayBoundaryTest by testSuite {
             }
         }
     }
-    test("canonical parameter parser preserves scope and rejects aliases and duplicate query") {
-        val route = AgentBusinessRoutes.followText
+    test("raw target validation is independent of business parameters and rejects ambiguous paths and malformed queries") {
         val path = "/api/agents/37/outputs/9007199254740997/parts/AAAAAAAAAAAAAAAAAAAAAA"
-        assertEquals("$path?offset=8", route.canonicalTarget("$path?offset=8"))
-        for (suffix in listOf("?offset=08", "?offset=8&offset=8", "?offset=8&", "?offset=8&unknown=1", "?offset=+8",
-            "?offset=%38", "?offset=4294967296", "?offset=8#foo")) assertNull(route.canonicalTarget(path + suffix))
-        assertNull(route.canonicalTarget(path.replace("/37/", "/%33%37/") + "?offset=8"))
-        assertNull(GlobalBusinessRoutes.getAgentSqlSchema.canonicalTarget("/api/agent-sql/schema?"))
+        assertTrue(isDesktopBusinessTarget("$path?offset=8&filter=a%20b&filter=c&empty="))
+        for (suffix in listOf("?", "?offset", "?=8", "?offset=8&", "?offset=%G0", "?offset=%C0%AF", "?offset=8#foo")) {
+            assertFalse(isDesktopBusinessTarget(path + suffix), suffix)
+        }
+        for (target in listOf("/api", "/api/v1", "/api/v1/unknown", "/api/%761/auth/session",
+            "/api/../future", "/api/%2e/future", "/api/future%2Fprobe", "/api/future%5cprobe",
+            "/api//future", "/api/future/", "/api/future\\probe", "/api/future\u0000probe",
+            "/api/future%00probe", "https://foreign.invalid/api/future")) {
+            assertFalse(isDesktopBusinessTarget(target), target)
+        }
     }
 }
 
@@ -236,6 +229,7 @@ private data class UpstreamBehavior(
     val lastBusinessAuthHeader: MutableStateFlow<String?> = MutableStateFlow(null),
     val lastBusinessCookieHeader: MutableStateFlow<String?> = MutableStateFlow(null),
     val lastBusinessOriginHeader: MutableStateFlow<String?> = MutableStateFlow(null),
+    val staticRequests: MutableStateFlow<Int> = MutableStateFlow(0),
 )
 
 private suspend fun <R> withFakeUpstreamCloudBackend(
@@ -245,6 +239,11 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
 ): R {
     val server = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
         routing {
+            get("$basePath/index.html") {
+                behavior.staticRequests.value++
+                check(call.request.headers[HttpHeaders.Authorization] == null)
+                call.respondText("<!doctype html><title>Kodex Desktop</title>", ContentType.Text.Html)
+            }
             get("$basePath/api/v1/auth/session") {
                 behavior.lastSessionAuthHeader.value = call.request.headers[HttpHeaders.Authorization]
                 behavior.lastSessionCookieHeader.value = call.request.headers[HttpHeaders.Cookie]
@@ -306,7 +305,6 @@ val cloudDesktopFrontendHostTest by testSuite {
                 backendUrl = upstreamUrl,
                 token = "host-bearer-secret-token",
                 backendLabel = "cloud.example.com",
-                openResource = ::openFixtureResource,
                 newSecret = {
                     secretCount++
                     if (secretCount == 1) "a".repeat(64) else "b".repeat(64)
@@ -391,7 +389,8 @@ val cloudDesktopFrontendHostTest by testSuite {
                         "Unexpected WS failure: ${wsUpgradeFailure::class.simpleName}: ${wsUpgradeFailure.message}",
                     )
 
-                    // Embedded asset serving + path traversal rejection.
+                    assertEquals(HttpStatusCode.Forbidden, http.get("$origin/").status)
+                    // Upstream asset serving + path traversal rejection.
                     val index = http.get("$origin/") { header(HttpHeaders.Cookie, cookie) }
                     assertEquals(HttpStatusCode.OK, index.status)
                     assertTrue("Kodex Desktop" in index.bodyAsText())
@@ -452,7 +451,6 @@ val cloudDesktopFrontendHostTest by testSuite {
                     backendUrl = backendUrl,
                     token = TokenFixture,
                     backendLabel = "Fixture",
-                    openResource = ::openFixtureResource,
                     newSecret = sequentialConnectSecrets(),
                 ) { launchUrl ->
                     val origin = launchUrl.substringBefore(DesktopRelayLaunchRoute)
@@ -501,7 +499,6 @@ val cloudDesktopFrontendHostTest by testSuite {
                     backendUrl = upstreamUrl,
                     token = "host-token",
                     backendLabel = "cloud.example.com",
-                    openResource = ::openFixtureResource,
                     newSecret = ::nextSecret,
                 ) {
                     launched = true
@@ -517,7 +514,6 @@ val cloudDesktopFrontendHostTest by testSuite {
                     backendUrl = upstreamUrl,
                     token = "host-token",
                     backendLabel = "cloud.example.com",
-                    openResource = ::openFixtureResource,
                     newSecret = ::nextSecret,
                 ) {
                     launched = true
@@ -532,7 +528,6 @@ val cloudDesktopFrontendHostTest by testSuite {
                     backendUrl = upstreamUrl,
                     token = "host-token",
                     backendLabel = "cloud.example.com",
-                    openResource = ::openFixtureResource,
                     newSecret = ::nextSecret,
                 ) {
                     launched = true
@@ -686,13 +681,13 @@ val cloudDesktopConnectHostTest by testSuite {
                             finishSave.await()
                         },
                     ),
-                    openResource = ::openFixtureResource,
                     newSecret = sequentialConnectSecrets(),
                 ) { launchUrl ->
                     HttpClient(ClientCIO) { followRedirects = false }.use { http ->
                         val browser = ConnectBrowser(launchUrl, http, chrome = chromeAppSupported)
                         browser.launch()
                         assertEquals(HttpStatusCode.Forbidden, http.get(browser.origin).status)
+                        assertEquals(0, upstream.staticRequests.value)
                         assertEquals(HttpStatusCode.Unauthorized, http.get("${browser.origin}/api/v1/auth/session").status)
                         val input = connectInput(backendUrl, "password")
                         assertEquals(HttpStatusCode.Forbidden, browser.post("start", input, requestOrigin = null).status)
@@ -730,7 +725,10 @@ val cloudDesktopConnectHostTest by testSuite {
                         val relayCookie = extractSessionCookie(cookies.single { it.startsWith("$DesktopSessionCookieName=") })
                         assertEquals(HttpStatusCode.Forbidden, browser.post("status").status)
                         assertEquals(HttpStatusCode.Forbidden, http.get(browser.origin + handoff).status)
-                        assertTrue("Kodex Desktop" in http.get(browser.origin).bodyAsText())
+                        assertTrue("Kodex Desktop" in http.get(browser.origin) {
+                            header(HttpHeaders.Cookie, relayCookie)
+                        }.bodyAsText())
+                        assertEquals(1, upstream.staticRequests.value)
 
                         val session = http.get("${browser.origin}/api/v1/auth/session") { header(HttpHeaders.Cookie, relayCookie) }
                         assertEquals(HttpStatusCode.OK, session.status)
@@ -776,7 +774,6 @@ val cloudDesktopConnectHostTest by testSuite {
                     save = { _, _ -> error("Do not save a pending approval.") },
                     openApprovalBrowser = { opened.complete(it) },
                 ),
-                openResource = ::openFixtureResource,
                 newSecret = sequentialConnectSecrets(),
             ) { launchUrl ->
                 HttpClient(ClientCIO) { followRedirects = false }.use { http ->
@@ -827,7 +824,6 @@ val cloudDesktopConnectHostTest by testSuite {
                         },
                         openApprovalBrowser = { error("System launcher unavailable.") },
                     ),
-                    openResource = ::openFixtureResource,
                     newSecret = sequentialConnectSecrets(),
                 ) { launchUrl ->
                     HttpClient(ClientCIO) { followRedirects = false }.use { http ->

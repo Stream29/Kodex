@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.io.Source
 
 /** The configured credential was rejected at startup; transport and protocol failures are distinct. */
 public class DesktopFrontendAuthenticationRequiredException internal constructor(message: String) :
@@ -29,7 +28,6 @@ public class DesktopConnectLogin(
 public expect suspend fun <R> withCloudDesktopConnectHost(
     defaultBackendUrl: String?,
     login: DesktopConnectLogin,
-    openResource: (String) -> Source?,
     newSecret: () -> String,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
 ): R

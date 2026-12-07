@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import dev.kauri.framework.openEmbeddedResource
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
 import io.github.stream29.kodex.clientagent.awaitCloudDeviceLogin
@@ -36,7 +35,6 @@ internal suspend fun runDesktopFrontendWithLogin(
                 backendUrl = config.backendUrl,
                 token = config.token,
                 backendLabel = cloudBackendDisplayLabel(config.backendUrl),
-                openResource = ::openEmbeddedResource,
                 newSecret = ::newDesktopSecret,
             ) { openFrontend(it) }
         } catch (_: DesktopFrontendAuthenticationRequiredException) {
@@ -62,7 +60,6 @@ internal suspend fun runDesktopFrontendWithLogin(
             },
             save = { url, token -> ClientConfigStore.save(configPath, url, token) },
         ),
-        openResource = ::openEmbeddedResource,
         newSecret = ::newDesktopSecret,
     ) { openFrontend(it) }
 }

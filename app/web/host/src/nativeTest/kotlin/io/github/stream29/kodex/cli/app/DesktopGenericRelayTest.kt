@@ -1,0 +1,292 @@
+package io.github.stream29.kodex.cli.app
+
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessMaxUrlBytes
+import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO as ClientCIO
+import io.ktor.client.request.HttpRequestBuilder
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
+import io.ktor.client.request.request
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.server.application.install
+import io.ktor.server.cio.CIO as ServerCIO
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.http.HttpRequestLifecycle
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.header
+import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondBytesWriter
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.Route
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post as postRoute
+import io.ktor.server.routing.route
+import io.ktor.server.routing.routing
+import io.ktor.utils.io.cancel
+import io.ktor.utils.io.readLineStrict
+import io.ktor.utils.io.writeStringUtf8
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+
+internal suspend fun <T> withDesktopTestBackend(routes: Route.() -> Unit, block: suspend (String) -> T): T {
+    val upstream = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
+        routing {
+            get("/api/v1/auth/session") {
+                check(call.request.headers[HttpHeaders.Authorization] == "Bearer fixture-token")
+                call.respondText(
+                    """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""", ContentType.Application.Json,
+                )
+            }
+            routes()
+        }
+    }
+    upstream.startSuspend()
+    return try {
+        block("http://127.0.0.1:${upstream.engine.resolvedConnectors().single().port}")
+    } finally {
+        withContext(NonCancellable) { upstream.stopSuspend() }
+    }
+}
+
+internal suspend fun launchDesktopTestSession(browser: HttpClient, launch: String): String {
+    val response = browser.get(launch)
+    assertEquals(HttpStatusCode.Found, response.status)
+    return assertNotNull(response.headers[HttpHeaders.SetCookie]).substringBefore(';')
+}
+
+private const val FuturePath = "/api/future-probe"
+private const val FutureEvent = "event: future\ndata: {\"ready\":true}\n\n"
+
+val desktopGenericRelayTest by testSuite {
+    test("unregistered JSON and SSE paths and existing bodyless commands pass through one relay") {
+        withContext(Dispatchers.Default) {
+            assertFalse(BusinessRoutes.all.any { it.pathTemplate == FuturePath })
+            val visits = MutableStateFlow(0)
+            val reservedVisits = MutableStateFlow(0)
+            val nonces = MutableStateFlow<List<String?>>(emptyList())
+            withDesktopTestBackend({
+                route(FuturePath) {
+                    get {
+                        visits.value++
+                        check(call.request.headers[HttpHeaders.Authorization] == "Bearer fixture-token")
+                        check(call.request.headers[HttpHeaders.AcceptEncoding] == "identity")
+                        check(call.request.headers[HttpHeaders.Origin] == null)
+                        check(call.request.headers[HttpHeaders.Cookie] == null)
+                        check(call.request.headers[HttpHeaders.XRequestId] == null)
+                        nonces.value += call.request.headers[BusinessCommandNonceHeader]
+                        when (call.request.queryParameters["mode"]) {
+                            "sse" -> call.respondText(FutureEvent, ContentType.Text.EventStream)
+                            "encoding" -> {
+                                call.response.header(HttpHeaders.ContentEncoding, "gzip")
+                                call.respondBytes(GzipScript, ContentType.Application.Json)
+                            }
+                            "error" -> call.respondText("""{"error":"retry later"}""", ContentType.Application.Json, HttpStatusCode.ServiceUnavailable)
+                            "unknown" -> call.respondText("plain response")
+                            else -> {
+                                check(call.request.queryParameters.getAll("filter") == listOf("a b", "c"))
+                                call.response.header(HttpHeaders.XRequestId, "not-a-uuid")
+                                call.respondText("""{"future":true}""", ContentType.Application.Json)
+                            }
+                        }
+                    }
+                    postRoute {
+                        visits.value++
+                        check(call.request.headers["X-Kodex-Protocol"] == BackendBusinessProtocol)
+                        check(call.receiveText() == """{"future":true}""")
+                        if (call.request.headers[HttpHeaders.Accept] == "text/event-stream") {
+                            call.respondText(FutureEvent, ContentType.Text.EventStream)
+                        } else {
+                            call.respondText("""{"forwarded":true}""", ContentType.Application.Json)
+                        }
+                    }
+                }
+                postRoute("/api/sessions/{rootAgentId}/archive") {
+                    check(call.request.headers[HttpHeaders.ContentType] == null)
+                    check(call.receiveText().isEmpty())
+                    call.respond(HttpStatusCode.NoContent)
+                }
+                postRoute("/api/subscriptions/streams") {
+                    check(call.receiveText() == """{"subscriptions":[]}""")
+                    call.respondText(FutureEvent, ContentType.Text.EventStream)
+                }
+                route("/api/v1/{reserved...}") {
+                    handle { reservedVisits.value++; call.respond(HttpStatusCode.InternalServerError) }
+                }
+            }) { backend ->
+                HttpClient(ClientCIO) { followRedirects = false }.use { browser ->
+                    withCloudDesktopFrontendHost(backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
+                        val origin = launch.substringBefore(DesktopRelayLaunchRoute)
+                        val cookie = launchDesktopTestSession(browser, launch)
+                        val future = origin + FuturePath
+                        fun HttpRequestBuilder.admit() {
+                            header(HttpHeaders.Cookie, cookie)
+                            header(HttpHeaders.Origin, origin)
+                        }
+                        fun HttpRequestBuilder.json(body: String = """{"future":true}""") {
+                            admit()
+                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            contentType(ContentType.Application.Json)
+                            setBody(body)
+                        }
+                        suspend fun assertLocal(status: HttpStatusCode, response: HttpResponse) {
+                            assertEquals(status, response.status)
+                            assertEquals("no-store", response.headers[HttpHeaders.CacheControl])
+                        }
+                        assertLocal(HttpStatusCode.Forbidden, browser.get(future) { header(HttpHeaders.Cookie, cookie) })
+                        assertLocal(HttpStatusCode.Forbidden, browser.get(future) { admit(); header("Sec-Fetch-Site", "cross-site") })
+                        assertLocal(HttpStatusCode.MethodNotAllowed, browser.request(future) { method = HttpMethod.Put; admit() })
+                        for (path in listOf("/api", "/api/v1", "/api/v1/unknown", "/api/v1/auth/passkey")) {
+                            assertLocal(HttpStatusCode.NotFound, browser.get(origin + path) { admit() })
+                            assertLocal(HttpStatusCode.NotFound, browser.post(origin + path) { json() })
+                        }
+                        assertLocal(HttpStatusCode.NotFound, browser.post("$origin/api/v1/auth/session") { json() })
+                        for (path in listOf("/api/v1/auth/login", "/api/v1/auth/logout")) {
+                            assertLocal(HttpStatusCode.Forbidden, browser.post(origin + path) { json() })
+                        }
+                        assertEquals(0, reservedVisits.value)
+                        val invalidTargets = listOf("/api/future%2fprobe", "/api/%2Ef/future-probe",
+                            "/api/future%5Cprobe", "/api//future-probe", "/api/future-probe/", "$FuturePath?bad",
+                            "$FuturePath?x=%00")
+                        for (target in invalidTargets) {
+                            val rejection = browser.get(origin + target) { admit() }
+                            assertTrue(rejection.status.value in 400..499, "$target: ${rejection.status}")
+                        }
+                        val oversized = browser.get("$future?x=${"a".repeat(BusinessMaxUrlBytes)}") { admit() }
+                        // CIO can reject a request line over its parser limit before routing.
+                        assertTrue(oversized.status in listOf(HttpStatusCode.PayloadTooLarge, HttpStatusCode.BadRequest))
+                        assertLocal(HttpStatusCode.BadRequest, browser.get(future) { admit(); setBody("unexpected") })
+                        assertLocal(HttpStatusCode.UnsupportedMediaType, browser.post(future) {
+                            json(); header(HttpHeaders.ContentEncoding, "gzip")
+                        })
+                        assertLocal(HttpStatusCode.UnsupportedMediaType, browser.post(future) {
+                            admit(); header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            contentType(ContentType.Text.Plain); setBody("unexpected")
+                        })
+                        assertLocal(HttpStatusCode.Forbidden, browser.post(future) {
+                            admit(); header("X-Kodex-Protocol", "different")
+                        })
+                        assertLocal(HttpStatusCode.Forbidden, browser.post(future) {
+                            json(); header("X-Kodex-Protocol", BackendBusinessProtocol)
+                        })
+                        for (nonce in listOf("", "one,two")) {
+                            assertLocal(HttpStatusCode.BadRequest, browser.get(future) {
+                                admit(); header(BusinessCommandNonceHeader, nonce)
+                            })
+                        }
+                        assertLocal(HttpStatusCode.BadRequest, browser.get(future) {
+                            admit(); header(BusinessCommandNonceHeader, "one"); header(BusinessCommandNonceHeader, "two")
+                        })
+                        assertEquals(0, visits.value)
+
+                        val read = browser.get("$future?filter=a%20b&filter=c") {
+                            admit()
+                            header(BusinessCommandNonceHeader, "future-get-once")
+                            header(HttpHeaders.XRequestId, "not-a-uuid")
+                        }
+                        assertLocal(HttpStatusCode.OK, read)
+                        assertEquals("""{"future":true}""", read.bodyAsText())
+                        assertNull(read.headers[HttpHeaders.XRequestId])
+                        assertEquals(listOf("future-get-once"), nonces.value)
+                        val write = browser.post(future) { json() }
+                        assertLocal(HttpStatusCode.OK, write)
+                        assertEquals("""{"forwarded":true}""", write.bodyAsText())
+                        assertLocal(HttpStatusCode.NoContent, browser.post("$origin/api/sessions/37/archive") {
+                            admit()
+                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                        })
+                        val realPostSse = browser.post("$origin/api/subscriptions/streams") {
+                            json("""{"subscriptions":[]}""")
+                            header(HttpHeaders.Accept, "text/event-stream")
+                        }
+                        assertLocal(HttpStatusCode.OK, realPostSse)
+                        assertEquals(FutureEvent, realPostSse.bodyAsText())
+                        for (stream in listOf(
+                            browser.get("$future?mode=sse") { admit(); header(HttpHeaders.Accept, "text/event-stream") },
+                            browser.post(future) { json(); header(HttpHeaders.Accept, "text/event-stream") },
+                        )) {
+                            assertLocal(HttpStatusCode.OK, stream)
+                            assertEquals(ContentType.Text.EventStream, stream.contentType()?.withoutParameters())
+                            assertEquals(FutureEvent, stream.bodyAsText())
+                        }
+                        assertLocal(HttpStatusCode.BadGateway, browser.get("$future?mode=sse") { admit() })
+                        assertLocal(HttpStatusCode.BadGateway, browser.get("$future?mode=encoding") { admit() })
+                        assertLocal(HttpStatusCode.BadGateway, browser.get("$future?mode=unknown") { admit() })
+                        val error = browser.get("$future?mode=error") { admit() }
+                        assertLocal(HttpStatusCode.ServiceUnavailable, error)
+                        assertEquals("""{"error":"retry later"}""", error.bodyAsText())
+                    }
+                }
+            }
+        }
+    }
+
+    test("disconnecting the browser cancels the still-open upstream SSE call") {
+        withContext(Dispatchers.Default) {
+            val stopped = CompletableDeferred<Unit>()
+            withDesktopTestBackend({
+                route(FuturePath) {
+                    install(HttpRequestLifecycle) { cancelCallOnClose = true }
+                    get {
+                        call.respondBytesWriter(ContentType.Text.EventStream) {
+                            try {
+                                writeStringUtf8(FutureEvent)
+                                flush()
+                                awaitCancellation()
+                            } finally {
+                                stopped.complete(Unit)
+                            }
+                        }
+                    }
+                }
+            }) { backend ->
+                HttpClient(ClientCIO) { followRedirects = false }.use { browser ->
+                    withCloudDesktopFrontendHost(backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
+                        val origin = launch.substringBefore(DesktopRelayLaunchRoute)
+                        val cookie = launchDesktopTestSession(browser, launch)
+                        withTimeout(10.seconds) {
+                            browser.prepareGet(origin + FuturePath) {
+                                header(HttpHeaders.Origin, origin)
+                                header(HttpHeaders.Cookie, cookie)
+                                header(HttpHeaders.Accept, "text/event-stream")
+                            }.execute { response ->
+                                assertEquals(HttpStatusCode.OK, response.status)
+                                val body = response.bodyAsChannel()
+                                assertEquals("event: future", body.readLineStrict())
+                                assertFalse(stopped.isCompleted)
+                                body.cancel()
+                            }
+                            stopped.await()
+                        }
+                        assertTrue(stopped.isCompleted)
+                    }
+                }
+            }
+        }
+    }
+}

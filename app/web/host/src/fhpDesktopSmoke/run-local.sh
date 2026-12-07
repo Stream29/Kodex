@@ -9,6 +9,7 @@ pg="fhp08-pg-${scratch##*.}"
 redis="fhp08-redis-${scratch##*.}"
 export KODEX_FHP_DESKTOP_TMP=$scratch KODEX_FHP_DESKTOP_WEB=$scratch/web
 export KODEX_FHP_FIXTURE_MANIFEST=$scratch/manifest
+export KODEX_CACHE_DIR=$scratch/cache
 export JAVA_HOME=${JAVA_HOME:-"$HOME/.gradle/jdks/eclipse_adoptium-25-amd64-linux.2"}
 export CHROME_BIN=${CHROME_BIN:-/usr/bin/google-chrome}
 cloud_pid=
@@ -91,6 +92,11 @@ for ((i=0; i<900; i++)); do
     sleep .5
 done
 test -s "$KODEX_FHP_FIXTURE_MANIFEST"
+# The desktop host now proxies public assets from the fixture's upstream static web root.
+web_root=$(sed -n 's/^web_root=//p' "$KODEX_FHP_FIXTURE_MANIFEST")
+test -n "$web_root" && test -d "$web_root"
+cp -R "$KODEX_FHP_DESKTOP_WEB" "$web_root/test"
+printf '%s\n' '<!doctype html><title>Desktop relay smoke</title>' > "$web_root/index.html"
 printf 'isolated PG port %s; Redis port %s; Cloud %s\n' "$KODEX_TEST_CLOUD_PG_PORT" \
     "${KODEX_TEST_CLOUD_REDIS_URI##*:}" "$(sed -n 's/^url=//p' "$KODEX_FHP_FIXTURE_MANIFEST")"
 

@@ -4,14 +4,7 @@ import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessHttpClientDeadlineGrace
 import io.github.stream29.kodex.backend.http.BusinessHttpConnectTimeout
 import io.github.stream29.kodex.backend.http.BusinessMaxUrlBytes
-import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
-import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
-import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
-import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.decode
-import io.github.stream29.kodex.rpc.contract.http.encode
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpSend
@@ -36,8 +29,8 @@ import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.routing.Route
-import io.ktor.server.routing.method
 import io.ktor.server.routing.route
+import io.ktor.util.AttributeKey
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.cancel
@@ -54,137 +47,175 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
-import kotlinx.serialization.SerializationException
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 private const val ErrorBytes = 16 * 1024
+internal const val DesktopBusinessMaxBodyBytes = 16 * 1024 * 1024
+private val UnaryBudget = 15.minutes + BusinessHttpClientDeadlineGrace
+private val SseIdle = 45.seconds
+private const val ProtocolHeader = "X-Kodex-Protocol"
 private val DesktopJson = ContentType.Application.Json.withParameter("charset", "utf-8")
 private val DesktopSse = ContentType.Text.EventStream.withParameter("charset", "utf-8")
 private val RequestId = Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 // Deliberately not a data class: never include the credential in a diagnostic string.
-internal class DesktopBusinessUpstream(val baseUrl: String, val token: String)
+internal class DesktopBusinessUpstream(val baseUrl: String, val token: String, val businessProtocol: String)
 
-internal fun newDesktopBusinessHttpClient(): HttpClient = createPlatformHttpClient {
+internal fun newDesktopUpstreamHttpClient(): HttpClient = createPlatformHttpClient {
     followRedirects = false
     expectSuccess = false
     install(HttpSend) { maxSendCount = 1 }
     install(HttpTimeout) { connectTimeoutMillis = BusinessHttpConnectTimeout.inWholeMilliseconds }
 }
 
+// Ktor's native engines record transparent decodings before stripping the wire headers.
+private val EngineDecompressions = AttributeKey<MutableList<String>>("DecompressionListAttribute")
+
+internal val HttpResponse.engineDecompressions: List<String>
+    get() = call.attributes.getOrNull(EngineDecompressions).orEmpty()
+
 internal fun Route.installDesktopBusinessRoutes(
     shared: HttpClient,
     newClient: () -> HttpClient,
+    secureResponse: ApplicationCall.() -> Unit,
     authorize: suspend ApplicationCall.() -> DesktopBusinessUpstream?,
 ) {
-    for (spec in BusinessRoutes.all) {
-        val verb = if (spec.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
-        route(spec.pathTemplate) {
-            method(verb) {
-                install(HttpRequestLifecycle) { cancelCallOnClose = true }
-                handle {
-                    val upstream = call.authorize() ?: return@handle
-                    val deadline = TimeSource.Monotonic.markNow() + spec.wait + BusinessHttpClientDeadlineGrace
-                    val uri = call.request.uri
-                    if (uri.encodeToByteArray().size > BusinessMaxUrlBytes) {
-                        call.respond(HttpStatusCode.PayloadTooLarge)
-                        return@handle
-                    }
-                    val target = spec.canonicalTarget(uri)
-                    if (target == null) {
-                        call.respond(HttpStatusCode.BadRequest)
-                        return@handle
-                    }
-                    val write = spec.recovery == BusinessRecovery.NeverReplay
-                    val nonces = if (write) call.request.headers.getAll(BusinessCommandNonceHeader) else null
-                    // Comma is not a nonce byte. Reject an already coalesced list as well as
-                    // duplicate fields, never split it or choose one of the values.
-                    if (nonces != null && (nonces.size != 1 || ',' in nonces.single())) {
-                        call.respond(HttpStatusCode.BadRequest)
-                        return@handle
-                    }
-                    val input = try {
-                        withTimeout(deadline - TimeSource.Monotonic.markNow()) { call.readRelayBody(spec.requestBytes) }
-                    } catch (rejected: RelayInputRejected) {
-                        call.respond(rejected.status)
-                        return@handle
-                    } catch (_: TimeoutCancellationException) {
-                        currentCoroutineContext().ensureActive()
-                        call.respond(HttpStatusCode.GatewayTimeout)
-                        return@handle
-                    } catch (_: Exception) {
-                        currentCoroutineContext().ensureActive()
-                        call.respond(HttpStatusCode.BadRequest)
-                        return@handle
-                    }
-                    // Using a fresh engine for each command also avoids native Curl's stale
-                    // connection resend below Ktor. Do not race/fallback/retry this call.
-                    val client = if (write) newClient() else shared
-                    try {
-                        call.relayBusinessResponse(spec, deadline) { accept ->
-                            client.prepareRequest(upstream.baseUrl + target) {
-                                method = verb
-                                header(HttpHeaders.Authorization, "Bearer ${upstream.token}")
-                                for (name in listOf(HttpHeaders.Accept, HttpHeaders.XRequestId, "X-Kodex-Protocol")) {
-                                    call.request.headers.getAll(name)?.singleOrNull()?.let { header(name, it) }
-                                }
-                                nonces?.singleOrNull()?.let { header(BusinessCommandNonceHeader, it) }
-                                if (spec.requestBytes != 0) {
-                                    contentType(DesktopJson)
-                                    setBody(input)
-                                }
-                            }.execute { response ->
-                                val body = response.bodyAsChannel()
-                                try {
-                                    accept(RelayReply(response, body))
-                                    awaitCancellation()
-                                } finally {
-                                    body.cancel()
-                                }
-                            }
+    route("/api/{business...}") {
+        install(HttpRequestLifecycle) { cancelCallOnClose = true }
+        handle {
+            call.secureResponse()
+            val uri = call.request.uri
+            val path = uri.substringBefore('?')
+            if (path == "/api" || path == "/api/" || isDesktopAuthPath(path)) {
+                call.respond(HttpStatusCode.NotFound)
+                return@handle
+            }
+            if (uri.encodeToByteArray().size > BusinessMaxUrlBytes) {
+                call.respond(HttpStatusCode.PayloadTooLarge)
+                return@handle
+            }
+            if (!isDesktopBusinessTarget(uri)) {
+                call.respond(HttpStatusCode.BadRequest)
+                return@handle
+            }
+            val verb = call.request.local.method
+            val post = verb == HttpMethod.Post
+            if (!post && verb != HttpMethod.Get) {
+                call.response.header(HttpHeaders.Allow, "GET, POST")
+                call.respond(HttpStatusCode.MethodNotAllowed)
+                return@handle
+            }
+            val upstream = call.authorize() ?: return@handle
+            val headers = call.request.headers
+            val protocol = headers.getAll(ProtocolHeader)?.singleOrNull()
+            if (post && protocol != upstream.businessProtocol) {
+                call.respond(HttpStatusCode.Forbidden)
+                return@handle
+            }
+            val nonces = headers.getAll(BusinessCommandNonceHeader)
+            // Reject coalesced lists as well as duplicate fields.
+            if (nonces != null && (nonces.size != 1 || nonces.single().isBlank() || ',' in nonces.single())) {
+                call.respond(HttpStatusCode.BadRequest)
+                return@handle
+            }
+            val accept = headers.getAll(HttpHeaders.Accept)?.singleOrNull()
+            val acceptsSse = accept.isRelayMediaType(DesktopSse)
+            val deadline = TimeSource.Monotonic.markNow() + UnaryBudget
+            val input = try {
+                withTimeout(deadline - TimeSource.Monotonic.markNow()) {
+                    call.readRelayBody(if (post) DesktopBusinessMaxBodyBytes else 0)
+                }
+            } catch (rejected: RelayInputRejected) {
+                call.respond(rejected.status)
+                return@handle
+            } catch (_: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                call.respond(HttpStatusCode.GatewayTimeout)
+                return@handle
+            } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                call.respond(HttpStatusCode.BadRequest)
+                return@handle
+            }
+            // A fresh engine avoids native Curl's stale-connection resend for commands.
+            val isolated = nonces != null || (post && !acceptsSse)
+            val client = if (isolated) newClient() else shared
+            try {
+                call.relayBusinessResponse(acceptsSse, deadline) { deliver ->
+                    client.prepareRequest(upstream.baseUrl + uri) {
+                        method = verb
+                        header(HttpHeaders.Authorization, "Bearer ${upstream.token}")
+                        header(HttpHeaders.AcceptEncoding, "identity")
+                        accept?.let { header(HttpHeaders.Accept, it) }
+                        headers.getAll(HttpHeaders.XRequestId)?.singleOrNull()?.takeIf(RequestId::matches)?.let {
+                            header(HttpHeaders.XRequestId, it)
                         }
-                    } finally {
-                        if (write) client.close()
+                        protocol?.let { header(ProtocolHeader, it) }
+                        nonces?.single()?.let { header(BusinessCommandNonceHeader, it) }
+                        if (post && (input.isNotEmpty() || headers.contains(HttpHeaders.ContentType))) {
+                            contentType(DesktopJson)
+                            setBody(input)
+                        }
+                    }.execute { response ->
+                        val body = response.bodyAsChannel()
+                        try {
+                            deliver(RelayReply(response, body))
+                            awaitCancellation()
+                        } finally {
+                            body.cancel()
+                        }
                     }
                 }
+            } finally {
+                if (isolated) client.close()
             }
         }
     }
 }
 
-/** All currently registered tokens are URI unreserved. Match the raw path as well as
- * Ktor's route selection, so a decoded alias, trailing slash or absolute target is not forwarded. */
-internal fun <P> BusinessHttpRoute<P, *, *>.canonicalTarget(uri: String): String? {
-    val rawPath = uri.substringBefore('?')
-    val actual = rawPath.split('/')
-    val template = pathTemplate.split('/')
-    if (actual.size != template.size) return null
-    val path = mutableMapOf<String, List<String>>()
-    for (i in template.indices) {
-        val part = template[i]
-        if (part.startsWith('{') && part.endsWith('}')) {
-            path[part.substring(1, part.lastIndex)] = listOf(actual[i])
-        } else if (actual[i] != part) return null
+private val EncodedByte = "%[0-9a-fA-F]{2}"
+private val PathSegment = Regex("(?:[A-Za-z0-9_~.!$&'()*+,=:@-]|$EncodedByte)+")
+private val QueryField = Regex("(?:[A-Za-z0-9_~.!$'()*+,;:@/?-]|$EncodedByte)+=" +
+    "(?:[A-Za-z0-9_~.!$'()*+,;=:@/?-]|$EncodedByte)*")
+private val ForbiddenPathEncoding = Regex("%(?:2f|5c|2e|25)", RegexOption.IGNORE_CASE)
+
+private fun isDesktopAuthPath(path: String): Boolean =
+    path.equals("/api/v1", ignoreCase = true) || path.startsWith("/api/v1/", ignoreCase = true)
+
+/** Validate the raw origin-form target before building an upstream URL. Business parameter
+ * names, types and multiplicity are the upstream's responsibility, not the desktop's. */
+internal fun isDesktopBusinessTarget(uri: String): Boolean {
+    val path = uri.substringBefore('?')
+    if (!path.startsWith("/api/") || ".." in path || ForbiddenPathEncoding.containsMatchIn(path)) return false
+    val segments = path.removePrefix("/api/").split('/')
+    if (segments.any { it == "." || !PathSegment.matches(it) }) return false
+    val decodedPath = path.decodeTargetComponent() ?: return false
+    if (isDesktopAuthPath(decodedPath) || decodedPath.any { it <= ' ' || it == '\u007f' || it in "\\#?;" }) {
+        return false
     }
-    val query = mutableMapOf<String, MutableList<String>>()
-    if ('?' in uri) {
-        for (field in uri.substringAfter('?').split('&')) {
-            val equals = field.indexOf('=')
-            if (equals <= 0) return null
-            query.getOrPut(field.substring(0, equals)) { mutableListOf() }.add(field.substring(equals + 1))
+    return '?' !in uri || uri.substringAfter('?').split('&').all { field ->
+        QueryField.matches(field) && field.decodeTargetComponent()?.none { it < ' ' || it == '\u007f' } == true
+    }
+}
+
+/** Called only after the ASCII URI grammar has verified every escape. */
+private fun String.decodeTargetComponent(): String? {
+    if ('%' !in this) return this
+    val bytes = ByteArray(length)
+    var source = 0
+    var count = 0
+    while (source < length) {
+        val ch = this[source++]
+        bytes[count++] = if (ch == '%') {
+            (this[source++].digitToInt(16) * 16 + this[source++].digitToInt(16)).toByte()
+        } else {
+            ch.code.toByte()
         }
     }
-    val values = try {
-        url.encode(url.decode(path, query))
-    } catch (_: SerializationException) {
-        return null
-    }
-    val canonicalPath = template.joinToString("/") { values.path[it.removeSurrounding("{", "}")] ?: it }
-    if (rawPath != canonicalPath) return null
-    return if (values.query.isEmpty()) canonicalPath else values.query.entries.joinToString("&", "$canonicalPath?") {
-        "${it.key}=${it.value}"
-    }
+    return runCatching { bytes.decodeToString(endIndex = count, throwOnInvalidSequence = true) }.getOrNull()
 }
 
 private class RelayInputRejected(val status: HttpStatusCode) : Exception()
@@ -197,23 +228,28 @@ private fun String?.isRelayMediaType(expected: ContentType): Boolean {
 
 private suspend fun ApplicationCall.readRelayBody(limit: Int): ByteArray {
     val headers = request.headers
+    val media = headers.getAll(HttpHeaders.ContentType)
     if (headers.getAll(HttpHeaders.ContentEncoding)?.let { it != listOf("identity") } == true ||
-        (limit != 0 && !headers.getAll(HttpHeaders.ContentType)?.singleOrNull().isRelayMediaType(DesktopJson))
+        (limit != 0 && media != null && !media.singleOrNull().isRelayMediaType(DesktopJson))
     ) throw RelayInputRejected(HttpStatusCode.UnsupportedMediaType)
     val count = headers[HttpHeaders.ContentLength]?.toLongOrNull()
     val tooLarge = if (limit == 0) HttpStatusCode.BadRequest else HttpStatusCode.PayloadTooLarge
     if (count != null && count > limit) throw RelayInputRejected(tooLarge)
-    val bytes = receiveChannel().readBounded(limit)
-    return bytes ?: throw RelayInputRejected(tooLarge)
+    val bytes = receiveChannel().readBounded(limit) ?: throw RelayInputRejected(tooLarge)
+    // Existing bodyless commands omit Content-Type. A non-empty POST still requires JSON.
+    if (limit != 0 && bytes.isNotEmpty() && media == null) {
+        throw RelayInputRejected(HttpStatusCode.UnsupportedMediaType)
+    }
+    return bytes
 }
 
-private suspend fun ByteReadChannel.readBounded(limit: Int): ByteArray? =
+internal suspend fun ByteReadChannel.readBounded(limit: Int): ByteArray? =
     readRemaining(limit.toLong() + 1).use { it.readByteArray().takeIf { bytes -> bytes.size <= limit } }
 
 private class RelayReply(val response: HttpResponse, val body: ByteReadChannel)
 
 private suspend fun ApplicationCall.relayBusinessResponse(
-    spec: BusinessHttpRoute<*, *, *>,
+    acceptsSse: Boolean,
     deadline: TimeSource.Monotonic.ValueTimeMark,
     exchange: suspend ((RelayReply) -> Unit) -> Unit,
 ) = coroutineScope {
@@ -238,11 +274,10 @@ private suspend fun ApplicationCall.relayBusinessResponse(
         val mediaType = upstream.getAll(HttpHeaders.ContentType)?.singleOrNull()
         // In particular, never forward Location, Set-Cookie, Authorization, other origin's
         // policies, transfer framing, or a redirect response body. Status descriptions are local.
-        val success = status.value == spec.response.status
+        val success = status == HttpStatusCode.OK || status == HttpStatusCode.NoContent
         val error = status.value in 400..599
-        if ((!success && !error) ||
-            upstream.getAll(HttpHeaders.ContentEncoding)?.let { it != listOf("identity") } == true
-        ) {
+        val encodings = upstream.getAll(HttpHeaders.ContentEncoding).orEmpty() + reply.response.engineDecompressions
+        if ((!success && !error) || (encodings.isNotEmpty() && encodings != listOf("identity"))) {
             respond(HttpStatusCode.BadGateway)
             return@coroutineScope
         }
@@ -256,18 +291,11 @@ private suspend fun ApplicationCall.relayBusinessResponse(
                 copyRequestId()
                 respond(status)
             }
-            success && spec.response.event != null -> {
-                if (!mediaType.isRelayMediaType(DesktopSse)) {
-                    respond(HttpStatusCode.BadGateway)
-                    return@coroutineScope
-                }
+            status == HttpStatusCode.OK && acceptsSse && mediaType.isRelayMediaType(DesktopSse) -> {
                 copyRequestId()
                 respondBytesWriter(DesktopSse, status) {
                     try {
-                        relaySse(
-                            reply.body, spec.budget.responseBytes, deadline, checkNotNull(spec.budget.streamIdleTimeout),
-                            requireFirstEvent = spec.response.event == BusinessSseEvent.Snapshot,
-                        )
+                        relaySse(reply.body, DesktopBusinessMaxBodyBytes, SseIdle)
                     } catch (_: Exception) {
                         currentCoroutineContext().ensureActive()
                         // End the stream without appending a synthetic frame after a partial one.
@@ -281,7 +309,7 @@ private suspend fun ApplicationCall.relayBusinessResponse(
             else -> {
                 val bytes = try {
                     withTimeout(deadline - TimeSource.Monotonic.markNow()) {
-                        reply.body.readBounded(if (error) ErrorBytes else spec.budget.responseBytes)
+                        reply.body.readBounded(if (error) ErrorBytes else DesktopBusinessMaxBodyBytes)
                     }
                 } catch (_: Exception) {
                     currentCoroutineContext().ensureActive()
@@ -305,19 +333,15 @@ private suspend fun ApplicationCall.relayBusinessResponse(
 private suspend fun ByteWriteChannel.relaySse(
     body: ByteReadChannel,
     frameLimit: Int,
-    firstDeadline: TimeSource.Monotonic.ValueTimeMark,
     idle: Duration,
-    requireFirstEvent: Boolean,
 ) {
     val buffer = ByteArray(8192)
     val errorLine = "event: error\n".encodeToByteArray()
-    var until = firstDeadline
+    var until = TimeSource.Monotonic.markNow() + idle
     var previousLf = false
     var frameBytes = 0
     var currentLimit = frameLimit
     var errorPrefix = true
-    var comment = false
-    var awaitingFirstEvent = requireFirstEvent
     while (true) {
         val count = withTimeout(until - TimeSource.Monotonic.markNow()) { body.readAvailable(buffer, 0, buffer.size) }
         if (count < 0) return
@@ -325,7 +349,6 @@ private suspend fun ByteWriteChannel.relaySse(
         for (i in 0 until count) {
             val byte = buffer[i]
             val lf = byte == 10.toByte()
-            if (frameBytes == 0) comment = byte == ':'.code.toByte()
             if (errorPrefix && frameBytes < errorLine.size) {
                 errorPrefix = byte == errorLine[frameBytes]
                 if (errorPrefix && frameBytes == errorLine.lastIndex) currentLimit = minOf(ErrorBytes, frameLimit)
@@ -338,8 +361,7 @@ private suspend fun ByteWriteChannel.relaySse(
                 frameBytes = 0
                 currentLimit = frameLimit
                 errorPrefix = true
-                if (!comment) awaitingFirstEvent = false
-                if (!awaitingFirstEvent) until = TimeSource.Monotonic.markNow() + idle
+                until = TimeSource.Monotonic.markNow() + idle
                 previousLf = false
             } else {
                 previousLf = lf
