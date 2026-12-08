@@ -129,6 +129,67 @@ val offscreenAcpTest by testSuite {
         } finally { scene.close() }
     } }
 
+    test("offline detached ACP can stop recovery, disables repeat clicks, and shows Stopped") { offscreenTest {
+        val acp = AcpTabProbe()
+        val detached = checkNotNull(acp.state.value.session).copy(
+            state = AcpSessionStateValue.Detached(), online = false, awaitingRecovery = true,
+        )
+        acp.state.value = acp.state.value.copy(session = detached)
+        val scene = OffscreenScene.create(width = 320, height = 600) {
+            WithUiRenderer(AcpEditorProbe) {
+                ComposeAcpSession(acp, remember { ComposeAcpSessionState() }, NewLineKey.Enter) {}
+            }
+        }
+        try {
+            scene.settle { scene.hasText("Awaiting recovery") && scene.hasText("Stop") }
+            assertTrue(scene.text("Awaiting recovery").boundsInWindow.width > 0)
+            assertFalse(scene.stopIsDisabled())
+            scene.click("Stop")
+            assertEquals(1, acp.stops)
+
+            acp.state.value = acp.state.value.copy(stopping = true)
+            scene.settle { scene.stopIsDisabled() }
+            scene.click("Stop")
+            assertEquals(1, acp.stops)
+
+            acp.state.value = acp.state.value.copy(
+                session = detached.copy(state = AcpSessionStateValue.Stopped, awaitingRecovery = false),
+                stopping = false,
+            )
+            scene.settle { scene.hasText("Stopped") && !scene.hasText("Awaiting recovery") && !scene.hasText("Stop") }
+        } finally { scene.close() }
+    } }
+
+    test("offline detached ACP shows queued prompts and can stop with only pending inputs") { offscreenTest {
+        val acp = AcpTabProbe()
+        val queued = listOf("Queued follow-up", "Queued later prompt").mapIndexed { index, text ->
+            QueuedAcpPrompt("queued-$index", listOf(AcpPromptPart.Text(text)), index.toLong())
+        }
+        val detached = checkNotNull(acp.state.value.session).copy(state = AcpSessionStateValue.Detached(), online = false)
+        acp.state.value = acp.state.value.copy(
+            session = detached.copy(pendingInputCount = queued.size, pendingInputs = queued),
+        )
+        acp.composer.pendingInputs.value = queued
+        val scene = OffscreenScene.create {
+            WithUiRenderer(AcpEditorProbe) {
+                ComposeAcpSession(acp, remember { ComposeAcpSessionState() }, NewLineKey.Enter) {}
+            }
+        }
+        try {
+            scene.settle { scene.hasText("Queued (2)") && scene.hasText("Queued later prompt") && scene.hasText("Stop") }
+            assertTrue(scene.hasDescription("Queued prompts"))
+            assertTrue(scene.text("Queued follow-up").boundsInRoot.bottom <= scene.text("Queued later prompt").boundsInRoot.top)
+            assertFalse(scene.hasText("Awaiting recovery"))
+            assertFalse(scene.stopIsDisabled())
+            scene.click("Stop")
+            assertEquals(1, acp.stops)
+
+            acp.state.value = acp.state.value.copy(session = detached)
+            acp.composer.pendingInputs.value = emptyList()
+            scene.settle { !scene.hasText("Stop") && !scene.hasDescription("Queued prompts") }
+        } finally { scene.close() }
+    } }
+
     test("mixed tabs use the same strip and closing ACP does not stop its session") { offscreenTest {
         val agent = NavigationAgent()
         val builtIn = NavigationAgentTab(1, "Built-in", agent)
@@ -392,12 +453,11 @@ val offscreenAcpTest by testSuite {
             assertFalse(scene.hasText("Answer"))
             assertFalse(scene.hasDescription("ACP answer"))
             assertTrue(scene.text("Queued follow-up").boundsInRoot.top <
-                scene.text("Answer the questionnaire above to resume. New prompts will queue.").boundsInRoot.top)
+                scene.text("New prompts will queue until you answer the questionnaire.").boundsInRoot.top)
             val session = assertNotNull(acp.state.value.session)
             acp.state.value = acp.state.value.copy(session = session.copy(online = false, state = AcpSessionStateValue.Detached()))
             scene.settle { scene.hasText("Environment offline. You can still answer.") }
-            assertFalse(scene.hasText("Environment offline (read-only)"))
-            assertFalse(scene.hasText("Answer the questionnaire above to resume. New prompts will queue."))
+            assertTrue(scene.hasText("New prompts will queue until you answer the questionnaire."))
             assertTrue(scene.hasText("Submit to save your answers. The session resumes when the environment reconnects."))
             scene.click("Source")
             scene.settle { acp.askUser.pending().revision == 5L }
@@ -642,10 +702,12 @@ val offscreenAcpTest by testSuite {
         app.navigation.value = ApplicationNavigationState(listOf(ApplicationTab.AcpSession(acp)), ApplicationTabSelection.SelectedTab(0))
         val sidebars = TestSidebarPreferences(SidebarSettings(rightWidth = 36, activeRight = ToolWindowId.HistoryIndex))
         val first = AcpHistoryItem.User(0, Instant.fromEpochSeconds(1), "First stored prompt", 0)
+        val stopped = AcpHistoryItem.Stopped(348, Instant.fromEpochSeconds(349), "user_stop")
         val last = AcpHistoryItem.Assistant(350, Instant.fromEpochSeconds(351), "Newest result", null)
-        acp.history.window.value = AcpWebWindow(listOf(last), hasOlder = true)
+        acp.history.window.value = AcpWebWindow(listOf(last, stopped), hasOlder = true)
         acp.historyIndex.window.value = AcpHistoryIndexWindow(listOf(
             AcpHistoryIndexEntry(0, AcpCommitType.UserMessage, "First prompt summary", "Detailed prompt past the preview.", first.createdAt),
+            AcpHistoryIndexEntry(stopped.commitIndex, AcpCommitType.Stopped, "Stopped", "Stopped: ${stopped.reason}", stopped.createdAt),
             AcpHistoryIndexEntry(349, AcpCommitType.Plan, "Plan summary", "More detailed plan.", Instant.fromEpochSeconds(350)),
             AcpHistoryIndexEntry(350, AcpCommitType.AssistantMessage, "Newest result summary", last.text, last.createdAt),
         ))
@@ -663,6 +725,14 @@ val offscreenAcpTest by testSuite {
         }
         try {
             scene.settle { scene.hasDescription("ACP History Index") && scene.hasText("First prompt summary") && 0 in acp.historyIndex.shown }
+            assertTrue(scene.hasText("Stopped #348"))
+            // The stop marker is also in the transcript, not only in the jump list.
+            assertTrue(scene.nodes().any { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "Stopped" } == true &&
+                    generateSequence(node.parent) { it.parent }.any {
+                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("ACP session page") == true
+                    }
+            })
             assertTrue(scene.hasText("Plan #349"))
             assertTrue(scene.hasText("Assistant #350"))
             assertFalse(scene.hasText(first.text))
@@ -788,6 +858,11 @@ private object AcpEditorProbe : UiRenderer by BrowserUiRenderer {
 
 private suspend fun OffscreenScene.awaitAcp(until: () -> Boolean) = settle(waitForIdle = false, until = until)
 
+private fun OffscreenScene.stopIsDisabled(): Boolean =
+    generateSequence(text("Stop").parent) { it.parent }
+        .first { it.config.getOrNull(SemanticsActions.OnClick) != null }
+        .config.getOrNull(SemanticsProperties.Disabled) != null
+
 private fun OffscreenScene.acpFieldFocused(label: String): Boolean {
     fun isFocused(node: SemanticsNode): Boolean =
         node.config.getOrNull(SemanticsProperties.Focused) == true || node.children.any(::isFocused)
@@ -841,8 +916,6 @@ internal class AcpWebBusiness : AcpBusiness {
     override suspend fun createAcpAskUser(sessionId: AcpSessionId, args: AcpAskUserArgs, waitForAnswer: Boolean): Nothing = unexpected()
     override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer): Nothing = unexpected()
     override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing = unexpected()
-    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): Nothing = unexpected()
-    override suspend fun getLatestHandoff(sessionId: AcpSessionId): Nothing = unexpected()
     override suspend fun keepSessionAlive(sessionId: AcpSessionId): Nothing = unexpected()
 
     data class Spawn(val clientId: String, val cwd: String, val overrides: Map<String, String>, val parts: List<AcpPromptPart>?)

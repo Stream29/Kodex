@@ -71,6 +71,7 @@ internal fun AcpHistoryRow(
             Text("Error", Modifier.padding(horizontal = 8.dp), color = colors.error, style = MaterialTheme.typography.titleSmall)
             history.RecordedError(item.message, HistoryTextStyle.Normal)
         }
+        is AcpHistoryItem.Stopped -> AcpTurnMarker(listOf("Stopped"))
         is AcpHistoryItem.TurnDivider -> {
             val reason = when (val stop = item.stopReason) {
                 "cancelled", "canceled" -> "Cancelled"

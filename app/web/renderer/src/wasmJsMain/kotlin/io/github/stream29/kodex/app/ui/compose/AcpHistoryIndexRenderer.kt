@@ -166,6 +166,7 @@ private fun AcpCommitType.acpIndexLabel(): String = when (this) {
     AcpCommitType.Plan -> "Plan"
     AcpCommitType.AskUserSnapshot -> "Questionnaire"
     AcpCommitType.Error -> "Error"
+    AcpCommitType.Stopped -> "Stopped"
     AcpCommitType.TurnFinished -> "Turn ended"
     AcpCommitType.Reasoning -> "Think"
     AcpCommitType.ToolCall -> "Tool"

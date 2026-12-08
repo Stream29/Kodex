@@ -4,7 +4,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -14,7 +16,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.acp.contract.AcpRunningPhase
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
 import io.github.stream29.kodex.app.acp.*
@@ -67,7 +68,7 @@ internal fun ComposeAcpSession(
             actionDescription = "Jump to latest",
             onScrollToLatest = viewModel.history::requestScrollToLatest,
         )
-        AcpComposer(viewModel.composer, state.session?.online == true, newLineKey, editorLines)
+        AcpComposer(viewModel.composer, newLineKey, editorLines)
         AcpStatusBar(state, viewModel, pendingAsk != null, onOpenSettings)
     }
 }
@@ -87,7 +88,7 @@ private fun AcpQueuedInputs(inputs: List<QueuedAcpPrompt>) {
 }
 
 @Composable
-private fun AcpComposer(model: AcpComposerViewModel, online: Boolean, newLineKey: NewLineKey, editorLines: Int) {
+private fun AcpComposer(model: AcpComposerViewModel, newLineKey: NewLineKey, editorLines: Int) {
     val state by model.state.collectAsState()
     val submitting = state.submission == AcpComposerSubmission.Submitting
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -97,7 +98,7 @@ private fun AcpComposer(model: AcpComposerViewModel, online: Boolean, newLineKey
                 Box(Modifier.fillMaxWidth().semantics { contentDescription = "ACP message" }) {
                     UiEditor(
                         text = state.text, cursorOffset = state.cursorOffset, revision = state.revision,
-                        readOnly = !online || submitting, maximumLines = editorLines, submitKey = newLineKey.submitKey,
+                        readOnly = submitting, maximumLines = editorLines, submitKey = newLineKey.submitKey,
                         onChange = { text, offset ->
                             model.update(text, offset)
                             model.state.value.revision
@@ -110,12 +111,10 @@ private fun AcpComposer(model: AcpComposerViewModel, online: Boolean, newLineKey
                 }
             },
         )
-        if (online && state.awaitingAnswer) {
-            UiText("Answer the questionnaire above to resume. New prompts will queue.", UiTextRole.Supporting)
+        if (state.awaitingAnswer) {
+            UiText("New prompts will queue until you answer the questionnaire.", UiTextRole.Supporting)
         }
-        if (submitting) UiText("Sending…", UiTextRole.Supporting)
-        else if (state.submitStopsCurrentTurn) UiText("Submit to stop and continue", UiTextRole.Supporting)
-        state.handoffNotice?.let { UiText(it, UiTextRole.Supporting) }
+        if (submitting) UiText("Queuing…", UiTextRole.Supporting)
         (state.submission as? AcpComposerSubmission.Failed)?.let { UiText(it.message, UiTextRole.Error) }
     }
 }
@@ -129,30 +128,29 @@ private fun AcpStatusBar(
 ) {
     val status = rememberComposeAgentStatusRenderer()
     val session = state.session
-    val running = session?.state as? AcpSessionStateValue.Running
-    val composer by model.composer.state.collectAsState()
     val canConfigure = session?.online == true && session.state != AcpSessionStateValue.Attaching && !state.configuring
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         (state.actionError ?: state.streamError)?.let { UiText(it, UiTextRole.Error, maximumLines = 2) }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
                 Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (session?.state == AcpSessionStateValue.Stopped) AcpStatusBadge("Stopped", awaitingRecovery = false)
+                if (state.awaitingRecovery) AcpStatusBadge("Awaiting recovery", awaitingRecovery = true)
                 status.Text(when {
                     session == null -> "Loading session…"
                     !session.online && hasPendingAsk -> "Environment offline. You can still answer."
-                    !session.online -> "Environment offline (read-only)"
+                    !session.online -> "Environment offline"
                     state.streamStatus == AcpStreamStatus.AuthenticationExpired -> "Authentication expired"
                     state.streamStatus == AcpStreamStatus.Reconnecting -> "Reconnecting…"
                     state.streamStatus == AcpStreamStatus.Connecting || session.state == AcpSessionStateValue.Attaching -> "Connecting…"
                     else -> "Online"
                 })
                 session?.usage?.let { status.Metrics(AgentStatusMetrics(it.used, it.size, null)) }
-                if (running != null || composer.handoffPending) {
-                    status.Action("Stop", session?.online == true && !state.stopping &&
-                        (composer.handoffPending || running?.phase != AcpRunningPhase.Cancelling), model::stopSession)
-                }
                 CompositionLocalProvider(LocalFlatStatusControls provides true) {
                     for (option in session?.configOptions.orEmpty()) {
                         key(option.id) {
@@ -180,7 +178,20 @@ private fun AcpStatusBar(
                     }
                 }
             }
+            if (state.canStop) status.Action("Stop", !state.stopping, model::stopSession)
             status.Settings(onOpenSettings)
         }
+    }
+}
+
+@Composable
+private fun AcpStatusBadge(label: String, awaitingRecovery: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = if (awaitingRecovery) colors.tertiaryContainer else colors.surfaceContainerHigh,
+        contentColor = if (awaitingRecovery) colors.onTertiaryContainer else colors.onSurfaceVariant,
+    ) {
+        Text(label, Modifier.padding(horizontal = 8.dp, vertical = 4.dp), style = MaterialTheme.typography.labelLarge)
     }
 }

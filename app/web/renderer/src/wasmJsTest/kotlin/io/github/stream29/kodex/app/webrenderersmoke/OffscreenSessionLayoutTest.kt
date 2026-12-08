@@ -19,6 +19,8 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.ComposeViewport
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.app.acp.AcpComposerState
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.*
@@ -27,6 +29,8 @@ import io.github.stream29.kodex.app.ui.BrowserUiRenderer
 import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.WithBrowserComponentRenderers
 import io.github.stream29.kodex.app.ui.WithUiRenderer
+import io.github.stream29.kodex.app.ui.compose.ComposeAcpSession
+import io.github.stream29.kodex.app.ui.compose.ComposeAcpSessionState
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.StatusItemPosition
 import io.github.stream29.kodex.app.ui.compose.statusItemPositions
@@ -46,6 +50,40 @@ import kotlin.math.roundToInt
 import kotlin.test.*
 
 val offscreenSessionLayoutTest by testSuite {
+    test("ACP browser editor admits offline submissions only when the composer can submit") { offscreenTest {
+        val acp = AcpTabProbe()
+        val session = checkNotNull(acp.state.value.session)
+        acp.state.value = acp.state.value.copy(session = session.copy(state = AcpSessionStateValue.Detached(), online = false))
+        val draft = "Queue this offline"
+        acp.composer.state.value = AcpComposerState(draft, cursorOffset = draft.length, revision = 7)
+        val host = document.createElement("div") as HTMLElement
+        host.style.cssText = "position:fixed;left:0;top:0;width:640px;height:600px;opacity:0;pointer-events:none"
+        document.body!!.appendChild(host)
+        var mounted by mutableStateOf(true)
+        try {
+            ComposeViewport(host) {
+                WithBrowserComponentRenderers {
+                    MaterialTheme {
+                        if (mounted) ComposeAcpSession(acp, remember { ComposeAcpSessionState() }, NewLineKey.Enter) {}
+                    }
+                }
+            }
+            withTimeout(10_000) { while (sessionLayoutInput(host)?.value != draft) delay(20) }
+            val input = assertNotNull(sessionLayoutInput(host))
+            assertFalse(input.readOnly)
+            pressAcpSubmitKey(input)
+            assertTrue(acp.composer.submissions.isEmpty())
+
+            acp.composer.state.value = acp.composer.state.value.copy(canSubmit = true)
+            pressAcpSubmitKey(input)
+            assertEquals(listOf(7L), acp.composer.submissions)
+        } finally {
+            mounted = false
+            try { withTimeout(5_000) { while (sessionLayoutInput(host) != null) delay(20) } }
+            finally { host.remove() }
+        }
+    } }
+
     test("Composer keeps Model and Questions together when only Model fits beside the actions") {
         assertEquals(
             listOf(StatusItemPosition(0, 0), StatusItemPosition(0, 1), StatusItemPosition(92, 1)),
@@ -362,3 +400,7 @@ private fun sessionLayoutInput(host: HTMLElement): HTMLTextAreaElement? = js("""
     };
     return find(host);
 }""")
+
+private fun pressAcpSubmitKey(input: HTMLTextAreaElement): Boolean = js("""
+    input.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", ctrlKey: true, bubbles: true, cancelable: true}))
+""")
