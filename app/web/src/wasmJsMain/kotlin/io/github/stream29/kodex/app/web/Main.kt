@@ -23,6 +23,8 @@ import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
 import io.github.stream29.kodex.app.ui.compose.BrowserSignOutAction
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
+import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
+import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.withFrontendApplication
@@ -35,7 +37,7 @@ import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import kotlinx.browser.document
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
-import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.w3c.dom.HTMLElement
@@ -61,13 +63,16 @@ internal interface CloudBrowserHost {
     suspend fun fetchSession(): CloudSessionStatus
     suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit)
     suspend fun signOut()
-    suspend fun waitForSignIn()
+    suspend fun waitForSignIn(reason: String? = null)
     fun reloadPage()
 }
 
 internal class CloudWorkspace(
     val connectionState: StateFlow<BackendConnectionState>,
     val connectionFailureReason: StateFlow<String?>,
+    val authenticationExpired: StateFlow<String?>,
+    val toasts: StateFlow<List<FrontendToast>>,
+    val dismissToast: (Long) -> Unit,
     val content: @Composable (SettingsHostCapabilities, BrowserSessionDisplay) -> Unit,
 )
 
@@ -77,7 +82,9 @@ private class BrowserCloudHost(private val baseUrl: String) : CloudBrowserHost {
     override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
         withCloudBrowserBusinessClient { http ->
             withFrontendApplication(httpFrontendServices(http), backendUrl = status.backendUrl) { app ->
-                show(CloudWorkspace(app.connectionState, app.connectionFailureReason) { capabilities, session ->
+                show(CloudWorkspace(
+                    app.connectionState, app.connectionFailureReason, app.authenticationExpired, app.toasts, app::dismissToast,
+                ) { capabilities, session ->
                     ComposeApplicationScreen(
                         app.viewModel, app.newLineKey, app.sidebarSettings, app.reportUnhandledError,
                         // OAuth already belongs to the backend; the dialog presents the exact URL.
@@ -90,7 +97,7 @@ private class BrowserCloudHost(private val baseUrl: String) : CloudBrowserHost {
         }
     }
     override suspend fun signOut() { signOutBrowserSession().await() }
-    override suspend fun waitForSignIn() { waitForBrowserSignIn().await() }
+    override suspend fun waitForSignIn(reason: String?) { waitForBrowserSignIn(reason).await() }
     override fun reloadPage() = reloadBrowserPage()
 }
 
@@ -134,10 +141,15 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                 signOutFailure = null
                 tokenLabel = status.tokenLabel
                 phase = CloudAuthPhase.Authenticated
+                var expired: String? = null
                 val connectionFailure = try {
                     host.withWorkspace(status) { app ->
                         application = app
-                        awaitCancellation()
+                        try {
+                            expired = app.authenticationExpired.first { it != null }
+                        } finally {
+                            application = null
+                        }
                     }
                     null
                 } catch (cancelled: CancellationException) {
@@ -150,6 +162,19 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                 } finally {
                     application = null
                     tokenLabel = null
+                }
+
+                expired?.let { diagnostic ->
+                    message = "Authentication expired. Sign in again.\n$diagnostic"
+                    phase = if (hostManagedAuth) CloudAuthPhase.Unavailable else CloudAuthPhase.BrowserSignIn
+                }
+                if (expired != null) {
+                    if (hostManagedAuth) break
+                    host.waitForSignIn(message)
+                    message = null
+                    phase = CloudAuthPhase.CheckingSession
+                    status = host.fetchSession()
+                    continue
                 }
 
                 // Distinguish expiry/revocation from a protocol mismatch or failed transport.
@@ -275,6 +300,11 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                                 ),
                             ),
                         )
+                        val toasts by authenticatedApp.toasts.collectAsState()
+                        FrontendToastOverlay(
+                            toasts, authenticatedApp.dismissToast,
+                            Modifier.align(Alignment.TopEnd).padding(12.dp).heightIn(max = viewportHeight / 2),
+                        )
                     }
                 }
                 phase == CloudAuthPhase.CheckingSession -> {
@@ -327,8 +357,8 @@ private external fun isBrowserHostManaged(): Boolean
 @JsFun("() => globalThis.kodexBrowserAuth.signOut()")
 private external fun signOutBrowserSession(): Promise<JsAny?>
 
-@JsFun("() => globalThis.kodexBrowserAuth.waitForSignIn()")
-private external fun waitForBrowserSignIn(): Promise<JsAny?>
+@JsFun("(reason) => globalThis.kodexBrowserAuth.waitForSignIn(reason)")
+private external fun waitForBrowserSignIn(reason: String?): Promise<JsAny?>
 
 @JsFun("() => { globalThis.location.reload(); }")
 private external fun reloadBrowserPage()

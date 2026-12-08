@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
@@ -21,6 +22,8 @@ public expect fun SessionTreeCliScreen(
     sidebarSettings: SidebarSettingsViewModel,
     onOperationFailure: (Throwable) -> Unit = { throw it },
     reservedRows: Int = 0,
+    toasts: List<FrontendToast> = emptyList(),
+    dismissToast: (Long) -> Unit = {},
     openMcpUrl: suspend (String) -> Boolean = { url ->
         openExternalUrl(url) !is OpenExternalUrlResult.Failed
     },

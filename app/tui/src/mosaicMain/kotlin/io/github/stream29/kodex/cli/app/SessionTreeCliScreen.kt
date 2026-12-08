@@ -33,6 +33,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
+import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexPreview
@@ -62,6 +63,8 @@ public actual fun SessionTreeCliScreen(
     sidebarSettings: SidebarSettingsViewModel,
     onOperationFailure: (Throwable) -> Unit,
     reservedRows: Int,
+    toasts: List<FrontendToast>,
+    dismissToast: (Long) -> Unit,
     openMcpUrl: suspend (String) -> Boolean,
 ): Unit = io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
     val terminal = LocalTerminalState.current
@@ -536,6 +539,7 @@ public actual fun SessionTreeCliScreen(
                     dropdowns = runtimeDropdowns,
                 )
             }
+            MosaicFrontendToasts(toasts, columns, rows, dismissToast)
             ApplicationPopupContent(
                 viewModel, popup, rememberMosaicApplicationPopupRenderer(), onOperationFailure, openMcpUrl,
             )

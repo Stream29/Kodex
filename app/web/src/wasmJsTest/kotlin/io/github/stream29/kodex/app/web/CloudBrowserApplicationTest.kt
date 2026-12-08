@@ -10,6 +10,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.application.contract.FrontendToast
+import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.ui.WithBrowserComponentRenderers
 import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
@@ -78,6 +80,32 @@ internal val cloudBrowserApplicationTest by testSuite {
     }
 
     for (desktop in listOf(false, true)) {
+        test("runtime warnings keep the workspace, and auth expiry closes it, desktop=$desktop") {
+            val host = HostFixture(desktop)
+            host.probe.complete(Unit)
+            host.connect.complete(Unit)
+            hostScene(host) { scene ->
+                scene.await { scene.has("Test workspace") }
+                host.toasts.value = listOf(FrontendToast(7, "HTTP 429 BUSY; reconnecting", FrontendToastSeverity.Warning, false))
+                scene.await { scene.has("HTTP 429 BUSY; reconnecting") && scene.has("Test workspace") }
+                scene.click("Dismiss")
+                scene.await { !scene.has("HTTP 429 BUSY; reconnecting") }
+                assertEquals(listOf("open"), host.lifecycle)
+                // Even if session probing still says authenticated, a rejected workspace must not remount on its own.
+                host.authenticationExpired.value = "[settings] HTTP 401 UNAUTHENTICATED requestId=fixture"
+                if (desktop) {
+                    scene.await { scene.has("Desktop Host Connection Unavailable") }
+                    assertTrue(scene.has("Authentication expired. Sign in again.\n[settings] HTTP 401 UNAUTHENTICATED requestId=fixture"))
+                    assertEquals(listOf("open", "close"), host.lifecycle)
+                } else {
+                    scene.await { host.lifecycle.lastOrNull() == "login gate" }
+                    assertEquals(listOf("open", "close", "login gate"), host.lifecycle)
+                    assertContains(assertNotNull(host.signInReason), "401 UNAUTHENTICATED")
+                }
+                scene.assertNoWorkspace()
+            }
+        }
+
         test("connected and failed workspaces keep host-specific recovery and no Connected chrome, desktop=$desktop") {
             val host = HostFixture(desktop)
             hostScene(host) { scene ->
@@ -125,6 +153,10 @@ internal val cloudBrowserApplicationTest by testSuite {
                 assertEquals(!desktop, scene.has("刷新页面"))
                 assertFalse(scene.has("Reconnect"))
                 assertTrue(host.lifecycle.isEmpty())
+                host.connect = CompletableDeferred(Unit)
+                scene.click("Retry")
+                scene.await { scene.has("Test workspace") }
+                assertEquals(listOf("open"), host.lifecycle)
             }
         }
     }
@@ -132,10 +164,13 @@ internal val cloudBrowserApplicationTest by testSuite {
 
 private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHost {
     val probe = CompletableDeferred<Unit>()
-    val connect = CompletableDeferred<Unit>()
+    var connect = CompletableDeferred<Unit>()
     val signIn = CompletableDeferred<Unit>()
     val connection = MutableStateFlow(BackendConnectionState.Connected)
     val reason = MutableStateFlow<String?>(null)
+    val authenticationExpired = MutableStateFlow<String?>(null)
+    val toasts = MutableStateFlow<List<FrontendToast>>(emptyList())
+    var signInReason: String? = null
     var authenticated = true
     val lifecycle = mutableListOf<String>()
     val logoutRequests = mutableListOf<CompletableDeferred<Unit>>()
@@ -155,7 +190,11 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
     override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
         connect.await()
         lifecycle += "open"
-        try { show(CloudWorkspace(connection, reason) { _, session -> workspaceContent(session) }) }
+        try {
+            show(CloudWorkspace(connection, reason, authenticationExpired, toasts, { id ->
+                toasts.value = toasts.value.filterNot { it.id == id }
+            }) { _, session -> workspaceContent(session) })
+        }
         finally { lifecycle += "close" }
     }
     override suspend fun signOut() {
@@ -165,8 +204,9 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
         pending.await()
         authenticated = false
     }
-    override suspend fun waitForSignIn() {
+    override suspend fun waitForSignIn(reason: String?) {
         check(!desktop)
+        signInReason = reason
         lifecycle += "login gate"
         signIn.await()
     }

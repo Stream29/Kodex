@@ -50,6 +50,10 @@ public class FrontendApplicationContext internal constructor(
     public val applicationWidth: Int?,
     public val backendUrl: String?,
     public val reportUnhandledError: (Throwable) -> Unit,
+    public val authenticationExpired: StateFlow<String?>,
+    public val onAuthExpired: (Throwable) -> Unit,
+    public val onSubscriptionFailure: (String, Throwable) -> Unit,
+    public val onSubscriptionRecovered: () -> Unit,
     private val registerCleanup: (suspend () -> Unit) -> Unit,
 ) {
     /** Register each acquired domain binding during assembly, including before a later open fails. */

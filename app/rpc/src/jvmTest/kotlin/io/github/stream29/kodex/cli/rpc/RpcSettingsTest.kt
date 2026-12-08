@@ -46,12 +46,13 @@ private fun queueHook(page: RpcGlobalEditor, hook: NotificationHook, frontend: B
 
 val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     for (closing in listOf(true, false)) {
-        test("global observation preserves ordinary failure but cancellation wins while closing=$closing") {
+        test("global observation reports live failures without closing the owner, closing=$closing") {
             frontend { supervisorScope {
                 val entered = CompletableDeferred<Unit>()
                 val proceed = CompletableDeferred<Unit>()
                 val ready = CompletableDeferred<RpcGlobalSettings>()
                 val error = IllegalStateException("controlled transport failure")
+                val reported = CompletableDeferred<Throwable>()
                 val rpc = object : GlobalRpc by services.global {
                     override fun getModelsFlow(): Flow<List<ModelInfo>> = flow {
                         entered.complete(Unit)
@@ -60,7 +61,9 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 }
                 val task = async {
                     coroutineScope {
-                        val global = RpcGlobalSettings.open(rpc, this, 80)
+                        val global = RpcGlobalSettings.open(rpc, this, 80, RpcReconnectNotifications(
+                            onFailure = { _, failure -> reported.complete(failure) },
+                        ))
                         try {
                             ready.complete(global)
                             awaitCancellation()
@@ -70,16 +73,16 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 try {
                     val global = ready.await()
                     entered.await()
-                    if (closing) task.cancel() else proceed.complete(Unit)
-                    val failure = runCatching { task.await() }.exceptionOrNull()
-                    assertFailsWith<CancellationException> { global.ensureActive() }
-                    if (closing) assertIs<CancellationException>(failure, "Close must not become a late transport failure.")
-                    else {
-                        assertIs<IllegalStateException>(failure)
-                        // Coroutine stacktrace recovery can copy this exception for await().
-                        assertSame(error, failure.cause ?: failure,
-                            "A live subscription failure must remain observable.")
+                    if (!closing) {
+                        proceed.complete(Unit)
+                        assertSame(error, withTimeout(5_000) { reported.await() })
+                        global.ensureActive()
+                        assertTrue(task.isActive)
                     }
+                    task.cancel()
+                    assertFailsWith<CancellationException> { task.await() }
+                    assertFailsWith<CancellationException> { global.ensureActive() }
+                    if (closing) assertFalse(reported.isCompleted, "Close must not become a late transport failure.")
                 } finally {
                     proceed.complete(Unit)
                     task.cancelAndJoin()

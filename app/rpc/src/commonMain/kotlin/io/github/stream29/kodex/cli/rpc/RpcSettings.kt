@@ -12,25 +12,22 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
-import io.github.stream29.kodex.rpc.client.rpcStateIn
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.update
 import kotlin.math.roundToInt
 
@@ -102,27 +99,33 @@ public actual class RpcGlobalSettings private constructor(
             rpc: GlobalRpc,
             scope: CoroutineScope,
             applicationWidth: Int,
+        ): RpcGlobalSettings = open(rpc, scope, applicationWidth, RpcReconnectNotifications())
+
+        internal suspend fun open(
+            rpc: GlobalRpc,
+            scope: CoroutineScope,
+            applicationWidth: Int,
+            notifications: RpcReconnectNotifications,
         ): RpcGlobalSettings {
             require(applicationWidth >= 0)
-            // Subscription failure invalidates all editing against this owner and reaches the
-            // application. StateFlow collectors alone cannot observe upstream failure.
-            val owner = Job(scope.coroutineContext[Job])
+            val owner = SupervisorJob(scope.coroutineContext[Job])
             val local = CoroutineScope(scope.coroutineContext + owner)
             try {
-                val settings = local.rpcStateIn(rpc::getSettings) { rpc.getSettingsFlow().required() }
-                val models = local.rpcStateIn(rpc::getModels) { rpc.getModelsFlow().required() }
-                val credentials = local.rpcStateIn(rpc::listOpenAiCredentials) { rpc.getOpenAiCredentialsFlow().required() }
-                val auth = local.rpcStateIn(rpc::getAuthentication) { rpc.getAuthenticationFlow().required() }
-                val usage = local.rpcStateIn(rpc::getAccountUsage) { rpc.getAccountUsageFlow().required() }
-                val mcp = local.rpcStateIn(rpc::getMcpServers) { rpc.getMcpServersFlow().required() }
-                val environments = local.rpcStateIn(rpc::getEnvironments) { rpc.getEnvironmentsFlow().required() }
+                val settings = local.resilientRpcStateIn("Settings", rpc::getSettings, rpc::getSettingsFlow, notifications)
+                val models = local.resilientRpcStateIn("Models", rpc::getModels, rpc::getModelsFlow, notifications)
+                val credentials = local.resilientRpcStateIn("Credentials", rpc::listOpenAiCredentials, rpc::getOpenAiCredentialsFlow, notifications)
+                val auth = local.resilientRpcStateIn("OpenAI authentication", rpc::getAuthentication, rpc::getAuthenticationFlow, notifications)
+                val usage = local.resilientRpcStateIn("Account usage", rpc::getAccountUsage, rpc::getAccountUsageFlow, notifications)
+                val mcp = local.resilientRpcStateIn("MCP servers", rpc::getMcpServers, rpc::getMcpServersFlow, notifications)
+                val environments = local.resilientRpcStateIn("Environments", rpc::getEnvironments, rpc::getEnvironmentsFlow, notifications)
+                val frontend = RpcFrontendSettings.open(rpc, local, notifications)
                 val initialWidth = (applicationWidth / 4).toDouble()
                 val widths = MutableStateFlow(SidebarWidthRequests(initialWidth, initialWidth))
                 return RpcGlobalSettings(
                     settings.asSuspendMutableStateFlow { expect, update ->
                         owner.ensureActive()
                         rpc.compareAndSetSettings(expect, update)
-                    }, models, credentials, auth, usage, mcp, environments, RpcFrontendSettings.open(rpc, local), widths, owner,
+                    }, models, credentials, auth, usage, mcp, environments, frontend, widths, owner,
                 )
             } catch (error: Throwable) {
                 owner.cancel()
@@ -143,14 +146,6 @@ private class WholeColumnWidths(private val source: StateFlow<SidebarWidthReques
         source.map { it.project() }.distinctUntilChanged().collect(collector)
         error("Sidebar width state cannot complete")
     }
-}
-
-private fun <T> Flow<T>.required(): Flow<T> = onCompletion { cause ->
-    // A transport may throw an ordinary shutdown error after this observer is
-    // already cancelled. Preserve owner/caller cancellation instead of failing
-    // the whole host during disposal. Live observation failures still propagate.
-    currentCoroutineContext().ensureActive()
-    if (cause == null) error("A required global observation ended.")
 }
 
 private val SettingsOperationLogger = KotlinLogging.logger {}

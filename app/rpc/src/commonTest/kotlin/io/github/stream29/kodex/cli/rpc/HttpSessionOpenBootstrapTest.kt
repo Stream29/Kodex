@@ -447,7 +447,8 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                         tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
                     }
                     assertIs<PersistedSessionLifecycleState.Failed>(failed)
-                    assertTrue("Forbidden" in failed.detail)
+                    assertTrue("HTTP 403 FORBIDDEN" in failed.detail)
+                    assertTrue("requestId=req-2" in failed.detail)
                     assertNull(tab.rootAgent.value)
                     assertEquals(0, http.count("G54"))
                     assertEquals(0, http.activeStreams)

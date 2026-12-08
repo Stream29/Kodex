@@ -7,7 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 
-public enum class AcpStreamStatus { Loading, Connecting, Live, Reconnecting }
+public enum class AcpStreamStatus { Loading, Connecting, Live, Reconnecting, AuthenticationExpired }
 
 public data class AcpSessionTabState(
     public val session: AcpSessionSummary? = null,

@@ -22,6 +22,10 @@ import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
 import io.github.stream29.kodex.acp.contract.AcpSubmitReason
 import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -30,6 +34,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -174,6 +179,31 @@ val acpSessionTabViewModelTest by testSuite {
                 assertEquals(AcpStreamStatus.Live, vm.state.value.streamStatus)
                 assertNull(vm.state.value.streamError)
                 assertTrue(business.submitted.isEmpty())
+            }
+        }
+    }
+
+    test("validated auth expiry halts ACP lease and stream without clearing the draft") {
+        runTest {
+            val business = FakeAcpBusiness()
+            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                runCurrent()
+                assertEquals(AcpStreamStatus.Live, vm.state.value.streamStatus)
+                vm.composer.update("Keep this draft", 4)
+                business.keepAliveFailure = BusinessCallException(
+                    BusinessCallFailure.Reported(BusinessError(BusinessErrorCode.UNAUTHENTICATED, "acp-expired")),
+                    "keepSessionAlive",
+                )
+                advanceTimeBy(21_000)
+                assertEquals(AcpStreamStatus.AuthenticationExpired, vm.state.value.streamStatus)
+                assertContains(assertNotNull(vm.state.value.streamError), "HTTP 401 UNAUTHENTICATED")
+                assertEquals(0, business.events.subscriptionCount.value)
+                assertEquals("Keep this draft", vm.composer.state.value.text)
+                assertEquals(4, vm.composer.state.value.cursorOffset)
+                advanceTimeBy(90_000)
+                assertEquals(2, business.keepAlives.size)
+                assertEquals(listOf(testSessionId), business.subscriptions)
+                assertTrue(business.stopped.isEmpty())
             }
         }
     }

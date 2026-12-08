@@ -9,37 +9,20 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQ
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.shareIn
 
 internal class RpcCatalogReads(
     scope: CoroutineScope,
     private val global: GlobalRpc,
     override val environments: StateFlow<List<EnvironmentDescriptor>>,
+    notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
 ) : SessionGroupReads {
     // Stream values are signals, not version comparisons. Reconnection can repeat the last value.
-    private val changes = flow {
-        var retryMillis = 1_000L
-        while (true) {
-            try {
-                global.unifiedSessionCatalogNonce().collect {
-                    retryMillis = 1_000L
-                    emit(it)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // Reconnect with a fresh initial signal. Catalog snapshots are never written here.
-            }
-            delay(retryMillis)
-            retryMillis = (retryMillis * 2).coerceAtMost(8_000L)
-        }
-    }.shareIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
+    private val changes = resilientRpcFlow("Session catalog", global::unifiedSessionCatalogNonce, notifications)
+        .shareIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), replay = 1)
 
     override fun unifiedSessionCatalogNonce() = changes
     override suspend fun listSessionGroups() = global.listSessionGroupHeads()

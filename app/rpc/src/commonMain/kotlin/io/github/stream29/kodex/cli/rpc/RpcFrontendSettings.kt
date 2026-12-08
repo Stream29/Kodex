@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.rpc.client.rpcStateIn
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import kotlinx.coroutines.CoroutineScope
@@ -34,7 +33,9 @@ internal class RpcFrontendSettings private constructor(
         }
     }
     companion object {
-        suspend fun open(rpc: GlobalRpc, scope: CoroutineScope): RpcFrontendSettings =
-            RpcFrontendSettings(rpc, scope.rpcStateIn(rpc::getFrontendSettings, rpc::getFrontendSettingsFlow))
+        suspend fun open(rpc: GlobalRpc, scope: CoroutineScope, notifications: RpcReconnectNotifications): RpcFrontendSettings =
+            RpcFrontendSettings(rpc, scope.resilientRpcStateIn(
+                "Frontend preferences", rpc::getFrontendSettings, rpc::getFrontendSettingsFlow, notifications,
+            ))
     }
 }

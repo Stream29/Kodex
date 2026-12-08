@@ -21,9 +21,11 @@ import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -67,6 +69,7 @@ internal suspend fun CoroutineScope.bindHttpSessionBootstrap(
     runtime: AgentBusiness,
     afterActivation: suspend () -> Unit,
     onOwnerInvalid: (Throwable) -> Unit,
+    reconnectNotifications: RpcReconnectNotifications,
 ): HttpSessionBootstrap {
     coroutineContext.job.ensureActive()
     val job = Job(coroutineContext.job)
@@ -74,7 +77,7 @@ internal suspend fun CoroutineScope.bindHttpSessionBootstrap(
     try {
         // Round 1: single activation A03, followed by periodic renewal every 20 seconds.
         runtime.keepAgentAlive(agentId)
-        val core = BuiltInSessionCore(binding, agentId, runtime, onOwnerInvalid)
+        val core = BuiltInSessionCore(binding, agentId, runtime, onOwnerInvalid, notifications = reconnectNotifications)
         // Auxiliary terminals load (G64/G71): runs in background after activation, never blocks core ready
         // and never fails the tab; keeps Loading/Failed state so unknown data is never rendered as empty.
         val terminals = MutableStateFlow<Map<Int, EnvironmentTerminalSummary>>(emptyMap())
@@ -147,8 +150,12 @@ private suspend fun CoroutineScope.bindHttpRuntimeInternal(
     withPreview: Boolean,
 ): HttpAgentRuntimeBinding {
     coroutineContext.job.ensureActive()
-    val job = Job(coroutineContext.job)
-    val binding = CoroutineScope(coroutineContext + job)
+    val job = SupervisorJob(coroutineContext.job)
+    val binding = CoroutineScope(coroutineContext + job + CoroutineExceptionHandler { _, failure ->
+        // Invalidate only this binding; its dependent projections cannot be used after it fails.
+        job.cancel()
+        onOwnerInvalid(failure)
+    })
     try {
         runtime.keepAgentAlive(agentId)
         binding.launch {

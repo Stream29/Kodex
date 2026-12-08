@@ -18,7 +18,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessSseInitialBackoff
 import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.backend.http.BusinessSseMaxBackoff
-import io.github.stream29.kodex.rpc.client.http.InvalidSessionHttpReply
 import io.github.stream29.kodex.rpc.client.http.builtInSessionObservations
 import io.github.stream29.kodex.rpc.client.http.httpCachedAgentStorage
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
@@ -58,6 +57,7 @@ internal class BuiltInSessionCore(
     private val runtime: AgentBusiness,
     private val invalidate: (Throwable) -> Unit,
     private val jitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
+    private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
 ) {
     class Initial(
         val storage: ObservableKodexAgentStorage,
@@ -113,6 +113,7 @@ internal class BuiltInSessionCore(
             if (exit.healthy) backoff.reset()
             if (!opened.value || exit.failure.recoveryState() == null) {
                 val failure = exit.failure
+                if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) notifications.onAuthExpired(failure)
                 logTerminal(failure)
                 val reason = when (failure.errorCode()) {
                     BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound()
@@ -124,6 +125,7 @@ internal class BuiltInSessionCore(
                 return
             }
             first = false
+            notifications.onFailure("Agent #${agentId.value}", exit.failure)
             delay(backoff.next())
         }
     }
@@ -200,6 +202,7 @@ internal class BuiltInSessionCore(
                         mutableRunning.value = checkNotNull(running.value)
                         mutablePending.value = checkNotNull(pending.value)
                         round.published.value = true
+                        if (!first) notifications.onRecovered()
                         round.launch {
                             delay(BusinessSseKeepaliveInterval)
                             // A stalled connection can take longer than one keepalive interval to
@@ -243,7 +246,7 @@ internal class BuiltInSessionCore(
         } catch (failure: BusinessCallException) {
             if (failure.failure == BusinessCallFailure.Unconfirmed ||
                 failure.errorCode() == BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED
-            ) throw BusinessCallException(BusinessCallFailure.Transient)
+            ) throw BusinessCallException(BusinessCallFailure.Transient, failure.routeId, cause = failure)
             throw failure
         }
     }
@@ -316,7 +319,7 @@ internal class BuiltInSessionCore(
             launch {
                 if (first) receive(initial())
                 stream().collect { receive(it) }
-                throw BusinessCallException(BusinessCallFailure.Transient)
+                throw BusinessCallException(BusinessCallFailure.Transient, detail = "Agent #${agentId.value} observation ended unexpectedly (EOF)")
             }
             return sample
         }
@@ -350,16 +353,5 @@ private fun Throwable.recoveryState(): AgentCoreSyncState? = when {
     else -> null
 }
 
-private fun logTerminal(failure: Throwable) {
-    val reported = ((failure as? BusinessCallException)?.failure as? BusinessCallFailure.Reported)?.error
-    when {
-        failure is InvalidSessionHttpReply -> coreSyncLogger.warn { failure.message }
-        reported != null -> coreSyncLogger.warn {
-            "Core Agent sync stopped: ${reported.code} (request ${reported.requestId.takeIf {
-                it.length <= 64 && it.all { c -> c.isLetterOrDigit() || c == '-' }
-            } ?: "redacted"})."
-        }
-        failure is AgentNotFound -> coreSyncLogger.warn { "Core Agent sync stopped: Agent not found." }
-        else -> coreSyncLogger.warn { "Core Agent sync stopped: ${failure::class.simpleName}." }
-    }
-}
+private fun logTerminal(failure: Throwable) =
+    coreSyncLogger.warn(failure) { "Core Agent sync stopped: ${failure.message ?: failure::class.simpleName}" }

@@ -143,6 +143,7 @@ private fun AcpStatusBar(
                     session == null -> "Loading session…"
                     !session.online && hasPendingAsk -> "Environment offline. You can still answer."
                     !session.online -> "Environment offline (read-only)"
+                    state.streamStatus == AcpStreamStatus.AuthenticationExpired -> "Authentication expired"
                     state.streamStatus == AcpStreamStatus.Reconnecting -> "Reconnecting…"
                     state.streamStatus == AcpStreamStatus.Connecting || session.state == AcpSessionStateValue.Attaching -> "Connecting…"
                     else -> "Online"

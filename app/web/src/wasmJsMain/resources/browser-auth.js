@@ -320,7 +320,7 @@ async function probe(useExistingSession, notice) {
     try {
         const status = await session();
         if (status.hostManaged || (status.authenticated && useExistingSession)) openApp(status);
-        else if (status.authenticated) renderGate(status, "A browser session is available.", () => probe(true), "Continue to Kodex");
+        else if (status.authenticated) renderGate(status, notice || "A browser session is available.", () => probe(true), "Continue to Kodex");
         else renderGate(status, notice);
     } catch (error) {
         renderGate(null, error instanceof DisplayError ? error.message : "Could not reach the Kodex backend.");
@@ -336,14 +336,14 @@ globalThis.kodexBrowserAuth = {
         if (hostManaged || !browserAuthenticated) throw new DisplayError("Browser sign-out is unavailable.");
         await post("logout", {}, () => "Sign-out request failed.", { readJson: false });
     },
-    waitForSignIn: () => {
+    waitForSignIn: (reason) => {
         if (hostManaged) return Promise.resolve(null);
         if (!signInWaiter) {
             let resolve;
             const promise = new Promise((continueApp) => { resolve = continueApp; });
             signInWaiter = { resolve, promise };
             renderGate(null, "Checking Kodex session…", null);
-            void probe(false);
+            void probe(false, reason || "");
         }
         return signInWaiter.promise;
     },

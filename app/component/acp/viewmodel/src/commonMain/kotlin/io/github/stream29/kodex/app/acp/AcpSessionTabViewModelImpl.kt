@@ -5,8 +5,12 @@ import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -15,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlin.time.Instant
 
@@ -33,6 +38,7 @@ private class AcpSessionTabViewModelImpl(
     override val sessionId: AcpSessionId,
 ) : AcpViewModelOwner(scope), AcpSessionTabViewModel {
     private val model = MutableStateFlow(AcpSessionTabState())
+    private val observationOwner = SupervisorJob(this.scope.coroutineContext.job)
     private val commits = AcpCommitReader(business, sessionId)
     private val historyModel = AcpHistoryViewModelImpl(this.scope, commits, AcpLiveHistory(this.scope, commits, business::followText))
     private val indexModel = AcpHistoryIndexViewModelImpl(this.scope, commits, historyModel::requestScrollToCommitIndex)
@@ -61,15 +67,16 @@ private class AcpSessionTabViewModelImpl(
     override val composer: AcpComposerViewModel = composerModel
 
     init {
-        this.scope.launch { observe() }
-        this.scope.launch { keepAlive() }
-        this.scope.launch { observeHandoff() }
+        val observations = CoroutineScope(this.scope.coroutineContext + observationOwner)
+        observations.launch { observe() }
+        observations.launch { keepAlive() }
+        observations.launch { observeHandoff() }
     }
 
     private suspend fun observeHandoff() {
         for (ignored in refreshHandoff) {
             do {
-                reportAcpFailure({}) {
+                if (!observeAcpFailure({}) {
                     val composer = composerModel.state.value
                     val before = composer.handoff
                     val latest = if (before != null && composer.handoffPending) {
@@ -77,7 +84,7 @@ private class AcpSessionTabViewModelImpl(
                     } else business.getLatestHandoff(sessionId)
                     currentCoroutineContext().ensureActive()
                     if (composerModel.state.value.handoff == before) composerModel.updateHandoff(latest)
-                }
+                }) return
                 if (composerModel.state.value.handoffPending) delay(ReconnectDelayMillis)
             } while (composerModel.state.value.handoffPending)
         }
@@ -85,16 +92,16 @@ private class AcpSessionTabViewModelImpl(
 
     private suspend fun keepAlive() {
         while (currentCoroutineContext().isActive) {
-            reportAcpFailure({}) {
+            if (!observeAcpFailure({}) {
                 business.keepSessionAlive(sessionId)
-            }
+            }) return
             delay(KeepAliveIntervalMillis)
         }
     }
 
     private suspend fun observe() {
         while (currentCoroutineContext().isActive) {
-            reportAcpFailure(::reconnecting) {
+            if (!observeAcpFailure(::reconnecting) {
                 if (model.value.session == null) loadInitialSummary()
                 business.streamSession(sessionId).collect { event ->
                     when (event) {
@@ -118,12 +125,34 @@ private class AcpSessionTabViewModelImpl(
                             }
                         }
                     }
-                    model.update { it.copy(streamStatus = AcpStreamStatus.Live, streamError = null) }
+                    model.update {
+                        if (it.streamStatus == AcpStreamStatus.AuthenticationExpired) it
+                        else it.copy(streamStatus = AcpStreamStatus.Live, streamError = null)
+                    }
                 }
                 reconnecting("ACP stream disconnected")
-            }
+            }) return
             delay(ReconnectDelayMillis)
         }
+    }
+
+    private suspend fun observeAcpFailure(onFailure: (String) -> Unit, operation: suspend () -> Unit): Boolean {
+        if (model.value.streamStatus == AcpStreamStatus.AuthenticationExpired) return false
+        try {
+            operation()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            val message = failure.message ?: "ACP request failed"
+            if ((failure as? BusinessCallException)?.reportedError?.code == BusinessErrorCode.UNAUTHENTICATED) {
+                model.update { it.copy(streamStatus = AcpStreamStatus.AuthenticationExpired, streamError = message) }
+                observationOwner.cancel()
+                return false
+            }
+            onFailure(message)
+        }
+        return true
     }
 
     private suspend fun loadInitialSummary() {
@@ -138,7 +167,10 @@ private class AcpSessionTabViewModelImpl(
     }
 
     private fun reconnecting(message: String) {
-        model.update { it.copy(streamStatus = AcpStreamStatus.Reconnecting, streamError = message) }
+        model.update {
+            if (it.streamStatus == AcpStreamStatus.AuthenticationExpired) it
+            else it.copy(streamStatus = AcpStreamStatus.Reconnecting, streamError = message)
+        }
     }
 
     private fun applyStreamSummary(latestSeq: Int, change: (AcpSessionSummary) -> AcpSessionSummary) {

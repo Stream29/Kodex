@@ -552,7 +552,9 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                     tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
                 }
                 assertIs<PersistedSessionLifecycleState.Failed>(failed)
-                assertTrue("Unauthenticated" in failed.detail)
+                assertTrue("HTTP 401 UNAUTHENTICATED" in failed.detail)
+                assertTrue("requestId=req-a35-unauth" in failed.detail)
+                assertEquals(failed.detail, app.authenticationExpired.value)
                 assertNull(tab.rootAgent.value)
                 withTimeout(5.seconds) {
                     while (http.activeG39Streams > 0 || http.activeAgentStreams > 0) delay(10)

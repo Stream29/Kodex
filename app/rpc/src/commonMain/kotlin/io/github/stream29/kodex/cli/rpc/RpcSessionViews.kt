@@ -90,7 +90,8 @@ internal fun openHttpSessionViews(
     models: StateFlow<List<ModelInfo>>,
     reportUnhandledError: (Throwable) -> Unit,
     environments: StateFlow<List<EnvironmentDescriptor>>,
-): RpcSessionViews = RpcSessionViews.createHttp(scope, global, agent, models, reportUnhandledError, environments)
+    reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
+): RpcSessionViews = RpcSessionViews.createHttp(scope, global, agent, models, reportUnhandledError, environments, reconnectNotifications)
 
 public actual class RpcSessionViews private constructor(
     scope: CoroutineScope,
@@ -135,6 +136,7 @@ public actual class RpcSessionViews private constructor(
             models: StateFlow<List<ModelInfo>>,
             reportUnhandledError: (Throwable) -> Unit,
             environments: StateFlow<List<EnvironmentDescriptor>>,
+            reconnectNotifications: RpcReconnectNotifications,
         ): RpcSessionViews = RpcSessionViews(
             scope = scope,
             backend = object : SessionViewsBackend {
@@ -162,6 +164,7 @@ public actual class RpcSessionViews private constructor(
                     agentId = agentId,
                     afterActivation = afterActivation,
                     invalidate = invalidate,
+                    reconnectNotifications = reconnectNotifications,
                 )
             },
             legacyServices = null,
@@ -560,6 +563,7 @@ internal class RpcAgentTab(
                 }
                 else -> {
                     mutableStatus.value = SessionViewStatus.Failed(reason)
+                    if (isInitiallyReady) reportUnhandledError(reason)
                     initial.completeExceptionally(reason)
                     awaitCancellation()
                 }

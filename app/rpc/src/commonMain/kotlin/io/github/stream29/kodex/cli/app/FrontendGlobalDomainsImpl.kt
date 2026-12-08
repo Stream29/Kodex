@@ -16,6 +16,7 @@ import io.github.stream29.kodex.cli.rpc.RpcDirectoryPickerBrowser
 import io.github.stream29.kodex.cli.rpc.RpcGlobalEditor
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.rpc.projectState
+import io.github.stream29.kodex.cli.rpc.rpcReconnectNotifications
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
@@ -29,8 +30,9 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     startLogin: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains {
     val port = globalBusinessViewPort(global)
-    val settings = RpcGlobalSettings.open(port, scope, applicationWidth ?: 0)
-    val reads = RpcCatalogReads(scope, port, settings.environments)
+    val notifications = rpcReconnectNotifications()
+    val settings = RpcGlobalSettings.open(port, scope, applicationWidth ?: 0, notifications)
+    val reads = RpcCatalogReads(scope, port, settings.environments, notifications)
     onClose { settings.close() }
     val accessBackendUrl = backendUrl?.let { url ->
         try {

@@ -155,6 +155,7 @@ public actual class RpcSessionBinding private constructor(
             agentId: AgentId,
             afterActivation: suspend () -> Unit,
             invalidate: (Throwable) -> Unit,
+            reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
             val bootstrap = scope.bindHttpSessionBootstrap(
@@ -163,6 +164,7 @@ public actual class RpcSessionBinding private constructor(
                 runtime = runtime,
                 afterActivation = afterActivation,
                 onOwnerInvalid = invalidate,
+                reconnectNotifications = reconnectNotifications,
             )
             val httpBinding = bootstrap.binding
             val preview = requireNotNull(httpBinding.previewState) {
@@ -384,17 +386,7 @@ private fun <T> Flow<T>.requiredState(): Flow<T> = onCompletion { cause ->
     if (cause == null) error("A required Session state subscription ended.")
 }
 
-internal fun Throwable.businessDetailOr(fallback: String): String {
-    val callFailure = (this as? BusinessCallException)?.failure
-    return when (callFailure) {
-        BusinessCallFailure.Unconfirmed -> "Could not confirm backend operation result."
-        BusinessCallFailure.NotSent -> "Could not send request to backend."
-        BusinessCallFailure.Transient -> "Temporary backend communication error."
-        is BusinessCallFailure.Reported -> callFailure.error.code.name.lowercase().replace('_', ' ')
-            .replaceFirstChar { it.uppercase() }
-        null -> message?.takeIf(String::isNotBlank) ?: fallback
-    }
-}
+internal fun Throwable.businessDetailOr(fallback: String): String = message?.takeIf(String::isNotBlank) ?: fallback
 
 /**
  * A changed nonce retries a still-required read, never a command. Initial Get is not polled.

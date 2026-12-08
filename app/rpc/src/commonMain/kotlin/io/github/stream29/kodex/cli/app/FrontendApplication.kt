@@ -19,6 +19,8 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.createSettingsViewModel
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.rpc.*
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -31,6 +33,7 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
@@ -70,10 +73,13 @@ public actual suspend fun <R> withFrontendApplication(
 public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendApplicationServices =
     FrontendApplicationServices { context ->
         val frontendScope = context.scope
-        val oauth = httpOAuthAttemptBusiness(client)
-        val global = httpGlobalBusiness(client, oauth)
-        val agent = httpAgentBusiness(client, httpAgentPreview(client))
-        val acp = httpAcpBusiness(client)
+        val observedClient = client.withFailureObserver { error ->
+            if (error.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) context.onAuthExpired(error)
+        }
+        val oauth = httpOAuthAttemptBusiness(observedClient)
+        val global = httpGlobalBusiness(observedClient, oauth)
+        val agent = httpAgentBusiness(observedClient, httpAgentPreview(observedClient))
+        val acp = httpAcpBusiness(observedClient)
         val domains = context.openFrontendGlobalDomains(global) { target, scope ->
             startHttpOAuth(oauth, target, scope)
         }
@@ -84,6 +90,7 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             models = domains.settings.models,
             reportUnhandledError = context.reportUnhandledError,
             environments = domains.settings.environments,
+            reconnectNotifications = context.rpcReconnectNotifications(),
         )
         context.onClose { views.close() }
         val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acp)
@@ -110,16 +117,19 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
             acp = acp,
-            schedules = RpcSchedulesCatalog(globalBusinessViewPort(global), catalog),
+            schedules = RpcSchedulesCatalog(globalBusinessViewPort(global), catalog, context.rpcReconnectNotifications()),
         )
     }
 
 private class RpcSchedulesCatalog(
     private val global: GlobalRpc,
     private val reads: io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads,
+    private val notifications: RpcReconnectNotifications,
 ) : SchedulesCatalogPort {
     override suspend fun listAllSchedules() = global.listAllSchedules()
-    override fun getSchedulesFlow() = reads.unifiedSessionCatalogNonce().conflate().map { listAllSchedules() }
+    override fun getSchedulesFlow() = resilientRpcFlow("Schedules", {
+        reads.unifiedSessionCatalogNonce().conflate().map { listAllSchedules() }
+    }, notifications)
     override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
         global.updateSchedule(scheduleId, trigger, description)
     }
@@ -219,7 +229,8 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
                 null
             }
         }
-        val settings = RpcGlobalSettings.open(services.global, frontendScope, applicationWidth ?: 0)
+        val notifications = context.rpcReconnectNotifications()
+        val settings = RpcGlobalSettings.open(services.global, frontendScope, applicationWidth ?: 0, notifications)
         context.onClose { settings.close() }
         val sessionViews = RpcSessionViews(
             frontendScope, services, settings.models, reportUnhandledError,
@@ -254,7 +265,7 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
             ApplicationLogger.debug(failure) { "Couldn't read recent session environment; using online inventory." }
             null
         }
-        val reads = RpcCatalogReads(frontendScope, services.global, settings.environments)
+        val reads = RpcCatalogReads(frontendScope, services.global, settings.environments, notifications)
         FrontendApplicationBinding(
             sessions = sessionViews,
             sessionGroups = RpcApplicationSessionCatalog(services, sessionViews, reads),
@@ -279,7 +290,7 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
             sidebarSettings = createSidebarSettingsViewModel(settings, frontendScope, applicationWidth != null),
             recentEnvironment = recentEnvironment.orEmpty(),
             reportFrontendError = services.global::reportFrontendError,
-            schedules = RpcSchedulesCatalog(services.global, reads),
+            schedules = RpcSchedulesCatalog(services.global, reads, notifications),
         )
     }
 
@@ -292,33 +303,56 @@ private suspend fun <R> assembleFrontendApplication(
     connectionFailureReason: StateFlow<String?>,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R = coroutineScope {
-    val owner = Job(coroutineContext[Job])
-    val frontendScope = CoroutineScope(coroutineContext + owner)
+    val owner = SupervisorJob(coroutineContext[Job])
     val cleanupActions = mutableListOf<suspend () -> Unit>()
     var application: ApplicationViewModel? = null
     var failure: Throwable? = null
+    val authenticationExpired = MutableStateFlow<String?>(null)
+    val onAuthExpired: (Throwable) -> Unit = { error ->
+        authenticationExpired.compareAndSet(null, error.diagnostic())
+    }
+    val frontendScope = CoroutineScope(coroutineContext + owner)
+    val toasts = FrontendToastHost(frontendScope)
     val unhandledErrors = MutableSharedFlow<String?>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val reportUnhandledError: (Throwable) -> Unit = { error ->
         if (error !is CancellationException) {
             ApplicationLogger.error(error) { "Application operation failed." }
+            if (error.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) onAuthExpired(error)
+            else toasts.show(error.diagnostic(), FrontendToastSeverity.Error, key = "operation:${error.diagnosticKey()}")
             unhandledErrors.tryEmit(error.message)
         }
     }
+    val supervisedScope = CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->
+        reportUnhandledError(error)
+    })
     try {
         val binding = services.open(FrontendApplicationContext(
-            frontendScope, cwd, applicationWidth, backendUrl, reportUnhandledError, { cleanupActions.add(it) },
+            supervisedScope, cwd, applicationWidth, backendUrl, reportUnhandledError,
+            authenticationExpired.asStateFlow(), onAuthExpired,
+            onSubscriptionFailure = { name, error ->
+                ApplicationLogger.warn(error) { "$name updates interrupted; reconnecting." }
+                toasts.show(
+                    "$name updates interrupted. Reconnecting automatically.\n${error.diagnostic()}",
+                    FrontendToastSeverity.Warning,
+                    key = "reconnect:${error.diagnosticKey()}",
+                )
+            },
+            onSubscriptionRecovered = {
+                toasts.show("Backend updates resumed.", FrontendToastSeverity.Info)
+            },
+            registerCleanup = { cleanupActions.add(it) },
         ))
         lateinit var root: ApplicationViewModel
         root = createApplicationViewModel(
             binding.sessions, binding.newSession, binding.settings { root }, binding.login, binding.directoryPicker,
             NewSessionViewModelArguments(cwd, binding.recentEnvironment, backendUrl),
-            CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error -> reportUnhandledError(error) }),
+            supervisedScope,
             sessionGroups = binding.sessionGroups,
             acpBusiness = binding.acp,
             schedules = binding.schedules,
         )
         application = root
-        frontendScope.launch(start = CoroutineStart.UNDISPATCHED) {
+        supervisedScope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 unhandledErrors.collect { message ->
                     try {
@@ -342,6 +376,8 @@ private suspend fun <R> assembleFrontendApplication(
             reportUnhandledError,
             connectionState,
             connectionFailureReason,
+            authenticationExpired.asStateFlow(),
+            toasts,
         )
         render(result)
     } catch (error: Throwable) {
@@ -365,3 +401,15 @@ private suspend fun <R> assembleFrontendApplication(
 }
 
 private val ApplicationLogger = KotlinLogging.logger {}
+
+private fun Throwable.diagnostic(): String = message?.takeIf(String::isNotBlank) ?: toString()
+
+// Keep the first complete diagnostic visible, but do not use route or per-attempt IDs as outage identity.
+private fun Throwable.diagnosticKey(): String {
+    businessErrorCode?.let { return it.name }
+    if (this is BusinessCallException) {
+        val engine = generateSequence(cause) { it.cause }.take(12).lastOrNull()
+        return "${failure::class.simpleName}:${engine?.let { it::class.simpleName } ?: detail?.substringBefore('\n')}"
+    }
+    return diagnostic()
+}
