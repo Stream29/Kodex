@@ -84,10 +84,11 @@ val cliAskTest by testSuite {
         )
     }
 
-    test("ACP list and get use only the latest ask snapshot, including answered entries and empty histories") {
+    test("ACP list and get use only the latest ask snapshot, even after an explicit stop") {
         val http = AskHttp()
         val native = askEntry.copy(askId = 2, answer = askAnswer, source = AcpAskUserSource.AcpNative)
         http.snapshot = listOf(askEntry, native)
+        http.stopped = true
         val list = http.runAsk("list", env = acpAndAgent).jsonArray
         assertEquals(listOf(1, 2).map(::JsonPrimitive), list.map { it.jsonObject["ask_id"] })
         assertEquals(list.last(), http.runAsk("get", "2", "--acp-session", "7"))
@@ -201,6 +202,7 @@ private suspend fun AskHttp.runAsk(
 private class AskHttp(private val beforeAnswer: () -> Unit = {}) : BusinessHttpClient {
     val calls = mutableListOf<Triple<String, Any?, Any?>>()
     var snapshot: List<AcpAskUserEntry>? = null
+    var stopped = false
 
     override suspend fun <P, B, R> unary(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
@@ -210,12 +212,15 @@ private class AskHttp(private val beforeAnswer: () -> Unit = {}) : BusinessHttpC
         return when (route.id) {
             Acp.createAcpAskUser.id -> askEntry.copy(arguments = assertIs<BusinessRequests.CreateAcpAsk>(body).arguments)
             Acp.submitAcpAskUserAnswer.id -> askEntry.copy(answer = assertIs<BusinessRequests.SubmitAcpAnswer>(body).answers)
-            Acp.queryCommits.id -> AcpCommitPage(snapshot?.let {
-                listOf(AcpCommitRecord(
-                    12, AcpCommitType.AskUserSnapshot, askCreatedAt,
-                    AcpContractJson.encodeToString(AcpAskUserSnapshot.serializer(), AcpAskUserSnapshot(it)),
-                ))
-            }.orEmpty())
+            Acp.queryCommits.id -> AcpCommitPage(buildList {
+                snapshot?.let {
+                    add(AcpCommitRecord(
+                        12, AcpCommitType.AskUserSnapshot, askCreatedAt,
+                        AcpContractJson.encodeToString(AcpAskUserSnapshot.serializer(), AcpAskUserSnapshot(it)),
+                    ))
+                }
+                if (stopped) add(AcpCommitRecord(13, AcpCommitType.Stopped, askCreatedAt, """{"reason":"user_stop"}"""))
+            }.filter { it.type in assertIs<BusinessRequests.QueryAcpCommits>(body).types }.takeLast(1))
             Agent.keepAgentAlive.id, Agent.submitAskUserAnswer.id -> Unit
             Agent.createAskUser.id -> AskUserEntry(AskId(1), assertIs<BusinessRequests.CreateAsk>(body).arguments, createdAt = askCreatedAt)
             else -> error("Unexpected route: ${route.id}")

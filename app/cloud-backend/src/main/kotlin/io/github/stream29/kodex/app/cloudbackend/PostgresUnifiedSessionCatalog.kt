@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleRow
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -75,13 +76,14 @@ internal class PostgresUnifiedSessionCatalog(
 ) {
     suspend fun groupHeads(): List<UnifiedSessionGroupSummary> {
         val rows = database.suspendTransaction(dispatcher) { readRows(Op.TRUE, limit = null).first }
-        val running = readRunning(rows.map { it.ref }, bridge.currentHub()?.acpSessions)
+        val running = readBuiltInRunning(rows.mapNotNull { it.ref as? SessionRef.BuiltIn })
+        val acpFacts = readAcpFacts(rows, bridge.currentHub()?.acpSessions)
         return rows.groupBy { it.environmentId to it.cwd }.map { (key, group) ->
             UnifiedSessionGroupSummary(
                 environmentId = key.first,
                 cwd = key.second,
                 latestUpdatedAt = group.first().updatedAt,
-                hasRunning = group.any { it.ref in running },
+                hasRunning = group.any { it.ref in running || acpFacts[it.ref]?.state is AcpSessionStateValue.Running },
                 hasDefaultVisible = group.any { !it.archived && !it.hasSchedule },
                 hasArchivedOnly = group.any { it.archived && !it.hasSchedule },
                 hasScheduledOnly = group.any { !it.archived && it.hasSchedule },
@@ -134,11 +136,11 @@ internal class PostgresUnifiedSessionCatalog(
     private suspend fun project(rows: List<CatalogRow>): List<UnifiedSessionEntry> {
         if (rows.isEmpty()) return emptyList()
         val refs = rows.map { it.ref }
-        val rootIds = refs.filterIsInstance<SessionRef.BuiltIn>().map { it.rootAgentId }
-        val acpIds = refs.filterIsInstance<SessionRef.Acp>().map { it.sessionId }
+        val roots = refs.filterIsInstance<SessionRef.BuiltIn>()
+        val rootIds = roots.map { it.rootAgentId }
         val hub = bridge.currentHub()
-        val acp = hub?.acpSessions
-        val running = readRunning(refs, acp)
+        val running = readBuiltInRunning(roots)
+        val acpFacts = readAcpFacts(rows, hub?.acpSessions)
         val online = hub?.environments?.value.orEmpty().filter { it.status == EnvironmentStatus.Online }
             .mapTo(hashSetOf()) { it.environmentId.value }
         val (rootAsks, waits) = database.suspendTransaction(dispatcher) {
@@ -148,14 +150,17 @@ internal class PostgresUnifiedSessionCatalog(
                 (AgentCommitType.UnstableSnapshot.decodePayloadJson(payload) as UnstableSnapshot).events.any { it is PendingAwait }
             }
         }
-        val acpAsks = if (acpIds.isEmpty()) emptySet() else acp?.readCatalogPendingAskIds(acpIds).orEmpty()
         return rows.map { row ->
+            val acp = acpFacts[row.ref]
             val pending = when (val ref = row.ref) {
                 is SessionRef.BuiltIn -> ref.rootAgentId in rootAsks
-                is SessionRef.Acp -> ref.sessionId in acpAsks
+                is SessionRef.Acp -> acp?.pendingAsk != null
             }
-            val awaiting = (row.ref as? SessionRef.BuiltIn)?.rootAgentId in waits
-            val active = row.ref in running
+            val awaiting = when (val ref = row.ref) {
+                is SessionRef.BuiltIn -> ref.rootAgentId in waits
+                is SessionRef.Acp -> acp?.awaitingRecovery == true
+            }
+            val active = row.ref in running || acp?.state is AcpSessionStateValue.Running
             UnifiedSessionEntry(
                 row.ref, row.name, row.cwd, row.environmentId, row.archived, row.hasSchedule,
                 active, pending, awaiting, taskStatus(pending, active, awaiting),
@@ -164,19 +169,21 @@ internal class PostgresUnifiedSessionCatalog(
         }
     }
 
-    private suspend fun readRunning(refs: List<SessionRef>, acp: AcpSessionService?): Set<SessionRef> {
-        val roots = refs.filterIsInstance<SessionRef.BuiltIn>()
-        val acpIds = refs.filterIsInstance<SessionRef.Acp>().map { it.sessionId }
+    private suspend fun readAcpFacts(rows: List<CatalogRow>, acp: AcpSessionService?): Map<SessionRef, AcpSessionService.CatalogFacts> {
+        if (acp == null) return emptyMap()
+        val archivedBySession = rows.mapNotNull { row ->
+            (row.ref as? SessionRef.Acp)?.let { it.sessionId to row.archived }
+        }.toMap()
+        return acp.readCatalogFacts(archivedBySession).mapKeys { (id, _) -> SessionRef.Acp(id) }
+    }
+
+    private suspend fun readBuiltInRunning(roots: List<SessionRef.BuiltIn>): Set<SessionRef> {
+        if (roots.isEmpty()) return emptySet()
         val open = sessions.openSessions.value
-        val active = if (roots.isEmpty()) emptySet() else sessions.turnStore.listActiveAgentIds()
-        return buildSet {
-            roots.filterTo(this) { root ->
-                val id = root.rootAgentId
-                id in active || open[id]?.runtime?.runningTurn?.value != null
-            }
-            if (acp != null && acpIds.isNotEmpty()) {
-                acp.readCatalogRunning(acpIds).mapTo(this) { SessionRef.Acp(it) }
-            }
+        val active = sessions.turnStore.listActiveAgentIds()
+        return roots.filterTo(hashSetOf()) { root ->
+            val id = root.rootAgentId
+            id in active || open[id]?.runtime?.runningTurn?.value != null
         }
     }
 }

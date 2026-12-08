@@ -386,14 +386,20 @@ public class RedisAcpHotStateBacking(
         return buildMap(sessionIds.size) {
             for (batch in sessionIds.asSequence().chunked(AcpCatalogRedisBatchSize)) {
                 val pending = batch.map { id ->
-                    id to (commands.hgetall(stateKey(id)) to commands.lrange(controlsKey(id), 0, -1))
+                    id to Triple(
+                        commands.hgetall(stateKey(id)),
+                        commands.lrange(controlsKey(id), 0, -1),
+                        commands.hget(inflightKey(id), "raw"),
+                    )
                 }
                 for ((id, reads) in pending) {
-                    val (snapshot, controls) = reads
-                    val inputs = controls.await().mapNotNull { decodeControl(it).control.pendingInput() }
-                    put(id, AcpCatalogHotState(
-                        decodeSnapshot(snapshot.await()), inputs.size, inputs,
-                    ))
+                    val (snapshot, controls, inflight) = reads
+                    val queued = controls.await().mapNotNull { decodeControl(it).control.pendingInput() }
+                    val sending = inflight.await()?.let { decodeControl(it).control.pendingInput() }
+                    // A prompt may move from the queue to the dispatch fence between the two reads.
+                    val inputs = if (sending == null || queued.any { it.messageId == sending.messageId }) queued
+                    else listOf(sending) + queued
+                    put(id, AcpCatalogHotState(decodeSnapshot(snapshot.await()), queued.size, inputs))
                 }
             }
         }
@@ -770,8 +776,9 @@ public class InMemoryAcpHotStateBacking(
     override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState> =
         mutex.withLock {
             sessionIds.associateWith { id ->
-                val inputs = controls[id]?.mapNotNull { decodeControl(it).control.pendingInput() }.orEmpty()
-                AcpCatalogHotState(states[id], inputs.size, inputs)
+                val queued = controls[id]?.mapNotNull { decodeControl(it).control.pendingInput() }.orEmpty()
+                val sending = inflight[id]?.envelope?.control?.pendingInput()
+                AcpCatalogHotState(states[id], queued.size, if (sending == null) queued else listOf(sending) + queued)
             }
         }
 

@@ -19,9 +19,7 @@ import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpRunningPhase
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
-import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
-import io.github.stream29.kodex.acp.contract.AcpSubmitReason
-import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
+import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -61,7 +59,7 @@ private fun askPayload(vararg entries: AcpAskUserEntry): String =
     AcpContractJson.encodeToString(AcpAskUserSnapshot.serializer(), AcpAskUserSnapshot(entries.toList()))
 
 val acpSessionTabViewModelTest by testSuite {
-    test("coalesces text at 50 ms, swaps independent keys, and clears transient state on idle and close") {
+    test("coalesces text at 50 ms, swaps independent keys, and clears transient state on stop and close") {
         runTest {
             val business = FakeAcpBusiness()
             val message = MutableSharedFlow<String>()
@@ -112,7 +110,7 @@ val acpSessionTabViewModelTest by testSuite {
                 assertEquals("New message", history.liveMessageText.value)
                 assertEquals("", history.liveThoughtText.value)
 
-                business.events.emit(AcpSessionStreamEvent.StateChanged(AcpSessionStateValue.Idle, true, 2, 0))
+                business.events.emit(AcpSessionStreamEvent.StateChanged(AcpSessionStateValue.Stopped, true, 2, 0))
                 runCurrent()
                 assertEquals("", history.liveMessageText.value)
                 assertEquals(emptyList(), history.activeToolCalls.value)
@@ -365,8 +363,7 @@ val acpSessionTabViewModelTest by testSuite {
                 val submission = business.submitted.single()
                 assertEquals(listOf(AcpPromptPart.Text("Please continue"), image), submission.parts)
                 assertEquals(testSessionId, submission.receipt.sessionId)
-                assertEquals(AcpSubmitDisposition.Queued, submission.receipt.disposition)
-                assertEquals(AcpSubmitStatus.Queued, submission.receipt.status)
+                assertTrue(submission.receipt.accepted)
                 assertEquals("Please continue\n[image]", acpQueuedPromptPreview(composer.pendingInputs.value.single()))
                 assertEquals("", composer.state.value.text)
                 assertTrue(composer.state.value.images.isEmpty())
@@ -441,7 +438,7 @@ val acpSessionTabViewModelTest by testSuite {
         }
     }
 
-    test("a running submission has its own handoff state and restores only an untouched draft") {
+    test("running submissions use pending inputs and a rejected prompt keeps its draft") {
         runTest {
             val business = FakeAcpBusiness()
             business.sessions[testSessionId] = acpSession().copy(state = testRunning)
@@ -451,30 +448,77 @@ val acpSessionTabViewModelTest by testSuite {
                 val image = AcpPromptPart.Image("eA==", "image/png")
                 composer.update("Change approach")
                 composer.setImages(listOf(image))
-                assertTrue(composer.state.value.submitStopsCurrentTurn)
                 composer.submit(composer.state.value.revision)
                 runCurrent()
-                val receipt = assertNotNull(composer.state.value.handoff)
-                assertEquals(business.submitted.single().receipt, receipt)
-                assertEquals(AcpSubmitDisposition.StopAndSubmit, receipt.disposition)
-                assertEquals(AcpSubmitStatus.WaitingOld, receipt.status)
-                assertEquals("Stopping current turn…", composer.state.value.handoffNotice)
-                assertTrue(composer.pendingInputs.value.isEmpty())
-                assertFalse(composer.state.value.canSubmit)
-                business.handoff = receipt.copy(status = AcpSubmitStatus.NotSent, reason = AcpSubmitReason.ExplicitStop)
-                advanceTimeBy(1_001)
-                runCurrent()
-                assertEquals("Change approach", composer.state.value.text)
-                assertEquals(listOf(image), composer.state.value.images)
-                composer.submit(composer.state.value.revision)
-                runCurrent()
-                val second = assertNotNull(composer.state.value.handoff)
-                composer.update("New draft")
-                business.handoff = second.copy(status = AcpSubmitStatus.NotSent, reason = AcpSubmitReason.AskPending)
-                advanceTimeBy(1_001)
-                runCurrent()
-                assertEquals("New draft", composer.state.value.text)
+                val submitted = business.submitted.single()
+                assertTrue(submitted.receipt.accepted)
+                assertEquals(submitted.receipt.commandId, composer.pendingInputs.value.single().messageId)
+                assertEquals(submitted.parts, composer.pendingInputs.value.single().parts)
+                assertEquals("", composer.state.value.text)
                 assertTrue(composer.state.value.images.isEmpty())
+                composer.update("New draft")
+                business.submitAccepted = false
+                composer.submit(composer.state.value.revision)
+                runCurrent()
+                assertIs<AcpComposerSubmission.Failed>(composer.state.value.submission)
+                assertEquals("New draft", composer.state.value.text)
+                assertEquals(1, composer.pendingInputs.value.size)
+            }
+        }
+    }
+
+    test("an offline submit uses the same command ID on explicit retry after an unconfirmed reply") {
+        runTest {
+            val business = FakeAcpBusiness()
+            business.sessions[testSessionId] = acpSession().copy(online = false, state = AcpSessionStateValue.Detached())
+            business.submitFailure = BusinessCallException(BusinessCallFailure.Unconfirmed, "submitPromptCommand")
+            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                runCurrent()
+                val composer = vm.composer
+                composer.update("Queue this while offline")
+                assertTrue(composer.state.value.canSubmit)
+                composer.submit(composer.state.value.revision)
+                runCurrent()
+                val commandId = business.attemptedCommandIds.single()
+                assertIs<AcpComposerSubmission.Failed>(composer.state.value.submission)
+                advanceTimeBy(1_001)
+                runCurrent()
+                assertEquals(listOf(commandId), business.attemptedCommandIds)
+                business.submitFailure = null
+                composer.submit(composer.state.value.revision)
+                runCurrent()
+                assertEquals(listOf(commandId, commandId), business.attemptedCommandIds)
+                assertEquals(commandId, composer.pendingInputs.value.single().messageId)
+                assertTrue(vm.state.value.awaitingRecovery)
+                assertTrue(vm.state.value.canStop)
+            }
+        }
+    }
+
+    test("stop is available offline for recovery or queued inputs, and clears on Stopped") {
+        runTest {
+            val detached = AcpSessionStateValue.Detached()
+            for (recovery in listOf(true, false)) {
+                val business = FakeAcpBusiness()
+                business.sessions[testSessionId] = acpSession().copy(state = detached, online = false)
+                createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                    runCurrent()
+                    assertFalse(vm.state.value.canStop)
+                    val pending = if (recovery) emptyList() else listOf(QueuedAcpPrompt("q", listOf(AcpPromptPart.Text("next")), 0))
+                    business.events.emit(AcpSessionStreamEvent.StateChanged(
+                        detached, false, -1, pending.size, pendingInputs = pending, awaitingRecovery = recovery,
+                    ))
+                    runCurrent()
+                    assertEquals(recovery, vm.state.value.awaitingRecovery)
+                    assertTrue(vm.state.value.canStop)
+                    vm.stopSession()
+                    runCurrent()
+                    assertEquals(listOf(testSessionId), business.stopped)
+                    assertEquals(AcpSessionStateValue.Stopped, vm.state.value.session?.state)
+                    assertFalse(vm.state.value.awaitingRecovery)
+                    assertFalse(vm.state.value.canStop)
+                    assertTrue(vm.composer.pendingInputs.value.isEmpty())
+                }
             }
         }
     }
@@ -483,7 +527,7 @@ val acpSessionTabViewModelTest by testSuite {
         runTest {
             val business = FakeAcpBusiness()
             business.keepAliveFailure = IllegalStateException("temporary")
-            business.sessions[testSessionId] = acpSession().copy(state = testRunning)
+            business.sessions[testSessionId] = acpSession().copy(state = testRunning.copy(phase = AcpRunningPhase.Cancelling))
             createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
                 runCurrent()
                 assertEquals(listOf(testSessionId), business.keepAlives)
@@ -493,9 +537,6 @@ val acpSessionTabViewModelTest by testSuite {
                 vm.stopSession()
                 runCurrent()
                 assertEquals(listOf(testSessionId), business.stopped)
-                val cancelling = testRunning.copy(phase = AcpRunningPhase.Cancelling)
-                business.events.emit(AcpSessionStreamEvent.StateChanged(cancelling, true, -1, 0))
-                runCurrent()
                 vm.stopSession()
                 runCurrent()
                 assertEquals(listOf(testSessionId), business.stopped)
@@ -517,7 +558,7 @@ val acpSessionTabViewModelTest by testSuite {
                 assertTrue(updated.configOptions.all { it.currentValue == "other" })
                 assertEquals("Renamed", updated.title)
                 assertTrue(updated.archived)
-                assertEquals(cancelling, updated.state)
+                assertEquals(AcpSessionStateValue.Stopped, updated.state)
                 business.keepAliveFailure = null
                 advanceTimeBy(20_000)
                 runCurrent()

@@ -4,7 +4,7 @@ import io.github.stream29.kodex.acp.contract.AcpCommitType
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 
-/** Sparse oldest-first index; only user, assistant, plan, ask, and error commits are included. */
+/** Sparse oldest-first index of messages, plans, answered asks, errors, and explicit stops. */
 public data class AcpHistoryIndexWindow(public val entries: List<AcpHistoryIndexEntry> = emptyList())
 
 public data class AcpHistoryIndexEntry(

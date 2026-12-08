@@ -334,8 +334,6 @@ public interface AcpBusiness {
         parts: List<AcpPromptPart>,
         commandId: String,
     ): AcpSubmitReceipt
-    public suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): AcpSubmitReceipt?
-    public suspend fun getLatestHandoff(sessionId: AcpSessionId): AcpSubmitReceipt?
     public suspend fun stopSession(sessionId: AcpSessionId)
     /** Renews an ACP session's residency TTL and asynchronously prewarms attachment when online. */
     public suspend fun keepSessionAlive(sessionId: AcpSessionId)

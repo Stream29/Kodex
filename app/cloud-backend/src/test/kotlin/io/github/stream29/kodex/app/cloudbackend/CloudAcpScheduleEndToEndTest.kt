@@ -8,8 +8,6 @@ import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
-import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
-import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -47,7 +45,6 @@ import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
-import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
@@ -101,13 +98,8 @@ val cloudAcpScheduleEndToEndTest by testSuite(
                                 )
                                 val sid = acp.spawnSession(cwd = fixture.root.toString(), clientConfigId = profile.id).sessionId
                                 val receipt = acp.submitPrompt(sid, listOf(AcpPromptPart.Text("install schedule")), "install-schedule")
-                                assertEquals(AcpSubmitDisposition.Direct, receipt.disposition)
-                                var settled = receipt
-                                while (settled.status == AcpSubmitStatus.Starting) {
-                                    delay(15)
-                                    settled = assertNotNull(acp.getSubmitReceipt(sid, receipt.commandId))
-                                }
-                                assertEquals(AcpSubmitStatus.Started, settled.status)
+                                assertTrue(receipt.accepted)
+                                while (acp.readEvents(sid).records.none { it.type == AcpCommitType.TurnFinished }) delay(15)
                                 while (acp.getSession(sid).state is AcpSessionStateValue.Running) delay(15)
                                 assertEquals(AcpCommitType.TurnFinished, acp.readEvents(sid).records.last().type)
                                 val created = ports.global.listAcpSessionSchedules(sid).single()

@@ -5,9 +5,14 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.backend.PostgresAcpStore
+import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
 import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
 import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
+import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
+import io.github.stream29.kodex.acp.contract.AcpCommitType
+import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -90,6 +95,54 @@ val globalBusinessLiveTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
+    test("Tasks groups offline ACP recovery, but not archived or explicitly stopped ACP sessions") {
+        withTimeout(30.seconds) {
+            withGlobalBusinessLiveFixture {
+                val store = PostgresAcpStore(CloudAcpDataSource(db))
+                val profile = store.upsertClientConfig(null, "Offline", A.value, "not-launched", emptyList(), emptyMap())
+                val acp = checkNotNull(cloud.environmentHub.acpSessions)
+                suspend fun create(title: String) = store.createSession(profile, title, "/recovery", title).sessionId
+                val interrupted = create("interrupted")
+                val archived = create("archived")
+                val queued = create("queued")
+                val stopped = create("stopped")
+                val continuation = create("queued answer")
+                val delivered = create("delivered answer")
+                for (id in listOf(interrupted, archived, stopped)) {
+                    store.appendCommit(id, AcpCommitType.UserMessage, "{}")
+                    store.appendCommit(id, AcpCommitType.Error, """{"interrupted":true}""")
+                }
+                suspend fun queueAnswer(id: AcpSessionId): Int {
+                    val ask = acp.createAcpAskUser(id, AcpAskUserArgs(listOf(AcpAskUserQuestion("q", "Decision", "Continue?"))))
+                    acp.submitAcpAskUserAnswer(id, ask.askId, AcpAskUserAnswer(mapOf("q" to AcpAskUserQuestionAnswer(listOf("Yes")))))
+                    return ask.askId
+                }
+                queueAnswer(continuation)
+                val deliveredAsk = queueAnswer(delivered)
+                store.appendCommit(delivered, AcpCommitType.Error, """{"answer_ask_id":$deliveredAsk}""")
+                queueAnswer(stopped)
+                store.setArchived(archived, true)
+                assertTrue(acp.submitPrompt(queued, listOf(AcpPromptPart.Text("next")), "queued-test").accepted)
+                acp.stopSession(stopped)
+                assertEquals(AcpSessionStateValue.Stopped, acp.getSessionSummary(stopped)?.state)
+                business { g ->
+                    assertFalse(g.listTaskSessions().entries.any { it.ref == SessionRef.Acp(archived) })
+                    val tasks = g.listTaskSessions(UnifiedTasksQuery(includeArchived = true)).entries.associateBy { it.ref }
+                    for (id in listOf(interrupted, queued, continuation)) {
+                        val row = tasks.getValue(SessionRef.Acp(id))
+                        assertTrue(row.awaitingEvent)
+                        assertEquals(TaskSessionStatus.AwaitingEvent, row.taskStatus)
+                    }
+                    for (id in listOf(archived, stopped, delivered)) {
+                        val row = tasks.getValue(SessionRef.Acp(id))
+                        assertFalse(row.awaitingEvent)
+                        assertEquals(TaskSessionStatus.Idle, row.taskStatus)
+                    }
+                }
+            }
+        }
+    }
+
     test("G84-G87 use root-only PG and Redis facts; filter before paging and keep restricted tokens out") {
         withTimeout(60.seconds) {
             withGlobalBusinessLiveFixture(useRedisTurns = true) {

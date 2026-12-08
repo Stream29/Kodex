@@ -118,8 +118,8 @@ val applicationAcpNavigationTest by testSuite(compartment = { TestCompartment.Re
             assertFalse(popup.viewModel.delete())
             assertSame(popup, vm.popup.value)
             assertTrue(acp.writes.isEmpty())
-            acp.runtime.value = AcpSessionStateValue.Idle
-            reopened.state.first { it.session?.state == AcpSessionStateValue.Idle }
+            acp.runtime.value = AcpSessionStateValue.Stopped
+            reopened.state.first { it.session?.state == AcpSessionStateValue.Stopped }
             assertTrue(popup.viewModel.delete())
             assertFalse(popup.viewModel.isActive)
             assertSame(ApplicationPopupState.Closed, vm.popup.value)
@@ -459,8 +459,6 @@ private class NavigationAcpBusiness(
     override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer): Nothing =
         error("Unexpected answer")
     override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing = error("Unexpected ask wait")
-    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): AcpSubmitReceipt? = null
-    override suspend fun getLatestHandoff(sessionId: AcpSessionId): AcpSubmitReceipt? = null
     override suspend fun keepSessionAlive(sessionId: AcpSessionId) = Unit
 
     val defaultClientId = clients.first().id

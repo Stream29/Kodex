@@ -21,9 +21,6 @@ import io.github.stream29.kodex.acp.contract.AcpReadView
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
-import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
-import io.github.stream29.kodex.acp.contract.AcpSubmitReason
-import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -397,10 +394,11 @@ val cloudAcpIntegrationTest by testSuite(
                                         }
                                         subscribed.await()
                                         val submit = acp.submitPrompt(session.sessionId, prompt, "first-turn")
-                                        assertEquals(AcpSubmitDisposition.Direct, submit.disposition)
+                                        assertTrue(submit.accepted)
                                         peer.prompts.receive()
-                                        assertEquals(0, assertIs<AcpSessionStreamEvent.StateChanged>(firstCommit.await()).latestSeq)
-                                        assertNotNull(submit.turnId)
+                                        val frame = assertIs<AcpSessionStreamEvent.StateChanged>(firstCommit.await())
+                                        assertEquals(0, frame.latestSeq)
+                                        assertIs<AcpSessionStateValue.Running>(frame.state).turnId
                                     }
                                     val userTypes = setOf(AcpCommitType.UserMessage)
                                     assertEquals(1, acp.countCommitsIn(session.sessionId, 0, 0, userTypes))
@@ -485,7 +483,7 @@ val cloudAcpIntegrationTest by testSuite(
                                     ).single().commit
                                     assertIs<StableAwaitEventResult.Output>(assertIs<StableAwait>(lateAwait).result)
 
-                                    assertEquals(AcpSubmitDisposition.Direct, acp.submitPrompt(session.sessionId, prompt, "native-question").disposition)
+                                    assertTrue(acp.submitPrompt(session.sessionId, prompt, "native-question").accepted)
                                     peer.prompts.receive()
                                     peer.replies.send("question")
                                     val nativeHook = peer.nextAcpHook<Notification.AcpAskUserCreated>()
@@ -511,7 +509,7 @@ val cloudAcpIntegrationTest by testSuite(
                                     assertEquals("failed", failed.first)
                                     assertIs<Notification.AcpSessionStopped.Outcome.TurnFailed>(failed.second.outcome)
                                     assertEquals(0, acp.countCommitsIn(session.sessionId, 0, Int.MAX_VALUE, setOf(AcpCommitType.ToolCall)))
-                                    verifyStopAndSubmitViaHttp(acp, peer, secondAcp.sessionId)
+                                    verifyQueuedReplacementViaHttp(acp, peer, secondAcp.sessionId)
                                     peer.exitBridges.send(secondBridge)
                                     while (acp.getSession(secondAcp.sessionId).state !is AcpSessionStateValue.Detached) delay(10)
                                     otherBridge.assertManagedEnvironment(url, other.sessionId)
@@ -523,6 +521,25 @@ val cloudAcpIntegrationTest by testSuite(
                                     }
                                     assertIs<AcpSessionStateValue.Detached>(acp.getSession(session.sessionId).state)
                                     assertTrue(acp.listClientConfigs().none { it.online })
+                                    val offline = acp.submitPrompt(other.sessionId, prompt, "offline")
+                                    assertTrue(offline.accepted)
+                                    assertEquals(offline, acp.submitPrompt(other.sessionId, prompt, "offline"))
+                                    val queued = acp.getSession(other.sessionId)
+                                    assertTrue(queued.awaitingRecovery)
+                                    assertEquals(listOf("offline"), queued.pendingInputs.map { entry -> entry.messageId })
+                                    acp.stopSession(other.sessionId)
+                                    val explicitStop = it.snapshots(
+                                        G.awaitEvents, Unit, AwaitEventsRequest(listOf(
+                                            CliAwaitEventInput.AcpSessionStopped(other.sessionId.value, "previous-turn"),
+                                            CliAwaitEventInput.Timeout(2_000),
+                                        )),
+                                    ).first()
+                                    val stoppedOffline = assertIs<AwaitTriggeredEvent.AcpSessionStopped>(explicitStop.triggered.single())
+                                    assertEquals(AcpSessionStateValue.Stopped, stoppedOffline.state)
+                                    assertEquals("user_stop", stoppedOffline.stopReason)
+                                    val stoppedSummary = acp.getSession(other.sessionId)
+                                    assertFalse(stoppedSummary.awaitingRecovery)
+                                    assertTrue(stoppedSummary.pendingInputs.isEmpty())
 
                                     val beforeIncompatible = acp.listSessions(includeArchived = true).map { it.sessionId }.toSet()
                                     for ((profiles, bridgeEnv) in listOf(false to true, true to false)) {
@@ -592,36 +609,27 @@ private suspend fun verifyOfflineOtherAnswer(acp: AcpBusiness, sid: AcpSessionId
     assertNull(offline.pendingAsk)
 }
 
-private suspend fun verifyStopAndSubmitViaHttp(acp: AcpBusiness, peer: AcpTestPeer, sid: AcpSessionId) {
+private suspend fun verifyQueuedReplacementViaHttp(acp: AcpBusiness, peer: AcpTestPeer, sid: AcpSessionId) {
     val old = listOf(AcpPromptPart.Text("original"))
     val replacement = listOf(AcpPromptPart.Text("replacement"))
-    assertNull(acp.getLatestHandoff(sid))
     val original = acp.submitPrompt(sid, old, "start")
-    assertEquals(AcpSubmitDisposition.Direct, original.disposition)
+    assertTrue(original.accepted)
     peer.prompts.receive()
-    val started = assertNotNull(acp.getSubmitReceipt(sid, "start"))
-    assertEquals(AcpSubmitStatus.Started, started.status)
+    val started = assertIs<AcpSessionStateValue.Running>(acp.getSession(sid).state)
     // A client that lost the original response must not cancel the turn it just started.
-    assertEquals(started, acp.submitPrompt(sid, old, "start"))
+    assertEquals(original, acp.submitPrompt(sid, old, "start"))
     assertNull(peer.cancels.tryReceive().getOrNull())
-    val handoff = acp.submitPrompt(sid, replacement, "replace")
-    assertEquals(AcpSubmitStatus.WaitingOld, handoff.status)
-    assertEquals(handoff, acp.getLatestHandoff(sid))
+    val queued = acp.submitPrompt(sid, replacement, "replace")
+    assertTrue(queued.accepted)
     peer.cancels.receive()
-    assertEquals(handoff, acp.submitPrompt(sid, replacement, "replace"))
-    val conflict = acp.submitPrompt(sid, old, "second")
-    assertEquals(AcpSubmitReason.Conflict, conflict.reason)
-    assertEquals(0, acp.getSession(sid).pendingInputCount)
+    assertEquals(queued, acp.submitPrompt(sid, replacement, "replace"))
+    assertEquals(listOf("replace"), acp.getSession(sid).pendingInputs.map { it.messageId })
     assertNull(withTimeoutOrNull(75L) { peer.prompts.receive() })
     assertNull(peer.cancels.tryReceive().getOrNull())
     peer.replies.send("cancelled")
     peer.prompts.receive()
-    val next = assertNotNull(acp.getSubmitReceipt(sid, "replace"))
-    assertEquals(AcpSubmitStatus.Started, next.status)
-    assertNotNull(next.turnId)
+    val next = assertIs<AcpSessionStateValue.Running>(acp.getSession(sid).state)
     assertTrue(started.turnId != next.turnId)
-    assertEquals(conflict, acp.submitPrompt(sid, old, "second"))
-    assertEquals(next, acp.getLatestHandoff(sid))
     peer.replies.send("cancelled")
 }
 
@@ -765,7 +773,7 @@ private suspend fun verifyAcpRouteAuth(
         val expected = when (route.id) {
             "P05" -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY
             "P06", "P07", "P08", "P10", "P11", "P12", "P13", "P14", "P23",
-            "P24", "P25", "P26", "P27", "P28", "P29", "P30", "P31" -> missing
+            "P24", "P25", "P26", "P27", "P28", "P29" -> missing
             "P18", "P20" -> BusinessErrorCode.INVALID_REQUEST
             else -> null
         }

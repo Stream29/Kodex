@@ -59,6 +59,7 @@ public data class AcpTailState(
     public val pendingAsk: AcpAskUserEntry? = null,
     public val stopped: Boolean = false,
     public val interrupted: Boolean = false,
+    public val hasQueuedContinuation: Boolean = false,
 )
 
 public class AcpClientConfigConflict(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
@@ -106,14 +107,7 @@ public interface AcpStore {
     /** Reads directory rows and durable tail sequences (or -1) in one snapshot. */
     public suspend fun listSessionsWithLatestSeq(environmentId: String?, includeArchived: Boolean): List<AcpCatalogRow>
 
-    /** Reads the oldest unanswered ask per session in one bounded batch, as of the directory sequences. */
-    public suspend fun deriveTailAwaitingAnswerBatch(
-        latestSeqBySession: Map<AcpSessionId, Int>,
-    ): Map<AcpSessionId, AcpAskUserEntry> =
-        deriveTailStatesBatch(latestSeqBySession).mapNotNull { (id, state) ->
-            state.pendingAsk?.let { id to it }
-        }.toMap()
-
+    /** Reads each session's durable boundary and ask facts as of the requested sequences. */
     public suspend fun deriveTailStatesBatch(
         latestSeqBySession: Map<AcpSessionId, Int>,
     ): Map<AcpSessionId, AcpTailState>
@@ -228,10 +222,10 @@ private suspend fun AcpStore.readLinearEvents(
     return AcpReadPage(sessionId, selected, latest, hasMore)
 }
 
-private fun tailState(snapshot: String?, boundary: AcpCommitRecord?): AcpTailState {
+private fun tailState(snapshot: String?, boundary: AcpCommitRecord?, hasQueuedContinuation: Boolean): AcpTailState {
     val pending = snapshot?.let { decodeAcpAskLedger(it).pending }
     return AcpTailState(pending, pending == null && boundary?.type == AcpCommitType.Stopped,
-        pending == null && boundary?.type == AcpCommitType.UserMessage)
+        pending == null && boundary?.type == AcpCommitType.UserMessage, hasQueuedContinuation)
 }
 
 /** DDL for the current PostgreSQL ACP model, not an upgrade path. */
@@ -586,11 +580,22 @@ public class PostgresAcpStore(
                 conn.prepareStatement(
                     """
                     SELECT requested.session_id, snapshot.payload_json,
-                           boundary.commit_index, boundary.type, boundary.created_at, boundary.payload_json
+                           boundary.commit_index, boundary.type, boundary.created_at, boundary.payload_json,
+                           EXISTS (
+                               SELECT 1 FROM jsonb_array_elements_text(snapshot.payload_json::jsonb -> 'continuation_ask_ids') ask(id)
+                               WHERE NOT EXISTS (
+                                   SELECT 1 FROM acp_session_commits
+                                   WHERE acp_session_id = requested.session_id
+                                     AND commit_index > snapshot.commit_index AND commit_index <= requested.latest_seq
+                                     AND (type = '${AcpCommitType.Stopped.wireName}'
+                                         OR (type IN ('${AcpCommitType.UserMessage.wireName}', '${AcpCommitType.Error.wireName}')
+                                             AND payload_json::jsonb ->> '$AnswerAskIdField' = ask.id))
+                               )
+                           ) AS has_queued_continuation
                     FROM (VALUES ${requested.joinToString(", ") { "(?::integer, ?::integer)" }})
                          AS requested(session_id, latest_seq)
                     LEFT JOIN LATERAL (
-                        SELECT payload_json FROM acp_session_commits
+                        SELECT commit_index, payload_json FROM acp_session_commits
                         WHERE acp_session_id = requested.session_id AND commit_index <= requested.latest_seq
                           AND type = '${AcpCommitType.AskUserSnapshot.wireName}'
                         ORDER BY commit_index DESC LIMIT 1
@@ -621,9 +626,11 @@ public class PostgresAcpStore(
                     ps.executeQuery().use { rs ->
                         val snapshots = mutableMapOf<AcpSessionId, String?>()
                         val boundaries = mutableMapOf<AcpSessionId, AcpCommitRecord>()
+                        val queuedContinuations = mutableSetOf<AcpSessionId>()
                         while (rs.next()) {
                             val id = AcpSessionId(rs.getInt(1))
                             snapshots[id] = rs.getString(2)
+                            if (rs.getBoolean(7)) queuedContinuations += id
                             val type = rs.getString(4)
                             if (id !in boundaries && type != null) {
                                 val record = AcpCommitRecord(rs.getInt(3), checkNotNull(AcpCommitType.fromWireNameOrNull(type)),
@@ -631,7 +638,7 @@ public class PostgresAcpStore(
                                 if (record.isTerminalBoundary()) boundaries[id] = record
                             }
                         }
-                        requested.associate { (id, _) -> id to tailState(snapshots[id], boundaries[id]) }
+                        requested.associate { (id, _) -> id to tailState(snapshots[id], boundaries[id], id in queuedContinuations) }
                     }
                 }
             }
@@ -985,9 +992,13 @@ public class InMemoryAcpStore : AcpStore {
         require(latestSeqBySession.size <= AcpCatalogTailBatchSize)
         latestSeqBySession.mapValues { (id, latestSeq) ->
             val records = commits[id].orEmpty().asReversed().asSequence().filter { it.commitIndex <= latestSeq }.toList()
-            val snapshot = records.firstOrNull { it.type == AcpCommitType.AskUserSnapshot }?.payloadJson
+            val snapshot = records.firstOrNull { it.type == AcpCommitType.AskUserSnapshot }
             val boundary = records.firstOrNull { it.type in TailBoundaryTypes && it.isTerminalBoundary() }
-            tailState(snapshot, boundary)
+            val continuations = snapshot?.let { decodeAcpAskLedger(it.payloadJson).continuations }.orEmpty()
+            val hasQueuedContinuation = continuations.isNotEmpty() &&
+                records.takeWhile { it.commitIndex > checkNotNull(snapshot).commitIndex }
+                    .outstandingAskContinuations(continuations).isNotEmpty()
+            tailState(snapshot?.payloadJson, boundary, hasQueuedContinuation)
         }
     }
 

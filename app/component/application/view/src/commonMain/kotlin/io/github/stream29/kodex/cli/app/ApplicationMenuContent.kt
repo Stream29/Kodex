@@ -48,6 +48,10 @@ public actual fun applicationAcpTabMenuEntries(
         val zone = TimeZone.currentSystemDefault()
         add(ApplicationMenuEntry.Information("acp-session-meta-information", buildList {
             if (summary.environmentName.isNotBlank()) add("Environment: ${summary.environmentName}")
+            when {
+                summary.awaitingRecovery -> add("Status: Awaiting recovery")
+                summary.state == AcpSessionStateValue.Stopped -> add("Status: Stopped")
+            }
             add("Created at: ${formatPopupTimestamp(summary.createdAt, zone)}")
             add("Updated at: ${formatPopupTimestamp(summary.updatedAt, zone)}")
         }))
@@ -59,7 +63,8 @@ public actual fun applicationAcpTabMenuEntries(
     } else {
         add(ApplicationMenuEntry.Action("close-and-archive", "Archive Session and close tab", summary != null, onCloseAndArchive))
     }
-    add(ApplicationMenuEntry.Action("delete", "Delete Session", summary != null && summary.state !is AcpSessionStateValue.Running, onDelete))
+    val canDelete = summary != null && summary.state !is AcpSessionStateValue.Running && summary.state != AcpSessionStateValue.Attaching
+    add(ApplicationMenuEntry.Action("delete", "Delete Session", canDelete, onDelete))
 }
 
 @Composable

@@ -84,12 +84,6 @@ internal fun CloudBusinessRoutes.registerAcpDomains(
         if (input.parts.isEmpty() || !isAcpSubmitCommandId(input.commandId)) rejectBusiness(INVALID_REQUEST)
         acpCommand { sessions.submitPrompt(p.acpSessionId, input.parts, input.commandId) }
     }
-    unary(P.getSubmitReceipt) { p, _ ->
-        acpCommand { sessions.getSubmitReceipt(p.acpSessionId, p.commandId) }
-    }
-    unary(P.getLatestHandoff) { p, _ ->
-        acpCommand { sessions.getLatestHandoff(p.acpSessionId) }
-    }
     unary(P.stopSession) { p, _ -> acpCommand { sessions.stopSession(p.acpSessionId) } }
     unary(P.keepSessionAlive) { p, _ -> acpCommand { sessions.keepSessionAlive(p.acpSessionId) } }
     unary(P.setSessionConfig) { p, input ->

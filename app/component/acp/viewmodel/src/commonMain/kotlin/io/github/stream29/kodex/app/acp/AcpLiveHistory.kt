@@ -34,7 +34,8 @@ internal class AcpLiveHistory(
     val liveMessageText = message.text
     val activeTurnDuration = elapsed.asStateFlow()
 
-    fun update(running: AcpSessionStateValue.Running?, latestCommit: Int) {
+    fun update(state: AcpSessionStateValue?, latestCommit: Int) {
+        val running = state as? AcpSessionStateValue.Running
         tools.value = running?.activeToolCalls.orEmpty()
         message.update(running?.turnId, running?.activeTextKey)
         thought.update(running?.turnId, running?.activeThoughtKey)

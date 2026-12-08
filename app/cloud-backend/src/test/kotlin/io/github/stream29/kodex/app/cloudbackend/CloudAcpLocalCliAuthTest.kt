@@ -10,7 +10,6 @@ import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
-import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -306,9 +305,9 @@ private class LocalCliAcpFixture(
 
     suspend fun start(sid: AcpSessionId, args: List<String>): String {
         val tag = "fixture-command-${sequence++}"
-        assertEquals(AcpSubmitDisposition.Direct, acp.submitPrompt(
+        assertTrue(acp.submitPrompt(
             sid, listOf(AcpPromptPart.Text(Json.encodeToString(FixtureInvocation(tag, args)))), tag,
-        ).disposition)
+        ).accepted)
         awaitLocal { read("$tag.pid") }
         awaitLocal { Unit.takeUnless { acp.getSession(sid).state is AcpSessionStateValue.Running } }
         return tag

@@ -13,7 +13,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.builtins.serializer
 
 /** Parallel ACP business routes, decoupled from built-in Agent routes. */
@@ -188,18 +187,6 @@ public object AcpBusinessRoutes {
             errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAVAILABLE),
         ).post(acpSessionUrl, BusinessRequests.SubmitAcpCommand.serializer(), AcpSubmitReceipt.serializer(), BusinessBudget.WX)
 
-    public val getSubmitReceipt: BusinessHttpRoute<BusinessParameters.AcpSubmitCommand, Unit, AcpSubmitReceipt?> =
-        acp(
-            "P30", "getSubmitReceipt", "/acp/sessions/{acpSessionId}/prompt-commands/{commandId}",
-            errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAVAILABLE),
-        ).get(acpSubmitCommandUrl, AcpSubmitReceipt.serializer().nullable, BusinessBudget.Q)
-
-    public val getLatestHandoff: BusinessHttpRoute<BusinessParameters.AcpSession, Unit, AcpSubmitReceipt?> =
-        acp(
-            "P31", "getLatestHandoff", "/acp/sessions/{acpSessionId}/prompt-commands",
-            errors = arrayOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.UNAVAILABLE),
-        ).get(acpSessionUrl, AcpSubmitReceipt.serializer().nullable, BusinessBudget.Q)
-
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listEnvironments,
         listSessions,
@@ -227,7 +214,5 @@ public object AcpBusinessRoutes {
         countCommitsIn,
         queryCommits,
         submitPromptCommand,
-        getSubmitReceipt,
-        getLatestHandoff,
     )
 }

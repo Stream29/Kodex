@@ -110,7 +110,7 @@ internal val cloudBrowserValidationTest by testSuite {
         }
 
         validateCloudBusinessProtocol(BackendBusinessProtocol)
-        for (wrongProtocol in listOf("", "0.7.9", "0.10.0", "1.0.0")) {
+        for (wrongProtocol in listOf("", "0.7.9", "0.10.0", "0.11.0", "1.0.0")) {
             assertFailsWith<IllegalArgumentException> {
                 validateCloudBusinessProtocol(wrongProtocol)
             }

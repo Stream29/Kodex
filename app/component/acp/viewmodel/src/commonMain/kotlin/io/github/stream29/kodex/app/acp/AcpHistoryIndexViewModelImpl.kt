@@ -115,7 +115,7 @@ internal class AcpHistoryIndexViewModelImpl(
         val item = if (record.type == AcpCommitType.AskUserSnapshot) {
             val entry = context.precedingAnswer(record) ?: return null
             AcpHistoryItem.AskUser(record.commitIndex, record.createdAt, entry)
-        } else record.projectMessageOrPlan()
+        } else record.projectIndexItem()
         val (summary, detail) = when (item) {
             is AcpHistoryItem.User -> buildList {
                 if (item.text.isNotBlank()) add(item.text)
@@ -143,6 +143,7 @@ internal class AcpHistoryIndexViewModelImpl(
                 }
             }
             is AcpHistoryItem.Error -> item.message to item.message
+            is AcpHistoryItem.Stopped -> "Stopped" to "Stopped: ${item.reason}"
             else -> error("Not an ACP index row")
         }
         val compact = summary.split(Regex("\\s+")).filter(String::isNotEmpty).joinToString(" ")

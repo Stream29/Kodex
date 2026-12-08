@@ -30,7 +30,7 @@ internal fun AcpCommitRecord.askEntries(): List<AcpAskUserEntry> = try {
     error("Invalid ACP ask snapshot at commit $commitIndex")
 }
 
-internal fun AcpCommitRecord.projectMessageOrPlan(turnDuration: Duration? = null): AcpHistoryItem {
+internal fun AcpCommitRecord.projectIndexItem(turnDuration: Duration? = null): AcpHistoryItem {
     val payload = payload()
     val text = payload.text("text").orEmpty()
     return when (type) {
@@ -47,7 +47,8 @@ internal fun AcpCommitRecord.projectMessageOrPlan(turnDuration: Duration? = null
             it.text("content")?.let { content -> AcpPlanEntry(content, it.text("status")) }
         })
         AcpCommitType.Error -> AcpHistoryItem.Error(commitIndex, createdAt, payload.text("message") ?: "ACP session error")
-        else -> error("Not an ACP message, plan, or error: $type")
+        AcpCommitType.Stopped -> AcpHistoryItem.Stopped(commitIndex, createdAt, payload.text("reason") ?: "stopped")
+        else -> error("Not a directly projected ACP index row: $type")
     }
 }
 

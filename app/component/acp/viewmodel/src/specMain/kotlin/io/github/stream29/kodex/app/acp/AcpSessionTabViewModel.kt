@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.acp
 
 import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import kotlinx.coroutines.CoroutineScope
@@ -16,7 +17,13 @@ public data class AcpSessionTabState(
     public val actionError: String? = null,
     public val stopping: Boolean = false,
     public val configuring: Boolean = false,
-)
+) {
+    public val awaitingRecovery: Boolean get() = session?.awaitingRecovery == true
+
+    /** Stop is available independently of environment reachability. */
+    public val canStop: Boolean
+        get() = session?.let { it.state is AcpSessionStateValue.Running || awaitingRecovery || it.pendingInputs.isNotEmpty() } == true
+}
 
 /**
  * Owns one session ID and four stable child models. Unmounting a view does not close its model.

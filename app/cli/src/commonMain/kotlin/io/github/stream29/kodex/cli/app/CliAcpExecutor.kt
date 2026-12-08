@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -63,16 +62,7 @@ internal suspend fun executeAcpCommand(
                 initialParts = command.message?.promptParts(),
             ),
         )
-        is AcpStatusCommand -> {
-            val sessionId = command.targetId()
-            val commandId = command.commandId
-            if (commandId == null) AcpCliJson.encodeToString(business.getSession(sessionId))
-            else {
-                val receipt = business.getSubmitReceipt(sessionId, commandId)
-                writeStdout(AcpCliJson.encodeToString(receipt))
-                return if (receipt == null) 1 else 0
-            }
-        }
+        is AcpStatusCommand -> AcpCliJson.encodeToString(business.getSession(command.targetId()))
         is AcpReadCommand -> AcpCliJson.encodeToString(
             business.readEvents(command.targetId(), command.afterSeq, command.beforeSeq, command.limit, command.view),
         )
@@ -86,13 +76,13 @@ internal suspend fun executeAcpCommand(
                 throw cancelled
             } catch (failure: Exception) {
                 throw IllegalStateException(
-                    "No ACP submit receipt. Check `kodex acp status --session ${sessionId.value} --command-id $commandId` before resending."
+                    "No ACP submit receipt. Check session status and history. To retry the same prompt within 24 hours, use --command-id $commandId."
                         .withFailureDiagnostic(failure),
                     failure,
                 )
             }
             writeStdout(AcpCliJson.encodeToString(receipt))
-            return if (receipt.status in setOf(AcpSubmitStatus.Rejected, AcpSubmitStatus.NotSent, AcpSubmitStatus.DeliveryUnknown)) 1 else 0
+            return if (receipt.accepted) 0 else 1
         }
         is AcpStopCommand -> {
             val sessionId = command.targetId()

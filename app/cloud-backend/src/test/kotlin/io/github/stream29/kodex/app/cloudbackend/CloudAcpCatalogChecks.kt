@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
+import io.github.stream29.kodex.acp.backend.AcpControl
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
 import io.github.stream29.kodex.acp.backend.AcpHotSnapshot
 import io.github.stream29.kodex.acp.backend.AcpHotStateBacking
@@ -123,7 +124,7 @@ internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen 
 
         val prefix = "acp-catalog:${fixture.admissionNamespace}"
         val cleanupKeys = listOf(waiting, cancelled, completed, offline, attached, empty).flatMap {
-            listOf("$prefix:{${it.value}}:state-v2", "$prefix:{${it.value}}:queue")
+            listOf("$prefix:{${it.value}}:state-v2", "$prefix:{${it.value}}:controls")
         } + "$prefix:{${waiting.value}}:schedule-receipts"
         RedisAcpHotStateBacking(fixture.redis, prefix).use { hot ->
             try {
@@ -134,7 +135,11 @@ internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen 
                     QueuedAcpPrompt("queued-1", listOf(AcpPromptPart.Text("next")), 0),
                     QueuedAcpPrompt("queued-2", listOf(AcpPromptPart.Text("later")), 1),
                 )
-                for (prompt in queue) hot.enqueueSchedulePrompt(waiting, "catalog-${prompt.messageId}", prompt)
+                for (prompt in queue) {
+                    val receipt = "catalog-${prompt.messageId}"
+                    hot.enqueueScheduleControl(waiting, receipt,
+                        AcpControl.SchedulePrompt(prompt.messageId, receipt, 1L, prompt.parts, prompt.submittedAtEpochMs))
+                }
 
                 AcpSessionService(this, store, hot, env, enableWatchdog = false).use { service ->
                     val all = service.listSessions(includeArchived = true)
@@ -158,10 +163,10 @@ internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen 
                     }
                     assertEquals(-1, byId.getValue(empty).latestSeq)
                     assertEquals(AcpSessionStateValue.Detached(), byId.getValue(empty).state)
-                    assertEquals(AcpSessionStateValue.Detached(AcpDetachReason.Disconnected), byId.getValue(offline).state)
+                    assertEquals(AcpSessionStateValue.AwaitingAnswer, byId.getValue(offline).state)
                     assertFalse(byId.getValue(offline).online)
                     assertEquals(offlineAsk, byId.getValue(offline).pendingAsk)
-                    assertEquals(AcpSessionStateValue.Idle, byId.getValue(attached).state)
+                    assertEquals(AcpSessionStateValue.AwaitingAnswer, byId.getValue(attached).state)
                     assertEquals(attachedAsk, byId.getValue(attached).pendingAsk)
                     assertEquals(0, byId.getValue(attached).latestSeq)
                     assertEquals(AcpSessionStateValue.Detached(), byId.getValue(completed).state)
@@ -174,12 +179,13 @@ internal suspend fun verifyBatchedAcpCatalog() = withFrontendHttpFixture(listen 
                     assertEquals(firstAsk, byId.getValue(waiting).pendingAsk)
                     assertEquals(queue.size, byId.getValue(waiting).pendingInputCount)
                     assertEquals(queue, byId.getValue(waiting).pendingInputs)
+                    assertFalse(byId.getValue(waiting).awaitingRecovery)
                     for (id in targetOrder + offline) assertEquals(service.getSessionSummary(id), byId.getValue(id))
 
                     // A WRONGTYPE failure in either command must fail the read, not resemble a missing key.
                     fixture.redis.connectStrings().use { connection ->
                         val commands = connection.async()
-                        for (suffix in listOf("state-v2", "queue")) {
+                        for (suffix in listOf("state-v2", "controls")) {
                             val key = "$prefix:{${empty.value}}:$suffix"
                             commands.set(key, "wrong type").await()
                             assertFailsWith<RedisCommandExecutionException> { service.listSessions("target") }

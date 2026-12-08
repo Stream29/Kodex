@@ -76,7 +76,7 @@ private val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
 private val examples = linkedMapOf<CliAwaitEventInput, AwaitTriggeredEvent>(
     CliAwaitEventInput.TerminalExited(terminal) to AwaitTriggeredEvent.TerminalExited(terminal, EnvironmentTerminalStatus.Exited, 7),
     CliAwaitEventInput.AcpSessionStopped(12, "t1") to
-        AwaitTriggeredEvent.AcpSessionStopped(12, AcpSessionStateValue.Idle, "t1", "end_turn", 31),
+        AwaitTriggeredEvent.AcpSessionStopped(12, AcpSessionStateValue.Stopped, "t1", "user_stop", 31),
     CliAwaitEventInput.AgentStopped(42, 9) to AwaitTriggeredEvent.AgentStopped(42, AwaitAgentPhase.AssistantMessage, 9),
     CliAwaitEventInput.AskUserAnswered(42, 1) to AwaitTriggeredEvent.AskUserAnswered(
         42, 1, RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("yes")))),

@@ -19,9 +19,7 @@ import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
-import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
 import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
-import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
 import io.github.stream29.kodex.acp.contract.isAcpSubmitCommandId
 import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
@@ -115,6 +113,8 @@ internal class FakeAcpBusiness : AcpBusiness {
     var submitGate: CompletableDeferred<Unit>? = null
     var spawnFailure: Exception? = null
     var submitFailure: Exception? = null
+    var submitAccepted = true
+    val attemptedCommandIds = mutableListOf<String>()
     var answerFailure: Exception? = null
     var answerGate: CompletableDeferred<Unit>? = null
     val answers = mutableListOf<Pair<Int, AcpAskUserAnswer>>()
@@ -126,7 +126,6 @@ internal class FakeAcpBusiness : AcpBusiness {
     val subscriptions = mutableListOf<AcpSessionId>()
     val keepAlives = mutableListOf<AcpSessionId>()
     val submitted = mutableListOf<Submission>()
-    var handoff: AcpSubmitReceipt? = null
     val stopped = mutableListOf<AcpSessionId>()
     val configChanges = mutableListOf<Triple<AcpSessionId, String, String>>()
     val renames = mutableListOf<Pair<AcpSessionId, String>>()
@@ -247,43 +246,39 @@ internal class FakeAcpBusiness : AcpBusiness {
 
     override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String): AcpSubmitReceipt {
         require(isAcpSubmitCommandId(commandId))
-        val current = sessions.getValue(sessionId)
-        val receipt = when {
-            current.pendingAsk != null || current.state == AcpSessionStateValue.AwaitingAnswer ||
-                current.state == AcpSessionStateValue.Attaching ->
-                AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Queued)
-            current.state is AcpSessionStateValue.Running ->
-                AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.StopAndSubmit, AcpSubmitStatus.WaitingOld)
-            else ->
-                AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Direct, AcpSubmitStatus.Started, "turn")
-        }
+        attemptedCommandIds += commandId
         submitFailure?.let { throw it }
         submitGate?.await()
+        val receipt = AcpSubmitReceipt(sessionId, commandId, accepted = submitAccepted)
+        if (!receipt.accepted || submitted.any { it.receipt == receipt }) return receipt
         submitted += Submission(parts, receipt)
-        when (receipt.disposition) {
-            AcpSubmitDisposition.Queued -> {
-                val latest = sessions.getValue(sessionId)
-                val inputs = latest.pendingInputs + QueuedAcpPrompt(commandId, parts, 0)
-                val updated = latest.copy(pendingInputs = inputs, pendingInputCount = inputs.size)
-                sessions[sessionId] = updated
-                events.emit(AcpSessionStreamEvent.StateChanged(
-                    updated.state, updated.online, updated.latestSeq, updated.pendingInputCount,
-                    pendingInputs = updated.pendingInputs, pendingAsk = updated.pendingAsk,
-                ))
-            }
-            AcpSubmitDisposition.StopAndSubmit -> handoff = receipt
-            AcpSubmitDisposition.Direct, AcpSubmitDisposition.Rejected -> Unit
-        }
+        val latest = sessions.getValue(sessionId)
+        val inputs = latest.pendingInputs + QueuedAcpPrompt(commandId, parts, 0)
+        publish(latest.copy(
+            pendingInputs = inputs, pendingInputCount = inputs.size,
+            awaitingRecovery = !latest.archived && latest.pendingAsk == null && latest.state !is AcpSessionStateValue.Running,
+        ))
         return receipt
     }
 
-    override suspend fun getLatestHandoff(sessionId: AcpSessionId) = handoff?.takeIf { it.sessionId == sessionId }
-
-    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String) =
-        getLatestHandoff(sessionId)?.takeIf { it.commandId == commandId }
-
     override suspend fun stopSession(sessionId: AcpSessionId) {
         stopped += sessionId
+        val current = sessions.getValue(sessionId)
+        if (current.state == AcpSessionStateValue.Stopped && current.pendingInputs.isEmpty()) return
+        val record = acpCommit(current.latestSeq + 1, AcpCommitType.Stopped, """{"reason":"user_stop"}""")
+        commits += record
+        publish(current.copy(
+            state = if (current.pendingAsk == null) AcpSessionStateValue.Stopped else AcpSessionStateValue.AwaitingAnswer,
+            latestSeq = record.commitIndex, awaitingRecovery = false, pendingInputCount = 0, pendingInputs = emptyList(),
+        ))
+    }
+
+    private suspend fun publish(summary: AcpSessionSummary) {
+        sessions[summary.sessionId] = summary
+        events.emit(AcpSessionStreamEvent.StateChanged(
+            summary.state, summary.online, summary.latestSeq, summary.pendingInputCount,
+            pendingInputs = summary.pendingInputs, pendingAsk = summary.pendingAsk, awaitingRecovery = summary.awaitingRecovery,
+        ))
     }
 
     override suspend fun keepSessionAlive(sessionId: AcpSessionId) {

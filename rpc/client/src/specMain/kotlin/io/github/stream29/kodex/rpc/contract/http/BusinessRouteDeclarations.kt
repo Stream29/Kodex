@@ -53,10 +53,6 @@ internal val acpTextUrl = BusinessUrl(
     BusinessParameters.AcpText.serializer(), path = listOf(BusinessUrlField("textKey", BusinessToken.Opaque128)),
 )
 internal val acpSessionUrl = BusinessUrl(BusinessParameters.AcpSession.serializer(), path = listOf(acpSessionField))
-internal val acpSubmitCommandUrl = BusinessUrl(
-    BusinessParameters.AcpSubmitCommand.serializer(),
-    path = listOf(acpSessionField, BusinessUrlField("commandId", BusinessToken.AcpSubmitCommandId)),
-)
 internal val acpAskUrl = BusinessUrl(
     BusinessParameters.AcpAsk.serializer(),
     path = listOf(acpSessionField, BusinessUrlField("askId", BusinessToken.AskId)),

@@ -8,6 +8,7 @@ import io.github.stream29.kodex.acp.contract.AcpCommitRecord
 import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpCommitType.Companion.IndexTypes
 import io.github.stream29.kodex.acp.contract.AcpCommitType.Companion.WorkTypes
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.runCurrent
@@ -41,6 +42,33 @@ internal suspend fun FakeAcpBusiness.signal(index: Int) {
 }
 
 val acpHistoryViewModelTest by testSuite {
+    test("Stopped closes the live work tail and is directly navigable from the index") {
+        runTest {
+            val business = FakeAcpBusiness()
+            business.seedHistory(listOf(acpCommit(0, AcpCommitType.UserMessage), acpCommit(1, AcpCommitType.Reasoning)))
+            business.sessions[testSessionId] = business.sessions.getValue(testSessionId).copy(state = testRunning)
+            createAcpSessionTabViewModel(backgroundScope, business, testSessionId).use { vm ->
+                runCurrent()
+                assertIs<AcpReasoningItem>(vm.history.window.value.peek(0))
+                business.commits += acpCommit(2, AcpCommitType.Stopped, """{"reason":"user_stop"}""")
+                business.events.emit(AcpSessionStreamEvent.StateChanged(AcpSessionStateValue.Stopped, false, 2, 0))
+                runCurrent()
+                val rows = vm.history.window.value.rows()
+                val stopped = assertIs<AcpHistoryItem.Stopped>(rows.first())
+                assertEquals("user_stop", stopped.reason)
+                val work = assertIs<AcpWorkGroupItem>(rows[1])
+                work.toggleExpanded()
+                runCurrent()
+                assertEquals(1, assertIs<AcpWorkGroupState.Expanded>(work.state.value).children.single().commitIndex)
+                val index = vm.historyIndex.window.value.entries.last()
+                assertEquals(AcpCommitType.Stopped, index.type)
+                assertEquals("Stopped", index.summary)
+                vm.historyIndex.checkOut(index.commitIndex)
+                runCurrent()
+                assertEquals(2, assertIs<AcpHistoryScrollTarget.Item>(vm.history.pendingScrollEffect.value?.target).item.commitIndex)
+            }
+        }
+    }
     test("loads 192 rows, pages both ways, and reaches commit zero through more than 400 commits") {
         runTest {
             val business = FakeAcpBusiness().apply { seedMessages(420) }

@@ -57,6 +57,32 @@ class AcpCatalogReadTest {
     }
 
     @Test
+    fun unifiedCatalogReadsHotAndDurableFactsInBatchesWithoutPointReads() = runTest {
+        val interrupted = Row(1, latestSeq = 5, boundary = "user_message")
+        val archived = Row(2, latestSeq = 5, boundary = "user_message", archived = true)
+        val waiting = Row(3, latestSeq = 5, boundary = "user_message", pending = true)
+        val stopped = Row(4, latestSeq = 5, boundary = "stopped")
+        val queued = Row(5, latestSeq = -1)
+        val continuation = Row(6, latestSeq = 5, continuation = true)
+        val rows = listOf(interrupted, archived, waiting, stopped, queued, continuation)
+        val fixture = Fixture(rows, this, expectDirectory = false)
+        for (row in listOf(queued, waiting)) {
+            fixture.backing.enqueueControl(row.id, AcpControl.Prompt("queued", listOf(AcpPromptPart.Text("next")), 0))
+        }
+        fixture.service.use { service ->
+            val facts = service.readCatalogFacts(rows.associate { it.id to it.archived })
+            assertEquals(setOf(interrupted.id, queued.id, continuation.id), facts.filterValues { it.awaitingRecovery }.keys)
+            assertEquals(mapOf(waiting.id to ask), facts.mapNotNull { (id, facts) ->
+                facts.pendingAsk?.let { id to it }
+            }.toMap())
+            assertEquals(AcpSessionStateValue.Stopped, facts.getValue(stopped.id).state)
+        }
+        assertEquals(listOf(rows.map { it.id }), fixture.hotBatches)
+        assertTrue("ask_user_snapshot" in fixture.jdbc.executed.single().sql)
+        fixture.assertNoPointReads()
+    }
+
+    @Test
     fun catalogExecutesOneDirectorySqlAndExactlyOneSqlForEachNonemptyTailBatch() = runTest {
         val candidates = (1..AcpCatalogTailBatchSize + 1).map { Row(it, latestSeq = it * 2) }
         val empty = Row(candidates.size + 1, latestSeq = -1)
@@ -103,11 +129,19 @@ class AcpCatalogReadTest {
         fixture.assertNoPointReads()
     }
 
-    private data class Row(val number: Int, val environmentId: String = "online", val latestSeq: Int) {
+    private data class Row(
+        val number: Int,
+        val environmentId: String = "online",
+        val latestSeq: Int,
+        val boundary: String? = null,
+        val archived: Boolean = false,
+        val pending: Boolean = false,
+        val continuation: Boolean = false,
+    ) {
         val id get() = AcpSessionId(number)
     }
 
-    private inner class Fixture(rows: List<Row>, scope: TestScope) {
+    private inner class Fixture(rows: List<Row>, scope: TestScope, private val expectDirectory: Boolean = true) {
         val jdbc = CatalogJdbcStub(rows)
         val backing = InMemoryAcpHotStateBacking()
         val hotBatches = mutableListOf<List<AcpSessionId>>()
@@ -123,6 +157,7 @@ class AcpCatalogReadTest {
             scope,
             object : AcpStore by PostgresAcpStore(jdbc.dataSource) {
                 override suspend fun latestSeq(sessionId: AcpSessionId): Int = unexpectedRead("latestSeq")
+                override suspend fun getSession(sessionId: AcpSessionId): StoredAcpSession? = unexpectedRead("getSession")
                 override suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): AcpAskUserEntry? =
                     unexpectedRead("deriveTailAwaitingAnswer")
             },
@@ -130,7 +165,7 @@ class AcpCatalogReadTest {
                 override suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot? = unexpectedRead("getSnapshot")
                 override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState> {
                     assertEquals(0, jdbc.openConnections, "PG connection held across Redis read")
-                    assertEquals(1, jdbc.executed.size, "Tails must be queried after Redis")
+                    assertEquals(if (expectDirectory) 1 else 0, jdbc.executed.size, "Tails must be queried after Redis")
                     hotBatches += sessionIds
                     return backing.readCatalogHotStates(sessionIds)
                 }
@@ -153,7 +188,7 @@ class AcpCatalogReadTest {
 
         fun assertNoPointReads() {
             assertEquals(emptyList(), pointReads)
-            assertEquals(1, environmentSnapshots)
+            assertEquals(if (expectDirectory) 1 else 0, environmentSnapshots)
             assertEquals(0, jdbc.openConnections)
         }
     }
@@ -189,7 +224,7 @@ class AcpCatalogReadTest {
                                     "external_session_id" to "test-${row.number}",
                                     "cwd" to "/fixture",
                                     "title" to "fixture",
-                                    "archived" to false,
+                                    "archived" to row.archived,
                                     "last_config_json" to "[]",
                                     "created_at" to Timestamp(0),
                                     "updated_at" to Timestamp(0),
@@ -213,8 +248,12 @@ class AcpCatalogReadTest {
         private fun askRecord(parameters: Map<Int, Any?>): List<Map<Any, Any?>> {
             val ids = setOf(AcpCatalogTailBatchSize + 1, AcpCatalogTailBatchSize + 3, AcpCatalogTailBatchSize + 4)
             val snapshot = AcpContractJson.encodeToString(AcpAskLedger.serializer(), AcpAskLedger(listOf(ask)))
-            return parameters.toSortedMap().values.chunked(2).mapNotNull { (id, _) ->
-                if (id in ids) mapOf(1 to id, 2 to snapshot) else null
+            return parameters.toSortedMap().values.chunked(2).map { (id, _) ->
+                val row = rows.single { it.number == id }
+                mapOf(
+                    1 to id, 2 to snapshot.takeIf { id in ids || row.pending },
+                    3 to row.latestSeq, 4 to row.boundary, 5 to Timestamp(0), 6 to "{}", 7 to row.continuation,
+                )
             }
         }
 

@@ -17,9 +17,7 @@ import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
-import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
 import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
-import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -84,6 +82,7 @@ val cliAcpTest by testSuite {
         assertTrue("provider" !in status)
         assertEquals(JsonPrimitive(0), status["pending_input_count"])
         assertEquals(JsonPrimitive("idle"), status.getValue("state").jsonObject["type"])
+        assertEquals(JsonPrimitive(false), status["awaiting_recovery"])
         assertEquals(JsonPrimitive(10), status.getValue("usage").jsonObject["used"])
         assertEquals(JsonPrimitive("model"), status.getValue("config_options").jsonArray.single().jsonObject["id"])
         val page = acp.run("read", "--session", "7", "--after", "-1", "--before", "42", "--limit", "9", "--view", "messages").jsonObject
@@ -117,9 +116,8 @@ val cliAcpTest by testSuite {
         acp.run("spawn", "--client", fixtureClient.id, "--cwd", "/work", "--stdin", stdin = "first line\nsecond line\n")
         val submitted = acp.run("submit", "--session", "7", "--command-id", "retry-1", "--stdin", stdin = "answer\n").jsonObject
         assertEquals(JsonPrimitive("retry-1"), submitted["command_id"])
-        assertEquals(JsonPrimitive("queued"), submitted["status"])
-        val status = acp.run("status", "--session", "7", "--command-id", "retry-1").jsonObject
-        assertEquals(JsonPrimitive("retry-1"), status["command_id"])
+        assertEquals(JsonPrimitive(true), submitted["accepted"])
+        assertEquals(setOf("session_id", "command_id", "accepted"), submitted.keys)
         val generated = acp.run("submit", "--session", "7", "--message", "another prompt").jsonObject["command_id"]
         assertTrue(generated is JsonPrimitive && generated.content.isNotBlank())
         assertEquals<List<List<Any?>>>(
@@ -129,12 +127,34 @@ val cliAcpTest by testSuite {
                 listOf("spawn", fixtureClient.id, "/work", emptyMap<String, String>(), null),
                 listOf("spawn", fixtureClient.id, "/work", emptyMap<String, String>(),
                     listOf(AcpPromptPart.Text("first line\nsecond line\n"))),
-                listOf("submit", fixtureSessionId, listOf(AcpPromptPart.Text("answer\n"))),
-                listOf("receipt", fixtureSessionId, "retry-1"),
-                listOf("submit", fixtureSessionId, listOf(AcpPromptPart.Text("another prompt"))),
+                listOf("submit", fixtureSessionId, listOf(AcpPromptPart.Text("answer\n")), "retry-1"),
+                listOf("submit", fixtureSessionId, listOf(AcpPromptPart.Text("another prompt")), generated.content),
             ),
             acp.calls,
         )
+    }
+
+    test("status reports offline recovery and stopped; stop needs no online preflight") {
+        val acp = RecordingAcp()
+        acp.summary = acp.summary.copy(online = false, state = AcpSessionStateValue.Detached(), awaitingRecovery = true)
+        val recovering = acp.run("status", "--session", "7").jsonObject
+        assertEquals(JsonPrimitive(false), recovering["online"])
+        assertEquals(JsonPrimitive(true), recovering["awaiting_recovery"])
+        acp.calls.clear()
+        assertEquals(JsonPrimitive(true), acp.run("stop", "--session", "7").jsonObject["stop_requested"])
+        assertEquals<List<Any?>>(listOf("stop", fixtureSessionId), acp.calls.single())
+        val stopped = acp.run("status", "--session", "7").jsonObject
+        assertEquals(JsonPrimitive("stopped"), stopped.getValue("state").jsonObject["type"])
+        assertEquals(JsonPrimitive(false), stopped["awaiting_recovery"])
+        acp.run("stop", "--session", "7")
+    }
+
+    test("submit returns a nonzero exit code when the queue declines admission") {
+        val acp = RecordingAcp().apply { accepted = false }
+        val result = acp.run("submit", "--session", "7", "--command-id", "retry-1", "--message", "prompt", expectedExit = 1)
+        assertEquals(JsonPrimitive(false), result.jsonObject["accepted"])
+        assertEquals(JsonPrimitive("retry-1"), result.jsonObject["command_id"])
+        assertEquals(1, acp.calls.size)
     }
 
     test("spawn forwards a client profile ID without requiring an environment") {
@@ -453,12 +473,12 @@ private class RecordingAcp : AcpBusiness {
     override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer): Nothing =
         error("Unexpected answer")
     override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing = error("Unexpected ask wait")
-    override suspend fun getLatestHandoff(sessionId: AcpSessionId): Nothing = error("Unexpected handoff lookup")
     override suspend fun keepSessionAlive(sessionId: AcpSessionId): Nothing = error("Unexpected keep-alive")
 
     val calls = mutableListOf<List<Any?>>()
+    var accepted = true
     var clientDeleteFailure: BusinessCallException? = null
-    private val summary = AcpSessionSummary(
+    var summary = AcpSessionSummary(
         sessionId = fixtureSessionId, environmentName = "dev", cwd = "/work", title = "Fixture", online = true,
         state = AcpSessionStateValue.Idle, configOptions = listOf(AcpConfigOption("model", "Model", currentValue = "test")),
         usage = AcpContextUsage(10, 100), createdAt = fixtureInstant, updatedAt = fixtureInstant,
@@ -509,14 +529,12 @@ private class RecordingAcp : AcpBusiness {
         error("CLI operations must not stream ACP turns")
 
     override suspend fun submitPrompt(sessionId: AcpSessionId, parts: List<AcpPromptPart>, commandId: String) =
-        record(AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Queued),
-            "submit", sessionId, parts)
+        record(AcpSubmitReceipt(sessionId, commandId, accepted), "submit", sessionId, parts, commandId)
 
-    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String) =
-        record(AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Queued),
-            "receipt", sessionId, commandId)
-
-    override suspend fun stopSession(sessionId: AcpSessionId) = record(Unit, "stop", sessionId)
+    override suspend fun stopSession(sessionId: AcpSessionId) {
+        record(Unit, "stop", sessionId)
+        summary = summary.copy(state = AcpSessionStateValue.Stopped, awaitingRecovery = false)
+    }
 
     override suspend fun setSessionConfig(sessionId: AcpSessionId, configId: String, value: String) =
         record(summary, "setSessionConfig", sessionId, configId, value)

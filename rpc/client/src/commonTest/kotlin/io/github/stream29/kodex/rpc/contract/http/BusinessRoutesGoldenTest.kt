@@ -3,6 +3,9 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.acp.contract.AcpCommitDirection
 import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
+import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
@@ -41,16 +44,16 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(148, routes.size)
+        assertEquals(146, routes.size)
         val expectedIds = ((1..68) + (70..87)).map { "G" + it.toString().padStart(2, '0') } +
             ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
-            (listOf(1) + (4..8) + (10..31)).map { "P" + it.toString().padStart(2, '0') } +
+            (listOf(1) + (4..8) + (10..29)).map { "P" + it.toString().padStart(2, '0') } +
             listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
         assertEquals(96, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(148, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(296, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(148, routes.map { it.method to it.pathTemplate }.toSet().size)
+        assertEquals(146, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(292, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(146, routes.map { it.method to it.pathTemplate }.toSet().size)
         assertEquals(27, routes.count { it.response.event != null })
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
         assertEquals(setOf("G41", "G71", "G79", "G82"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
@@ -65,7 +68,7 @@ class BusinessRoutesGoldenTest {
         assertTrue(GlobalBusinessRoutes.unifiedSessionCatalogNonce.isConflatableStream())
         for (row in routes) {
             assertTrue(row.pathTemplate.startsWith("/api/"), row.id)
-            assertEquals("0.11.0", row.businessProtocol, row.id)
+            assertEquals("0.12.0", row.businessProtocol, row.id)
             val holes = Regex("\\{([a-zA-Z]+)}").findAll(row.pathTemplate).map { it.groupValues[1] }.toList()
             assertEquals(holes, row.url.path.map { it.name }, row.id)
             if (row.method == BusinessHttpMethod.GET) assertNull(row.requestSerializer, row.id)
@@ -189,20 +192,27 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
-    fun acpSubmitCommandsUseSeparateWriteAndReadRoutes() = with(AcpBusinessRoutes) {
+    fun acpSubmitCommandReturnsOnlyAdmissionAndHasNoLookupRoute() = with(AcpBusinessRoutes) {
         assertEquals("P29", submitPromptCommand.id)
         assertEquals(BusinessRecovery.NeverReplay, submitPromptCommand.recovery)
-        assertEquals(BusinessScope.AcpSession, getSubmitReceipt.scope)
-        assertEquals(BusinessRecovery.RetrySameQuery, getSubmitReceipt.recovery)
-        assertEquals("null", BusinessJson.encode(getLatestHandoff.responseSerializer, null))
+        assertEquals(BusinessScope.AcpSession, submitPromptCommand.scope)
+        assertEquals(listOf("P29"), all.filter { "/prompt-commands" in it.relativePath }.map { it.id })
         assertEquals(
-            BusinessParameters.AcpSubmitCommand(AcpSessionId(4), "retry-1"),
-            getSubmitReceipt.url.decode(mapOf("acpSessionId" to listOf("4"), "commandId" to listOf("retry-1")), emptyMap()),
+            """{"sessionId":4,"commandId":"retry-1","accepted":true}""",
+            BusinessJson.encode(submitPromptCommand.responseSerializer,
+                AcpSubmitReceipt(AcpSessionId(4), "retry-1", accepted = true)),
         )
-        for (bad in listOf("..", "a/b", " ", "a".repeat(129))) {
-            assertFailsWith<SerializationException> {
-                getSubmitReceipt.url.decode(mapOf("acpSessionId" to listOf("4"), "commandId" to listOf(bad)), emptyMap())
-            }
+    }
+
+    @Test
+    fun acpStateFrameCarriesRecoveryAndClearsItOnStop() {
+        val serializer = AcpBusinessRoutes.streamSession.responseSerializer
+        val recovering = AcpSessionStreamEvent.StateChanged(
+            AcpSessionStateValue.Detached(), false, 4, 0, awaitingRecovery = true,
+        )
+        val stopped = recovering.copy(state = AcpSessionStateValue.Stopped, latestSeq = 5, awaitingRecovery = false)
+        for (event in listOf(recovering, stopped)) {
+            assertEquals(event, BusinessJson.decode(serializer, BusinessJson.encode(serializer, event)))
         }
     }
 

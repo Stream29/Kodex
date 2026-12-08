@@ -309,45 +309,45 @@ public class AcpSessionService(
                 ?: return emptyList()
         }
         val rows = store.listSessionsWithLatestSeq(envId, includeArchived)
-        if (rows.isEmpty()) return emptyList()
-
-        val hot = hotState.readCatalogHotStates(rows.map { it.session.sessionId })
-        val tails = buildMap {
-            for (batch in rows.asSequence().filter { it.latestSeq >= 0 }.chunked(AcpCatalogTailBatchSize)) {
-                putAll(store.deriveTailStatesBatch(batch.associate { it.session.sessionId to it.latestSeq }))
-            }
-        }
+        val states = readCatalogStates(rows.associate { it.session.sessionId to it.latestSeq })
         return rows.map { (session, latestSeq) ->
-            val env = environments[session.environmentId]
-            val online = env?.online == true
-            val view = hot.getValue(session.sessionId)
-            val tail = tails[session.sessionId] ?: AcpTailState()
-            val hotState = view.snapshot?.state ?: AcpSessionStateValue.Detached()
-            val raw = projectDurableStop(session.sessionId, hotState, tail)
-            sessionSummary(
-                session, env, online, raw, latestSeq, view.queueSize, tail.pendingAsk, view.pendingInputs,
-                tail.interrupted,
-            )
+            sessionSummary(session, environments[session.environmentId], latestSeq, states.getValue(session.sessionId))
         }
     }
 
-    /** Reads actual turn state, without applying the individual-session view's offline mask. */
-    public suspend fun readCatalogRunning(sessionIds: List<AcpSessionId>): Set<AcpSessionId> =
-        hotState.readCatalogHotStates(sessionIds).filterValues {
-            // Running includes both the Started and Cancelling phases.
-            it.snapshot?.state is AcpSessionStateValue.Running
-        }.keys
+    public data class CatalogFacts(
+        /** Actual turn state, without applying the offline mask. */
+        public val state: AcpSessionStateValue,
+        public val pendingAsk: AcpAskUserEntry?,
+        public val awaitingRecovery: Boolean,
+    )
 
-    /** Reads unanswered asks independently of attachment and reachability. */
-    public suspend fun readCatalogPendingAskIds(sessionIds: List<AcpSessionId>): Set<AcpSessionId> =
-        readCatalogAsks(sessionIds.associateWith { Int.MAX_VALUE }).keys
+    /** Reads live and durable facts for sessions already selected by a catalog query. */
+    public suspend fun readCatalogFacts(archivedBySession: Map<AcpSessionId, Boolean>): Map<AcpSessionId, CatalogFacts> =
+        readCatalogStates(archivedBySession.keys.associateWith { Int.MAX_VALUE }).mapValues { (id, status) ->
+            CatalogFacts(status.state, status.tail.pendingAsk, status.awaitingRecovery(archivedBySession.getValue(id)))
+        }
 
-    private suspend fun readCatalogAsks(latestSeqBySession: Map<AcpSessionId, Int>): Map<AcpSessionId, AcpAskUserEntry> =
-        buildMap {
-            latestSeqBySession.entries.asSequence().filter { it.value >= 0 }.chunked(AcpCatalogTailBatchSize).forEach { batch ->
-                putAll(store.deriveTailAwaitingAnswerBatch(batch.associate { it.key to it.value }))
+    private suspend fun readCatalogStates(latestSeqBySession: Map<AcpSessionId, Int>): Map<AcpSessionId, CatalogState> {
+        if (latestSeqBySession.isEmpty()) return emptyMap()
+        val hot = hotState.readCatalogHotStates(latestSeqBySession.keys.toList())
+        val tails = buildMap {
+            for (batch in latestSeqBySession.entries.asSequence().filter { it.value >= 0 }.chunked(AcpCatalogTailBatchSize)) {
+                putAll(store.deriveTailStatesBatch(batch.associate { it.key to it.value }))
             }
         }
+        return hot.mapValues { (id, view) ->
+            val tail = tails[id] ?: AcpTailState()
+            val state = projectDurableStop(id, view.snapshot?.state ?: AcpSessionStateValue.Detached(), tail)
+            CatalogState(state, tail, view)
+        }
+    }
+
+    private data class CatalogState(val state: AcpSessionStateValue, val tail: AcpTailState, val hot: AcpCatalogHotState) {
+        fun awaitingRecovery(archived: Boolean): Boolean =
+            !archived && tail.pendingAsk == null && state !is AcpSessionStateValue.Running &&
+                (tail.interrupted || hot.queueSize > 0 || tail.hasQueuedContinuation)
+    }
 
     public suspend fun getSessionSummary(sessionId: AcpSessionId): AcpSessionSummary? {
         val stored = store.getSession(sessionId) ?: return null
@@ -903,6 +903,7 @@ public class AcpSessionService(
                         title = summary.title,
                         pendingAsk = summary.pendingAsk,
                         pendingInputs = summary.pendingInputs,
+                        awaitingRecovery = summary.awaitingRecovery,
                     ),
                 )
             }
@@ -1819,17 +1820,9 @@ public class AcpSessionService(
 
     private suspend fun toSummary(stored: StoredAcpSession): AcpSessionSummary {
         val env = envProvider.resolveEnvironmentById(stored.environmentId)
-        val online = env?.online == true
-        val view = hotState.readCatalogHotStates(listOf(stored.sessionId)).getValue(stored.sessionId)
-        val hot = view.snapshot?.state ?: AcpSessionStateValue.Detached()
-        val pendingInputs = view.pendingInputs
         val latestSeq = store.latestSeq(stored.sessionId)
-        val tail = if (latestSeq < 0) AcpTailState()
-        else store.deriveTailStatesBatch(mapOf(stored.sessionId to latestSeq)).getValue(stored.sessionId)
-        val raw = projectDurableStop(stored.sessionId, hot, tail)
-        return sessionSummary(
-            stored, env, online, raw, latestSeq, view.queueSize, tail.pendingAsk, pendingInputs, tail.interrupted,
-        )
+        val status = readCatalogStates(mapOf(stored.sessionId to latestSeq)).getValue(stored.sessionId)
+        return sessionSummary(stored, env, latestSeq, status)
     }
 
     private fun projectDurableStop(sid: AcpSessionId, hot: AcpSessionStateValue, tail: AcpTailState): AcpSessionStateValue {
@@ -1842,13 +1835,8 @@ public class AcpSessionService(
     private fun sessionSummary(
         stored: StoredAcpSession,
         env: AcpEnvironmentDescriptor?,
-        online: Boolean,
-        raw: AcpSessionStateValue,
         latestSeq: Int,
-        pendingInputCount: Int,
-        pendingAsk: AcpAskUserEntry?,
-        pendingInputs: List<QueuedAcpPrompt>,
-        interrupted: Boolean,
+        status: CatalogState,
     ): AcpSessionSummary =
         AcpSessionSummary(
             sessionId = stored.sessionId,
@@ -1857,19 +1845,18 @@ public class AcpSessionService(
             cwd = stored.cwd,
             title = stored.title,
             archived = stored.archived,
-            online = online,
-            state = projectState(raw, online, pendingAsk),
+            online = env?.online == true,
+            state = projectState(status.state, env?.online == true, status.tail.pendingAsk),
             latestSeq = latestSeq,
-            pendingInputCount = pendingInputCount,
+            pendingInputCount = status.hot.pendingInputs.size,
             configOptions = filterVisibleConfigOptions(stored.lastConfig, isAgyCommand(stored.clientCommand)),
             usage = stored.lastUsage,
             createdAt = stored.createdAt,
             updatedAt = stored.updatedAt,
             clientConfigId = stored.clientConfigId,
-            pendingAsk = pendingAsk,
-            pendingInputs = pendingInputs,
-            awaitingRecovery = !stored.archived && pendingAsk == null && raw !is AcpSessionStateValue.Running &&
-                (interrupted || pendingInputCount > 0),
+            pendingAsk = status.tail.pendingAsk,
+            pendingInputs = status.hot.pendingInputs,
+            awaitingRecovery = status.awaitingRecovery(stored.archived),
         )
 
     private fun projectState(

@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.acp.contract.isAcpSubmitCommandId
 import io.github.stream29.kodex.backend.http.BusinessDecimal
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
@@ -27,7 +26,6 @@ private fun urlFields(
                 JsonPrimitive(BusinessDecimal.intOrNull(raw)?.takeIf { it >= 0 } ?: invalidUrl())
             BusinessToken.AcpSessionId ->
                 JsonPrimitive(BusinessDecimal.intOrNull(raw)?.takeIf { it >= 1 } ?: invalidUrl())
-            BusinessToken.AcpSubmitCommandId -> JsonPrimitive(raw.takeIf(::isAcpSubmitCommandId) ?: invalidUrl())
             BusinessToken.UInt -> {
                 if (BusinessDecimal.uintOrNull(raw) == null) invalidUrl()
                 // JsonObject is turned directly into validated text, not into a JavaScript Number.

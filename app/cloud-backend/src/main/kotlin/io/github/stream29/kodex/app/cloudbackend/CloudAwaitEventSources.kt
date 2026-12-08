@@ -43,6 +43,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -137,9 +138,17 @@ internal class CloudAwaitEventSources(
         suspend fun read() = acp.getSessionSummary(id) ?: rejectBusiness(SESSION_NOT_FOUND)
         val initial = read()
         suspend fun result(state: AcpSessionStateValue, seq: Int, turnId: String?): AwaitTriggeredEvent.AcpSessionStopped {
-            val reason = if (state is AcpSessionStateValue.Running || seq < 0) null else {
+            val explicitlyStopped = state == AcpSessionStateValue.Stopped
+            val reason = if (seq < 0) {
+                "stopped".takeIf { explicitlyStopped }
+            } else if (state is AcpSessionStateValue.Running) {
+                null
+            } else {
+                val types = if (explicitlyStopped) setOf(AcpCommitType.Stopped)
+                else setOf(AcpCommitType.TurnFinished, AcpCommitType.Error, AcpCommitType.Stopped)
                 val tail = acp.queryCommits(
-                    id, seq, seq, setOf(AcpCommitType.TurnFinished, AcpCommitType.Error), AcpCommitDirection.Desc, 1,
+                    id, if (explicitlyStopped) 0 else seq, seq, types,
+                    AcpCommitDirection.Desc, 1,
                 ).records.singleOrNull()
                 when (tail?.type) {
                     AcpCommitType.TurnFinished -> {
@@ -147,7 +156,11 @@ internal class CloudAwaitEventSources(
                         (payload?.get("stopReason") as? JsonPrimitive)?.content
                     }
                     AcpCommitType.Error -> "failed"
-                    else -> null
+                    AcpCommitType.Stopped -> {
+                        val payload = Json.parseToJsonElement(tail.payloadJson) as? JsonObject
+                        (payload?.get("reason") as? JsonPrimitive)?.contentOrNull ?: "stopped"
+                    }
+                    else -> "stopped".takeIf { explicitlyStopped }
                 }
             }
             return AwaitTriggeredEvent.AcpSessionStopped(id.value, state, turnId, reason, seq)

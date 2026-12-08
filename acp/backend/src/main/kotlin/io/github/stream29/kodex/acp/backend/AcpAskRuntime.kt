@@ -6,6 +6,7 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
 import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
 import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionOption
 import io.github.stream29.kodex.acp.contract.AcpCommitDirection
+import io.github.stream29.kodex.acp.contract.AcpCommitRecord
 import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpSessionId
@@ -39,6 +40,18 @@ internal const val AnswerAskIdField = "answer_ask_id"
 internal fun decodeAcpAskLedger(payloadJson: String): AcpAskLedger =
     AcpContractJson.decodeFromString(AcpAskLedger.serializer(), payloadJson)
 
+/** Stopping discards all queued continuations; known or uncertain delivery consumes one. */
+internal fun List<AcpCommitRecord>.outstandingAskContinuations(continuations: List<Int>): List<Int> {
+    val outstanding = continuations.toMutableList()
+    for (record in this) {
+        if (record.type == AcpCommitType.Stopped) return emptyList()
+        if (record.type != AcpCommitType.UserMessage && record.type != AcpCommitType.Error) continue
+        val sent = (record.parsePayload()?.get(AnswerAskIdField) as? JsonPrimitive)?.intOrNull
+        if (sent != null) outstanding.remove(sent)
+    }
+    return outstanding
+}
+
 internal suspend fun AcpStore.readAskLedger(sessionId: AcpSessionId, resolveContinuations: Boolean = false): AcpAskLedger {
     val snapshot = queryCommits(
         sessionId, 0, Int.MAX_VALUE, setOf(AcpCommitType.AskUserSnapshot), AcpCommitDirection.Desc, 1,
@@ -46,20 +59,14 @@ internal suspend fun AcpStore.readAskLedger(sessionId: AcpSessionId, resolveCont
     val ledger = decodeAcpAskLedger(snapshot.payloadJson)
     if (!resolveContinuations || ledger.continuations.isEmpty() || snapshot.commitIndex == Int.MAX_VALUE) return ledger
 
-    // A delivered answer or one with unknown delivery must not be submitted again.
-    // A Stopped boundary discards queued continuations, but never the ask entries.
-    val outstanding = ledger.continuations.toMutableList()
+    var outstanding = ledger.continuations
     var from = snapshot.commitIndex + 1
     while (outstanding.isNotEmpty()) {
         val turns = queryCommits(
             sessionId, from, Int.MAX_VALUE, setOf(AcpCommitType.UserMessage, AcpCommitType.Error, AcpCommitType.Stopped),
             AcpCommitDirection.Asc, 32,
         ).records
-        for (turn in turns) {
-            if (turn.type == AcpCommitType.Stopped) return ledger.copy(continuations = emptyList())
-            val sent = (turn.parsePayload()?.get(AnswerAskIdField) as? JsonPrimitive)?.intOrNull
-            if (sent != null) outstanding.remove(sent)
-        }
+        outstanding = turns.outstandingAskContinuations(outstanding)
         if (turns.size < 32 || turns.last().commitIndex == Int.MAX_VALUE) break
         from = turns.last().commitIndex + 1
     }

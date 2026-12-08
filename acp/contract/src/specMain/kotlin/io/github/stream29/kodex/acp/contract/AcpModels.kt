@@ -305,5 +305,6 @@ public sealed interface AcpSessionStreamEvent {
         public val title: String? = null,
         public val pendingInputs: List<QueuedAcpPrompt> = emptyList(),
         public val pendingAsk: AcpAskUserEntry? = null,
+        public val awaitingRecovery: Boolean = false,
     ) : AcpSessionStreamEvent
 }

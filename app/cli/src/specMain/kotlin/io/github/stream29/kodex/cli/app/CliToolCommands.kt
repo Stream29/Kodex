@@ -309,9 +309,7 @@ public class AcpSpawnCommand : AcpToolCommand("spawn", "Create an ACP session wi
     public val message: CliPayloadInput<String>? by acpMessageOptions("Initial prompt text.")
 }
 
-public class AcpStatusCommand : AcpSessionTargetCommand("status", "Show session state or look up a prompt receipt.") {
-    public val commandId: String? by acpSubmitCommandIdOption("Look up a retained prompt receipt without resending.")
-}
+public class AcpStatusCommand : AcpSessionTargetCommand("status", "Show session state and whether it is awaiting recovery.")
 
 public class AcpReadCommand : AcpSessionTargetCommand("read", "Read one page of persisted ACP commits.") {
     public val afterSeq: Int? by option("--after", metavar = "SEQ", help = "Exclusive lower commit index; -1 starts at the first commit.")
@@ -325,10 +323,10 @@ public class AcpReadCommand : AcpSessionTargetCommand("read", "Read one page of 
         .default(AcpReadView.Full)
 }
 
-public class AcpSubmitCommand : AcpSessionTargetCommand("submit", "Submit a prompt; stop and replace a running turn when eligible.") {
+public class AcpSubmitCommand : AcpSessionTargetCommand("submit", "Queue a prompt, even when the environment is offline.") {
     public val message: CliPayloadInput<String> by acpMessageOptions("Prompt text.").required()
     public val commandId: String? by acpSubmitCommandIdOption(
-        "Set a command ID before sending. Reuse it only to retry the same prompt within the receipt window.",
+        "Set a command ID before sending. Reuse it only to retry the same prompt within 24 hours.",
     )
 }
 
@@ -336,7 +334,7 @@ private fun ParameterHolder.acpSubmitCommandIdOption(help: String) =
     option("--command-id", metavar = "ID", help = help)
         .check("Invalid command ID; use 1–128 letters, digits, hyphens, underscores, or dots.", ::isAcpSubmitCommandId)
 
-public class AcpStopCommand : AcpSessionTargetCommand("stop", "Request cancellation of the active turn and clear pending input.")
+public class AcpStopCommand : AcpSessionTargetCommand("stop", "Stop the session, clear pending input, and prevent automatic recovery.")
 
 public class AcpConfigCommand : AcpSessionTargetCommand("config", "Set one option on an existing ACP session.") {
     public val settings: List<Pair<String, String>> by acpConfigOption("--set", "Set one session option.").multiple()

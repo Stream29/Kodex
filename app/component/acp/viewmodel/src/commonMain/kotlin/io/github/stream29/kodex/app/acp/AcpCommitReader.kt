@@ -19,7 +19,7 @@ internal const val AcpPrefetchDistance = 64
 internal const val AcpMaxSize = 256
 
 private val allTypes = IndexTypes + WorkTypes
-private val turnTypes = setOf(AcpCommitType.UserMessage, AcpCommitType.TurnFinished)
+private val turnTypes = setOf(AcpCommitType.UserMessage, AcpCommitType.TurnFinished, AcpCommitType.Stopped)
 private val turnRowTypes = turnTypes + AcpCommitType.AssistantMessage
 private val askType = setOf(AcpCommitType.AskUserSnapshot)
 internal val acpIndexSidebarTypes = IndexTypes - AcpCommitType.TurnFinished
@@ -133,8 +133,8 @@ internal class AcpHistoryProjection(
                 AcpHistoryItem.TurnDivider(anchor.commitIndex, anchor.createdAt, anchor.stopReason(), durationAt(anchor))
             } else null
         }
-        AcpCommitType.AssistantMessage -> anchor.projectMessageOrPlan(assistantDuration(anchor.commitIndex))
-        else -> anchor.projectMessageOrPlan()
+        AcpCommitType.AssistantMessage -> anchor.projectIndexItem(assistantDuration(anchor.commitIndex))
+        else -> anchor.projectIndexItem()
     }
 
     private suspend fun durationAt(end: AcpCommitRecord): Duration? =

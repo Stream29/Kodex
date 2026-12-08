@@ -44,6 +44,12 @@ public sealed interface AcpHistoryItem {
         public val message: String,
     ) : AcpHistoryItem
 
+    public data class Stopped(
+        override val commitIndex: Int,
+        override val createdAt: Instant,
+        public val reason: String,
+    ) : AcpHistoryItem
+
     public data class TurnDivider(
         override val commitIndex: Int,
         override val createdAt: Instant,

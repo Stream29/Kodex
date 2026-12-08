@@ -67,7 +67,7 @@ internal class AcpHistoryViewModelImpl(
         pump()
     }
 
-    fun updateRunning(running: AcpSessionStateValue.Running?, latest: Int) = transient.update(running, latest)
+    fun updateRuntime(state: AcpSessionStateValue, latest: Int) = transient.update(state, latest)
 
     override fun reportViewport(window: AcpHistoryWindow, visibleItems: List<AcpHistoryItem>) {
         val current = currentWindow
