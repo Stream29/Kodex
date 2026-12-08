@@ -114,11 +114,10 @@ public data class AcpActiveToolCall(
 )
 
 /**
- * 5-state admissibility state machine for an ACP session.
+ * Admissibility state machine for an ACP session.
  *
  * Environment reachability (`online: Boolean`) is an independent external projection
- * obeying the invariant `!online => Detached`.
- * An online session can report [AwaitingAnswer] even when no ACP bridge is attached.
+ * A session can report [AwaitingAnswer] or durable [Stopped] even when no ACP bridge is attached.
  */
 @Serializable
 public sealed interface AcpSessionStateValue {
@@ -135,6 +134,10 @@ public sealed interface AcpSessionStateValue {
     @Serializable
     @SerialName("idle")
     public data object Idle : AcpSessionStateValue
+
+    @Serializable
+    @SerialName("stopped")
+    public data object Stopped : AcpSessionStateValue
 
     @Serializable
     @SerialName("awaiting_answer")
@@ -187,7 +190,7 @@ public sealed interface AcpPromptPart {
     ) : AcpPromptPart
 }
 
-/** Queued input item held in Redis `:queue` while an ACP session is `Running` or `Attaching`. */
+/** User-visible input that is still waiting to be sent. */
 @Serializable
 public data class QueuedAcpPrompt(
     public val messageId: String,
@@ -220,6 +223,7 @@ public data class AcpSessionSummary(
     public val updatedAt: Instant,
     public val pendingInputs: List<QueuedAcpPrompt> = emptyList(),
     public val pendingAsk: AcpAskUserEntry? = null,
+    public val awaitingRecovery: Boolean = false,
 )
 
 /** An environment that can be selected when registering an ACP client. */

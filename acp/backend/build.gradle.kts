@@ -24,4 +24,9 @@ tasks.withType<Test>().configureEach {
         val name = "KODEX_TEST_PG_$key"
         inputs.property(name, providers.environmentVariable(name).orElse(""))
     }
+    inputs.property("KODEX_TEST_REDIS_URI", providers.environmentVariable("KODEX_TEST_REDIS_URI").orElse(""))
+    inputs.files(
+        layout.projectDirectory.file("../../scripts/maintenance/acp-control-queue-and-stopped.sql"),
+        layout.projectDirectory.file("../../scripts/maintenance/test-acp-control-queue-and-stopped.sh"),
+    ).withPathSensitivity(PathSensitivity.RELATIVE)
 }

@@ -5,7 +5,6 @@ import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
 import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
 import io.github.stream29.kodex.acp.contract.AcpAskUserSource
 import io.github.stream29.kodex.acp.contract.AcpContractJson
-import io.github.stream29.kodex.acp.contract.AcpDetachReason
 import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
@@ -68,15 +67,17 @@ class AcpCatalogReadTest {
         fixture.backing.commitState(attached.id, AcpHotSnapshot(state = AcpSessionStateValue.Idle, latestSeq = 99))
         fixture.backing.commitState(candidates.first().id, AcpHotSnapshot(latestSeq = 99))
         val queued = QueuedAcpPrompt("queued", listOf(AcpPromptPart.Text("next")), 0)
-        fixture.backing.enqueueSchedulePrompt(candidates.last().id, "catalog-queue", queued)
+        fixture.backing.enqueueScheduleControl(candidates.last().id, "catalog-queue", AcpControl.SchedulePrompt(
+            queued.messageId, "catalog-queue", 1L, queued.parts, queued.submittedAtEpochMs,
+        ))
 
         fixture.service.use { service ->
             val summaries = service.listSessions()
             assertEquals(rows.map { it.id }, summaries.map { it.sessionId })
             assertEquals(rows.map { it.latestSeq }, summaries.map { it.latestSeq })
             val byId = summaries.associateBy { it.sessionId }
-            assertEquals(AcpSessionStateValue.Idle, byId.getValue(attached.id).state)
-            assertEquals(AcpSessionStateValue.Detached(AcpDetachReason.Disconnected), byId.getValue(offline.id).state)
+            assertEquals(AcpSessionStateValue.AwaitingAnswer, byId.getValue(attached.id).state)
+            assertEquals(AcpSessionStateValue.AwaitingAnswer, byId.getValue(offline.id).state)
             assertEquals(AcpSessionStateValue.Detached(), byId.getValue(empty.id).state)
             assertEquals(1, byId.getValue(candidates.last().id).pendingInputCount)
             assertEquals(listOf(queued), byId.getValue(candidates.last().id).pendingInputs)
@@ -127,8 +128,6 @@ class AcpCatalogReadTest {
             },
             object : AcpHotStateBacking by backing {
                 override suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot? = unexpectedRead("getSnapshot")
-                override suspend fun queueSize(sessionId: AcpSessionId): Int = unexpectedRead("queueSize")
-                override suspend fun pendingInputs(sessionId: AcpSessionId): List<QueuedAcpPrompt> = unexpectedRead("pendingInputs")
                 override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState> {
                     assertEquals(0, jdbc.openConnections, "PG connection held across Redis read")
                     assertEquals(1, jdbc.executed.size, "Tails must be queried after Redis")
@@ -183,7 +182,7 @@ class AcpCatalogReadTest {
                     "executeQuery" -> {
                         executed += Query(sql, parameters.toMap())
                         when {
-                            "LEFT JOIN LATERAL" in sql -> result(rows.map { row ->
+                            "JOIN acp_client_configs" in sql -> result(rows.map { row ->
                                 mapOf(
                                     "acp_session_id" to row.number,
                                     "environment_id" to row.environmentId,
@@ -201,7 +200,7 @@ class AcpCatalogReadTest {
                                     "latest_seq" to row.latestSeq,
                                 )
                             })
-                            "CROSS JOIN LATERAL" in sql -> result(askRecord(parameters))
+                            "ask_user_snapshot" in sql -> result(askRecord(parameters))
                             else -> error("Unexpected P04 SQL: $sql")
                         }
                     }

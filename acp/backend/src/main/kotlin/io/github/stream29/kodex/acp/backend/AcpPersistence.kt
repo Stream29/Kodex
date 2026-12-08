@@ -55,11 +55,16 @@ public data class StoredAcpSession(
 
 public data class AcpCatalogRow(public val session: StoredAcpSession, public val latestSeq: Int)
 
+public data class AcpTailState(
+    public val pendingAsk: AcpAskUserEntry? = null,
+    public val stopped: Boolean = false,
+    public val interrupted: Boolean = false,
+)
+
 public class AcpClientConfigConflict(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 
 /** Layer 1 persistent store for ACP profiles, defaults, sessions, and commits. */
 public interface AcpStore {
-    public val submitLedger: AcpSubmitLedger
     public suspend fun listClientConfigs(): List<AcpClientConfig>
     public suspend fun getClientConfig(id: String): AcpClientConfig?
     public suspend fun upsertClientConfig(
@@ -104,7 +109,19 @@ public interface AcpStore {
     /** Reads the oldest unanswered ask per session in one bounded batch, as of the directory sequences. */
     public suspend fun deriveTailAwaitingAnswerBatch(
         latestSeqBySession: Map<AcpSessionId, Int>,
-    ): Map<AcpSessionId, AcpAskUserEntry>
+    ): Map<AcpSessionId, AcpAskUserEntry> =
+        deriveTailStatesBatch(latestSeqBySession).mapNotNull { (id, state) ->
+            state.pendingAsk?.let { id to it }
+        }.toMap()
+
+    public suspend fun deriveTailStatesBatch(
+        latestSeqBySession: Map<AcpSessionId, Int>,
+    ): Map<AcpSessionId, AcpTailState>
+
+    public suspend fun deriveTailState(sessionId: AcpSessionId): AcpTailState {
+        val seq = latestSeq(sessionId)
+        return if (seq < 0) AcpTailState() else deriveTailStatesBatch(mapOf(sessionId to seq)).getValue(sessionId)
+    }
 
     public suspend fun updateSessionSnapshots(
         sessionId: AcpSessionId,
@@ -149,7 +166,7 @@ public interface AcpStore {
     /** The oldest unanswered entry in the latest durable ask snapshot. */
     public suspend fun deriveTailAwaitingAnswer(sessionId: AcpSessionId): AcpAskUserEntry? =
         readAskLedger(sessionId).pending
-    public suspend fun deriveTailInterrupted(sessionId: AcpSessionId): Boolean = deriveInterruptedFromCommits(sessionId)
+    public suspend fun deriveTailInterrupted(sessionId: AcpSessionId): Boolean = deriveTailState(sessionId).interrupted
 }
 
 private fun clientConfigIdOrNew(id: String?): String =
@@ -166,10 +183,11 @@ internal fun AcpCommitRecord.parsePayload(): JsonObject? =
 internal fun JsonObject.stringField(name: String): String? =
     (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-private val TailBoundaryTypes = setOf(AcpCommitType.UserMessage, AcpCommitType.TurnFinished, AcpCommitType.Error)
+private val UnconditionalTailBoundaryTypes = setOf(AcpCommitType.UserMessage, AcpCommitType.TurnFinished, AcpCommitType.Stopped)
+private val TailBoundaryTypes = UnconditionalTailBoundaryTypes + AcpCommitType.Error
 
 private fun AcpCommitRecord.isTerminalBoundary(): Boolean = when (type) {
-    AcpCommitType.UserMessage, AcpCommitType.TurnFinished -> true
+    AcpCommitType.UserMessage, AcpCommitType.TurnFinished, AcpCommitType.Stopped -> true
     // Transport and schedule failures are diagnostics, not proof the turn completed.
     AcpCommitType.Error -> parsePayload().let { payload ->
         payload?.containsKey("schedule_id") != true &&
@@ -182,11 +200,11 @@ private fun readViewTypes(view: AcpReadView): Set<AcpCommitType> = when (view) {
     AcpReadView.Full -> AcpCommitType.entries.toSet()
     AcpReadView.Messages -> setOf(
         AcpCommitType.UserMessage, AcpCommitType.AssistantMessage, AcpCommitType.ToolCall,
-        AcpCommitType.Error, AcpCommitType.AskUserSnapshot,
+        AcpCommitType.Error, AcpCommitType.AskUserSnapshot, AcpCommitType.Stopped,
     )
     AcpReadView.Summary -> setOf(
         AcpCommitType.UserMessage, AcpCommitType.AssistantMessage, AcpCommitType.TurnFinished,
-        AcpCommitType.Error, AcpCommitType.AskUserSnapshot,
+        AcpCommitType.Error, AcpCommitType.AskUserSnapshot, AcpCommitType.Stopped,
     )
 }
 
@@ -210,19 +228,10 @@ private suspend fun AcpStore.readLinearEvents(
     return AcpReadPage(sessionId, selected, latest, hasMore)
 }
 
-private suspend fun AcpStore.deriveInterruptedFromCommits(sessionId: AcpSessionId): Boolean {
-    if (deriveTailAwaitingAnswer(sessionId) != null) return false
-    var until = Int.MAX_VALUE
-    while (until >= 0) {
-        val page = queryCommits(sessionId, 0, until, TailBoundaryTypes, AcpCommitDirection.Desc, 32).records
-        if (page.isEmpty()) return false
-        val boundary = page.lastOrNull { it.isTerminalBoundary() }
-        // A command-owned prompt has its own settlement. Do not issue a continuation for it on a new bridge.
-        if (boundary != null) return boundary.type == AcpCommitType.UserMessage &&
-            boundary.parsePayload()?.containsKey(SubmitCommandField) != true
-        until = page.first().commitIndex - 1
-    }
-    return false
+private fun tailState(snapshot: String?, boundary: AcpCommitRecord?): AcpTailState {
+    val pending = snapshot?.let { decodeAcpAskLedger(it).pending }
+    return AcpTailState(pending, pending == null && boundary?.type == AcpCommitType.Stopped,
+        pending == null && boundary?.type == AcpCommitType.UserMessage)
 }
 
 /** DDL for the current PostgreSQL ACP model, not an upgrade path. */
@@ -264,7 +273,7 @@ public object PostgresAcpSchema {
         WHERE s.kind = 'acp'
         """.trimIndent(),
         "REVOKE ALL PRIVILEGES ON TABLE acp_session_runtime FROM PUBLIC",
-    ) + AcpSubmitSchema
+    )
 
     public fun ensureSchema(connection: Connection) {
         val ownsTransaction = connection.autoCommit
@@ -292,10 +301,7 @@ public object PostgresAcpSchema {
             "acp_session_commits", "acp_session_id:int4!", "commit_index:int4!", "type:text!",
             "created_at:timestamptz!", "payload_json:text!", "schedule_receipt:text",
         )
-        requireTable(
-            "acp_submit_commands", "acp_session_id:int4!", "command_id:text!", "operation_id:text!", "admission_order:int8!",
-            "stop_and_submit:bool!", "revision:int4!", "pending:bool!", "handoff:bool!", "expires_at_ms:int8", "command_json:text!",
-        )
+        check(!hasRelation("acp_submit_commands")) { "Legacy acp_submit_commands exists; run the ACP control queue migration." }
         requireReadOnlyView(
             "acp_sessions", "acp_session_id:int4", "client_config_id:text", "external_session_id:text", "cwd:text",
             "title:text", "archived:bool", "last_config_json:text", "last_usage_json:text", "created_at:timestamptz", "updated_at:timestamptz",
@@ -308,15 +314,11 @@ public object PostgresAcpSchema {
             "acp_session_runtime_session_fk",
         )
         requireCheck("acp_session_runtime", "acp_session_runtime_external_session_id_check")
-        for (table in listOf("acp_session_commits", "acp_submit_commands")) {
-            requireConstraint(table, "FOREIGN KEY (acp_session_id) REFERENCES sessions(acp_session_id) ON DELETE CASCADE")
-        }
+        requireConstraint("acp_session_commits", "FOREIGN KEY (acp_session_id) REFERENCES sessions(acp_session_id) ON DELETE CASCADE")
         requireConstraint("acp_session_commits", "PRIMARY KEY (acp_session_id, commit_index)")
         requireCheck("acp_session_commits", "acp_session_commits_commit_index_check")
         requireCheck("acp_session_commits", "acp_session_commits_type_check", AcpCommitType.entries.map { "'${it.wireName}'" })
         requireIndexes("acp_session_commits", "idx_acp_commits_schedule_receipt", "idx_acp_session_commits_session_type_index")
-        requireConstraint("acp_submit_commands", "PRIMARY KEY (acp_session_id, command_id)")
-        requireIndexes("acp_submit_commands", "idx_acp_submit_handoff", "idx_acp_submit_latest_handoff", "idx_acp_submit_pending", "idx_acp_submit_expiry")
     }
 }
 
@@ -324,7 +326,6 @@ public object PostgresAcpSchema {
 public class PostgresAcpStore(
     private val dataSource: DataSource,
 ) : AcpStore {
-    override val submitLedger: AcpSubmitLedger = PostgresAcpSubmitLedger(dataSource)
     private val configListSerializer = ListSerializer(AcpConfigOption.serializer())
     private val stringListSerializer = ListSerializer(String.serializer())
     private val stringMapSerializer = MapSerializer(String.serializer(), String.serializer())
@@ -574,27 +575,43 @@ public class PostgresAcpStore(
         }
     }
 
-    override suspend fun deriveTailAwaitingAnswerBatch(
+    override suspend fun deriveTailStatesBatch(
         latestSeqBySession: Map<AcpSessionId, Int>,
-    ): Map<AcpSessionId, AcpAskUserEntry> {
+    ): Map<AcpSessionId, AcpTailState> {
         if (latestSeqBySession.isEmpty()) return emptyMap()
         require(latestSeqBySession.size <= AcpCatalogTailBatchSize)
         val requested = latestSeqBySession.entries.toList()
         return withContext(Dispatchers.IO) {
-            val snapshots = dataSource.connection.use { conn ->
+            dataSource.connection.use { conn ->
                 conn.prepareStatement(
                     """
-                    SELECT requested.session_id, tail.payload_json
+                    SELECT requested.session_id, snapshot.payload_json,
+                           boundary.commit_index, boundary.type, boundary.created_at, boundary.payload_json
                     FROM (VALUES ${requested.joinToString(", ") { "(?::integer, ?::integer)" }})
                          AS requested(session_id, latest_seq)
-                    CROSS JOIN LATERAL (
-                        SELECT payload_json
-                        FROM acp_session_commits
+                    LEFT JOIN LATERAL (
+                        SELECT payload_json FROM acp_session_commits
                         WHERE acp_session_id = requested.session_id AND commit_index <= requested.latest_seq
                           AND type = '${AcpCommitType.AskUserSnapshot.wireName}'
-                        ORDER BY commit_index DESC
-                        LIMIT 1
-                    ) tail
+                        ORDER BY commit_index DESC LIMIT 1
+                    ) snapshot ON TRUE
+                    LEFT JOIN LATERAL (
+                        SELECT candidate.* FROM (VALUES ${UnconditionalTailBoundaryTypes.joinToString { "('${it.wireName}')" }}) kinds(type)
+                        CROSS JOIN LATERAL (
+                            SELECT commit_index, type, created_at, payload_json FROM acp_session_commits
+                            WHERE acp_session_id = requested.session_id AND commit_index <= requested.latest_seq AND type = kinds.type
+                            ORDER BY commit_index DESC LIMIT 1
+                        ) candidate
+                        ORDER BY candidate.commit_index DESC LIMIT 1
+                    ) base ON TRUE
+                    LEFT JOIN LATERAL (
+                        SELECT commit_index, type, created_at, payload_json FROM acp_session_commits
+                        WHERE acp_session_id = requested.session_id AND commit_index <= requested.latest_seq
+                          AND commit_index > COALESCE(base.commit_index, -1) AND type = '${AcpCommitType.Error.wireName}'
+                        UNION ALL
+                        SELECT base.commit_index, base.type, base.created_at, base.payload_json WHERE base.commit_index IS NOT NULL
+                    ) boundary ON TRUE
+                    ORDER BY requested.session_id, boundary.commit_index DESC
                     """.trimIndent(),
                 ).use { ps ->
                     requested.forEachIndexed { index, (sessionId, latestSeq) ->
@@ -602,14 +619,21 @@ public class PostgresAcpStore(
                         ps.setInt(index * 2 + 2, latestSeq)
                     }
                     ps.executeQuery().use { rs ->
-                        buildMap {
-                            while (rs.next()) put(AcpSessionId(rs.getInt(1)), rs.getString(2))
+                        val snapshots = mutableMapOf<AcpSessionId, String?>()
+                        val boundaries = mutableMapOf<AcpSessionId, AcpCommitRecord>()
+                        while (rs.next()) {
+                            val id = AcpSessionId(rs.getInt(1))
+                            snapshots[id] = rs.getString(2)
+                            val type = rs.getString(4)
+                            if (id !in boundaries && type != null) {
+                                val record = AcpCommitRecord(rs.getInt(3), checkNotNull(AcpCommitType.fromWireNameOrNull(type)),
+                                    Instant.fromEpochMilliseconds(rs.getTimestamp(5).time), rs.getString(6))
+                                if (record.isTerminalBoundary()) boundaries[id] = record
+                            }
                         }
+                        requested.associate { (id, _) -> id to tailState(snapshots[id], boundaries[id]) }
                     }
                 }
-            }
-            buildMap {
-                for ((id, snapshot) in snapshots) decodeAcpAskLedger(snapshot).pending?.let { put(id, it) }
             }
         }
     }
@@ -840,8 +864,6 @@ private const val AcpSessionJoin =
 /** In-memory test double for [AcpStore] preserving identical PG-first and tail-derivation semantics. */
 public class InMemoryAcpStore : AcpStore {
     private val mutex = Mutex()
-    private val memorySubmitLedger = InMemoryAcpSubmitLedger(mutex)
-    override val submitLedger: AcpSubmitLedger get() = memorySubmitLedger
     private var nextId = 1
     private val clientConfigs = linkedMapOf<String, AcpClientConfig>()
     private val sessions = linkedMapOf<AcpSessionId, StoredAcpSession>()
@@ -957,17 +979,15 @@ public class InMemoryAcpStore : AcpStore {
     private fun StoredAcpSession.withClientName(): StoredAcpSession =
         copy(clientName = clientConfigs.getValue(clientConfigId).name)
 
-    override suspend fun deriveTailAwaitingAnswerBatch(
+    override suspend fun deriveTailStatesBatch(
         latestSeqBySession: Map<AcpSessionId, Int>,
-    ): Map<AcpSessionId, AcpAskUserEntry> = mutex.withLock {
+    ): Map<AcpSessionId, AcpTailState> = mutex.withLock {
         require(latestSeqBySession.size <= AcpCatalogTailBatchSize)
-        buildMap {
-            for ((id, latestSeq) in latestSeqBySession) {
-                val snapshot = commits[id].orEmpty().lastOrNull {
-                    it.commitIndex <= latestSeq && it.type == AcpCommitType.AskUserSnapshot
-                }
-                snapshot?.let { decodeAcpAskLedger(it.payloadJson).pending }?.let { put(id, it) }
-            }
+        latestSeqBySession.mapValues { (id, latestSeq) ->
+            val records = commits[id].orEmpty().asReversed().asSequence().filter { it.commitIndex <= latestSeq }.toList()
+            val snapshot = records.firstOrNull { it.type == AcpCommitType.AskUserSnapshot }?.payloadJson
+            val boundary = records.firstOrNull { it.type in TailBoundaryTypes && it.isTerminalBoundary() }
+            tailState(snapshot, boundary)
         }
     }
 
@@ -1001,7 +1021,6 @@ public class InMemoryAcpStore : AcpStore {
     override suspend fun deleteSession(sessionId: AcpSessionId): Boolean = mutex.withLock {
         commits.remove(sessionId)
         scheduleFailures.remove(sessionId)
-        memorySubmitLedger.deleteLocked(sessionId)
         sessions.remove(sessionId) != null
     }
 

@@ -46,15 +46,17 @@ internal suspend fun AcpStore.readAskLedger(sessionId: AcpSessionId, resolveCont
     val ledger = decodeAcpAskLedger(snapshot.payloadJson)
     if (!resolveContinuations || ledger.continuations.isEmpty() || snapshot.commitIndex == Int.MAX_VALUE) return ledger
 
-    // The durable UserMessage marks delivery before dispatch, just like regular prompt turns.
-    // Reconnect recovers an interrupted delivery via the Watchdog rather than dispatching it twice.
+    // A delivered answer or one with unknown delivery must not be submitted again.
+    // A Stopped boundary discards queued continuations, but never the ask entries.
     val outstanding = ledger.continuations.toMutableList()
     var from = snapshot.commitIndex + 1
     while (outstanding.isNotEmpty()) {
         val turns = queryCommits(
-            sessionId, from, Int.MAX_VALUE, setOf(AcpCommitType.UserMessage), AcpCommitDirection.Asc, 32,
+            sessionId, from, Int.MAX_VALUE, setOf(AcpCommitType.UserMessage, AcpCommitType.Error, AcpCommitType.Stopped),
+            AcpCommitDirection.Asc, 32,
         ).records
         for (turn in turns) {
+            if (turn.type == AcpCommitType.Stopped) return ledger.copy(continuations = emptyList())
             val sent = (turn.parsePayload()?.get(AnswerAskIdField) as? JsonPrimitive)?.intOrNull
             if (sent != null) outstanding.remove(sent)
         }

@@ -21,6 +21,8 @@ public enum class AcpCommitType(public val wireName: String, public val family: 
     Error("error", AcpCommitFamily.Index),
     @SerialName("turn_finished")
     TurnFinished("turn_finished", AcpCommitFamily.Index),
+    @SerialName("stopped")
+    Stopped("stopped", AcpCommitFamily.Index),
     @SerialName("reasoning")
     Reasoning("reasoning", AcpCommitFamily.Work),
     @SerialName("tool_call")

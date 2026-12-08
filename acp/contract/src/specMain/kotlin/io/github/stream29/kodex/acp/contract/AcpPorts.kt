@@ -41,12 +41,14 @@ public interface AcpEnvironmentCommandRouter {
         initialParts: List<AcpPromptPart>? = null,
     ): AcpSessionSummary
 
+    /** Enqueues a prompt. Retry the same request with the same caller-generated ID. */
     public suspend fun submitPrompt(
         sessionId: AcpSessionId,
         parts: List<AcpPromptPart>,
         commandId: String,
     ): AcpSubmitReceipt
 
+    /** Discards queued inputs and parks the session, preserving any unanswered ask. */
     public suspend fun stopSession(sessionId: AcpSessionId): AcpSessionStateValue
 
     public suspend fun setConfigOption(

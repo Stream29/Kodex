@@ -4,12 +4,14 @@ import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpDetachReason
 import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
+import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.Range
+import io.lettuce.core.ZAddArgs
 import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.api.async.RedisAsyncCommands
 import kotlinx.coroutines.flow.Flow
@@ -22,6 +24,7 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerialName
 import java.util.concurrent.ConcurrentHashMap
 
 /** Hot-state snapshot stored in Redis `kodex:acp:v1:{sid}:state-v2`. */
@@ -41,19 +44,98 @@ public data class AcpCatalogHotState(
     public val pendingInputs: List<QueuedAcpPrompt>,
 )
 
+@Serializable
+public sealed interface AcpControl {
+    public val commandId: String
+    public val createdAtMs: Long
+
+    @Serializable
+    @SerialName("prompt")
+    public data class Prompt(
+        override val commandId: String,
+        public val parts: List<AcpPromptPart>,
+        override val createdAtMs: Long,
+    ) : AcpControl
+
+    @Serializable
+    @SerialName("schedule_prompt")
+    public data class SchedulePrompt(
+        override val commandId: String,
+        public val receiptKey: String,
+        public val scheduleId: Long,
+        public val parts: List<AcpPromptPart>,
+        override val createdAtMs: Long,
+    ) : AcpControl
+
+    @Serializable
+    @SerialName("resume")
+    public data class Resume(override val commandId: String, override val createdAtMs: Long) : AcpControl
+}
+
+/** Retains the exact Redis bytes for the dispatch CAS. */
+public data class AcpControlEnvelope(public val raw: String, public val control: AcpControl)
+
+public data class AcpInflightControl(
+    public val envelope: AcpControlEnvelope,
+    public val turnId: String,
+    public val bridgeId: String,
+    public val afterSeq: Int = -1,
+)
+
+private fun decodeControl(raw: String): AcpControlEnvelope =
+    AcpControlEnvelope(raw, AcpContractJson.decodeFromString(AcpControl.serializer(), raw))
+
+private fun AcpControl.pendingInput(): QueuedAcpPrompt? = when (this) {
+    is AcpControl.Prompt -> QueuedAcpPrompt(commandId, parts, createdAtMs)
+    is AcpControl.SchedulePrompt -> QueuedAcpPrompt(commandId, parts, createdAtMs)
+    is AcpControl.Resume -> null
+}
+
+private fun AcpControl.validate() {
+    require(commandId.isNotBlank())
+    when (this) {
+        is AcpControl.Prompt -> require(parts.isNotEmpty())
+        is AcpControl.SchedulePrompt -> require(parts.isNotEmpty())
+        is AcpControl.Resume -> Unit
+    }
+}
+
 /**
  * Hot-state backing for ACP sessions (`kodex:acp:v1`).
  *
  * Keys:
  * 1. `<prefix>:{sid}:state-v2` (Hash)
- * 2. `<prefix>:{sid}:queue` (List)
+ * 2. `<prefix>:{sid}:controls` (List of provably unsent [AcpControl]s)
  * 3. `<prefix>:{sid}:waiters` (Set of built-in `agentId`)
  * 4. `<prefix>:envgen:<envId>:<gen>` (Set of active `sid`)
  * 5. `<prefix>:{sid}:pub-v2` (Pub/Sub via [RedisPubSubBus])
  * 6. `<prefix>:turn_leases` (expiry ZSET) and `<prefix>:turn_lease_owners` (turn IDs)
  * 7. `<prefix>:active-text:<textKey>` (accumulated live text)
+ * 8. `<prefix>:{sid}:inflight_control` (Hash) and `<prefix>:{sid}:recent_commands` (ZSET)
+ * 9. `<prefix>:watchdog:sessions` (next-attempt ZSET)
  */
 public interface AcpHotStateBacking {
+    /** Returns true for a queued, in-flight or recently settled command ID. */
+    public suspend fun enqueueControl(sessionId: AcpSessionId, control: AcpControl): Boolean
+    /** Returns true if the receipt or command is already present. */
+    public suspend fun enqueueScheduleControl(sessionId: AcpSessionId, receiptKey: String, control: AcpControl.SchedulePrompt): Boolean
+    public suspend fun peekControl(sessionId: AcpSessionId): AcpControlEnvelope?
+    public suspend fun listControls(sessionId: AcpSessionId): List<AcpControlEnvelope>
+    /** Moves the exact head to the dispatch fence, only if no fence already exists. */
+    public suspend fun claimControlForSend(
+        sessionId: AcpSessionId, expectedRaw: String, turnId: String, bridgeId: String,
+    ): Boolean
+    public suspend fun getInflightControl(sessionId: AcpSessionId): AcpInflightControl?
+    /** Atomically retires a settled fence and remembers its ID for 24 hours. */
+    public suspend fun clearInflightControl(sessionId: AcpSessionId, commandId: String): Boolean
+    /** Retires all unsent controls and returns their count. Does not touch the dispatch fence. */
+    public suspend fun clearControls(sessionId: AcpSessionId): Int
+    public suspend fun scheduleWatchdog(sessionId: AcpSessionId, nextAttemptEpochMs: Long, onlyIfAbsent: Boolean = false)
+    /** Atomically removes and returns due sessions; startup recovery must rediscover claims lost to a crash. */
+    public suspend fun claimDueWatchdog(nowEpochMs: Long, limit: Int): List<AcpSessionId>
+    public suspend fun removeWatchdog(sessionId: AcpSessionId)
+    public suspend fun rescheduleWatchdogBatch(sessionIds: List<AcpSessionId>, nextAttemptEpochMs: Long)
+
     public suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot?
 
     /** Reads each requested ID's snapshot, queue length and queued inputs, even if the snapshot is absent. */
@@ -68,28 +150,15 @@ public interface AcpHotStateBacking {
         latestSeq: Int,
     ): Boolean
 
-    /** Atomically updates `:state`, optionally clears `:queue`, updates `:envgen`, and publishes `:pub`. */
+    /** Updates `:state` and `:envgen` and publishes `:pub`. */
     public suspend fun commitState(
         sessionId: AcpSessionId,
         snapshot: AcpHotSnapshot,
-        clearQueue: Boolean = false,
         expireAfterDetachMs: Long? = null,
-    ): Int
+    )
 
-
-    /** Append to the existing FIFO and leave proof of insertion even if the queue is later cleared. */
-    public suspend fun enqueueSubmitPrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt, deadlineMs: Long): Boolean
-    /** Resolve a lost enqueue acknowledgement and revoke a potentially late enqueue. */
-    public suspend fun settleSubmitEnqueue(sessionId: AcpSessionId, messageId: String): Boolean
-    /** Atomically records the schedule receipt and enqueues the input, at most once. */
-    public suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean
     public suspend fun hasScheduleReceipt(sessionId: AcpSessionId, receipt: String): Boolean
     public suspend fun clearScheduleReceipt(sessionId: AcpSessionId, receipt: String)
-    public suspend fun peekNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt?
-    public suspend fun popNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt?
-    public suspend fun queueSize(sessionId: AcpSessionId): Int
-    public suspend fun pendingInputs(sessionId: AcpSessionId): List<QueuedAcpPrompt>
-    public suspend fun clearQueue(sessionId: AcpSessionId)
 
     public suspend fun addWaiter(sessionId: AcpSessionId, agentId: Int)
     public suspend fun drainWaiters(sessionId: AcpSessionId): Set<Int>
@@ -103,6 +172,7 @@ public interface AcpHotStateBacking {
     public suspend fun acquireTurnLease(sessionId: AcpSessionId, turnId: String, ttlMs: Long): Boolean
     public suspend fun renewTurnLease(sessionId: AcpSessionId, turnId: String, ttlMs: Long): Boolean
     public suspend fun releaseTurnLease(sessionId: AcpSessionId, turnId: String)
+    public suspend fun hasLiveTurnLease(sessionId: AcpSessionId, nowEpochMs: Long): Boolean
     public suspend fun listExpiredTurnLeases(nowEpochMs: Long): List<AcpSessionId>
 
     /** Rechecks expiry before removing a lease returned by a sweep. */
@@ -116,6 +186,7 @@ public interface AcpHotStateBacking {
 public const val DefaultAcpRedisKeyPrefix: String = "kodex:acp:v1"
 public const val DefaultAcpDetachedTtlMillis: Long = 600_000L
 private const val AcpCatalogRedisBatchSize = 128
+private const val CommandRetentionMs = 24 * 60 * 60 * 1000L
 
 /** Redis implementation of [AcpHotStateBacking] sharing [SharedRedisClient] and [RedisPubSubBus]. */
 public class RedisAcpHotStateBacking(
@@ -129,10 +200,11 @@ public class RedisAcpHotStateBacking(
     private var stringConnection: StatefulRedisConnection<String, String>? = null
 
     private fun stateKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:state-v2"
-    private fun queueKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:queue"
+    private fun controlsKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:controls"
+    private fun inflightKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:inflight_control"
+    private fun recentCommandsKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:recent_commands"
+    private val watchdogKey = "$prefix:watchdog:sessions"
     private fun scheduleReceiptsKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:schedule-receipts"
-    private fun submitEnqueueKey(sid: AcpSessionId, messageId: String): String =
-        "$prefix:{${sid.value}}:submit-enqueued:$messageId"
     private fun waitersKey(sid: AcpSessionId): String = "$prefix:{${sid.value}}:waiters"
     private fun envGenKey(envId: String, gen: Long): String = "$prefix:envgen:$envId:$gen"
     private fun pubChannel(sid: AcpSessionId): String = "$prefix:{${sid.value}}:pub-v2"
@@ -174,19 +246,153 @@ public class RedisAcpHotStateBacking(
     override suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot? =
         decodeSnapshot(cmd().hgetall(stateKey(sessionId)).await())
 
+    override suspend fun enqueueControl(sessionId: AcpSessionId, control: AcpControl): Boolean =
+        enqueueControlRaw(sessionId, control, null)
+
+    override suspend fun enqueueScheduleControl(
+        sessionId: AcpSessionId, receiptKey: String, control: AcpControl.SchedulePrompt,
+    ): Boolean {
+        require(receiptKey == control.receiptKey)
+        return enqueueControlRaw(sessionId, control, receiptKey)
+    }
+
+    private suspend fun enqueueControlRaw(sessionId: AcpSessionId, control: AcpControl, receipt: String?): Boolean {
+        control.validate()
+        val raw = AcpContractJson.encodeToString(AcpControl.serializer(), control)
+        return cmd().eval<Long>(
+            """
+            if ARGV[3] == '1' and redis.call('SISMEMBER', KEYS[2], ARGV[4]) == 1 then return 1 end
+            local t = redis.call('TIME')
+            local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+            redis.call('ZREMRANGEBYSCORE', KEYS[5], '-inf', now)
+            local duplicate = redis.call('HGET', KEYS[4], 'command_id') == ARGV[1]
+                or redis.call('ZSCORE', KEYS[5], ARGV[1])
+            if not duplicate then
+                for _, item in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+                    if cjson.decode(item).commandId == ARGV[1] then duplicate = true; break end
+                end
+            end
+            if ARGV[3] == '1' then redis.call('SADD', KEYS[2], ARGV[4]) end
+            if duplicate then return 1 end
+            redis.call('RPUSH', KEYS[1], ARGV[2])
+            redis.call('PUBLISH', KEYS[3], '')
+            return 0
+            """.trimIndent(),
+            ScriptOutputType.INTEGER,
+            arrayOf(controlsKey(sessionId), scheduleReceiptsKey(sessionId), pubChannel(sessionId),
+                inflightKey(sessionId), recentCommandsKey(sessionId)),
+            control.commandId, raw, if (receipt == null) "0" else "1", receipt.orEmpty(),
+        ).await() == 1L
+    }
+
+    override suspend fun peekControl(sessionId: AcpSessionId): AcpControlEnvelope? =
+        cmd().lindex(controlsKey(sessionId), 0).await()?.let(::decodeControl)
+
+    override suspend fun listControls(sessionId: AcpSessionId): List<AcpControlEnvelope> =
+        cmd().lrange(controlsKey(sessionId), 0, -1).await().map(::decodeControl)
+
+    override suspend fun claimControlForSend(
+        sessionId: AcpSessionId, expectedRaw: String, turnId: String, bridgeId: String,
+    ): Boolean =
+        cmd().eval<Long>(
+            """
+            if redis.call('EXISTS', KEYS[2]) ~= 0 or redis.call('LINDEX', KEYS[1], 0) ~= ARGV[1] then return 0 end
+            redis.call('HSET', KEYS[2], 'raw', ARGV[1], 'turn_id', ARGV[2], 'bridge_id', ARGV[3],
+                'command_id', cjson.decode(ARGV[1]).commandId,
+                'after_seq', redis.call('HGET', KEYS[4], 'latest_seq') or '-1')
+            redis.call('LPOP', KEYS[1])
+            redis.call('PUBLISH', KEYS[3], '')
+            return 1
+            """.trimIndent(),
+            ScriptOutputType.INTEGER, arrayOf(controlsKey(sessionId), inflightKey(sessionId), pubChannel(sessionId), stateKey(sessionId)),
+            expectedRaw, turnId, bridgeId,
+        ).await() == 1L
+
+    override suspend fun getInflightControl(sessionId: AcpSessionId): AcpInflightControl? {
+        val fields = cmd().hgetall(inflightKey(sessionId)).await()
+        if (fields.isEmpty()) return null
+        return AcpInflightControl(
+            decodeControl(fields.getValue("raw")), fields.getValue("turn_id"), fields.getValue("bridge_id"),
+            fields.getValue("after_seq").toInt(),
+        )
+    }
+
+    override suspend fun clearInflightControl(sessionId: AcpSessionId, commandId: String): Boolean =
+        cmd().eval<Long>(
+            """
+            if redis.call('HGET', KEYS[2], 'command_id') ~= ARGV[2] then return 0 end
+            $LUA_RECENT_COMMANDS
+            redis.call('ZADD', KEYS[1], expires, ARGV[2])
+            redis.call('PEXPIRE', KEYS[1], ARGV[1])
+            redis.call('DEL', KEYS[2])
+            return 1
+            """.trimIndent(), ScriptOutputType.INTEGER, arrayOf(recentCommandsKey(sessionId), inflightKey(sessionId)),
+            CommandRetentionMs.toString(), commandId,
+        ).await() == 1L
+
+    override suspend fun clearControls(sessionId: AcpSessionId): Int =
+        cmd().eval<Long>(
+            """
+            local items = redis.call('LRANGE', KEYS[2], 0, -1)
+            if #items == 0 then return 0 end
+            $LUA_RECENT_COMMANDS
+            for _, item in ipairs(items) do redis.call('ZADD', KEYS[1], expires, cjson.decode(item).commandId) end
+            redis.call('PEXPIRE', KEYS[1], ARGV[1])
+            redis.call('DEL', KEYS[2])
+            redis.call('PUBLISH', KEYS[3], '')
+            return #items
+            """.trimIndent(), ScriptOutputType.INTEGER,
+            arrayOf(recentCommandsKey(sessionId), controlsKey(sessionId), pubChannel(sessionId)),
+            CommandRetentionMs.toString(),
+        ).await().toInt()
+
+    override suspend fun scheduleWatchdog(sessionId: AcpSessionId, nextAttemptEpochMs: Long, onlyIfAbsent: Boolean) {
+        val commands = cmd()
+        val member = sessionId.value.toString()
+        if (onlyIfAbsent) {
+            commands.zadd(watchdogKey, ZAddArgs.Builder.nx(), nextAttemptEpochMs.toDouble(), member).await()
+        } else {
+            commands.zadd(watchdogKey, nextAttemptEpochMs.toDouble(), member).await()
+        }
+    }
+
+    override suspend fun claimDueWatchdog(nowEpochMs: Long, limit: Int): List<AcpSessionId> {
+        require(limit > 0)
+        return cmd().eval<List<String>>(
+            """
+            local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+            for _, sid in ipairs(due) do redis.call('ZREM', KEYS[1], sid) end
+            return due
+            """.trimIndent(), ScriptOutputType.MULTI, arrayOf(watchdogKey), nowEpochMs.toString(), limit.toString(),
+        ).await().map { AcpSessionId(it.toInt()) }
+    }
+
+    override suspend fun removeWatchdog(sessionId: AcpSessionId) {
+        cmd().zrem(watchdogKey, sessionId.value.toString()).await()
+    }
+
+    override suspend fun rescheduleWatchdogBatch(sessionIds: List<AcpSessionId>, nextAttemptEpochMs: Long) {
+        if (sessionIds.isEmpty()) return
+        cmd().eval<Long>(
+            "for i = 2, #ARGV do redis.call('ZADD', KEYS[1], ARGV[1], ARGV[i]) end; return #ARGV - 1",
+            ScriptOutputType.INTEGER, arrayOf(watchdogKey),
+            *arrayOf(nextAttemptEpochMs.toString(), *sessionIds.map { it.value.toString() }.toTypedArray()),
+        ).await()
+    }
+
     override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState> {
         if (sessionIds.isEmpty()) return emptyMap()
         val commands = cmd()
         return buildMap(sessionIds.size) {
             for (batch in sessionIds.asSequence().chunked(AcpCatalogRedisBatchSize)) {
                 val pending = batch.map { id ->
-                    val queue = queueKey(id)
-                    id to Triple(commands.hgetall(stateKey(id)), commands.llen(queue), commands.lrange(queue, 0, -1))
+                    id to (commands.hgetall(stateKey(id)) to commands.lrange(controlsKey(id), 0, -1))
                 }
                 for ((id, reads) in pending) {
-                    val (snapshot, queueSize, inputs) = reads
+                    val (snapshot, controls) = reads
+                    val inputs = controls.await().mapNotNull { decodeControl(it).control.pendingInput() }
                     put(id, AcpCatalogHotState(
-                        decodeSnapshot(snapshot.await()), queueSize.await().toInt(), decodePendingInputs(inputs.await()),
+                        decodeSnapshot(snapshot.await()), inputs.size, inputs,
                     ))
                 }
             }
@@ -238,110 +444,41 @@ public class RedisAcpHotStateBacking(
     override suspend fun commitState(
         sessionId: AcpSessionId,
         snapshot: AcpHotSnapshot,
-        clearQueue: Boolean,
         expireAfterDetachMs: Long?,
-    ): Int {
+    ) {
         val stateJson = AcpContractJson.encodeToString(AcpSessionStateValue.serializer(), snapshot.state)
         val isDetached = snapshot.state is AcpSessionStateValue.Detached
         val ttlMs = if (isDetached) (expireAfterDetachMs ?: DefaultAcpDetachedTtlMillis) else 0L
-        val qLen = cmd().eval<Long>(
+        cmd().eval<Long>(
             LUA_COMMIT_STATE,
             ScriptOutputType.INTEGER,
-            arrayOf(stateKey(sessionId), queueKey(sessionId)),
+            arrayOf(stateKey(sessionId)),
             stateJson,
             snapshot.latestSeq.toString(),
             snapshot.environmentId.orEmpty(),
             snapshot.generation?.toString().orEmpty(),
             snapshot.bridgeId.orEmpty(),
             System.currentTimeMillis().toString(),
-            if (clearQueue) "1" else "0",
             ttlMs.toString(),
-        ).await().toInt()
+        ).await()
 
         val envId = snapshot.environmentId
         val gen = snapshot.generation
         if (envId != null && gen != null) {
-            if (isDetached) {
+            if (snapshot.bridgeId == null) {
                 cmd().srem(envGenKey(envId, gen), sessionId.value.toString()).await()
             } else {
                 cmd().sadd(envGenKey(envId, gen), sessionId.value.toString()).await()
             }
         }
         publishChange(sessionId, snapshot)
-        return qLen
     }
-
-    override suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean {
-        val raw = AcpContractJson.encodeToString(QueuedAcpPrompt.serializer(), prompt)
-        val size = cmd().eval<Long>(
-            """
-            if redis.call('SADD', KEYS[1], ARGV[1]) == 0 then return 0 end
-            return redis.call('RPUSH', KEYS[2], ARGV[2])
-            """.trimIndent(),
-            ScriptOutputType.INTEGER, arrayOf(scheduleReceiptsKey(sessionId), queueKey(sessionId)), receipt, raw,
-        ).await().toInt()
-        if (size == 0) return false
-        publishChange(sessionId)
-        return true
-    }
-
-    override suspend fun enqueueSubmitPrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt, deadlineMs: Long): Boolean {
-        val raw = AcpContractJson.encodeToString(QueuedAcpPrompt.serializer(), prompt)
-        return cmd().eval<Long>(
-            """
-            local proof = redis.call('GET', KEYS[1])
-            if proof then return tonumber(proof) end
-            local now = redis.call('TIME')
-            if tonumber(now[1]) * 1000 + tonumber(now[2]) / 1000 >= tonumber(ARGV[3]) then return 0 end
-            redis.call('RPUSH', KEYS[2], ARGV[1])
-            redis.call('PSETEX', KEYS[1], ARGV[2], '1')
-            return 1
-            """.trimIndent(),
-            ScriptOutputType.INTEGER,
-            arrayOf(submitEnqueueKey(sessionId, prompt.messageId), queueKey(sessionId)),
-            raw, SubmitRetentionMs.toString(), deadlineMs.toString(),
-        ).await() == 1L
-    }
-
-    override suspend fun settleSubmitEnqueue(sessionId: AcpSessionId, messageId: String): Boolean =
-        cmd().eval<Long>(
-            """
-            local proof = redis.call('GET', KEYS[1])
-            if proof then return tonumber(proof) end
-            redis.call('PSETEX', KEYS[1], ARGV[1], '0')
-            return 0
-            """.trimIndent(),
-            ScriptOutputType.INTEGER, arrayOf(submitEnqueueKey(sessionId, messageId)), SubmitRetentionMs.toString(),
-        ).await() == 1L
 
     override suspend fun hasScheduleReceipt(sessionId: AcpSessionId, receipt: String): Boolean =
         cmd().sismember(scheduleReceiptsKey(sessionId), receipt).await()
 
     override suspend fun clearScheduleReceipt(sessionId: AcpSessionId, receipt: String) {
         cmd().srem(scheduleReceiptsKey(sessionId), receipt).await()
-    }
-
-    override suspend fun popNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt? {
-        val raw = cmd().lpop(queueKey(sessionId)).await() ?: return null
-        return runCatching { AcpContractJson.decodeFromString(QueuedAcpPrompt.serializer(), raw) }.getOrNull()
-    }
-
-    override suspend fun peekNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt? =
-        cmd().lindex(queueKey(sessionId), 0).await()?.let {
-            AcpContractJson.decodeFromString(QueuedAcpPrompt.serializer(), it)
-        }
-
-    override suspend fun queueSize(sessionId: AcpSessionId): Int =
-        cmd().llen(queueKey(sessionId)).await().toInt()
-
-    override suspend fun pendingInputs(sessionId: AcpSessionId): List<QueuedAcpPrompt> =
-        decodePendingInputs(cmd().lrange(queueKey(sessionId), 0, -1).await())
-
-    private fun decodePendingInputs(raw: List<String>): List<QueuedAcpPrompt> =
-        raw.map { AcpContractJson.decodeFromString(QueuedAcpPrompt.serializer(), it) }
-
-    override suspend fun clearQueue(sessionId: AcpSessionId) {
-        cmd().del(queueKey(sessionId)).await()
     }
 
     override suspend fun addWaiter(sessionId: AcpSessionId, agentId: Int) {
@@ -406,6 +543,9 @@ public class RedisAcpHotStateBacking(
     override suspend fun releaseTurnLease(sessionId: AcpSessionId, turnId: String) {
         changeLease("release", sessionId, turnId)
     }
+
+    override suspend fun hasLiveTurnLease(sessionId: AcpSessionId, nowEpochMs: Long): Boolean =
+        cmd().zscore(leaseKeys[0], sessionId.value.toString()).await()?.let { it > nowEpochMs } == true
 
     override suspend fun listExpiredTurnLeases(nowEpochMs: Long): List<AcpSessionId> =
         cmd().zrangebyscore(leaseKeys[0], Range.create(0.0, nowEpochMs.toDouble())).await()
@@ -472,6 +612,13 @@ public class RedisAcpHotStateBacking(
             return 1
         """.trimIndent()
 
+        private val LUA_RECENT_COMMANDS: String = """
+            local t = redis.call('TIME')
+            local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+            local expires = now + tonumber(ARGV[1])
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+        """.trimIndent()
+
         private val LUA_COMMIT_STATE: String = """
             redis.call('HSET', KEYS[1],
                 'state_json', ARGV[1],
@@ -481,25 +628,27 @@ public class RedisAcpHotStateBacking(
                 'bridge_id', ARGV[5],
                 'updated_at_ms', ARGV[6]
             )
-            if ARGV[7] == '1' then
-                redis.call('DEL', KEYS[2])
-            end
-            local ttl = tonumber(ARGV[8])
+            local ttl = tonumber(ARGV[7])
             if ttl and ttl > 0 then
                 redis.call('PEXPIRE', KEYS[1], ttl)
             else
                 redis.call('PERSIST', KEYS[1])
             end
-            return redis.call('LLEN', KEYS[2])
+            return 1
         """.trimIndent()
     }
 }
 
 /** In-memory implementation of [AcpHotStateBacking]. */
-public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
+public class InMemoryAcpHotStateBacking(
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) : AcpHotStateBacking {
     private val mutex = Mutex()
+    private val controls = mutableMapOf<AcpSessionId, ArrayDeque<String>>()
+    private val inflight = mutableMapOf<AcpSessionId, AcpInflightControl>()
+    private val recentCommands = mutableMapOf<AcpSessionId, MutableMap<String, Long>>()
+    private val watchdog = mutableMapOf<AcpSessionId, Long>()
     private val states = linkedMapOf<AcpSessionId, AcpHotSnapshot>()
-    private val queues = linkedMapOf<AcpSessionId, ArrayDeque<QueuedAcpPrompt>>()
     private val waiters = linkedMapOf<AcpSessionId, MutableSet<Int>>()
     private val envGens = linkedMapOf<Pair<String, Long>, MutableSet<AcpSessionId>>()
     private val pubFlow = MutableSharedFlow<Pair<AcpSessionId, AcpHotSnapshot?>>(
@@ -515,6 +664,105 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
         clear = { text.remove(it) },
     )
 
+    override suspend fun enqueueControl(sessionId: AcpSessionId, control: AcpControl): Boolean =
+        enqueueControlRaw(sessionId, control, null)
+
+    override suspend fun enqueueScheduleControl(
+        sessionId: AcpSessionId, receiptKey: String, control: AcpControl.SchedulePrompt,
+    ): Boolean {
+        require(receiptKey == control.receiptKey)
+        return enqueueControlRaw(sessionId, control, receiptKey)
+    }
+
+    private suspend fun enqueueControlRaw(sessionId: AcpSessionId, control: AcpControl, receipt: String?): Boolean =
+        mutex.withLock {
+            control.validate()
+            if (receipt != null && sessionId to receipt in scheduleReceipts) return@withLock true
+            pruneRecentCommands(nowMs())
+            if (receipt != null) scheduleReceipts.add(sessionId to receipt)
+            if (inflight[sessionId]?.envelope?.control?.commandId == control.commandId ||
+                recentCommands[sessionId]?.containsKey(control.commandId) == true ||
+                controls[sessionId]?.any { decodeControl(it).control.commandId == control.commandId } == true
+            ) return@withLock true
+            controls.getOrPut(sessionId) { ArrayDeque() }.addLast(
+                AcpContractJson.encodeToString(AcpControl.serializer(), control),
+            )
+            pubFlow.tryEmit(sessionId to null)
+            false
+        }
+
+    override suspend fun peekControl(sessionId: AcpSessionId): AcpControlEnvelope? = mutex.withLock {
+        controls[sessionId]?.firstOrNull()?.let(::decodeControl)
+    }
+
+    override suspend fun listControls(sessionId: AcpSessionId): List<AcpControlEnvelope> = mutex.withLock {
+        controls[sessionId]?.map(::decodeControl).orEmpty()
+    }
+
+    override suspend fun claimControlForSend(
+        sessionId: AcpSessionId, expectedRaw: String, turnId: String, bridgeId: String,
+    ): Boolean = mutex.withLock {
+        val queue = controls[sessionId] ?: return@withLock false
+        if (sessionId in inflight || queue.firstOrNull() != expectedRaw) return@withLock false
+        inflight[sessionId] = AcpInflightControl(decodeControl(expectedRaw), turnId, bridgeId, states[sessionId]?.latestSeq ?: -1)
+        queue.removeFirst()
+        if (queue.isEmpty()) controls.remove(sessionId)
+        pubFlow.tryEmit(sessionId to null)
+        true
+    }
+
+    override suspend fun getInflightControl(sessionId: AcpSessionId): AcpInflightControl? =
+        mutex.withLock { inflight[sessionId] }
+
+    override suspend fun clearInflightControl(sessionId: AcpSessionId, commandId: String): Boolean = mutex.withLock {
+        if (inflight[sessionId]?.envelope?.control?.commandId != commandId) return@withLock false
+        rememberCommands(sessionId, listOf(commandId))
+        inflight.remove(sessionId)
+        true
+    }
+
+    override suspend fun clearControls(sessionId: AcpSessionId): Int = mutex.withLock {
+        val queue = controls.remove(sessionId) ?: return@withLock 0
+        rememberCommands(sessionId, queue.map { decodeControl(it).control.commandId })
+        pubFlow.tryEmit(sessionId to null)
+        queue.size
+    }
+
+    private fun pruneRecentCommands(now: Long) {
+        recentCommands.values.removeAll { ids ->
+            ids.values.removeAll { it <= now }
+            ids.isEmpty()
+        }
+    }
+
+    private fun rememberCommands(sessionId: AcpSessionId, commandIds: List<String>) {
+        val now = nowMs()
+        pruneRecentCommands(now)
+        val ids = recentCommands.getOrPut(sessionId) { mutableMapOf() }
+        commandIds.forEach { ids[it] = now + CommandRetentionMs }
+    }
+
+    override suspend fun scheduleWatchdog(sessionId: AcpSessionId, nextAttemptEpochMs: Long, onlyIfAbsent: Boolean) {
+        mutex.withLock { if (!onlyIfAbsent || sessionId !in watchdog) watchdog[sessionId] = nextAttemptEpochMs }
+    }
+
+    override suspend fun claimDueWatchdog(nowEpochMs: Long, limit: Int): List<AcpSessionId> = mutex.withLock {
+        require(limit > 0)
+        val due = watchdog.entries.asSequence().filter { it.value <= nowEpochMs }
+            .sortedWith(compareBy({ it.value }, { it.key.value.toString() }))
+            .take(limit).map { it.key }.toList()
+        due.forEach { watchdog.remove(it) }
+        due
+    }
+
+    override suspend fun removeWatchdog(sessionId: AcpSessionId) {
+        mutex.withLock { watchdog.remove(sessionId) }
+    }
+
+    override suspend fun rescheduleWatchdogBatch(sessionIds: List<AcpSessionId>, nextAttemptEpochMs: Long) {
+        mutex.withLock { sessionIds.forEach { watchdog[it] = nextAttemptEpochMs } }
+    }
+
     override suspend fun getSnapshot(sessionId: AcpSessionId): AcpHotSnapshot? = mutex.withLock {
         states[sessionId]
     }
@@ -522,7 +770,7 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
     override suspend fun readCatalogHotStates(sessionIds: List<AcpSessionId>): Map<AcpSessionId, AcpCatalogHotState> =
         mutex.withLock {
             sessionIds.associateWith { id ->
-                val inputs = queues[id]?.toList().orEmpty()
+                val inputs = controls[id]?.mapNotNull { decodeControl(it).control.pendingInput() }.orEmpty()
                 AcpCatalogHotState(states[id], inputs.size, inputs)
             }
         }
@@ -554,61 +802,24 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
     override suspend fun commitState(
         sessionId: AcpSessionId,
         snapshot: AcpHotSnapshot,
-        clearQueue: Boolean,
         expireAfterDetachMs: Long?,
-    ): Int {
-        val isDetached = snapshot.state is AcpSessionStateValue.Detached
-        val qLen = mutex.withLock {
+    ) {
+        mutex.withLock {
             states[sessionId] = snapshot.copy(updatedAtMs = System.currentTimeMillis())
-            if (clearQueue) {
-                queues.remove(sessionId)
-            }
             val envId = snapshot.environmentId
             val gen = snapshot.generation
             if (envId != null && gen != null) {
-                if (isDetached) {
+                if (snapshot.bridgeId == null) {
                     envGens[envId to gen]?.remove(sessionId)
                 } else {
                     envGens.getOrPut(envId to gen) { linkedSetOf() }.add(sessionId)
                 }
             }
-            queues[sessionId]?.size ?: 0
         }
         pubFlow.tryEmit(sessionId to snapshot)
-        return qLen
     }
 
     private val scheduleReceipts = mutableSetOf<Pair<AcpSessionId, String>>()
-    private data class SubmitEnqueueProof(val enqueued: Boolean, val expiresAtMs: Long)
-    private val submitEnqueueProofs = mutableMapOf<Pair<AcpSessionId, String>, SubmitEnqueueProof>()
-
-    override suspend fun enqueueSubmitPrompt(sessionId: AcpSessionId, prompt: QueuedAcpPrompt, deadlineMs: Long): Boolean =
-        mutex.withLock {
-            val now = System.currentTimeMillis()
-            submitEnqueueProofs.values.removeAll { it.expiresAtMs <= now }
-            val key = sessionId to prompt.messageId
-            submitEnqueueProofs[key]?.let { return@withLock it.enqueued }
-            if (now >= deadlineMs) return@withLock false
-            queues.getOrPut(sessionId) { ArrayDeque() }.addLast(prompt)
-            submitEnqueueProofs[key] = SubmitEnqueueProof(enqueued = true, expiresAtMs = now + SubmitRetentionMs)
-            true
-        }
-
-    override suspend fun settleSubmitEnqueue(sessionId: AcpSessionId, messageId: String): Boolean = mutex.withLock {
-        val now = System.currentTimeMillis()
-        submitEnqueueProofs.values.removeAll { it.expiresAtMs <= now }
-        submitEnqueueProofs.getOrPut(sessionId to messageId) { SubmitEnqueueProof(false, now + SubmitRetentionMs) }.enqueued
-    }
-
-    override suspend fun enqueueSchedulePrompt(sessionId: AcpSessionId, receipt: String, prompt: QueuedAcpPrompt): Boolean {
-        mutex.withLock {
-            if (!scheduleReceipts.add(sessionId to receipt)) return false
-            val queue = queues.getOrPut(sessionId) { ArrayDeque() }
-            queue.addLast(prompt)
-        }
-        pubFlow.tryEmit(sessionId to null)
-        return true
-    }
 
     override suspend fun hasScheduleReceipt(sessionId: AcpSessionId, receipt: String): Boolean =
         mutex.withLock { sessionId to receipt in scheduleReceipts }
@@ -617,26 +828,6 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
         mutex.withLock { scheduleReceipts.remove(sessionId to receipt) }
     }
 
-    override suspend fun popNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt? = mutex.withLock {
-        val queue = queues[sessionId] ?: return@withLock null
-        queue.removeFirstOrNull().also { if (queue.isEmpty()) queues.remove(sessionId) }
-    }
-
-    override suspend fun peekNextPrompt(sessionId: AcpSessionId): QueuedAcpPrompt? = mutex.withLock {
-        queues[sessionId]?.firstOrNull()
-    }
-
-    override suspend fun queueSize(sessionId: AcpSessionId): Int = mutex.withLock {
-        queues[sessionId]?.size ?: 0
-    }
-
-    override suspend fun pendingInputs(sessionId: AcpSessionId): List<QueuedAcpPrompt> = mutex.withLock {
-        queues[sessionId]?.toList().orEmpty()
-    }
-
-    override suspend fun clearQueue(sessionId: AcpSessionId) {
-        mutex.withLock { queues.remove(sessionId) }
-    }
 
     override suspend fun addWaiter(sessionId: AcpSessionId, agentId: Int) {
         mutex.withLock { waiters.getOrPut(sessionId) { linkedSetOf() }.add(agentId) }
@@ -681,14 +872,14 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
         }
 
     override suspend fun acquireTurnLease(sessionId: AcpSessionId, turnId: String, ttlMs: Long): Boolean = mutex.withLock {
-        val now = System.currentTimeMillis()
+        val now = nowMs()
         if (leases[sessionId]?.expiresAtMs?.let { it > now } == true) return@withLock false
         leases[sessionId] = TurnLease(turnId, now + ttlMs)
         true
     }
 
     override suspend fun renewTurnLease(sessionId: AcpSessionId, turnId: String, ttlMs: Long): Boolean = mutex.withLock {
-        val now = System.currentTimeMillis()
+        val now = nowMs()
         val lease = leases[sessionId] ?: return@withLock false
         if (lease.turnId != turnId || lease.expiresAtMs <= now) return@withLock false
         leases[sessionId] = lease.copy(expiresAtMs = now + ttlMs)
@@ -698,6 +889,9 @@ public class InMemoryAcpHotStateBacking : AcpHotStateBacking {
     override suspend fun releaseTurnLease(sessionId: AcpSessionId, turnId: String) {
         mutex.withLock { if (leases[sessionId]?.turnId == turnId) leases.remove(sessionId) }
     }
+
+    override suspend fun hasLiveTurnLease(sessionId: AcpSessionId, nowEpochMs: Long): Boolean =
+        mutex.withLock { leases[sessionId]?.expiresAtMs?.let { it > nowEpochMs } == true }
 
     override suspend fun listExpiredTurnLeases(nowEpochMs: Long): List<AcpSessionId> = mutex.withLock {
         leases.filterValues { it.expiresAtMs <= nowEpochMs }.keys.toList()

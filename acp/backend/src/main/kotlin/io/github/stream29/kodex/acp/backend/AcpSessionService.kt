@@ -28,10 +28,7 @@ import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.acp.contract.AcpStopEvent
-import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
-import io.github.stream29.kodex.acp.contract.AcpSubmitReason
 import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
-import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
 import io.github.stream29.kodex.acp.contract.isAcpSubmitCommandId
@@ -72,7 +69,6 @@ import java.util.UUID
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.nio.ByteBuffer
-import java.security.MessageDigest
 import kotlin.time.Clock
 
 private val AcpServiceLogger = KotlinLogging.logger {}
@@ -81,6 +77,10 @@ private const val TurnLeaseRenewIntervalMs = 5_000L
 private const val BridgeCancelWriteTimeoutMs = 3_000L
 private const val BridgePromptWriteTimeoutMs = 20_000L
 private const val ContinuationPrompt = "Connection was briefly interrupted; please continue your previous task."
+private const val DeliveryUnknownMessage = "Prompt delivery outcome is unknown; check session history before retrying."
+private const val ControlCommandIdField = "control_command_id"
+private const val ControlTurnIdField = "control_turn_id"
+private const val UserStopPayload = """{"reason":"user_stop"}"""
 private val ActiveToolStatuses = setOf("pending", "in_progress", "running")
 private const val MaxNormalizedAskCallsPerSession = 256
 private class AcpTurnLeaseLost : IllegalStateException("ACP turn lease expired.")
@@ -110,8 +110,7 @@ public data class AcpEnvironmentDescriptor(
  * Core parallel ACP Session orchestrator implementing all closed mathematical invariants:
  * - Kodex-originated only (PG `acp_sessions` + `acp_session_commits` is sole durable truth)
  * - PG-first writes before Redis `:state` + `:pub`
- * - 5-state admissibility machine with `!online => Detached`
- * - Detach preserves `:queue`; explicit stop/delete clears it
+ * - Detach preserves unsent controls; explicit stop/delete clears them
  * - A durable pending ask pauses ordinary queued prompts; structured answers can resume independently
  * - Level-triggered `:waiters` wakeup callback + Notification Hook callback
  * - One bridge per attached session, closed by the local idle TTL reaper
@@ -128,12 +127,12 @@ public class AcpSessionService(
     private val onStopEvent: suspend (AcpStopEvent, Set<Int>) -> Unit = { _, _ -> },
     private val onDeleteSession: suspend (AcpSessionId) -> Unit = {},
     private val onAskCreated: suspend (AcpSessionId, AcpAskUserEntry, String?) -> Unit = { _, _, _ -> },
-    private val submitTimeoutMs: Long = 20_000L,
+    watchdogBackoffMs: List<Long> = listOf(5_000L, 15_000L, 30_000L, 60_000L),
+    private val reconnectSettleMs: Long = 4_000L,
+    private val nowMs: () -> Long = System::currentTimeMillis,
 ) : AcpEnvironmentCommandRouter, AutoCloseable {
     private val scope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     private val systemPromptAppend = if (injectKodexSystemPrompt) renderAcpSystemPromptAppend() else null
-    private val submitOwner = UUID.randomUUID().toString()
-    private val submitLedger get() = store.submitLedger
 
     private class EnvGateway(
         val environmentId: String,
@@ -153,7 +152,9 @@ public class AcpSessionService(
     private val catalogNonce = MutableStateFlow(1L)
     private val recovering = ConcurrentHashMap.newKeySet<AcpSessionId>()
     private val prewarming = ConcurrentHashMap.newKeySet<AcpSessionId>()
-    private val lastAutoResumeSeq = ConcurrentHashMap<AcpSessionId, Int>()
+    private val recoveryFailures = ConcurrentHashMap<AcpSessionId, Int>()
+    private val watchdogBackoffMs = watchdogBackoffMs.toList()
+    private val reconnectNotBefore = ConcurrentHashMap<String, Long>()
     private val askWaiters = ConcurrentHashMap<AcpSessionId, MutableMap<Int, MutableSet<CompletableDeferred<AcpAskUserAnswer>>>>()
     // Under the session mutex; a provider can finish an ask call in a later turn.
     private val normalizedAskCalls = ConcurrentHashMap<AcpSessionId, LinkedHashSet<String>>()
@@ -161,7 +162,6 @@ public class AcpSessionService(
     // Per-turn streaming accumulator (kept in memory during Running, flushed PG-first on block/turn end)
     private class ActiveTurnBuffer(
         val turnId: String,
-        val autoContinuation: Boolean,
         val thoughtBuf: StringBuilder = StringBuilder(),
         val messageBuf: StringBuilder = StringBuilder(),
         var activeTextKey: String? = null,
@@ -169,19 +169,43 @@ public class AcpSessionService(
         val toolCalls: LinkedHashMap<String, JsonObject> = linkedMapOf(),
         var latestUsage: AcpContextUsage? = null,
         var lastAssistantText: String? = null,
-        val submitCommandId: String? = null,
-        var sealed: Boolean = false,
+        val control: AcpControlEnvelope? = null,
+        val answerAskId: Int? = null,
+        val userPayload: String = "",
+        var promptWritten: Boolean = false,
+        var deliveryUnknown: Boolean = false,
+        var stopRequested: Boolean = false,
+        var replacementRequested: Boolean = false,
         var awaitingResponse: (() -> Boolean)? = null,
         var cancelGranted: Boolean = false,
         var textCleanupFailed: Boolean = false,
+        var userStop: Boolean = false,
     )
 
     private val activeBuffers = ConcurrentHashMap<AcpSessionId, ActiveTurnBuffer>()
     init {
-        require(submitTimeoutMs > 0L)
+        require(this.watchdogBackoffMs.isNotEmpty() && this.watchdogBackoffMs.all { it > 0L })
+        require(reconnectSettleMs >= 0L)
         if (enableWatchdog) {
             require(watchdogIntervalMs > 0L)
             this.scope.launch(CoroutineName("AcpTurnWatchdog")) {
+                while (isActive) {
+                    try {
+                        for (stored in store.listSessions(includeArchived = false)) {
+                            val sid = stored.sessionId
+                            sessionMutex(sid).withLock {
+                                val current = store.getSession(sid) ?: return@withLock
+                                if (needsWatchdogLocked(current)) registerWatchdog(current)
+                            }
+                        }
+                        break
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        AcpServiceLogger.warn(failure) { "ACP watchdog startup scan failed; retrying." }
+                        delay(this@AcpSessionService.watchdogBackoffMs.first())
+                    }
+                }
                 while (isActive) {
                     delay(watchdogIntervalMs)
                     sweepSafely()
@@ -195,8 +219,8 @@ public class AcpSessionService(
 
     private fun catalogChanged() = catalogNonce.update { it + 1L }
 
-    private suspend fun commitState(sessionId: AcpSessionId, snapshot: AcpHotSnapshot, clearQueue: Boolean = false) {
-        hotState.commitState(sessionId, snapshot, clearQueue)
+    private suspend fun commitState(sessionId: AcpSessionId, snapshot: AcpHotSnapshot) {
+        hotState.commitState(sessionId, snapshot)
         catalogChanged()
     }
 
@@ -288,14 +312,21 @@ public class AcpSessionService(
         if (rows.isEmpty()) return emptyList()
 
         val hot = hotState.readCatalogHotStates(rows.map { it.session.sessionId })
-        val pendingAsks = readCatalogAsks(rows.associate { it.session.sessionId to it.latestSeq })
+        val tails = buildMap {
+            for (batch in rows.asSequence().filter { it.latestSeq >= 0 }.chunked(AcpCatalogTailBatchSize)) {
+                putAll(store.deriveTailStatesBatch(batch.associate { it.session.sessionId to it.latestSeq }))
+            }
+        }
         return rows.map { (session, latestSeq) ->
             val env = environments[session.environmentId]
             val online = env?.online == true
             val view = hot.getValue(session.sessionId)
-            val raw = view.snapshot?.state ?: AcpSessionStateValue.Detached()
+            val tail = tails[session.sessionId] ?: AcpTailState()
+            val hotState = view.snapshot?.state ?: AcpSessionStateValue.Detached()
+            val raw = projectDurableStop(session.sessionId, hotState, tail)
             sessionSummary(
-                session, env, online, raw, latestSeq, view.queueSize, pendingAsks[session.sessionId], view.pendingInputs,
+                session, env, online, raw, latestSeq, view.queueSize, tail.pendingAsk, view.pendingInputs,
+                tail.interrupted,
             )
         }
     }
@@ -364,7 +395,7 @@ public class AcpSessionService(
         sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer,
     ): AcpAskUserEntry {
         val answered = sessionMutex(sessionId).withLock {
-            requireStoredSession(sessionId)
+            val stored = requireStoredSession(sessionId)
             val ledger = store.readAskLedger(sessionId, resolveContinuations = true)
             val entry = ledger.requireEntry(askId)
             if (entry.answer != null) throw AcpAskAlreadyAnswered(askId)
@@ -379,6 +410,7 @@ public class AcpSessionService(
                 continuations = if (resumesViaPrompt) ledger.continuations + askId else ledger.continuations,
             )
             val snap = hotState.getSnapshot(sessionId)
+            if (resumesViaPrompt) registerWatchdog(stored)
             val record = appendAskSnapshot(sessionId, newLedger)
             scope.launch { resumeAfterAnswer(sessionId) }
             waiters.forEach { it.complete(answers) }
@@ -436,9 +468,6 @@ public class AcpSessionService(
             waitForAnswer = if (waitForAnswer) ledger.waitForAnswer + entry.askId else ledger.waitForAnswer,
         )
         val record = appendAskSnapshot(sid, updated)
-        submitLedger.pending(sid).firstOrNull { it.receipt.status == AcpSubmitStatus.WaitingOld }?.let {
-            settleSubmitLocked(it, AcpSubmitReason.AskPending)
-        }
         publishAskStateLocked(sid, snap, updated, record.commitIndex)
         return entry
     }
@@ -450,6 +479,7 @@ public class AcpSessionService(
         val snapshot = snap ?: AcpHotSnapshot()
         val state = when (val current = snapshot.state) {
             AcpSessionStateValue.Idle, AcpSessionStateValue.AwaitingAnswer -> awaitingOrIdle(ledger.pending)
+            AcpSessionStateValue.Stopped -> if (ledger.pending != null) AcpSessionStateValue.AwaitingAnswer else current
             else -> current
         }
         commitState(sid, snapshot.copy(state = state, latestSeq = seq))
@@ -477,8 +507,17 @@ public class AcpSessionService(
     }
 
     public suspend fun setArchived(sessionId: AcpSessionId, archived: Boolean): AcpSessionSummary {
-        val updated = store.setArchived(sessionId, archived)
-            ?: throw NoSuchElementException("ACP session ${sessionId.value} not found.")
+        val updated = sessionMutex(sessionId).withLock {
+            val updated = store.setArchived(sessionId, archived)
+                ?: throw NoSuchElementException("ACP session ${sessionId.value} not found.")
+            if (archived) {
+                hotState.removeWatchdog(sessionId)
+                recoveryFailures.remove(sessionId)
+            } else if (enableWatchdog && needsWatchdogLocked(updated)) {
+                registerWatchdog(updated)
+            }
+            updated
+        }
         catalogChanged()
         return toSummary(updated)
     }
@@ -492,18 +531,17 @@ public class AcpSessionService(
         }
         idleReapJobs.remove(sessionId)?.cancel()
         closeGateway(sessionId)
-        if (snap == null) {
-            hotState.clearQueue(sessionId)
-        } else {
-            hotState.commitState(sessionId, snap.detached(snap.latestSeq, AcpDetachReason.ExplicitlyClosed), clearQueue = true)
-        }
+        hotState.clearControls(sessionId)
+        hotState.getInflightControl(sessionId)?.let { hotState.clearInflightControl(sessionId, it.envelope.control.commandId) }
+        hotState.removeWatchdog(sessionId)
+        recoveryFailures.remove(sessionId)
+        if (snap != null) hotState.commitState(sessionId, snap.detached(snap.latestSeq, AcpDetachReason.ExplicitlyClosed))
         store.deleteSession(sessionId).also {
             normalizedAskCalls.remove(sessionId)
             if (it) {
                 askWaiters.remove(sessionId)?.values?.flatten()?.forEach { waiter ->
                     waiter.completeExceptionally(NoSuchElementException("ACP session ${sessionId.value} was deleted."))
                 }
-                lastAutoResumeSeq.remove(sessionId)
                 catalogChanged()
                 withContext(NonCancellable) { onDeleteSession(sessionId) }
             }
@@ -599,9 +637,6 @@ public class AcpSessionService(
         return toSummary(store.getSession(stored.sessionId) ?: stored)
     }
 
-    /**
-     * Idempotent human submission. Once admitted, the ACP runtime owns the command.
-     */
     override suspend fun submitPrompt(
         sessionId: AcpSessionId,
         parts: List<AcpPromptPart>,
@@ -609,250 +644,17 @@ public class AcpSessionService(
     ): AcpSubmitReceipt {
         require(parts.isNotEmpty()) { "Prompt must not be empty." }
         require(isAcpSubmitCommandId(commandId)) { "Invalid ACP submit command ID." }
-        val payload = parts.toList()
-        val fingerprint = Base64.getEncoder().encodeToString(
-            MessageDigest.getInstance("SHA-256").digest(
-                AcpContractJson.encodeToString(ListSerializer(AcpPromptPart.serializer()), payload).encodeToByteArray(),
-            ),
-        )
-        return sessionMutex(sessionId).withLock {
+        val replacementTurnId = sessionMutex(sessionId).withLock {
             val stored = requireStoredSession(sessionId)
-            // Cancellation of the HTTP call cannot strand a durable admission before dispatch is handed off.
-            withContext(NonCancellable) {
-                fun AcpSubmitCommand.matches(): AcpSubmitReceipt = if (this.fingerprint == fingerprint) receipt else
-                    rejectedSubmit(sessionId, commandId, AcpSubmitReason.CommandIdReused)
-
-                submitLedger.get(sessionId, commandId)?.let {
-                    return@withContext if (it.fingerprint == fingerprint) reconcileSubmitLocked(it).receipt else it.matches()
-                }
-                val pending = submitLedger.pending(sessionId).map { reconcileSubmitLocked(it) }.filter { it.pending }
-                val snap = hotState.getSnapshot(sessionId)
-                val online = isEnvironmentOnline(stored.environmentId)
-                val running = snap?.state as? AcpSessionStateValue.Running
-                val gw = attachedGateway(stored)
-                val asks = store.readAskLedger(sessionId, resolveContinuations = true)
-                val queued = snap?.state == AcpSessionStateValue.Attaching ||
-                    asks.pending != null || asks.continuations.isNotEmpty() ||
-                    (running == null && pending.any { it.receipt.disposition == AcpSubmitDisposition.Direct })
-                val reason = when {
-                    pending.any { it.handoff } || running?.phase == AcpRunningPhase.Cancelling -> AcpSubmitReason.Conflict
-                    !online && !queued -> AcpSubmitReason.Offline
-                    !queued && running != null && (gw == null || activeBuffers[sessionId]?.turnId != running.turnId) ->
-                        AcpSubmitReason.Conflict
-                    else -> null
-                }
-                val operationId = UUID.randomUUID().toString()
-                val receipt = when {
-                    reason != null -> rejectedSubmit(sessionId, commandId, reason)
-                    queued -> AcpSubmitReceipt(sessionId, commandId, AcpSubmitDisposition.Queued, AcpSubmitStatus.Starting)
-                    running != null -> AcpSubmitReceipt(
-                        sessionId, commandId, AcpSubmitDisposition.StopAndSubmit, AcpSubmitStatus.WaitingOld,
-                    )
-                    else -> AcpSubmitReceipt(
-                        sessionId, commandId, AcpSubmitDisposition.Direct, AcpSubmitStatus.Starting, turnId = operationId,
-                    )
-                }
-                val now = System.currentTimeMillis()
-                val fence = when (receipt.disposition) {
-                    AcpSubmitDisposition.StopAndSubmit -> checkNotNull(gw).fence(checkNotNull(running).turnId)
-                    AcpSubmitDisposition.Direct -> gw?.fence(operationId)
-                    else -> null
-                }
-                val command = AcpSubmitCommand(
-                    receipt, fingerprint, submitOwner, operationId, now + submitTimeoutMs,
-                    parts = if (reason == null) payload else emptyList(),
-                    oldFence = fence.takeIf { receipt.disposition == AcpSubmitDisposition.StopAndSubmit },
-                    fence = fence, expiresAtMs = if (reason == null) null else now + SubmitRetentionMs,
-                )
-                if (!submitLedger.insert(command)) {
-                    submitLedger.get(sessionId, commandId)?.let { return@withContext it.matches() }
-                    // The persisted unique handoff slot is also a guard against conflicting writers.
-                    val rejected = command.copy(
-                        receipt = rejectedSubmit(sessionId, commandId, AcpSubmitReason.Conflict),
-                        oldFence = null, fence = null, parts = emptyList(), expiresAtMs = now + SubmitRetentionMs,
-                    )
-                    if (submitLedger.insert(rejected)) return@withContext rejected.receipt
-                    return@withContext checkNotNull(submitLedger.get(sessionId, commandId)).matches()
-                }
-                when (receipt.disposition) {
-                    AcpSubmitDisposition.Rejected -> receipt
-                    AcpSubmitDisposition.Queued -> enqueueSubmitLocked(stored, command).receipt
-                    AcpSubmitDisposition.StopAndSubmit -> {
-                        scheduleSubmitDeadline(command)
-                        scope.launch { cancelForHandoff(stored, command) }
-                        // Also makes the durable handoff visible to watchers before cancel is written.
-                        publishCurrentState(sessionId)
-                        receipt
-                    }
-                    AcpSubmitDisposition.Direct -> {
-                        scheduleSubmitDeadline(command)
-                        if (gw != null) startSubmitLocked(stored, command, gw).receipt else {
-                            scope.launch { attachAndStartSubmit(stored, command) }
-                            receipt
-                        }
-                    }
-                }
-            }
+            // A short-lived watchdog entry also covers a lost enqueue reply.
+            registerWatchdog(stored)
+            val duplicate = hotState.enqueueControl(sessionId, AcpControl.Prompt(commandId, parts.toList(), nowMs()))
+            if (duplicate) return AcpSubmitReceipt(sessionId, commandId, accepted = true)
+            catalogChanged()
+            activeBuffers[sessionId]?.turnId
         }
-    }
-
-    public suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): AcpSubmitReceipt? {
-        require(isAcpSubmitCommandId(commandId)) { "Invalid ACP submit command ID." }
-        return sessionMutex(sessionId).withLock {
-            requireStoredSession(sessionId)
-            submitLedger.get(sessionId, commandId)?.let { reconcileSubmitLocked(it).receipt }
-        }
-    }
-
-    /** Latest accepted handoff, even after it settles; ordinary submissions do not replace it. */
-    public suspend fun getLatestHandoff(sessionId: AcpSessionId): AcpSubmitReceipt? = sessionMutex(sessionId).withLock {
-        requireStoredSession(sessionId)
-        submitLedger.latestHandoff(sessionId)?.let { reconcileSubmitLocked(it).receipt }
-    }
-
-    private fun rejectedSubmit(sid: AcpSessionId, id: String, reason: AcpSubmitReason): AcpSubmitReceipt =
-        AcpSubmitReceipt(sid, id, AcpSubmitDisposition.Rejected, AcpSubmitStatus.Rejected, reason = reason)
-
-    private fun EnvGateway.fence(turnId: String): AcpSubmitFence = AcpSubmitFence(turnId, bridgeId, generation)
-
-    private suspend fun updateSubmitLocked(expected: AcpSubmitCommand, next: AcpSubmitCommand): AcpSubmitCommand? {
-        val revised = next.copy(revision = expected.revision + 1)
-        return revised.takeIf { submitLedger.advance(expected, it) }
-    }
-
-    private suspend fun finishSubmitLocked(
-        command: AcpSubmitCommand,
-        status: AcpSubmitStatus,
-        reason: AcpSubmitReason? = null,
-    ): AcpSubmitCommand {
-        if (!command.pending) return command
-        val receipt = command.receipt
-        val next = command.copy(
-            receipt = receipt.copy(
-                status = status, reason = reason,
-                turnId = receipt.turnId.takeIf { status == AcpSubmitStatus.Started || status == AcpSubmitStatus.DeliveryUnknown },
-            ),
-            parts = emptyList(), expiresAtMs = System.currentTimeMillis() + SubmitRetentionMs,
-        )
-        val updated = updateSubmitLocked(command, next) ?: return checkNotNull(submitLedger.get(receipt.sessionId, receipt.commandId))
-        catalogChanged()
-        return updated
-    }
-
-    private suspend fun settleSubmitLocked(command: AcpSubmitCommand, reason: AcpSubmitReason): AcpSubmitCommand = when {
-        !command.pending -> command
-        command.dispatchGranted && command.receipt.disposition == AcpSubmitDisposition.Queued &&
-            hotState.settleSubmitEnqueue(command.receipt.sessionId, command.operationId) ->
-            finishSubmitLocked(command, AcpSubmitStatus.Queued)
-        command.dispatchGranted -> finishSubmitLocked(command, AcpSubmitStatus.DeliveryUnknown, reason)
-        else -> finishSubmitLocked(command, AcpSubmitStatus.NotSent, reason)
-    }
-
-    private suspend fun reconcileSubmitLocked(command: AcpSubmitCommand): AcpSubmitCommand = when {
-        !command.pending -> command
-        command.owner != submitOwner -> settleSubmitLocked(command, AcpSubmitReason.Disconnected)
-        System.currentTimeMillis() >= command.deadlineMs -> settleSubmitLocked(command, AcpSubmitReason.Timeout)
-        else -> command
-    }
-
-    private suspend fun enqueueSubmitLocked(stored: StoredAcpSession, command: AcpSubmitCommand): AcpSubmitCommand {
-        val sid = stored.sessionId
-        if (System.currentTimeMillis() >= command.deadlineMs) return settleSubmitLocked(command, AcpSubmitReason.Timeout)
-        val granted = updateSubmitLocked(command, command.copy(dispatchGranted = true))
-            ?: return checkNotNull(submitLedger.get(sid, command.receipt.commandId))
-        val receipt = try {
-            val queued = hotState.enqueueSubmitPrompt(
-                sid, QueuedAcpPrompt(command.operationId, command.parts, System.currentTimeMillis()), command.deadlineMs,
-            )
-            if (queued) finishSubmitLocked(granted, AcpSubmitStatus.Queued)
-            else finishSubmitLocked(granted, AcpSubmitStatus.NotSent, AcpSubmitReason.Timeout)
-        } catch (failure: Exception) {
-            AcpServiceLogger.warn(failure) { "Could not confirm ACP FIFO insertion for session ${sid.value}." }
-            settleSubmitLocked(granted, AcpSubmitReason.SendFailed)
-        }
-        publishCurrentState(sid)
-        return receipt
-    }
-
-    private fun scheduleSubmitDeadline(command: AcpSubmitCommand) {
-        scope.launch {
-            delay(submitTimeoutMs)
-            val (sid, id) = command.receipt
-            sessionMutex(sid).withLock {
-                val current = submitLedger.get(sid, id) ?: return@withLock
-                if (current.pending && current.operationId == command.operationId) {
-                    settleSubmitLocked(current, AcpSubmitReason.Timeout)
-                    publishCurrentState(sid)
-                }
-            }
-        }
-    }
-
-    private suspend fun attachAndStartSubmit(stored: StoredAcpSession, initial: AcpSubmitCommand) {
-        val sid = stored.sessionId
-        val attached = try {
-            withTimeoutOrNull(submitTimeoutMs) { attachSession(stored, drainQueue = false); true } ?: false
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            false
-        }
-        sessionMutex(sid).withLock {
-            val command = submitLedger.get(sid, initial.receipt.commandId)?.takeIf { it.operationId == initial.operationId }
-                ?.let { reconcileSubmitLocked(it) } ?: return@withLock
-            val gw = if (attached) attachedGateway(stored) else null
-            if (command.pending) {
-                val asks = store.readAskLedger(sid, resolveContinuations = true)
-                when {
-                    gw == null -> settleSubmitLocked(command, AcpSubmitReason.AttachFailed)
-                    asks.pending != null || asks.continuations.isNotEmpty() -> settleSubmitLocked(command, AcpSubmitReason.AskPending)
-                    resolveEffectiveState(sid) != AcpSessionStateValue.Idle -> settleSubmitLocked(command, AcpSubmitReason.Conflict)
-                    else -> startSubmitLocked(stored, command, gw)
-                }
-            }
-            drainQueuedLocked(stored)
-        }
-    }
-
-    private suspend fun startSubmitLocked(
-        stored: StoredAcpSession,
-        command: AcpSubmitCommand,
-        gw: EnvGateway,
-    ): AcpSubmitCommand {
-        val live = reconcileSubmitLocked(command)
-        if (!live.pending) return live
-        val turnId = checkNotNull(live.receipt.turnId)
-        if (live.fence != null && live.fence != gw.fence(turnId)) {
-            return settleSubmitLocked(live, AcpSubmitReason.Disconnected)
-        }
-        val fenced = if (live.fence != null) live else
-            updateSubmitLocked(live, live.copy(fence = gw.fence(turnId)))
-                ?: return checkNotNull(submitLedger.get(stored.sessionId, live.receipt.commandId))
-        return try {
-            startTurnLocked(stored, fenced.parts, turnId = turnId, submitCommandId = fenced.receipt.commandId)
-            fenced
-        } catch (failure: Exception) {
-            AcpServiceLogger.warn(failure) { "Could not start ACP submission for session ${stored.sessionId.value}." }
-            settleSubmitLocked(fenced, AcpSubmitReason.SendFailed)
-        }
-    }
-
-    private suspend fun cancelForHandoff(stored: StoredAcpSession, initial: AcpSubmitCommand) {
-        val sid = stored.sessionId
-        sessionMutex(sid).withLock {
-            val command = submitLedger.get(sid, initial.receipt.commandId)?.takeIf { it.operationId == initial.operationId }
-                ?.let { reconcileSubmitLocked(it) } ?: return@withLock
-            if (command.receipt.status != AcpSubmitStatus.WaitingOld) return@withLock
-            val fence = checkNotNull(command.oldFence)
-            val gw = attachedGateway(stored)
-            val snap = runningSnapshot(sid, fence.turnId)
-            val buffer = activeBuffers[sid]?.takeIf { it.turnId == fence.turnId }
-            if (gw == null || gw.fence(fence.turnId) != fence || snap == null || buffer == null) {
-                settleSubmitLocked(command, AcpSubmitReason.Disconnected)
-                return@withLock
-            }
-            requestTurnCancelLocked(stored, snap, gw, buffer, clearQueue = false, command = command)
-        }
+        scope.launch { resumeAfterAnswer(sessionId, replacementTurnId) }
+        return AcpSubmitReceipt(sessionId, commandId, accepted = true)
     }
 
     /** Hands a schedule occurrence to the ACP queue or records a durable failure. False means the target was deleted. */
@@ -874,7 +676,10 @@ public class AcpSessionService(
             val reason = when {
                 !isEnvironmentOnline(stored.environmentId) -> "Target ACP environment is offline."
                 attachedGateway(stored) != null -> {
-                    if (hotState.enqueueSchedulePrompt(sessionId, receiptKey, prompt)) {
+                    registerWatchdog(stored)
+                    if (!hotState.enqueueScheduleControl(sessionId, receiptKey, AcpControl.SchedulePrompt(
+                            prompt.messageId, receiptKey, scheduleId, prompt.parts, prompt.submittedAtEpochMs,
+                        ))) {
                         catalogChanged()
                         // Only Idle drains the queue. A scheduled input is never a direct answer.
                         drainQueuedLocked(stored)
@@ -916,37 +721,54 @@ public class AcpSessionService(
         hotState.clearScheduleReceipt(sessionId, receiptKey)
     }
 
-    override suspend fun stopSession(sessionId: AcpSessionId): AcpSessionStateValue {
-        val stored = store.getSession(sessionId)
-            ?: throw NoSuchElementException("ACP session ${sessionId.value} not found.")
-        return sessionMutex(sessionId).withLock {
+    override suspend fun stopSession(sessionId: AcpSessionId): AcpSessionStateValue = withContext(NonCancellable) {
+        var stopped: StoppedTurn? = null
+        val parked = sessionMutex(sessionId).withLock {
+            val stored = requireStoredSession(sessionId)
             val snap = hotState.getSnapshot(sessionId)
-            val state = snap?.state ?: AcpSessionStateValue.Detached(AcpDetachReason.NeverAttached)
-            for (command in submitLedger.pending(sessionId)) {
-                if (command.receipt.status == AcpSubmitStatus.WaitingOld ||
-                    (command.receipt.status == AcpSubmitStatus.Starting && !command.dispatchGranted)
-                ) settleSubmitLocked(command, AcpSubmitReason.ExplicitStop)
-            }
-            if (state !is AcpSessionStateValue.Running) {
-                lastAutoResumeSeq[sessionId] = store.latestSeq(sessionId)
-                if (snap == null) {
-                    hotState.clearQueue(sessionId)
-                    catalogChanged()
-                } else {
-                    commitState(sessionId, snap, clearQueue = true)
-                }
-                return@withLock state
-            }
-            val runningSnap = checkNotNull(snap)
+            val running = snap?.state as? AcpSessionStateValue.Running
+            val buffer = activeBuffers[sessionId]?.takeIf { it.turnId == running?.turnId }
             val gw = attachedGateway(stored)
-            val buffer = activeBuffers[sessionId]?.takeIf { it.turnId == state.turnId }
-            if (gw == null || buffer == null) {
-                val cancelling = state.copy(phase = AcpRunningPhase.Cancelling)
-                commitState(sessionId, runningSnap.copy(state = cancelling), clearQueue = true)
-                return@withLock cancelling
+            val hadControls = hotState.clearControls(sessionId) > 0
+            hotState.removeWatchdog(sessionId)
+            recoveryFailures.remove(sessionId)
+            settleInflightLocked(sessionId)
+            val tail = store.deriveTailState(sessionId)
+            val parked = if (tail.pendingAsk != null) AcpSessionStateValue.AwaitingAnswer else AcpSessionStateValue.Stopped
+            if (buffer != null) flushText(sessionId, buffer)
+            // Make Stop durable before asking the peer to cancel. A crash during cancellation must not reopen it.
+            val seq = if (parked == AcpSessionStateValue.Stopped && (!tail.stopped || hadControls))
+                appendRecord(sessionId, AcpCommitType.Stopped, UserStopPayload).commitIndex
+            else store.latestSeq(sessionId)
+            if (buffer != null) {
+                buffer.stopRequested = true
+                buffer.userStop = parked == AcpSessionStateValue.Stopped
             }
-            requestTurnCancelLocked(stored, runningSnap, gw, buffer, clearQueue = true)
+            if (running != null && buffer != null && gw != null) {
+                requestTurnCancelLocked(stored, checkNotNull(snap).copy(latestSeq = seq), gw, buffer)
+            }
+            // The peer may never return a cancellation response. Retire that bridge before parking.
+            val keepBridge = parked == AcpSessionStateValue.AwaitingAnswer && running == null &&
+                snap?.state != AcpSessionStateValue.Attaching && gw != null
+            if (!keepBridge) closeGateway(sessionId)
+            idleReapJobs.remove(sessionId)?.cancel()
+            if (keepBridge) scheduleIdleReap(sessionId)
+            commitState(sessionId, (snap ?: AcpHotSnapshot()).copy(
+                state = parked, latestSeq = seq, bridgeId = gw?.bridgeId.takeIf { keepBridge },
+            ))
+            if (running != null) {
+                activeTurnJobs.remove(sessionId)?.cancel(CancellationException("Session stopped by user"))
+                if (buffer != null) activeBuffers.remove(sessionId, buffer)
+                clearTextKeys(running.activeThoughtKey, running.activeTextKey)
+                hotState.releaseTurnLease(sessionId, running.turnId)
+                val event = tail.pendingAsk?.let { AcpStopEvent.AwaitingAnswer(sessionId, running.turnId, it) }
+                    ?: AcpStopEvent.TurnCancelled(sessionId, running.turnId)
+                stopped = StoppedTurn(event, hotState.drainWaiters(sessionId))
+            }
+            parked
         }
+        stopped?.let { publishStop(it) }
+        parked
     }
 
     private suspend fun requestTurnCancelLocked(
@@ -954,52 +776,29 @@ public class AcpSessionService(
         snap: AcpHotSnapshot,
         gw: EnvGateway,
         buffer: ActiveTurnBuffer,
-        clearQueue: Boolean,
-        command: AcpSubmitCommand? = null,
-    ): AcpSessionStateValue.Running {
+    ) {
         val sid = stored.sessionId
         val running = snap.state as AcpSessionStateValue.Running
         val awaiting = buffer.awaitingResponse
-        if (awaiting?.invoke() == false) {
-            if (clearQueue) commitState(sid, snap, clearQueue = true)
-            return running // The terminal RPC response won. Keep its actual stop reason.
-        }
-        if (command != null && System.currentTimeMillis() >= command.deadlineMs) {
-            settleSubmitLocked(command, AcpSubmitReason.Timeout)
-            return running
-        }
-        val cancelling = running.copy(phase = AcpRunningPhase.Cancelling)
-        commitState(sid, snap.copy(state = cancelling), clearQueue = clearQueue)
-        val remaining = command?.let { it.deadlineMs - System.currentTimeMillis() } ?: BridgeCancelWriteTimeoutMs
-        if (remaining <= 0L && command != null) {
-            settleSubmitLocked(command, AcpSubmitReason.Timeout)
-            commitState(sid, snap)
-            return running
-        }
-        if (awaiting == null) {
-            buffer.sealed = true
-        } else if (!buffer.cancelGranted && awaiting() && gatewayIsCurrent(stored, gw)) {
+        if (awaiting?.invoke() == false) return // The terminal RPC response won.
+        commitState(sid, snap.copy(state = running.copy(phase = AcpRunningPhase.Cancelling)))
+        if (!buffer.cancelGranted && awaiting?.invoke() == true && gatewayIsCurrent(stored, gw)) {
             buffer.cancelGranted = true
-            val failure = try {
-                val sent = withTimeoutOrNull(minOf(remaining, BridgeCancelWriteTimeoutMs)) {
+            try {
+                val sent = withTimeoutOrNull(BridgeCancelWriteTimeoutMs) {
                     gw.bridge.cancel(stored.externalSessionId)
                     true
                 }
-                if (sent == true) null else AcpSubmitReason.Timeout
+                if (sent != true) closeGateway(sid, gw.bridgeId)
             } catch (cancelled: CancellationException) {
                 closeGateway(sid, gw.bridgeId)
                 throw cancelled
             } catch (failure: Exception) {
                 AcpServiceLogger.debug(failure) { "Could not write ACP cancel for session ${sid.value}." }
-                AcpSubmitReason.SendFailed
-            }
-            if (failure != null) {
-                // A partially written notification poisons this bridge; never reuse it for a new prompt.
+                // A partially written notification poisons this bridge.
                 closeGateway(sid, gw.bridgeId)
-                command?.let { settleSubmitLocked(it, failure) }
             }
         }
-        return cancelling
     }
 
     public suspend fun keepSessionAlive(sessionId: AcpSessionId) {
@@ -1014,7 +813,7 @@ public class AcpSessionService(
             val snap = hotState.getSnapshot(sessionId)
             val state = snap?.state ?: AcpSessionStateValue.Detached(AcpDetachReason.NeverAttached)
             when (state) {
-                is AcpSessionStateValue.Running, AcpSessionStateValue.Attaching -> false
+                is AcpSessionStateValue.Running, AcpSessionStateValue.Attaching, AcpSessionStateValue.Stopped -> false
                 AcpSessionStateValue.Idle, AcpSessionStateValue.AwaitingAnswer -> {
                     if (attachedGateway(stored) != null) {
                         scheduleIdleReap(sessionId)
@@ -1114,7 +913,29 @@ public class AcpSessionService(
 
     public fun onEnvironmentConnected(environmentId: String) {
         catalogChanged()
-        if (enableWatchdog) scope.launch { sweepSafely(environmentId) }
+        if (!enableWatchdog) return
+        val due = nowMs() + reconnectSettleMs
+        reconnectNotBefore[environmentId] = due
+        scope.launch {
+            try {
+                for (stored in store.listSessions(environmentId = environmentId, includeArchived = false)) {
+                    val sid = stored.sessionId
+                    sessionMutex(sid).withLock {
+                        if (reconnectNotBefore[environmentId] != due) return@launch
+                        val current = store.getSession(sid) ?: return@withLock
+                        recoveryFailures.remove(sid)
+                        if (needsWatchdogLocked(current)) {
+                            hotState.scheduleWatchdog(sid, due)
+                            AcpServiceLogger.debug { "ACP watchdog reset for session ${sid.value}; reconnect settles in ${reconnectSettleMs}ms." }
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                AcpServiceLogger.warn(failure) { "Could not reset ACP watchdog after reconnect to $environmentId." }
+            }
+        }
     }
 
     public suspend fun onEnvironmentDisconnected(environmentId: String, generation: Long, bridgeId: String? = null) {
@@ -1135,7 +956,6 @@ public class AcpSessionService(
                 if (snap.generation != generation || snap.bridgeId == null ||
                     (bridgeId != null && snap.bridgeId != bridgeId) || store.getSession(sid) == null
                 ) return@withLock
-                settleBridgeSubmitsLocked(sid, snap)
                 idleReapJobs.remove(sid)?.cancel()
                 val running = snap.state as? AcpSessionStateValue.Running
                 if (running != null) {
@@ -1143,7 +963,7 @@ public class AcpSessionService(
                     val buffer = activeBuffers[sid]?.takeIf { it.turnId == running.turnId }
                     if (buffer != null) flushText(sid, buffer)
                     stopped = clearZombieLocked(
-                        stored, snap, running, "Environment disconnected", autoContinuation = buffer?.autoContinuation == true,
+                        stored, snap, running, "Environment disconnected",
                     )
                 } else {
                     commitState(sid, snap.detached(store.latestSeq(sid)))
@@ -1249,14 +1069,14 @@ public class AcpSessionService(
     private suspend fun startTurnLocked(
         stored: StoredAcpSession,
         parts: List<AcpPromptPart>,
-        queued: Boolean = false,
+        control: AcpControlEnvelope? = null,
         autoContinuation: Boolean = false,
         answerAskId: Int? = null,
         turnId: String = UUID.randomUUID().toString(),
-        submitCommandId: String? = null,
     ): AcpSessionStateValue.Running {
         val sid = stored.sessionId
         val gw = attachedGateway(stored) ?: error("ACP session is not attached.")
+        check(hotState.getInflightControl(sid) == null) { "ACP control dispatch is still being recovered." }
         check(hotState.acquireTurnLease(sid, turnId, TurnLeaseTtlMs)) { "ACP session already has a live turn lease." }
         val runningState = AcpSessionStateValue.Running(turnId = turnId, phase = AcpRunningPhase.Started)
         try {
@@ -1265,13 +1085,14 @@ public class AcpSessionService(
                 val displayParts = if (answerAskId == null) parts else listOf(AcpPromptPart.Text("[Answer to ask #$answerAskId]"))
                 put("parts", AcpContractJson.encodeToJsonElement(ListSerializer(AcpPromptPart.serializer()), displayParts))
                 if (answerAskId != null) put(AnswerAskIdField, answerAskId)
-                if (submitCommandId != null) put(SubmitCommandField, submitCommandId)
+                if (autoContinuation) put("auto_continuation", true)
+                if (control != null) {
+                    put(ControlCommandIdField, control.control.commandId)
+                    put(ControlTurnIdField, turnId)
+                }
             }.toString()
-            val userRec = appendRecord(sid, AcpCommitType.UserMessage, userPayload)
-            if (autoContinuation) lastAutoResumeSeq[sid] = userRec.commitIndex
-            if (queued) hotState.popNextPrompt(sid) // The input is now durable in the turn log.
-            commitState(sid, AcpHotSnapshot(runningState, userRec.commitIndex, stored.environmentId, gw.generation, gw.bridgeId))
-            val buffer = ActiveTurnBuffer(turnId, autoContinuation, submitCommandId = submitCommandId)
+            commitState(sid, AcpHotSnapshot(runningState, store.latestSeq(sid), stored.environmentId, gw.generation, gw.bridgeId))
+            val buffer = ActiveTurnBuffer(turnId, control = control, answerAskId = answerAskId, userPayload = userPayload)
             activeBuffers[sid] = buffer
             // Even shutdown between registration and dispatch must run the lease cleanup.
             activeTurnJobs[sid] = scope.launch(start = CoroutineStart.ATOMIC) { runTurn(stored, gw, parts, buffer) }
@@ -1291,84 +1112,36 @@ public class AcpSessionService(
     ): Boolean {
         val sid = stored.sessionId
         val snap = runningSnapshot(sid, buffer.turnId)
-        if (snap == null || snap.bridgeId != gw.bridgeId || snap.generation != gw.generation || !gatewayIsCurrent(stored, gw)) {
-            error("ACP bridge changed before the prompt write.")
-        }
-        val command = buffer.submitCommandId?.let { submitLedger.get(sid, it) }?.let { reconcileSubmitLocked(it) }
-        if (buffer.sealed || (buffer.submitCommandId != null && command?.pending != true)) {
-            command?.let { settleSubmitLocked(it, AcpSubmitReason.ExplicitStop) }
-            return false
-        }
-        // If the old prompt is still local, the durable handoff can seal it even if its cancel worker has not run yet.
-        val waiting = submitLedger.pending(sid).firstOrNull {
-            it.receipt.status == AcpSubmitStatus.WaitingOld && it.oldFence == gw.fence(buffer.turnId)
-        }?.let { reconcileSubmitLocked(it) }?.takeIf { it.pending }
-        if (waiting != null) {
-            buffer.sealed = true
-            val running = snap.state as AcpSessionStateValue.Running
-            commitState(sid, snap.copy(state = running.copy(phase = AcpRunningPhase.Cancelling)))
-            command?.let { settleSubmitLocked(it, AcpSubmitReason.Conflict) }
-            return false
-        }
-        val granted = command?.let {
-            check(it.fence == gw.fence(buffer.turnId) && !it.dispatchGranted) { "ACP prompt dispatch fence changed." }
-            updateSubmitLocked(it, it.copy(dispatchGranted = true)) ?: return false
-        }
-        val remaining = granted?.let { it.deadlineMs - System.currentTimeMillis() } ?: BridgePromptWriteTimeoutMs
-        if (remaining <= 0L || !gatewayIsCurrent(stored, gw)) {
-            // A persisted grant exists, but this writer can still prove it did not call the transport.
-            granted?.let {
-                finishSubmitLocked(it, AcpSubmitStatus.NotSent, if (remaining <= 0L) AcpSubmitReason.Timeout else AcpSubmitReason.Disconnected)
-            }
-            return false
-        }
+        if (snap == null || snap.bridgeId != gw.bridgeId || snap.generation != gw.generation ||
+            !gatewayIsCurrent(stored, gw) || buffer.stopRequested
+        ) return false
+        if (buffer.control?.control is AcpControl.Resume && store.getSession(sid)?.archived != false) return false
+        currentCoroutineContext().ensureActive()
+        val control = buffer.control
+        if (control != null && !hotState.claimControlForSend(sid, control.raw, buffer.turnId, gw.bridgeId)) return false
         try {
-            check(withTimeoutOrNull(minOf(remaining, BridgePromptWriteTimeoutMs)) { send(); true } == true) {
+            check(withTimeoutOrNull(BridgePromptWriteTimeoutMs) { send(); true } == true) {
                 "ACP prompt transport write timed out."
             }
-            buffer.awaitingResponse = awaiting
-            granted?.let { finishSubmitLocked(it, AcpSubmitStatus.Started) }
-            if (granted != null) publishCurrentState(sid)
         } catch (failure: Exception) {
-            // The transport can have written a prefix or the entire RPC before throwing.
+            buffer.deliveryUnknown = true
             closeGateway(sid, gw.bridgeId)
             throw failure
         }
+        buffer.awaitingResponse = awaiting
+        val delivered = try {
+            val record = appendRecord(sid, AcpCommitType.UserMessage, buffer.userPayload)
+            buffer.promptWritten = true
+            control?.let { hotState.clearInflightControl(sid, it.control.commandId) }
+            snap.copy(latestSeq = record.commitIndex).also { commitState(sid, it) }
+        } catch (failure: Exception) {
+            if (control == null && !buffer.promptWritten) buffer.deliveryUnknown = true
+            closeGateway(sid, gw.bridgeId)
+            throw failure
+        }
+        // A replacement may have arrived before this turn crossed the dispatch fence.
+        cancelForQueuedPromptLocked(stored, delivered, gw, buffer)
         return true
-    }
-
-    private suspend fun completeHandoffLocked(stored: StoredAcpSession, gw: EnvGateway, buffer: ActiveTurnBuffer) {
-        val sid = stored.sessionId
-        val command = submitLedger.pending(sid).firstOrNull {
-            it.receipt.status == AcpSubmitStatus.WaitingOld && it.oldFence == gw.fence(buffer.turnId)
-        }?.let { reconcileSubmitLocked(it) }?.takeIf { it.pending } ?: return
-        if (!gatewayIsCurrent(stored, gw) || attachedGateway(stored) !== gw) {
-            settleSubmitLocked(command, AcpSubmitReason.Disconnected)
-            return
-        }
-        if (buffer.textCleanupFailed) {
-            settleSubmitLocked(command, AcpSubmitReason.SendFailed)
-            return
-        }
-        val asks = store.readAskLedger(sid, resolveContinuations = true)
-        if (asks.pending != null || asks.continuations.isNotEmpty()) {
-            settleSubmitLocked(command, AcpSubmitReason.AskPending)
-            return
-        }
-        val newTurnId = command.operationId
-        val claimed = updateSubmitLocked(command, command.copy(
-            receipt = command.receipt.copy(status = AcpSubmitStatus.Starting, turnId = newTurnId),
-            fence = gw.fence(newTurnId),
-        )) ?: return
-        startSubmitLocked(stored, claimed, gw)
-    }
-
-    private suspend fun settleBridgeSubmitsLocked(sid: AcpSessionId, snap: AcpHotSnapshot) {
-        for (command in submitLedger.pending(sid)) {
-            if (command.fence?.let { it.bridgeId == snap.bridgeId && it.generation == snap.generation } == true) {
-                settleSubmitLocked(command, AcpSubmitReason.Disconnected)
-            }
-        }
     }
 
     private suspend fun runTurn(
@@ -1402,24 +1175,31 @@ public class AcpSessionService(
             sessionMutex(sid).withLock {
                 val snap = runningSnapshot(sid, turnId) ?: return@withLock
                 flushText(sid, buffer)
-                val terminal = appendRecord(sid, AcpCommitType.TurnFinished, result.rawResultJson)
+                val seq = if (buffer.promptWritten && !buffer.userStop)
+                    appendRecord(sid, AcpCommitType.TurnFinished, result.rawResultJson).commitIndex
+                else store.latestSeq(sid)
                 val usage = buffer.latestUsage ?: result.usage
                 if (usage != null) store.updateSessionSnapshots(sid, lastUsage = usage)
                 val pending = store.deriveTailAwaitingAnswer(sid)
-                val next = awaitingOrIdle(pending)
+                val next = when {
+                    buffer.userStop -> AcpSessionStateValue.Stopped
+                    !gatewayIsCurrent(stored, gw) && pending == null -> AcpSessionStateValue.Detached(AcpDetachReason.Disconnected)
+                    else -> awaitingOrIdle(pending)
+                }
                 val event = when {
-                    result.stopReason == "cancelled" -> AcpStopEvent.TurnCancelled(sid, turnId)
                     pending != null -> AcpStopEvent.AwaitingAnswer(sid, turnId, pending)
+                    buffer.stopRequested || result.stopReason == "cancelled" -> AcpStopEvent.TurnCancelled(sid, turnId)
                     else -> AcpStopEvent.TurnCompleted(sid, turnId, result.stopReason, buffer.lastAssistantText, usage)
                 }
                 hotState.releaseTurnLease(sid, turnId)
-                commitState(sid, snap.copy(state = next, latestSeq = terminal.commitIndex))
+                val currentBridge = gatewayIsCurrent(stored, gw)
+                if (!currentBridge) closeGateway(sid, gw.bridgeId)
+                commitState(sid, snap.copy(state = next, latestSeq = seq, bridgeId = snap.bridgeId.takeIf { currentBridge }))
                 stopped = StoppedTurn(event, hotState.drainWaiters(sid))
                 activeBuffers.remove(sid, buffer)
                 activeTurnJobs.remove(sid, job)
                 localCleanupComplete = true
                 // No putative Idle consumer can pass this gate until local cleanup and handoff claim finish.
-                completeHandoffLocked(stored, gw, buffer)
                 if (activeBuffers[sid] == null) scheduleIdleReap(sid)
             }
         } catch (ex: Exception) {
@@ -1430,8 +1210,7 @@ public class AcpSessionService(
                     val interrupted = !gw.bridge.isOpen || ex is CancellationException || ex is AcpTurnLeaseLost
                     flushText(sid, buffer)
                     stopped = clearZombieLocked(
-                        stored, snap, running, ex.message ?: "ACP turn failed",
-                        interrupted = interrupted, autoContinuation = buffer.autoContinuation,
+                        stored, snap, running, ex.message ?: "ACP turn failed", interrupted = interrupted,
                     )
                 }
             }
@@ -1444,15 +1223,19 @@ public class AcpSessionService(
                         try {
                             clearTextKeys(buffer.activeThoughtKey, buffer.activeTextKey)
                         } finally {
-                            hotState.releaseTurnLease(sid, turnId)
+                            if (runningSnapshot(sid, turnId) == null) hotState.releaseTurnLease(sid, turnId)
+                            else registerWatchdog(stored) // Leave the lease to expire if settlement failed.
                         }
                     }
                 }
                 if (scope.isActive) stopped?.let { publishStop(it) }
             }
         }
-        if (stopped?.event?.let { it !is AcpStopEvent.TurnFailed } == true) {
-            sessionMutex(sid).withLock { drainQueuedLocked(stored) }
+        if (scope.isActive && stopped?.event?.let { it !is AcpStopEvent.TurnFailed } == true) {
+            sessionMutex(sid).withLock {
+                if (needsWatchdogLocked(stored)) registerWatchdog(stored) else hotState.removeWatchdog(sid)
+                drainQueuedLocked(stored)
+            }
         }
     }
 
@@ -1463,6 +1246,7 @@ public class AcpSessionService(
         val ask = sessionMutex(sid).withLock {
             val buffer = activeBuffers[sid] ?: return
             val snap = runningSnapshot(sid, buffer.turnId)?.takeIf { it.bridgeId == bridgeId } ?: return
+            if (buffer.stopRequested) return
             applyBridgeUpdate(sid, buffer, snap, update)?.let { it to buffer.turnId }
         }
         ask?.let { (entry, turnId) -> publishAskCreated(sid, entry, turnId) }
@@ -1488,6 +1272,7 @@ public class AcpSessionService(
                     hotState.appendActiveText(key, text)
                 } else {
                     if (buffer.activeThoughtKey != null) appended = flushText(sid, buffer)
+                    recoveryFailures.remove(sid)
                     buffer.messageBuf.append(text)
                     val key = buffer.activeTextKey ?: newTextKey().also { buffer.activeTextKey = it }
                     hotState.appendActiveText(key, text)
@@ -1609,10 +1394,12 @@ public class AcpSessionService(
     }
 
     private data class StoppedTurn(val event: AcpStopEvent, val waiters: Set<Int>)
-    private data class RecoveryIntent(val interruptedSeq: Int?)
-
     private suspend fun appendRecord(sid: AcpSessionId, type: AcpCommitType, payload: String): AcpCommitRecord =
-        store.appendCommit(sid, type, payload)
+        store.appendCommit(sid, type, payload).also {
+            if (type == AcpCommitType.ToolCall || type == AcpCommitType.AssistantMessage || type == AcpCommitType.Plan) {
+                recoveryFailures.remove(sid)
+            }
+        }
 
     private suspend fun runningSnapshot(sid: AcpSessionId, turnId: String): AcpHotSnapshot? =
         hotState.getSnapshot(sid)?.takeIf { (it.state as? AcpSessionStateValue.Running)?.turnId == turnId }
@@ -1621,27 +1408,88 @@ public class AcpSessionService(
         seq: Int, reason: AcpDetachReason = AcpDetachReason.Disconnected,
     ): AcpHotSnapshot = copy(state = AcpSessionStateValue.Detached(reason), latestSeq = seq, bridgeId = null)
 
+    private enum class InflightOutcome { None, Delivered, Unknown }
+
+    /** Only call under the session lock when the sender cannot still write. */
+    private suspend fun settleInflightLocked(sid: AcpSessionId): InflightOutcome {
+        val inflight = hotState.getInflightControl(sid) ?: return InflightOutcome.None
+        val commandId = inflight.envelope.control.commandId
+        closeGateway(sid, inflight.bridgeId)
+        var before = store.latestSeq(sid)
+        var outcome: InflightOutcome? = null
+        val from = inflight.afterSeq + 1
+        while (before >= from && outcome == null) {
+            val page = store.queryCommits(
+                sid, from, before, setOf(AcpCommitType.UserMessage, AcpCommitType.Error), AcpCommitDirection.Desc, 32,
+            ).records
+            if (page.isEmpty()) break
+            for (record in page.asReversed()) {
+                val payload = record.parsePayload()
+                val matches = payload?.stringField(ControlCommandIdField) == commandId &&
+                    payload.stringField(ControlTurnIdField)?.let { it == inflight.turnId } != false
+                if (matches) {
+                    outcome = if (record.type == AcpCommitType.UserMessage) InflightOutcome.Delivered else InflightOutcome.Unknown
+                    break
+                }
+                if (record.type == AcpCommitType.UserMessage) break
+            }
+            if (page.any { it.type == AcpCommitType.UserMessage }) break
+            before = page.first().commitIndex - 1
+        }
+        if (outcome == null) {
+            appendRecord(sid, AcpCommitType.Error, buildJsonObject {
+                put("message", DeliveryUnknownMessage)
+                put(ControlCommandIdField, commandId)
+                put(ControlTurnIdField, inflight.turnId)
+            }.toString())
+            outcome = InflightOutcome.Unknown
+        }
+        // PG first: a crash while recording an unknown outcome must not erase the evidence.
+        hotState.clearInflightControl(sid, commandId)
+        return outcome
+    }
+
     private suspend fun clearZombieLocked(
         stored: StoredAcpSession,
         snap: AcpHotSnapshot,
         running: AcpSessionStateValue.Running,
         message: String,
         interrupted: Boolean = true,
-        autoContinuation: Boolean = false,
     ): StoppedTurn {
         val sid = stored.sessionId
         snap.bridgeId?.let { closeGateway(sid, it) }
-        settleBridgeSubmitsLocked(sid, snap)
-        val terminal = appendRecord(sid, AcpCommitType.Error, buildJsonObject {
-            put("message", message)
-            if (interrupted && running.phase != AcpRunningPhase.Cancelling) put("interrupted", true)
-        }.toString())
-        // A failed continuation writes its own UserMessage and diagnostics. Do not retry those records.
-        if (autoContinuation) lastAutoResumeSeq[sid] = terminal.commitIndex
+        val buffer = activeBuffers[sid]?.takeIf { it.turnId == running.turnId }
+        val inflight = settleInflightLocked(sid)
+        val tail = store.deriveTailState(sid)
+        val unknown = inflight == InflightOutcome.Unknown || buffer?.deliveryUnknown == true
+        val reason = if (unknown) DeliveryUnknownMessage else message
+        if (inflight != InflightOutcome.Unknown && !tail.stopped && buffer?.stopRequested != true &&
+            (unknown || buffer?.promptWritten == true || inflight == InflightOutcome.Delivered ||
+                (buffer == null && tail.interrupted && hotState.peekControl(sid) == null))
+        ) {
+            appendRecord(sid, AcpCommitType.Error, buildJsonObject {
+                put("message", reason)
+                if (unknown && buffer?.answerAskId != null) put(AnswerAskIdField, buffer.answerAskId)
+                if (!unknown && interrupted && running.phase != AcpRunningPhase.Cancelling) put("interrupted", true)
+            }.toString())
+        }
         clearTextKeys(running.activeThoughtKey, running.activeTextKey)
         hotState.releaseTurnLease(sid, running.turnId)
-        commitState(sid, snap.detached(terminal.commitIndex))
-        return StoppedTurn(AcpStopEvent.TurnFailed(sid, running.turnId, message), hotState.drainWaiters(sid))
+        val seq = store.latestSeq(sid)
+        val next = when {
+            tail.stopped -> AcpSessionStateValue.Stopped
+            tail.pendingAsk != null -> AcpSessionStateValue.AwaitingAnswer
+            else -> AcpSessionStateValue.Detached(AcpDetachReason.Disconnected)
+        }
+        commitState(sid, snap.copy(state = next, latestSeq = seq, bridgeId = null))
+        if (buffer != null && nowMs() >= (reconnectNotBefore[stored.environmentId] ?: 0L)) hotState.removeWatchdog(sid)
+        if (sid !in recovering) scheduleRetryLocked(stored)
+        val event = when {
+            tail.pendingAsk != null -> AcpStopEvent.AwaitingAnswer(sid, running.turnId, tail.pendingAsk)
+            tail.stopped || buffer?.stopRequested == true -> AcpStopEvent.TurnCancelled(sid, running.turnId)
+            else -> AcpStopEvent.TurnFailed(sid, running.turnId, reason)
+        }
+        return StoppedTurn(event, hotState.drainWaiters(sid))
     }
 
     private suspend fun publishStop(stopped: StoppedTurn) {
@@ -1661,9 +1509,9 @@ public class AcpSessionService(
 
     private suspend fun drainQueuedLocked(stored: StoredAcpSession) {
         val sid = stored.sessionId
-        if (activeBuffers[sid] != null || submitLedger.pending(sid).any { reconcileSubmitLocked(it).pending }) return
+        if (activeBuffers[sid] != null || hotState.getInflightControl(sid) != null) return
         val state = resolveEffectiveState(sid)
-        if ((state != AcpSessionStateValue.Idle && state != AcpSessionStateValue.AwaitingAnswer) ||
+        if ((state != AcpSessionStateValue.Idle && state != AcpSessionStateValue.AwaitingAnswer && state != AcpSessionStateValue.Stopped) ||
             attachedGateway(stored) == null
         ) return
         val asks = store.readAskLedger(sid, resolveContinuations = true)
@@ -1684,17 +1532,44 @@ public class AcpSessionService(
             return
         }
         if (asks.pending != null) return
-        val queued = hotState.peekNextPrompt(sid) ?: return
-        startTurnLocked(stored, queued.parts, queued = true)
+        val envelope = hotState.peekControl(sid) ?: return
+        if (envelope.control is AcpControl.Resume && store.getSession(sid)?.archived != false) return
+        val parts = when (val control = envelope.control) {
+            is AcpControl.Prompt -> control.parts
+            is AcpControl.SchedulePrompt -> control.parts
+            is AcpControl.Resume -> listOf(AcpPromptPart.Text(ContinuationPrompt))
+        }
+        startTurnLocked(stored, parts, control = envelope, autoContinuation = envelope.control is AcpControl.Resume)
     }
 
-    private suspend fun resumeAfterAnswer(sid: AcpSessionId) {
+    private suspend fun cancelForQueuedPromptLocked(
+        stored: StoredAcpSession, snap: AcpHotSnapshot, gw: EnvGateway, buffer: ActiveTurnBuffer,
+    ) {
+        val sid = stored.sessionId
+        val running = snap.state as AcpSessionStateValue.Running
+        if (buffer.replacementRequested && buffer.promptWritten && !buffer.stopRequested && buffer.turnId == running.turnId &&
+            running.phase != AcpRunningPhase.Cancelling && store.deriveTailAwaitingAnswer(sid) == null &&
+            hotState.listControls(sid).any { it.control is AcpControl.Prompt }
+        ) requestTurnCancelLocked(stored, snap, gw, buffer)
+    }
+
+    private suspend fun resumeAfterAnswer(sid: AcpSessionId, replacementTurnId: String? = null) {
         try {
             val stored = sessionMutex(sid).withLock {
                 val stored = store.getSession(sid) ?: return
                 if (!isEnvironmentOnline(stored.environmentId)) return
                 when (resolveEffectiveState(sid)) {
-                    is AcpSessionStateValue.Running, AcpSessionStateValue.Attaching -> return
+                    is AcpSessionStateValue.Running -> {
+                        val snap = hotState.getSnapshot(sid) ?: return
+                        val buffer = activeBuffers[sid] ?: return
+                        val gw = attachedGateway(stored) ?: return
+                        if (buffer.turnId == replacementTurnId) {
+                            buffer.replacementRequested = true
+                            cancelForQueuedPromptLocked(stored, snap, gw, buffer)
+                        }
+                        return
+                    }
+                    AcpSessionStateValue.Attaching -> return
                     else -> Unit
                 }
                 if (attachedGateway(stored) != null) {
@@ -1702,7 +1577,7 @@ public class AcpSessionService(
                     return
                 }
                 val asks = store.readAskLedger(sid, resolveContinuations = true)
-                if (asks.continuations.isEmpty() && (asks.pending != null || hotState.queueSize(sid) == 0)) return
+                if (asks.continuations.isEmpty() && (asks.pending != null || hotState.peekControl(sid) == null)) return
                 stored
             }
             attachSession(stored)
@@ -1713,19 +1588,51 @@ public class AcpSessionService(
         }
     }
 
-    private suspend fun sweepSafely(environmentId: String? = null) {
+    private suspend fun needsWatchdogLocked(stored: StoredAcpSession): Boolean {
+        if (stored.archived) return false
+        val sid = stored.sessionId
+        if (hotState.getInflightControl(sid) != null) return true
+        if (activeTurnJobs[sid]?.isActive != true && hotState.getSnapshot(sid)?.state is AcpSessionStateValue.Running) return true
+        val tail = store.deriveTailState(sid)
+        if (tail.pendingAsk != null) return false
+        return hotState.peekControl(sid) != null || tail.interrupted ||
+            store.readAskLedger(sid, resolveContinuations = true).continuations.isNotEmpty()
+    }
+
+    private suspend fun registerWatchdog(stored: StoredAcpSession) {
+        if (!enableWatchdog || stored.archived) return
+        hotState.scheduleWatchdog(
+            stored.sessionId, nowMs() + watchdogBackoffMs.first(), onlyIfAbsent = true,
+        )
+    }
+
+    private suspend fun scheduleRetryLocked(stored: StoredAcpSession) {
+        if (!enableWatchdog || !needsWatchdogLocked(stored)) return
+        val sid = stored.sessionId
+        if (activeTurnJobs[sid]?.isActive == true && hotState.getSnapshot(sid)?.state is AcpSessionStateValue.Running) return
+        val now = nowMs()
+        val settledAt = reconnectNotBefore[stored.environmentId] ?: 0L
+        if (now < settledAt) {
+            hotState.scheduleWatchdog(sid, settledAt, onlyIfAbsent = true)
+            return
+        }
+        val attempt = recoveryFailures.getOrDefault(sid, 0)
+        val delayMs = watchdogBackoffMs[attempt]
+        recoveryFailures[sid] = (attempt + 1).coerceAtMost(watchdogBackoffMs.lastIndex)
+        hotState.scheduleWatchdog(sid, now + delayMs, onlyIfAbsent = true)
+        AcpServiceLogger.debug { "ACP watchdog retry scheduled for session ${sid.value}; backoff=${delayMs}ms." }
+    }
+
+    private suspend fun sweepSafely() {
         try {
-            val now = System.currentTimeMillis()
-            if (environmentId == null) submitLedger.purgeExpired(now)
+            val now = nowMs()
             val expired = hotState.listExpiredTurnLeases(now).toSet()
-            val online = envProvider.listAcpEnvironments()
-                .filter { it.online && (environmentId == null || it.environmentId == environmentId) }
-                .associateBy { it.environmentId }
-            val candidates = online.values.flatMap { env ->
-                store.listSessions(environmentId = env.environmentId, includeArchived = true).map { it.sessionId }
-            }
-            for (sid in (expired + candidates + submitLedger.pendingSessions())) {
-                if (!recovering.add(sid)) continue
+            val candidates = hotState.claimDueWatchdog(now, 128)
+            for (sid in (expired + candidates)) {
+                if (!recovering.add(sid)) {
+                    hotState.scheduleWatchdog(sid, now + watchdogBackoffMs.first(), onlyIfAbsent = true)
+                    continue
+                }
                 scope.launch {
                     try {
                         recoverSession(sid, expiredAt = now.takeIf { sid in expired })
@@ -1734,7 +1641,18 @@ public class AcpSessionService(
                     } catch (failure: Exception) {
                         AcpServiceLogger.warn(failure) { "ACP recovery failed for session ${sid.value}." }
                     } finally {
-                        recovering.remove(sid)
+                        try {
+                            sessionMutex(sid).withLock {
+                                store.getSession(sid)?.let { scheduleRetryLocked(it) }
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            AcpServiceLogger.warn(failure) { "Could not reschedule ACP recovery for session ${sid.value}." }
+                            hotState.scheduleWatchdog(sid, nowMs() + watchdogBackoffMs.first(), onlyIfAbsent = true)
+                        } finally {
+                            recovering.remove(sid)
+                        }
                     }
                 }
             }
@@ -1745,42 +1663,45 @@ public class AcpSessionService(
         }
     }
 
+    private data class RecoveryIntent(val interruptedSeq: Int?)
+
     private suspend fun recoverSession(sid: AcpSessionId, expiredAt: Long?) {
         var stopped: StoppedTurn? = null
         val intent = sessionMutex(sid).withLock {
             val expired = expiredAt != null && hotState.removeExpiredTurnLease(sid, expiredAt)
             val stored = store.getSession(sid) ?: return
-            val pendingSubmit = submitLedger.pending(sid).any { reconcileSubmitLocked(it).pending }
-            val online = isEnvironmentOnline(stored.environmentId)
             val snap = hotState.getSnapshot(sid)
             val running = snap?.state as? AcpSessionStateValue.Running
             val job = activeTurnJobs[sid]
-            if (running != null) {
-                if (job != null && !job.isCompleted) {
-                    if (expired) job.cancel(CancellationException("ACP turn lease expired."))
-                    return
-                }
-                if (expired || online) stopped = clearZombieLocked(stored, snap, running, "ACP turn was interrupted.")
+            if (job != null && !job.isCompleted) {
+                if (expired) job.cancel(CancellationException("ACP turn lease expired."))
+                return
             }
-            if (pendingSubmit || activeBuffers[sid] != null) return@withLock null
-            if (!online || attachWaiters.containsKey(sid)) return@withLock null
-            val state = resolveEffectiveState(sid)
-            if (state is AcpSessionStateValue.Running) return@withLock null
-            if (state == AcpSessionStateValue.Attaching && attachedGateway(stored) != null) return@withLock null
-            val asks = store.readAskLedger(sid, resolveContinuations = true)
-            if (asks.continuations.isNotEmpty()) return@withLock RecoveryIntent(interruptedSeq = null)
-            if (asks.pending != null) return@withLock null
+            if (hotState.hasLiveTurnLease(sid, nowMs())) return
+            if (running != null) {
+                stopped = clearZombieLocked(stored, snap, running, "ACP turn was interrupted.")
+            } else if (settleInflightLocked(sid) != InflightOutcome.None) {
+                val seq = store.latestSeq(sid)
+                if (snap != null) commitState(sid, snap.detached(seq))
+                else catalogChanged()
+            }
+            if (stored.archived || !isEnvironmentOnline(stored.environmentId) ||
+                nowMs() < (reconnectNotBefore[stored.environmentId] ?: 0L) || attachWaiters.containsKey(sid)
+            ) return@withLock null
+            val tail = store.deriveTailState(sid)
+            if (tail.pendingAsk != null) return@withLock null
             val seq = store.latestSeq(sid)
-            if (seq >= 0 && lastAutoResumeSeq[sid] != seq && store.deriveTailInterrupted(sid)) {
-                lastAutoResumeSeq[sid] = seq
+            if (hotState.peekControl(sid) != null ||
+                store.readAskLedger(sid, resolveContinuations = true).continuations.isNotEmpty()
+            ) {
+                RecoveryIntent(interruptedSeq = null)
+            } else if (tail.interrupted) {
                 val current = hotState.getSnapshot(sid)
                 if (current != null && current.state !is AcpSessionStateValue.Detached) {
                     closeGateway(sid)
                     commitState(sid, current.detached(seq))
                 }
                 RecoveryIntent(interruptedSeq = seq)
-            } else if (hotState.queueSize(sid) != 0) {
-                RecoveryIntent(interruptedSeq = null)
             } else {
                 null
             }
@@ -1788,15 +1709,22 @@ public class AcpSessionService(
         stopped?.let { publishStop(it) }
         if (intent == null) return
         val stored = store.getSession(sid) ?: return
+        if (stored.archived) return
         attachSession(stored, drainQueue = false)
         sessionMutex(sid).withLock {
+            if (store.getSession(sid)?.archived != false ||
+                nowMs() < (reconnectNotBefore[stored.environmentId] ?: 0L)
+            ) return@withLock
             val interruptedSeq = intent.interruptedSeq
             if (interruptedSeq == null) {
                 drainQueuedLocked(stored)
             } else if (resolveEffectiveState(sid) == AcpSessionStateValue.Idle && store.latestSeq(sid) == interruptedSeq &&
-                activeBuffers[sid] == null && submitLedger.pending(sid).none { reconcileSubmitLocked(it).pending }
+                activeBuffers[sid] == null && store.deriveTailState(sid).interrupted && hotState.peekControl(sid) == null
             ) {
-                startTurnLocked(stored, listOf(AcpPromptPart.Text(ContinuationPrompt)), autoContinuation = true)
+                val commandId = "resume:$interruptedSeq"
+                hotState.enqueueControl(sid, AcpControl.Resume(commandId, nowMs()))
+                AcpServiceLogger.info { "ACP watchdog queued a continuation for session ${sid.value} after commit $interruptedSeq." }
+                drainQueuedLocked(stored)
             }
         }
     }
@@ -1857,7 +1785,7 @@ public class AcpSessionService(
                 if (idleReapJobs[sessionId] !== self) return@withLock
                 val state = resolveEffectiveState(sessionId)
                 if ((state == AcpSessionStateValue.Idle || state == AcpSessionStateValue.AwaitingAnswer) &&
-                    activeTurnJobs[sessionId]?.isActive != true && submitLedger.pending(sessionId).none { it.pending }
+                    activeTurnJobs[sessionId]?.isActive != true && hotState.peekControl(sessionId) == null
                 ) {
                     val stored = store.getSession(sessionId) ?: return@withLock
                     val gw = gateways[sessionId]
@@ -1892,14 +1820,23 @@ public class AcpSessionService(
     private suspend fun toSummary(stored: StoredAcpSession): AcpSessionSummary {
         val env = envProvider.resolveEnvironmentById(stored.environmentId)
         val online = env?.online == true
-        val raw = hotState.getSnapshot(stored.sessionId)?.state ?: AcpSessionStateValue.Detached()
-        val pendingInputs = hotState.pendingInputs(stored.sessionId)
+        val view = hotState.readCatalogHotStates(listOf(stored.sessionId)).getValue(stored.sessionId)
+        val hot = view.snapshot?.state ?: AcpSessionStateValue.Detached()
+        val pendingInputs = view.pendingInputs
         val latestSeq = store.latestSeq(stored.sessionId)
-        val pendingAsk = if (latestSeq < 0) null else
-            store.deriveTailAwaitingAnswerBatch(mapOf(stored.sessionId to latestSeq))[stored.sessionId]
+        val tail = if (latestSeq < 0) AcpTailState()
+        else store.deriveTailStatesBatch(mapOf(stored.sessionId to latestSeq)).getValue(stored.sessionId)
+        val raw = projectDurableStop(stored.sessionId, hot, tail)
         return sessionSummary(
-            stored, env, online, raw, latestSeq, pendingInputs.size, pendingAsk, pendingInputs,
+            stored, env, online, raw, latestSeq, view.queueSize, tail.pendingAsk, pendingInputs, tail.interrupted,
         )
+    }
+
+    private fun projectDurableStop(sid: AcpSessionId, hot: AcpSessionStateValue, tail: AcpTailState): AcpSessionStateValue {
+        if (!tail.stopped) return hot
+        val live = activeBuffers[sid]
+        return if (hot is AcpSessionStateValue.Running && live?.turnId == hot.turnId && !live.userStop) hot
+        else AcpSessionStateValue.Stopped
     }
 
     private fun sessionSummary(
@@ -1911,6 +1848,7 @@ public class AcpSessionService(
         pendingInputCount: Int,
         pendingAsk: AcpAskUserEntry?,
         pendingInputs: List<QueuedAcpPrompt>,
+        interrupted: Boolean,
     ): AcpSessionSummary =
         AcpSessionSummary(
             sessionId = stored.sessionId,
@@ -1930,13 +1868,17 @@ public class AcpSessionService(
             clientConfigId = stored.clientConfigId,
             pendingAsk = pendingAsk,
             pendingInputs = pendingInputs,
+            awaitingRecovery = !stored.archived && pendingAsk == null && raw !is AcpSessionStateValue.Running &&
+                (interrupted || pendingInputCount > 0),
         )
 
     private fun projectState(
         state: AcpSessionStateValue, online: Boolean, pendingAsk: AcpAskUserEntry?,
     ): AcpSessionStateValue = when {
+        pendingAsk != null && (!online || (state !is AcpSessionStateValue.Running && state != AcpSessionStateValue.Attaching)) ->
+            AcpSessionStateValue.AwaitingAnswer
+        state == AcpSessionStateValue.Stopped -> state
         !online -> AcpSessionStateValue.Detached(AcpDetachReason.Disconnected)
-        state is AcpSessionStateValue.Detached && pendingAsk != null -> awaitingOrIdle(pendingAsk)
         state == AcpSessionStateValue.AwaitingAnswer && pendingAsk == null -> AcpSessionStateValue.Idle
         else -> state
     }

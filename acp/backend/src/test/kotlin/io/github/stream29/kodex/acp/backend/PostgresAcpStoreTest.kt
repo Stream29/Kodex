@@ -4,12 +4,11 @@ import io.github.stream29.kodex.acp.contract.AcpCommitType
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
 import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
-import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
-import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import org.postgresql.ds.PGSimpleDataSource
+import java.nio.file.Files
+import java.nio.file.Path
 import java.sql.SQLException
 import java.util.UUID
 import kotlin.test.Test
@@ -21,13 +20,15 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 private class AcpPostgresFixture(val schema: String) {
-    fun dataSource(readOnly: Boolean = false, schema: String = this.schema): PGSimpleDataSource = PGSimpleDataSource().apply {
+    fun dataSource(
+        readOnly: Boolean = false, schema: String = this.schema, database: String? = null,
+    ): PGSimpleDataSource = PGSimpleDataSource().apply {
         serverNames = arrayOf(System.getenv("KODEX_TEST_PG_HOST") ?: "127.0.0.1")
         portNumbers = intArrayOf(
             System.getenv("KODEX_TEST_PG_PORT")?.toIntOrNull()
                 ?: error("KODEX_TEST_PG_PORT must be set to run ACP PostgreSQL tests."),
         )
-        databaseName = System.getenv("KODEX_TEST_PG_DB") ?: "kodex_test"
+        databaseName = database ?: System.getenv("KODEX_TEST_PG_DB") ?: "kodex_test"
         user = if (readOnly) System.getenv("KODEX_TEST_PG_RO_USER") ?: "kodex_sql_ro"
         else System.getenv("KODEX_TEST_PG_USER") ?: "kodex_app"
         password = if (readOnly) System.getenv("KODEX_TEST_PG_RO_PASSWORD") ?: "kodex_ro_secret_pw"
@@ -64,7 +65,72 @@ private suspend fun withAcpPostgres(block: suspend AcpPostgresFixture.() -> Unit
     }
 }
 
+private fun runFixtureTool(vararg command: String, password: String? = null): String {
+    val process = ProcessBuilder(*command).redirectErrorStream(true).apply {
+        environment().keys.removeAll { it.startsWith("PG") }
+        if (password != null) environment()["PGPASSWORD"] = password
+    }.start()
+    try {
+        val output = process.inputStream.bufferedReader().use { it.readText() }
+        assertEquals(0, process.waitFor(), "${command.first()} failed:\n$output")
+        return output
+    } finally {
+        process.destroyForcibly()
+    }
+}
+
 class PostgresAcpStoreTest {
+    @Test
+    fun postgres17MigrationMatchesFreshSchemaCreatedByKotlin() {
+        val fixture = AcpPostgresFixture("public")
+        val version = fixture.scalar("SHOW server_version_num").toInt()
+        assertEquals(17, version / 10_000, "Run this migration test against isolated PostgreSQL 17.")
+        assertTrue(runFixtureTool("pg_dump", "--version").contains(" 17."))
+        val maintenance = generateSequence(Path.of("").toAbsolutePath()) { it.parent }
+            .map { it.resolve("scripts/maintenance") }
+            .first { Files.isRegularFile(it.resolve("acp-control-queue-and-stopped.sql")) }
+        val legacyDdl = runFixtureTool(
+            "bash", maintenance.resolve("test-acp-control-queue-and-stopped.sh").toString(), "--emit-v0.11.5-ddl",
+        )
+        val suffix = UUID.randomUUID().toString().replace("-", "")
+        val oldDb = "acp_v0115_$suffix"
+        val newDb = "acp_fresh_$suffix"
+        val created = mutableListOf<String>()
+        try {
+            for (name in listOf(oldDb, newDb)) {
+                fixture.execute("CREATE DATABASE $name TEMPLATE template0")
+                created += name
+            }
+            val legacy = fixture.dataSource(database = oldDb)
+            val fresh = fixture.dataSource(database = newDb)
+            fun tool(program: String, source: PGSimpleDataSource, vararg args: String): String =
+                runFixtureTool(
+                    program, "--host=${source.serverNames.single()}", "--port=${source.portNumbers.single()}",
+                    "--dbname=${source.databaseName}", "--username=${source.user}", "--no-password",
+                    *args, password = source.password,
+                )
+            fun schema(source: PGSimpleDataSource): String =
+                tool("pg_dump", source, "--schema-only").lineSequence().filterNot {
+                    it.startsWith("\\restrict ") || it.startsWith("\\unrestrict ")
+                }.joinToString("\n")
+
+            fixture.execute(legacyDdl, legacy)
+            val before = schema(legacy)
+            val rejected = assertFailsWith<IllegalStateException> {
+                legacy.connection.use(PostgresAcpSchema::ensureSchema)
+            }
+            assertTrue(rejected.message.orEmpty().contains("acp_submit_commands"))
+            assertEquals(before, schema(legacy), "Startup must not mutate the legacy schema")
+            tool("psql", legacy, "-X", "-v", "target_schema=public", "-f", maintenance.resolve("acp-control-queue-and-stopped.sql").toString())
+
+            legacy.connection.use(PostgresAcpSchema::ensureSchema)
+            fresh.connection.use(PostgresAcpSchema::ensureSchema)
+            assertEquals(schema(fresh), schema(legacy), "Migrated and fresh Kotlin schemas must have identical pg_dump output")
+        } finally {
+            for (name in created.asReversed()) fixture.execute("DROP DATABASE $name")
+        }
+    }
+
     @Test
     fun legacyPhysicalAcpTableAndIncompleteLayoutAreRejected() = runBlocking {
         withAcpPostgres {
@@ -79,6 +145,40 @@ class PostgresAcpStoreTest {
             execute("ALTER TABLE acp_session_runtime DROP CONSTRAINT acp_session_runtime_session_fk")
             val missing = assertFailsWith<IllegalStateException> { store.ensureSchema() }
             assertTrue(missing.message.orEmpty().contains("acp_session_runtime_session_fk"))
+        }
+    }
+
+    @Test
+    fun legacySubmitTableAndOldCommitConstraintAreRejected() = runBlocking {
+        withAcpPostgres {
+            val store = PostgresAcpStore(app)
+            store.ensureSchema()
+            execute("CREATE TABLE acp_submit_commands (id integer)")
+            assertTrue(assertFailsWith<IllegalStateException> { store.ensureSchema() }.message.orEmpty().contains("acp_submit_commands"))
+            execute("DROP TABLE acp_submit_commands")
+            execute("ALTER TABLE acp_session_commits DROP CONSTRAINT acp_session_commits_type_check")
+            execute("ALTER TABLE acp_session_commits ADD CONSTRAINT acp_session_commits_type_check CHECK (type IN ('user_message'))")
+            assertFailsWith<IllegalStateException> { store.ensureSchema() }
+        }
+    }
+
+    @Test
+    fun batchedTailStatesRespectSequenceAndDiagnosticErrors() = runBlocking {
+        withAcpPostgres {
+            val store = PostgresAcpStore(app)
+            store.ensureSchema()
+            val client = store.upsertClientConfig("client", "Client", "remote", "command", emptyList(), emptyMap())
+            val id = store.createSession(client, "external", "/work", "test").sessionId
+            store.appendCommit(id, AcpCommitType.UserMessage, """{"submit_command_id":"old"}""")
+            store.appendCommit(id, AcpCommitType.Error, """{"interrupted":true}""")
+            store.appendCommit(id, AcpCommitType.Error, """{"schedule_id":"s"}""")
+            assertTrue(store.deriveTailState(id).interrupted)
+            store.appendCommit(id, AcpCommitType.Stopped, """{"reason":"user_stop"}""")
+            assertTrue(store.deriveTailState(id).stopped)
+            assertTrue(store.deriveTailStatesBatch(mapOf(id to 2)).getValue(id).interrupted)
+            store.appendCommit(id, AcpCommitType.UserMessage, "{}")
+            store.appendCommit(id, AcpCommitType.Error, "{}")
+            assertEquals(AcpTailState(), store.deriveTailState(id))
         }
     }
 
@@ -128,13 +228,6 @@ class PostgresAcpStoreTest {
             assertEquals(0, store.appendCommit(reserved, AcpCommitType.UserMessage, "{}").commitIndex)
             assertNotNull(store.appendScheduleFailure(reserved, "schedule-receipt", "{}"))
             assertNull(store.appendScheduleFailure(reserved, "schedule-receipt", "{}"))
-            val command = AcpSubmitCommand(
-                receipt = AcpSubmitReceipt(reserved, "command", AcpSubmitDisposition.Queued, AcpSubmitStatus.Starting),
-                fingerprint = "test", owner = "test", operationId = "op", deadlineMs = 0,
-            )
-            assertTrue(store.submitLedger.insert(command))
-            assertFalse(store.submitLedger.insert(command))
-            assertEquals(command, store.submitLedger.get(reserved, "command"))
             execute("INSERT INTO schedules (session_id, description, created_at) SELECT session_id, kind, now() FROM sessions")
 
             val reader = dataSource(readOnly = true)
@@ -154,7 +247,6 @@ class PostgresAcpStoreTest {
             assertTrue(store.deleteSession(reserved))
             assertNull(store.getSession(reserved))
             assertEquals(-1, store.latestSeq(reserved))
-            assertNull(store.submitLedger.get(reserved, "command"))
             assertEquals("0", scalar("SELECT count(*) FROM acp_session_runtime"))
             assertEquals("built_in", scalar("SELECT description FROM schedules"))
             assertEquals("built-in renamed", scalar("SELECT name FROM session_catalog_view"))

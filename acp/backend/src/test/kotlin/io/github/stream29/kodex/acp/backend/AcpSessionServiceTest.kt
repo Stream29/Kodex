@@ -22,12 +22,8 @@ import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.acp.contract.AcpStopEvent
-import io.github.stream29.kodex.acp.contract.AcpSubmitDisposition
-import io.github.stream29.kodex.acp.contract.AcpSubmitReason
 import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
-import io.github.stream29.kodex.acp.contract.AcpSubmitStatus
 import io.github.stream29.kodex.acp.contract.AcpTransport
-import io.github.stream29.kodex.acp.contract.QueuedAcpPrompt
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +45,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.TestScope
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -73,300 +70,401 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpSessionServiceTest {
+    private fun TestScope.recoveryService(
+        store: AcpStore, hot: AcpHotStateBacking, provider: FakeAcpBridgeProvider,
+        backoff: List<Long> = listOf(10, 30, 60, 120), settle: Long = 8, interval: Long = 1,
+        clock: () -> Long = { testScheduler.currentTime },
+    ) = AcpSessionService(
+        backgroundScope, store, hot, provider, watchdogIntervalMs = interval, watchdogBackoffMs = backoff,
+        reconnectSettleMs = settle, nowMs = clock,
+    )
+
+    private fun TestScope.tick(ms: Long) {
+        advanceTimeBy(ms)
+        runCurrent()
+    }
+
     @Test
-    fun commandReplayKeepsItsAdmissionAndUsesOrderedPartsForIdentity() = runTest {
+    fun newPromptCancelsAfterSendWithoutClearingScheduleOrWritingStopped() = runTest {
         val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
         val store = InMemoryAcpStore()
         val hot = InMemoryAcpHotStateBacking()
         AcpSessionService(backgroundScope, store, hot, provider, enableWatchdog = false).use { service ->
             val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
-            val parts = listOf(AcpPromptPart.Text("first"), AcpPromptPart.Image("AA==", "image/png"))
-            val first = service.submitPrompt(sid, parts, "first")
-            assertEquals(AcpSubmitDisposition.Direct, first.disposition)
-            runCurrent()
-            val replay = service.submitPrompt(sid, parts, "first")
-            assertEquals(AcpSubmitStatus.Started, replay.status)
-            assertEquals(first.turnId, replay.turnId)
-            assertEquals(AcpSubmitReason.CommandIdReused, service.submitPrompt(sid, parts.reversed(), "first").reason)
-            assertEquals(
-                AcpSubmitReason.CommandIdReused,
-                service.submitPrompt(sid, listOf(parts[0], AcpPromptPart.Image("AQ==", "image/png")), "first").reason,
-            )
-            assertEquals(replay, service.getSubmitReceipt(sid, "first"))
-            assertNull(service.getLatestHandoff(sid))
-            val peer = assertNotNull(provider.lastTransport)
-            assertEquals(listOf("first"), peer.promptsReceived)
-            assertFalse("session/cancel" in peer.methods)
-            assertEquals(0, hot.queueSize(sid))
-        }
-    }
-
-    @Test
-    fun handoffWaitsForOldHistoryAndLeaseAndThenPrecedesTheQueue() = runTest {
-        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
-        val backing = InMemoryAcpHotStateBacking()
-        val release = CompletableDeferred<Unit>()
-        var oldTurnId: String? = null
-        val hot = object : AcpHotStateBacking by backing {
-            override suspend fun releaseTurnLease(sessionId: AcpSessionId, turnId: String) {
-                if (turnId == oldTurnId) release.await()
-                backing.releaseTurnLease(sessionId, turnId)
-            }
-        }
-        val stops = mutableListOf<AcpStopEvent>()
-        val store = InMemoryAcpStore()
-        AcpSessionService(
-            backgroundScope, store, hot, provider, watchdogIntervalMs = 10L, onStopEvent = { event, _ -> stops += event },
-        ).use { service ->
-            val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
-            val old = service.submitPrompt(sid, prompt("old"), "old")
-            oldTurnId = assertNotNull(old.turnId)
-            assertEquals(oldTurnId, assertIs<AcpSessionStateValue.Running>(service.getSessionSummary(sid)?.state).turnId)
             val peer = assertNotNull(provider.lastTransport).apply { deferCancelResponse = true }
+            val receipt = service.submitPrompt(sid, prompt("old"), "old")
+            assertEquals(AcpSubmitReceipt(sid, "old", accepted = true), receipt)
             runCurrent()
-            peer.pushUpdate("""{"sessionUpdate":"agent_message_chunk","content":{"text":"old output"}}""")
+            val old = assertIs<AcpSessionStateValue.Running>(service.getSessionSummary(sid)?.state)
+            assertEquals(AcpRunningPhase.Started, old.phase)
+            assertNull(hot.getInflightControl(sid))
+            assertEquals(receipt, service.submitPrompt(sid, prompt("not a new input"), "old"))
+            assertTrue(service.deliverSystemEvent(sid, "tick", 1, "scheduled"))
             runCurrent()
-            assertTrue(service.deliverSystemEvent(sid, "tick", 1, "queued"))
-            val attempts = listOf("replace", "competitor").map { id -> async { service.submitPrompt(sid, prompt(id), id) } }
-            val receipts = attempts.map { it.await() }
-            val accepted = receipts.single { it.status == AcpSubmitStatus.WaitingOld }
-            val rejected = receipts.single { it.status == AcpSubmitStatus.Rejected }
-            assertEquals(AcpSubmitReason.Conflict, rejected.reason)
-            assertEquals(accepted, service.submitPrompt(sid, prompt(accepted.commandId), accepted.commandId))
+            assertFalse("session/cancel" in peer.methods)
+
+            assertTrue(service.submitPrompt(sid, prompt("replace"), "replace").accepted)
             runCurrent()
-            assertEquals(listOf("session/prompt", "session/cancel"), peer.methods.filter { it == "session/prompt" || it == "session/cancel" })
-            assertEquals(1, hot.queueSize(sid))
+            assertEquals(old.copy(phase = AcpRunningPhase.Cancelling), service.getSessionSummary(sid)?.state)
+            assertEquals(listOf("schedule:tick", "replace"), hot.listControls(sid).map { it.control.commandId })
+            assertEquals(listOf("old"), peer.promptsReceived)
             peer.finishActivePrompt("cancelled")
             runCurrent()
-            assertTrue(service.readEvents(sid).records.any { it.type == AcpCommitType.TurnFinished })
-            assertEquals(listOf("old"), peer.promptsReceived)
-            release.complete(Unit)
-            runCurrent()
-            val started = assertNotNull(service.getSubmitReceipt(sid, accepted.commandId))
-            assertEquals(AcpSubmitStatus.Started, started.status)
-            assertTrue(started.turnId != oldTurnId)
-            assertEquals(listOf("old", accepted.commandId, "[Scheduled event #1]\nqueued"), peer.promptsReceived)
-            assertTrue(stops.any { it is AcpStopEvent.TurnCancelled && it.turnId == oldTurnId })
-            assertTrue(service.readEvents(sid).records.any { "old output" in it.payloadJson })
-            assertEquals(started, service.submitPrompt(sid, prompt(accepted.commandId), accepted.commandId))
-            assertEquals(rejected, service.submitPrompt(sid, prompt(rejected.commandId), rejected.commandId))
-            service.submitPrompt(sid, prompt("unrelated"), "direct-later")
-            runCurrent()
-            assertEquals(started, service.getLatestHandoff(sid))
-            assertTrue(service.deleteSession(sid))
-            assertFailsWith<NoSuchElementException> { service.getLatestHandoff(sid) }
-            assertFailsWith<NoSuchElementException> { service.getSubmitReceipt(sid, accepted.commandId) }
+            assertEquals(listOf("old", "[Scheduled event #1]\nscheduled", "replace"), peer.promptsReceived)
+            assertEquals(1, peer.methods.count { it == "session/cancel" })
+            assertTrue(hot.listControls(sid).isEmpty())
+            val history = store.readEvents(sid).records
+            assertTrue(history.none { it.type == AcpCommitType.Stopped })
+            assertEquals(listOf("old", "schedule:tick", "replace"), history.filter { it.type == AcpCommitType.UserMessage }
+                .map { it.parsePayload()?.stringField("control_command_id") })
+            assertEquals("cancelled", history.first { it.type == AcpCommitType.TurnFinished }.parsePayload()?.stringField("stopReason"))
         }
-        release.complete(Unit)
     }
 
     @Test
-    fun handoffSealsAnOldPromptThatHasNotBeenWritten() = runTest {
+    fun closedBeforeSendLeavesTheControlUnsentAcrossRestart() = runTest {
         val provider = FakeAcpBridgeProvider()
-        AcpSessionService(backgroundScope, InMemoryAcpStore(), InMemoryAcpHotStateBacking(), provider, enableWatchdog = false).use { service ->
-            val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
-            assertEquals(AcpSubmitDisposition.Direct, service.submitPrompt(sid, prompt("old"), "old").disposition)
-            assertEquals(AcpSubmitStatus.WaitingOld, service.submitPrompt(sid, prompt("new"), "new").status)
-            runCurrent()
-            val peer = assertNotNull(provider.lastTransport)
-            assertEquals(listOf("new"), peer.promptsReceived)
-            assertFalse("session/cancel" in peer.methods)
-            assertEquals(AcpSubmitStatus.Started, service.getSubmitReceipt(sid, "new")?.status)
-        }
-    }
-
-    @Test
-    fun explicitStopAfterHandoffClaimDoesNotSendCancelAheadOfItsNewPrompt() = runTest {
-        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
-        val backing = InMemoryAcpHotStateBacking()
-        val beforeNewPrompt = CompletableDeferred<Unit>()
-        val proceed = CompletableDeferred<Unit>()
-        var oldTurnId: String? = null
-        val stops = mutableListOf<AcpStopEvent>()
+        val store = InMemoryAcpStore()
+        val backing = InMemoryAcpHotStateBacking { testScheduler.currentTime }
+        var closeBeforeSend = true
         val hot = object : AcpHotStateBacking by backing {
-            override suspend fun commitState(
-                sessionId: AcpSessionId, snapshot: AcpHotSnapshot, clearQueue: Boolean, expireAfterDetachMs: Long?,
-            ): Int {
-                val size = backing.commitState(sessionId, snapshot, clearQueue, expireAfterDetachMs)
-                val running = snapshot.state as? AcpSessionStateValue.Running
-                if (oldTurnId != null && running?.phase == AcpRunningPhase.Started && running.turnId != oldTurnId) {
-                    beforeNewPrompt.complete(Unit)
-                    proceed.await()
+            override suspend fun commitState(sessionId: AcpSessionId, snapshot: AcpHotSnapshot, expireAfterDetachMs: Long?) {
+                backing.commitState(sessionId, snapshot, expireAfterDetachMs)
+                if (snapshot.state is AcpSessionStateValue.Running && closeBeforeSend) {
+                    closeBeforeSend = false
+                    assertNotNull(provider.lastTransport).close()
                 }
-                return size
             }
         }
-        AcpSessionService(
-            backgroundScope, InMemoryAcpStore(), hot, provider, enableWatchdog = false,
-            onStopEvent = { event, _ -> stops += event },
-        ).use { service ->
+        val sid = recoveryService(store, hot, provider).use { service ->
             val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
-            val old = service.submitPrompt(sid, prompt("old"), "old")
-            oldTurnId = assertNotNull(old.turnId)
-            assertEquals(oldTurnId, assertIs<AcpSessionStateValue.Running>(service.getSessionSummary(sid)?.state).turnId)
-            val peer = assertNotNull(provider.lastTransport).apply { deferCancelResponse = true }
+            service.submitPrompt(sid, prompt("unsent"), "unsent")
             runCurrent()
-            service.submitPrompt(sid, prompt("replacement"), "second")
+            assertEquals("unsent", hot.peekControl(sid)?.control?.commandId)
+            assertNull(hot.getInflightControl(sid))
+            assertTrue(store.readEvents(sid).records.isEmpty())
+            assertTrue(provider.transports.single().promptsReceived.isEmpty())
+            sid
+        }
+        provider.generation++
+        recoveryService(store, hot, provider).use { restarted ->
+            restarted.onEnvironmentConnected("env-1")
+            tick(7)
+            assertEquals(1, provider.transports.size)
+            tick(1)
+            assertEquals(listOf("unsent"), provider.transports.last().promptsReceived)
+            assertEquals(AcpCommitType.UserMessage, store.readEvents(sid).records.first().type)
+            assertNull(hot.peekControl(sid))
+        }
+    }
+
+    @Test
+    fun partialWriteClosesBridgeAndNeverReplaysTheCommand() = runTest {
+        val provider = FakeAcpBridgeProvider()
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
+        val sid = recoveryService(store, hot, provider).use { service ->
+            val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
+            val peer = provider.transports.single().apply { failAfterPromptWrite = "ambiguous" }
+            service.submitPrompt(sid, prompt("ambiguous"), "ambiguous")
             runCurrent()
+            assertEquals(listOf("ambiguous"), peer.promptsReceived)
+            assertFalse(peer.isOpen)
+            assertNull(hot.peekControl(sid))
+            assertNull(hot.getInflightControl(sid))
+            assertUnknownDelivery(store, sid)
+            sid
+        }
+        recoveryService(store, hot, provider).use { service ->
+            assertTrue(service.submitPrompt(sid, prompt("ambiguous"), "ambiguous").accepted)
+            service.onEnvironmentConnected("env-1")
+            tick(300)
+            assertEquals(1, provider.transports.size)
+            assertUnknownDelivery(store, sid)
+        }
+    }
+
+    @Test
+    fun postFenceCrashWithoutPgCommitIsUnknownEvenWithNoRunningSnapshot() = runTest {
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
+        val provider = FakeAcpBridgeProvider()
+        val sid = store.createSession(store.registerAgyFixture(), "ext-sess-1", "/work", "").sessionId
+        hot.enqueueControl(sid, AcpControl.Prompt("crashed", prompt("never replay"), 0L))
+        assertTrue(hot.claimControlForSend(sid, assertNotNull(hot.peekControl(sid)).raw, "dead-turn", "dead-bridge"))
+        recoveryService(store, hot, provider).use { service ->
+            tick(10)
+            assertNull(hot.getInflightControl(sid))
+            assertUnknownDelivery(store, sid)
+            assertTrue(service.submitPrompt(sid, prompt("never replay"), "crashed").accepted)
+            tick(300)
+            assertTrue(provider.transports.isEmpty())
+            assertUnknownDelivery(store, sid)
+        }
+    }
+
+    @Test
+    fun unknownFenceDoesNotPreventRecoveryOfOtherUnsentControls() = runTest {
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
+        val provider = FakeAcpBridgeProvider().apply { online = false }
+        val sid = store.createSession(store.registerAgyFixture(), "ext-sess-1", "/work", "").sessionId
+        hot.enqueueControl(sid, AcpControl.Prompt("unknown", prompt("never replay"), 0L))
+        assertTrue(hot.claimControlForSend(sid, assertNotNull(hot.peekControl(sid)).raw, "dead-turn", "dead-bridge"))
+        hot.enqueueControl(sid, AcpControl.Prompt("safe", prompt("still unsent"), 1L))
+        recoveryService(store, hot, provider).use { service ->
+            tick(40)
+            assertNull(hot.getInflightControl(sid))
+            assertEquals("safe", hot.peekControl(sid)?.control?.commandId)
+            assertUnknownDelivery(store, sid)
+            provider.online = true
+            service.onEnvironmentConnected("env-1")
+            tick(8)
+            assertEquals(listOf("still unsent"), provider.transports.single().promptsReceived)
+            assertEquals(listOf("safe"), store.readEvents(sid).records.filter { it.type == AcpCommitType.UserMessage }
+                .map { it.parsePayload()?.stringField("control_command_id") })
+        }
+    }
+
+    @Test
+    fun postPgCrashRecoversContinuationAndHonorsAnAcknowledgedCommandId() = runTest {
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
+        val provider = FakeAcpBridgeProvider()
+        val sid = store.createSession(store.registerAgyFixture(), "ext-sess-1", "/work", "").sessionId
+        hot.enqueueControl(sid, AcpControl.Prompt("committed", prompt("do not resend"), 0L))
+        assertTrue(hot.claimControlForSend(sid, assertNotNull(hot.peekControl(sid)).raw, "dead-turn", "dead-bridge"))
+        store.appendCommit(sid, AcpCommitType.UserMessage, """{"control_command_id":"committed"}""")
+        repeat(40) { store.appendCommit(sid, AcpCommitType.Reasoning, "{}") }
+        hot.commitState(sid, AcpHotSnapshot(
+            AcpSessionStateValue.Running("dead-turn", AcpRunningPhase.Started), -1, "env-1", 1, "dead-bridge",
+        ))
+        assertTrue(hot.acquireTurnLease(sid, "dead-turn", 12L))
+        recoveryService(store, hot, provider).use { service ->
+            tick(10)
+            assertNotNull(hot.getInflightControl(sid))
+            assertTrue(provider.transports.isEmpty())
+            tick(2)
+            assertNull(hot.getInflightControl(sid))
+            assertEquals(listOf(Continuation), provider.transports.single().promptsReceived)
+            val lastMessage = store.readEvents(sid).records.last { it.type == AcpCommitType.UserMessage }
+            assertEquals(JsonPrimitive(true), lastMessage.parsePayload()?.get("auto_continuation"))
+            assertTrue(lastMessage.parsePayload()?.stringField("control_command_id").orEmpty().startsWith("resume:"))
+            assertTrue(service.submitPrompt(sid, prompt("still do not resend"), "committed").accepted)
+            tick(300)
+            assertEquals(listOf(Continuation), provider.transports.single().promptsReceived)
+        }
+    }
+
+    private suspend fun assertUnknownDelivery(store: AcpStore, sid: AcpSessionId) {
+        val record = store.readEvents(sid).records.single()
+        assertEquals(AcpCommitType.Error, record.type)
+        assertEquals("Prompt delivery outcome is unknown; check session history before retrying.", record.parsePayload()?.stringField("message"))
+        assertNull(record.parsePayload()?.get("interrupted"))
+        assertFalse(store.deriveTailState(sid).interrupted)
+    }
+
+    @Test
+    fun backendThenDaemonRestartUsesCappedRetriesAndReconnectReset() = runTest {
+        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
+        val backoff = listOf(5_000L, 15_000L, 30_000L, 60_000L)
+        val sid = recoveryService(store, hot, provider, backoff, 4_000, 1_000).use { backend ->
+            val sid = backend.spawnSession(backend.registerAgyFixture().id, "/work").sessionId
+            backend.submitPrompt(sid, prompt("original"), "original")
+            runCurrent()
+            val state = assertIs<AcpSessionStateValue.Running>(backend.getSessionSummary(sid)?.state)
+            assertEquals(AcpRunningPhase.Started, state.phase)
+            sid
+        }
+        runCurrent()
+        recoveryService(store, hot, provider, backoff, 4_000, 1_000).use { restarted ->
+            restarted.onEnvironmentConnected("env-1")
+            tick(4_000)
+            assertEquals(listOf(Continuation), provider.transports.last().promptsReceived)
+            tick(1_000)
+            provider.online = false
+            restarted.onEnvironmentDisconnected("env-1", 1L)
+            provider.generation++
+            provider.failResume = true
+            provider.online = true
+            val interruptedSeq = store.latestSeq(sid)
+            // Deliberately delay the reconnect notification while transient attach failures persist.
+            for (gap in listOf(5_000L, 15_000L, 30_000L, 60_000L, 60_000L)) {
+                val launches = provider.transports.size
+                tick(gap - 1)
+                assertEquals(launches, provider.transports.size)
+                tick(1)
+                assertEquals(launches + 1, provider.transports.size)
+                assertTrue(provider.transports.last().promptsReceived.isEmpty())
+                assertEquals(interruptedSeq, store.latestSeq(sid))
+            }
+            provider.failResume = false
+            restarted.onEnvironmentConnected("env-1")
+            val launches = provider.transports.size
+            tick(3_999)
+            assertEquals(launches, provider.transports.size)
+            tick(1)
+            assertEquals(listOf(Continuation), provider.transports.last().promptsReceived)
+            // No progress: another disconnect now uses the first delay, not the old 60s cap.
+            provider.transports.last().close()
+            runCurrent()
+            tick(5_000)
+            val peer = provider.transports.last()
+            assertEquals(launches + 2, provider.transports.size)
+            assertEquals(listOf(Continuation), peer.promptsReceived)
             peer.finishActivePrompt("end_turn")
             runCurrent()
-            try {
-                assertTrue(beforeNewPrompt.isCompleted)
-                val stopped = async { service.stopSession(sid) }
-                runCurrent() // Queue explicit Stop on the session mutex before the new turn job exists.
-                proceed.complete(Unit)
-                assertTrue(assertIs<AcpSessionStateValue.Running>(stopped.await()).turnId != oldTurnId)
-                runCurrent()
-                val receipt = assertNotNull(service.getLatestHandoff(sid))
-                assertEquals(AcpSubmitStatus.NotSent, receipt.status)
-                assertEquals(AcpSubmitReason.ExplicitStop, receipt.reason)
-                assertEquals(listOf("old"), peer.promptsReceived)
-                assertEquals(1, peer.methods.count { it == "session/cancel" })
-                assertTrue(stops.any { it is AcpStopEvent.TurnCompleted && it.turnId == oldTurnId })
-            } finally {
-                proceed.complete(Unit)
-            }
+            assertEquals(AcpSessionStateValue.Idle, restarted.getSessionSummary(sid)?.state)
         }
     }
 
     @Test
-    fun stopTimeoutDisconnectAndAskRevokeThePendingHandoffWithoutReplay() = runTest {
-        for (reason in listOf(AcpSubmitReason.ExplicitStop, AcpSubmitReason.Timeout, AcpSubmitReason.Disconnected, AcpSubmitReason.AskPending)) {
+    fun offlineForMoreThan72HoursStillRecoversButArchivedNeverContinues() = runTest {
+        var clockOffset = 0L
+        val clock = { clockOffset + testScheduler.currentTime }
+        val hot = InMemoryAcpHotStateBacking(clock)
+        val provider = FakeAcpBridgeProvider().apply { online = false }
+        val store = InMemoryAcpStore()
+        val profile = store.registerAgyFixture()
+        val active = store.createSession(profile, "active", "/", "").sessionId
+        val archived = store.createSession(profile, "archived", "/", "").sessionId
+        for (sid in listOf(active, archived)) {
+            store.appendCommit(sid, AcpCommitType.UserMessage, "{}", kotlin.time.Instant.fromEpochMilliseconds(0))
+        }
+        store.setArchived(archived, true)
+        hot.scheduleWatchdog(archived, 0)
+        recoveryService(store, hot, provider, clock = clock).use { service ->
+            tick(75)
+            clockOffset = 73 * 60 * 60 * 1_000L
+            tick(100)
+            assertTrue(provider.transports.isEmpty())
+            assertTrue(assertNotNull(service.getSessionSummary(active)).awaitingRecovery)
+            assertFalse(assertNotNull(service.getSessionSummary(archived)).awaitingRecovery)
+            provider.online = true
+            service.onEnvironmentConnected("env-1")
+            tick(8)
+            assertEquals(listOf(active), provider.sessionIds.filterNotNull())
+            assertEquals(listOf(Continuation), provider.transports.single().promptsReceived)
+            assertEquals(1, store.readEvents(archived).records.size)
+        }
+    }
+
+    @Test
+    fun explicitStopIsDurableFromRunningDetachedOfflineAndAwaitingRecovery() = runTest {
+        for (case in listOf("running", "detached", "offline", "recovery", "idle")) {
             val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
-            val hot = InMemoryAcpHotStateBacking()
-            AcpSessionService(
-                backgroundScope, InMemoryAcpStore(), hot, provider, enableWatchdog = false, submitTimeoutMs = 50L,
-            ).use { service ->
+            val store = InMemoryAcpStore()
+            val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
+            val sid = recoveryService(store, hot, provider).use { service ->
                 val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
-                val peer = assertNotNull(provider.lastTransport).apply { deferCancelResponse = true }
-                assertEquals(AcpSubmitDisposition.Direct, service.submitPrompt(sid, prompt("old"), "old").disposition)
-                runCurrent()
-                service.submitPrompt(sid, prompt("replacement"), "pending")
-                runCurrent()
-                when (reason) {
-                    AcpSubmitReason.ExplicitStop -> {
-                        assertTrue(service.deliverSystemEvent(sid, "tick", 1, "cleared by explicit stop"))
-                        service.stopSession(sid)
-                        assertEquals(0, hot.queueSize(sid))
+                when (case) {
+                    "running" -> {
+                        provider.transports.single().deferCancelResponse = true
+                        service.submitPrompt(sid, prompt("start"), "start")
+                        runCurrent()
+                        assertIs<AcpSessionStateValue.Running>(service.getSessionSummary(sid)?.state)
                     }
-                    AcpSubmitReason.Timeout -> advanceTimeBy(51L)
-                    AcpSubmitReason.Disconnected -> {
-                        provider.online = false
-                        service.onEnvironmentDisconnected("env-1", 1L)
+                    "detached" -> service.detachSession(sid)
+                    "offline" -> provider.online = false
+                    "recovery" -> {
+                        service.detachSession(sid)
+                        store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
+                        assertTrue(assertNotNull(service.getSessionSummary(sid)).awaitingRecovery)
                     }
-                    AcpSubmitReason.AskPending -> service.createAcpAskUser(sid, ContinueArgs)
-                    else -> error("unexpected reason")
                 }
-                val receipt = assertNotNull(service.getSubmitReceipt(sid, "pending"))
-                assertEquals(AcpSubmitStatus.NotSent, receipt.status)
-                assertEquals(reason, receipt.reason)
-                peer.finishActivePrompt("cancelled")
+                hot.enqueueControl(sid, AcpControl.Prompt("drop", prompt("drop"), 0L))
+                hot.scheduleWatchdog(sid, 0L)
+                assertEquals(AcpSessionStateValue.Stopped, service.stopSession(sid), case)
+                assertEquals(AcpSessionStateValue.Stopped, hot.getSnapshot(sid)?.state, case)
+                assertTrue(store.deriveTailState(sid).stopped, case)
                 runCurrent()
-                assertEquals(receipt, service.submitPrompt(sid, prompt("replacement"), "pending"))
-                assertEquals(1, peer.methods.count { it == "session/cancel" })
-                assertEquals(listOf("old"), peer.promptsReceived)
+                assertEquals(AcpSessionStateValue.Stopped, service.stopSession(sid), case)
+                assertTrue(hot.listControls(sid).isEmpty(), case)
+                assertTrue(hot.claimDueWatchdog(Long.MAX_VALUE, 1).isEmpty(), case)
+                assertEquals(1, store.readEvents(sid).records.count { it.type == AcpCommitType.Stopped }, case)
+                if (case == "running") assertEquals(1, provider.transports.single().methods.count { it == "session/cancel" })
+                sid
+            }
+            provider.online = true
+            provider.generation++
+            val launches = provider.transports.size
+            val restartedHot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
+            if (case == "running") {
+                // Crash after the PG Stop, before Redis left Running.
+                restartedHot.commitState(sid, AcpHotSnapshot(AcpSessionStateValue.Running("dead-turn", AcpRunningPhase.Cancelling)))
+            }
+            recoveryService(store, restartedHot, provider).use { restarted ->
+                assertEquals(AcpSessionStateValue.Stopped, restarted.getSessionSummary(sid)?.state, case)
+                restarted.onEnvironmentConnected("env-1")
+                tick(300)
+                assertEquals(launches, provider.transports.size, case)
+                assertEquals(AcpSessionStateValue.Stopped, restarted.getSessionSummary(sid)?.state, case)
+                if (case == "idle") {
+                    assertTrue(restarted.submitPrompt(sid, prompt("reopen explicitly"), "reopen").accepted)
+                    runCurrent()
+                    assertEquals(listOf("reopen explicitly"), provider.transports.last().promptsReceived)
+                    assertFalse(store.deriveTailState(sid).stopped)
+                }
             }
         }
     }
 
     @Test
-    fun queuedCommandReplayAfterDequeueDoesNotReinsertOrCancel() = runTest {
-        val provider = FakeAcpBridgeProvider()
-        val hot = InMemoryAcpHotStateBacking()
-        AcpSessionService(backgroundScope, InMemoryAcpStore(), hot, provider, enableWatchdog = false).use { service ->
+    fun stopPreservesPendingAskWhileRunningDetachedAndOffline() = runTest {
+        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
+        val store = InMemoryAcpStore()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
+        val sid = recoveryService(store, hot, provider).use { service ->
             val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
+            service.submitPrompt(sid, prompt("start"), "start")
+            runCurrent()
             val ask = service.createAcpAskUser(sid, ContinueArgs)
-            val queued = service.submitPrompt(sid, prompt("queued"), "queue")
-            assertEquals(AcpSubmitStatus.Queued, queued.status)
-            assertEquals(queued, service.submitPrompt(sid, prompt("queued"), "queue"))
-            assertEquals(1, hot.queueSize(sid))
-            service.submitAcpAskUserAnswer(sid, ask.askId, answer("continue", "yes"))
+            service.submitPrompt(sid, prompt("queued"), "queued")
             runCurrent()
-            assertEquals(0, hot.queueSize(sid))
-            assertEquals(queued, service.submitPrompt(sid, prompt("queued"), "queue"))
             val peer = assertNotNull(provider.lastTransport)
-            assertEquals(1, peer.promptsReceived.count { it == "queued" })
             assertFalse("session/cancel" in peer.methods)
+            assertEquals(AcpSessionStateValue.AwaitingAnswer, service.stopSession(sid))
+            runCurrent()
+            assertTrue(hot.listControls(sid).isEmpty())
+            assertEquals(1, peer.methods.count { it == "session/cancel" })
+            assertEquals(ask, service.getSessionSummary(sid)?.pendingAsk)
+            assertEquals(AcpSessionStateValue.AwaitingAnswer, service.getSessionSummary(sid)?.state)
+            service.detachSession(sid)
+            provider.online = false
+            service.submitPrompt(sid, prompt("queued offline"), "queued-offline")
+            assertEquals(AcpSessionStateValue.AwaitingAnswer, service.stopSession(sid))
+            assertTrue(hot.listControls(sid).isEmpty())
+            assertEquals(ask, store.deriveTailState(sid).pendingAsk)
+            assertFalse(store.readEvents(sid).records.any { it.type == AcpCommitType.Stopped })
+            sid
         }
-    }
-
-    @Test
-    fun ambiguousPromptWritePoisonsBridgeAndIsNotRetried() = runTest {
-        val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred(), blockFirstBridgeOnly = true)
-        val store = InMemoryAcpStore()
-        AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, watchdogIntervalMs = 50L).use { service ->
-            val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
-            val oldBridge = assertNotNull(provider.lastTransport).apply { failAfterPromptWrite = "replacement" }
-            assertEquals(AcpSubmitDisposition.Direct, service.submitPrompt(sid, prompt("old"), "old").disposition)
-            runCurrent()
-            service.submitPrompt(sid, prompt("replacement"), "ambiguous")
-            runCurrent()
-            val receipt = assertNotNull(service.getSubmitReceipt(sid, "ambiguous"))
-            assertEquals(AcpSubmitStatus.DeliveryUnknown, receipt.status)
-            assertNotNull(receipt.turnId)
-            assertFalse(oldBridge.isOpen)
-            assertEquals(receipt, service.submitPrompt(sid, prompt("replacement"), "ambiguous"))
-            advanceTimeBy(200L)
-            assertEquals(listOf("old", "replacement"), oldBridge.promptsReceived)
+        provider.online = true
+        recoveryService(store, hot, provider).use { restarted ->
+            restarted.onEnvironmentConnected("env-1")
+            tick(300)
             assertEquals(1, provider.transports.size)
+            assertEquals(AcpSessionStateValue.AwaitingAnswer, restarted.getSessionSummary(sid)?.state)
+            assertNotNull(restarted.getSessionSummary(sid)?.pendingAsk)
         }
     }
 
     @Test
-    fun restartSettlesBeforeAndAfterDurableWriteGrantWithoutOpeningABridge() = runTest {
+    fun stoppedTailIsDurableAndANewUserMessageReopensIt() = runTest {
         val store = InMemoryAcpStore()
-        val hot = InMemoryAcpHotStateBacking()
-        val provider = FakeAcpBridgeProvider()
-        val sid = store.createSession(store.registerAgyFixture(), "external", "/work", "").sessionId
-        for (granted in listOf(false, true)) {
-            val id = "crashed-$granted"
-            val row = AcpSubmitCommand(
-                receipt = AcpSubmitReceipt(
-                    sid, id, AcpSubmitDisposition.StopAndSubmit, AcpSubmitStatus.Starting, turnId = "new-$id",
-                ),
-                fingerprint = "stored", owner = "previous-backend", operationId = id,
-                deadlineMs = System.currentTimeMillis() + 20_000L, parts = prompt("never replay"),
-                oldFence = AcpSubmitFence("old-$id", "closed-bridge", 1L),
-                fence = AcpSubmitFence("new-$id", "closed-bridge", 1L), dispatchGranted = granted,
-            )
-            assertTrue(store.submitLedger.insert(row))
-            AcpSessionService(backgroundScope, store, hot, provider, enableWatchdog = false).use { service ->
-                val receipt = assertNotNull(service.getSubmitReceipt(sid, id))
-                assertEquals(if (granted) AcpSubmitStatus.DeliveryUnknown else AcpSubmitStatus.NotSent, receipt.status)
-                assertEquals(AcpSubmitReason.Disconnected, receipt.reason)
-                assertEquals(receipt, service.getSubmitReceipt(sid, id))
-                assertEquals(receipt, service.getLatestHandoff(sid))
-            }
-        }
-        assertTrue(provider.transports.isEmpty())
-    }
-
-    @Test
-    fun restartRecoversFifoInsertionProofEvenAfterDequeueAndRevokesAnUnconfirmedInsertion() = runTest {
-        val store = InMemoryAcpStore()
-        val hot = InMemoryAcpHotStateBacking()
-        val provider = FakeAcpBridgeProvider()
-        val sid = store.createSession(store.registerAgyFixture(), "external", "/work", "").sessionId
-        for (enqueued in listOf(false, true)) {
-            val id = "queued-$enqueued"
-            val now = System.currentTimeMillis()
-            val input = QueuedAcpPrompt(id, prompt("never replay"), now)
-            assertTrue(store.submitLedger.insert(AcpSubmitCommand(
-                receipt = AcpSubmitReceipt(sid, id, AcpSubmitDisposition.Queued, AcpSubmitStatus.Starting),
-                fingerprint = "stored", owner = "previous-backend", operationId = id, deadlineMs = now + 20_000L,
-                parts = input.parts, dispatchGranted = true,
-            )))
-            if (enqueued) {
-                assertTrue(hot.enqueueSubmitPrompt(sid, input, now + 20_000L))
-                assertEquals(input, hot.popNextPrompt(sid))
-            }
-            AcpSessionService(backgroundScope, store, hot, provider, enableWatchdog = false).use { service ->
-                val receipt = assertNotNull(service.getSubmitReceipt(sid, id))
-                assertEquals(if (enqueued) AcpSubmitStatus.Queued else AcpSubmitStatus.DeliveryUnknown, receipt.status)
-                assertEquals(enqueued, hot.enqueueSubmitPrompt(sid, input, now + 20_000L))
-                assertEquals(0, hot.queueSize(sid))
-            }
-        }
+        val sid = store.createSession(store.registerAgyFixture(), "stopped-tail", "/work", "Work").sessionId
+        store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
+        assertTrue(store.deriveTailState(sid).interrupted)
+        store.appendCommit(sid, AcpCommitType.Stopped, """{"reason":"user_stop"}""")
+        val stopped = store.deriveTailState(sid)
+        assertTrue(stopped.stopped)
+        assertFalse(stopped.interrupted)
+        assertTrue(store.readEvents(sid, view = AcpReadView.Summary).records.any { it.type == AcpCommitType.Stopped })
+        store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
+        val reopened = store.deriveTailState(sid)
+        assertFalse(reopened.stopped)
+        assertTrue(reopened.interrupted)
     }
 
     @Test
@@ -407,14 +505,15 @@ class AcpSessionServiceTest {
             service.submitPrompt(sid, prompt("ask"), "ask")
             runCurrent()
             assertTrue(service.deliverSystemEvent(sid, "first", 1, "due while running"))
-            assertEquals(1, hot.queueSize(sid))
+            assertEquals(1, hot.listControls(sid).size)
+            assertFalse("session/cancel" in assertNotNull(provider.lastTransport).methods)
             gate.complete(Unit)
             runCurrent()
             assertIs<AcpSessionStateValue.AwaitingAnswer>(service.getSessionSummary(sid)?.state)
             assertTrue(service.deliverSystemEvent(sid, "second", 2, "due while awaiting"))
             assertTrue(service.deliverSystemEvent(sid, "second", 2, "duplicate"))
             runCurrent()
-            assertEquals(2, hot.queueSize(sid))
+            assertEquals(2, hot.listControls(sid).size)
             assertEquals(listOf("ask"), provider.lastTransport?.promptsReceived.orEmpty().toList())
 
             val pending = assertNotNull(service.getSessionSummary(sid)?.pendingAsk)
@@ -534,7 +633,7 @@ class AcpSessionServiceTest {
             store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
             val ask = service.createAcpAskUser(sid, ContinueArgs)
             store.appendCommit(sid, AcpCommitType.TurnFinished, "{}")
-            hot.enqueueSchedulePrompt(sid, "queued-later", QueuedAcpPrompt("later", prompt("later"), 0L))
+            hot.enqueueScheduleControl(sid, "queued-later", AcpControl.SchedulePrompt("later", "queued-later", 1L, prompt("later"), 0L))
             service.onEnvironmentConnected("env-1")
             advanceTimeBy(100L)
             assertTrue(provider.transports.isEmpty())
@@ -557,9 +656,9 @@ class AcpSessionServiceTest {
     @Test
     fun watchdogClearsExpiredAndUnleasedZombieTurnsAndContinuesOnlyAnOpenTail() = runTest {
         val store = InMemoryAcpStore()
-        val hot = InMemoryAcpHotStateBacking()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
         val provider = FakeAcpBridgeProvider()
-        AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 20L).use { service ->
+        recoveryService(store, hot, provider).use {
             val profile = store.registerAgyFixture()
             val open = store.createSession(profile, "ext-sess-1", "/work", "Open").sessionId
             val finished = store.createSession(profile, "finished", "/work", "Finished").sessionId
@@ -574,7 +673,7 @@ class AcpSessionServiceTest {
                 ))
             }
             assertTrue(hot.acquireTurnLease(open, "expired", 0L))
-            assertEquals(listOf(open), hot.listExpiredTurnLeases(System.currentTimeMillis()))
+            assertEquals(listOf(open), hot.listExpiredTurnLeases(testScheduler.currentTime))
             advanceTimeBy(100L)
             assertEquals(listOf(Continuation), provider.lastTransport?.promptsReceived?.toList())
             assertEquals(1, provider.lastTransport?.methods?.count { it == "session/resume" })
@@ -585,41 +684,33 @@ class AcpSessionServiceTest {
     }
 
     @Test
-    fun watchdogDoesNotReattemptAFailedResumeAtTheSameTail() = runTest {
+    fun disconnectedContinuationRetriesAndRealProgressResetsBackoff() = runTest {
         val store = InMemoryAcpStore()
-        val provider = FakeAcpBridgeProvider(failResume = true)
-        AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, watchdogIntervalMs = 20L).use { service ->
-            val sid = store.createSession(store.registerAgyFixture(), "ext-sess-1", "/work", "Work").sessionId
-            store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
-            advanceTimeBy(200L)
-            assertEquals(listOf("initialize", "session/resume", "session/load"), provider.lastTransport?.methods?.toList())
-            assertTrue(provider.lastTransport!!.promptsReceived.isEmpty())
-            val tailBefore = store.latestSeq(sid)
-            store.appendCommit(sid, AcpCommitType.Plan, "{}")
-            service.onEnvironmentConnected("env-1")
-            runCurrent()
-            assertEquals(2, provider.transports.size)
-            assertTrue(provider.transports.all { !it.isOpen && it.methods.count { method -> method == "session/resume" } == 1 })
-            assertEquals(tailBefore + 1, store.latestSeq(sid))
-        }
-    }
-
-    @Test
-    fun aDisconnectedContinuationDoesNotTriggerItselfAgain() = runTest {
-        val store = InMemoryAcpStore()
-        val hot = InMemoryAcpHotStateBacking()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
         val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
-        AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 20L).use {
+        recoveryService(store, hot, provider).use {
             val sid = store.createSession(store.registerAgyFixture(), "ext-sess-1", "/work", "Work").sessionId
             store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
-            advanceTimeBy(25L)
-            val transport = assertNotNull(provider.lastTransport)
-            assertEquals(listOf(Continuation), transport.promptsReceived)
-            transport.close()
-            advanceTimeBy(200L)
-            assertIs<AcpSessionStateValue.Detached>(hot.getSnapshot(sid)?.state)
-            assertTrue(store.deriveTailInterrupted(sid))
-            assertEquals(listOf(transport), provider.transports.toList())
+            tick(10)
+            assertEquals(listOf(Continuation), provider.transports.single().promptsReceived)
+            provider.transports.last().close()
+            runCurrent()
+            tick(10)
+            assertEquals(2, provider.transports.size)
+            provider.transports.last().close()
+            runCurrent()
+            tick(29)
+            assertEquals(2, provider.transports.size)
+            tick(1)
+            assertEquals(3, provider.transports.size)
+            provider.transports.last().pushUpdate("""{"sessionUpdate":"plan","entries":[]}""")
+            runCurrent()
+            assertEquals(AcpCommitType.Plan, store.readEvents(sid).records.last().type)
+            provider.transports.last().close()
+            runCurrent()
+            tick(10)
+            assertEquals(4, provider.transports.size)
+            assertTrue(provider.transports.all { it.promptsReceived == listOf(Continuation) })
         }
     }
 
@@ -637,9 +728,9 @@ class AcpSessionServiceTest {
         val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred())
         AcpSessionService(backgroundScope, InMemoryAcpStore(), hot, provider, enableWatchdog = false).use { service ->
             val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
-            val receipt = service.submitPrompt(sid, prompt("long"), "long")
+            assertTrue(service.submitPrompt(sid, prompt("long"), "long").accepted)
+            runCurrent()
             val running = assertIs<AcpSessionStateValue.Running>(service.getSessionSummary(sid)?.state)
-            assertEquals(receipt.turnId, running.turnId)
             advanceTimeBy(10_001L)
             assertEquals(listOf(running.turnId, running.turnId), renewals)
             assertFalse(hot.renewTurnLease(sid, "stale-owner", 15_000L))
@@ -648,18 +739,17 @@ class AcpSessionServiceTest {
             service.stopSession(sid)
             runCurrent()
             assertTrue(hot.listExpiredTurnLeases(Long.MAX_VALUE).isEmpty())
-            assertEquals(AcpSessionStateValue.Idle, service.getSessionSummary(sid)?.state)
+            assertEquals(AcpSessionStateValue.Stopped, service.getSessionSummary(sid)?.state)
         }
     }
 
     @Test
-    fun reconnectContinuesInterruptedTurnBeforeDrainingPreservedQueue() = runTest {
+    fun reconnectDrainsPreservedQueueWithoutInventingAnExtraTurn() = runTest {
         val store = InMemoryAcpStore()
-        val hot = InMemoryAcpHotStateBacking()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
         val provider = FakeAcpBridgeProvider(promptBlockGate = CompletableDeferred(), blockFirstBridgeOnly = true)
-        AcpSessionService(backgroundScope, store, hot, provider, watchdogIntervalMs = 60_000L).use { service ->
+        recoveryService(store, hot, provider).use { service ->
             val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
-            // An interrupted schedule turn can be continued; P29 command-owned turns settle via their receipts.
             assertTrue(service.deliverSystemEvent(sid, "original", 1, "original"))
             runCurrent()
             assertIs<AcpSessionStateValue.Running>(service.getSessionSummary(sid)?.state)
@@ -670,38 +760,40 @@ class AcpSessionServiceTest {
             service.onEnvironmentDisconnected("env-1", 1L)
             runCurrent()
             assertIs<AcpSessionStateValue.Detached>(hot.getSnapshot(sid)?.state)
-            assertEquals(2, hot.queueSize(sid))
+            assertEquals(2, hot.listControls(sid).size)
             assertTrue(store.deriveTailInterrupted(sid))
             provider.online = true
             provider.generation = 2L
             service.onEnvironmentConnected("env-1")
-            runCurrent()
+            tick(8)
             assertEquals(2, provider.transports.size)
             assertEquals(
-                listOf(Continuation, "[Scheduled event #2]\nfirst", "[Scheduled event #3]\nsecond"),
+                listOf("[Scheduled event #2]\nfirst", "[Scheduled event #3]\nsecond"),
                 provider.lastTransport?.promptsReceived?.toList(),
             )
-            assertEquals(0, hot.queueSize(sid))
+            assertTrue(hot.listControls(sid).isEmpty())
             assertEquals(AcpSessionStateValue.Idle, service.getSessionSummary(sid)?.state)
         }
     }
 
     @Test
     fun theWatchdogDrainsAnIdleEvictedQueueWithoutInventingAContinuation() = runTest {
-        val hot = InMemoryAcpHotStateBacking()
+        val hot = InMemoryAcpHotStateBacking { testScheduler.currentTime }
         val provider = FakeAcpBridgeProvider()
+        val store = InMemoryAcpStore()
         AcpSessionService(
-            backgroundScope, InMemoryAcpStore(), hot, provider, idleDetachTimeoutMs = 20L, watchdogIntervalMs = 30L,
+            backgroundScope, store, hot, provider, idleDetachTimeoutMs = 20L, watchdogIntervalMs = 1L,
+            watchdogBackoffMs = listOf(10L), reconnectSettleMs = 8, nowMs = { testScheduler.currentTime },
         ).use { service ->
             val sid = service.spawnSession(service.registerAgyFixture().id, "/work").sessionId
-            hot.enqueueSchedulePrompt(sid, "queued-later", QueuedAcpPrompt("later", prompt("later"), 0L))
             advanceTimeBy(25L)
             assertEquals(AcpSessionStateValue.Detached(AcpDetachReason.IdleEvicted), hot.getSnapshot(sid)?.state)
-            assertEquals(1, hot.queueSize(sid))
-            advanceTimeBy(10L)
+            hot.enqueueControl(sid, AcpControl.Prompt("later", prompt("later"), 0L))
+            service.onEnvironmentConnected("env-1")
+            tick(8)
             assertEquals(listOf("later"), provider.lastTransport?.promptsReceived?.toList())
             assertTrue("session/resume" in provider.lastTransport!!.methods)
-            assertEquals(0, hot.queueSize(sid))
+            assertTrue(hot.listControls(sid).isEmpty())
         }
     }
 
@@ -897,16 +989,16 @@ class AcpSessionServiceTest {
             val pending = assertNotNull(store.deriveTailAwaitingAnswer(sid))
             assertEquals(ask, pending)
             assertFalse(pending.arguments.questions.single().isOther)
-            assertIs<AcpSessionStateValue.Detached>(service.getSessionSummary(sid)?.state)
+            assertEquals(AcpSessionStateValue.AwaitingAnswer, service.getSessionSummary(sid)?.state)
             service.submitAcpAskUserAnswer(sid, ask.askId, customAnswer)
             assertEquals(customAnswer, store.readAskLedger(sid).entries.single().answer)
             runCurrent()
             assertTrue(provider.transports.isEmpty())
         }
-        AcpSessionService(backgroundScope, store, InMemoryAcpHotStateBacking(), provider, watchdogIntervalMs = 20L).use { service ->
+        recoveryService(store, InMemoryAcpHotStateBacking { testScheduler.currentTime }, provider).use { service ->
             provider.online = true
             service.onEnvironmentConnected("env-1")
-            advanceTimeBy(100L)
+            tick(100L)
             val transport = assertNotNull(provider.lastTransport)
             assertTrue(transport.promptsReceived.single().contains("\"answers\":[\"After review\"]"))
             assertEquals(1, provider.transports.size)
@@ -1126,20 +1218,20 @@ class AcpSessionServiceTest {
                 clientConfigId = service.registerAgyFixture().id,
                 cwd = "/tmp/work",
             )
-            val initial = service.submitPrompt(created.sessionId, prompt("ask me something"), "ask-native")
+            assertTrue(service.submitPrompt(created.sessionId, prompt("ask me something"), "ask-native").accepted)
             val event = withTimeout(3_000L) { stopped.await() }
             val summary = assertNotNull(service.getSessionSummary(created.sessionId))
             assertEquals(AcpSessionStateValue.AwaitingAnswer, summary.state)
             val pending = assertNotNull(summary.pendingAsk)
-            assertEquals(AcpStopEvent.AwaitingAnswer(created.sessionId, assertNotNull(initial.turnId), pending), event)
+            assertEquals(created.sessionId, assertIs<AcpStopEvent.AwaitingAnswer>(event).sessionId)
+            assertEquals(pending, event.ask)
             assertEquals(AcpAskUserSource.AcpNative, pending.source)
             val question = pending.arguments.questions.single()
             assertEquals("Which branch?", question.question)
             assertTrue(question.isOther)
             assertEquals(listOf("main", "dev"), question.options?.map { it.label })
             val queued = service.submitPrompt(created.sessionId, prompt("later"), "later")
-            assertEquals(AcpSubmitDisposition.Queued, queued.disposition)
-            assertEquals(AcpSubmitStatus.Queued, queued.status)
+            assertTrue(queued.accepted)
             assertEquals(listOf(AcpPromptPart.Text("later")), service.getSessionSummary(created.sessionId)?.pendingInputs?.single()?.parts)
             service.submitAcpAskUserAnswer(created.sessionId, pending.askId, answer(question.id, "main"))
 
@@ -1195,7 +1287,7 @@ class AcpSessionServiceTest {
     }
 
     @Test
-    fun stopClearsQueueAndDisconnectTransitionsToDetachedAndWakesWaiters() = runBlocking {
+    fun stopClearsQueueStaysStoppedOnDisconnectAndWakesWaiters() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val store = InMemoryAcpStore()
@@ -1224,7 +1316,7 @@ class AcpSessionServiceTest {
             val runningState = assertIs<AcpSessionStateValue.Running>(
                 service.getSessionSummary(created.sessionId)!!.state,
             )
-            assertEquals(receipt.turnId, runningState.turnId)
+            assertTrue(receipt.accepted)
 
             // Cannot delete while running.
             assertFailsWith<IllegalStateException> {
@@ -1243,13 +1335,13 @@ class AcpSessionServiceTest {
             )
             assertFalse(alreadyReadyWhileRunning)
 
-            // Stop clears queue and returns to Idle.
+            // Stop clears the queue and wakes the turn's waiters.
             service.stopSession(created.sessionId)
-            awaitCondition { service.getSessionSummary(created.sessionId)?.state is AcpSessionStateValue.Idle && wokeWaiters.isNotEmpty() }
+            awaitCondition { service.getSessionSummary(created.sessionId)?.state == AcpSessionStateValue.Stopped && wokeWaiters.isNotEmpty() }
             assertEquals(0, service.getSessionSummary(created.sessionId)!!.pendingInputCount)
             assertTrue(wokeWaiters.any { it == (created.sessionId to 42) })
 
-            // Level-triggered await check when already Idle with stale turnId returns immediately.
+            // The stale turn ID is now ready.
             val readyNow = service.registerAwaitOrCheckReady(
                 sessionId = created.sessionId,
                 expectedTurnId = runningState.turnId,
@@ -1257,7 +1349,7 @@ class AcpSessionServiceTest {
             )
             assertTrue(readyNow)
 
-            // Rename & archive work; disconnect transitions to Detached(Disconnected).
+            // Rename and archive leave the stopped boundary intact.
             val renamed = service.renameSession(created.sessionId, "Renamed")
             assertEquals("Renamed", renamed.title)
             val archived = service.setArchived(created.sessionId, true)
@@ -1265,9 +1357,9 @@ class AcpSessionServiceTest {
 
             service.onEnvironmentDisconnected("env-1", generation = 1L)
             val afterDisconnect = service.getSessionSummary(created.sessionId)!!
-            assertEquals(AcpSessionStateValue.Detached(AcpDetachReason.Disconnected), afterDisconnect.state)
+            assertEquals(AcpSessionStateValue.Stopped, afterDisconnect.state)
 
-            // Delete now succeeds when detached.
+            // The stopped session can now be deleted.
             service.deleteSession(created.sessionId)
             assertTrue(service.listSessions(includeArchived = true).isEmpty())
         } finally {
@@ -1340,8 +1432,7 @@ class AcpSessionServiceTest {
             assertEquals(AcpSessionStateValue.Attaching, service.getSessionSummary(sid)?.state)
 
             val receipt = service.submitPrompt(sid, prompt("while-attaching"), "while-attaching")
-            assertEquals(AcpSubmitDisposition.Queued, receipt.disposition)
-            assertEquals(AcpSubmitStatus.Queued, receipt.status)
+            assertTrue(receipt.accepted)
             assertEquals(AcpSessionStateValue.Attaching, service.getSessionSummary(sid)?.state)
 
             resumeGate.complete(Unit)
@@ -1366,7 +1457,7 @@ class AcpSessionServiceTest {
             store.appendCommit(sid, AcpCommitType.UserMessage, "{}")
             val ask = service.createAcpAskUser(sid, ContinueArgs)
             store.appendCommit(sid, AcpCommitType.TurnFinished, "{}")
-            hot.enqueueSchedulePrompt(sid, "queued-later", QueuedAcpPrompt("later", prompt("later"), 0L))
+            hot.enqueueScheduleControl(sid, "queued-later", AcpControl.SchedulePrompt("later", "queued-later", 1L, prompt("later"), 0L))
 
             service.keepSessionAlive(sid)
             runCurrent()
@@ -1415,7 +1506,7 @@ private class FakeAcpBridgeProvider(
     private val emitAskQuestionOnFirstPrompt: Boolean = false,
     private val promptBlockGate: CompletableDeferred<Unit>? = null,
     private val agyAcp: Boolean = true,
-    private val failResume: Boolean = false,
+    var failResume: Boolean = false,
     private val blockFirstBridgeOnly: Boolean = false,
     private val resumeGate: CompletableDeferred<Unit>? = null,
     private val advertisePromptAppend: Boolean = false,
