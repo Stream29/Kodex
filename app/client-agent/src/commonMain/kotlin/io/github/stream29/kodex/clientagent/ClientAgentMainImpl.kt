@@ -5,6 +5,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -106,10 +107,15 @@ public actual suspend fun executeClientAgentRun(
     }
 }
 
-private suspend fun runDaemonLoop(
+internal suspend fun runDaemonLoop(
     options: ClientAgentDaemonOptions,
     output: (message: String, error: Boolean) -> Unit,
     env: (String) -> String?,
+    createDaemon: CoroutineScope.(ClientAgentConfig) -> ClientAgentDaemon = { config ->
+        ClientAgentDaemon(this, config, null, null) {
+            ClientAgentAutoUpdater.create(config.backendUrl, it, env)
+        }
+    },
 ): Int = coroutineScope {
     val explicitConfigPath = options.configPath?.trim()?.takeIf(String::isNotEmpty)?.let(::Path)
     if (explicitConfigPath != null) {
@@ -141,7 +147,7 @@ private suspend fun runDaemonLoop(
     )
 
     val signalRegistration = installDaemonShutdownSignalHandler()
-    val daemon = ClientAgentDaemon(config)
+    val daemon = createDaemon(config)
     val statusLogJob = launch {
         daemon.state.collect { state ->
             when (state) {

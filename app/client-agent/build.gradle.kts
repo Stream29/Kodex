@@ -34,6 +34,7 @@ kotlin {
             implementation(project(":utils-shell-client"))
             implementation(project(":utils-shell-client-system"))
             implementation(libs.kaml)
+            implementation(libs.kotlincrypto.sha2)
             implementation(libs.kotlin.logging)
             implementation(libs.ktor.client.core)
             implementation(libs.ktor.client.websockets)

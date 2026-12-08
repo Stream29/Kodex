@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
@@ -13,10 +14,14 @@ import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.response.respond
+import io.ktor.server.routing.RoutingCall
+import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.WebSockets
@@ -46,6 +51,8 @@ internal class MockBackendWsServer(
     val backendInstanceId: BackendInstanceId = BackendInstanceId("backend-test-instance"),
     val heartbeatIntervalMillis: Long = 100L,
     val deadTimeoutMillis: Long = 10_000L,
+    private val manifestHandler: (suspend (RoutingCall) -> Unit)? = null,
+    private val httpUpgradeRejection: HttpStatusCode? = null,
     private val handshakeDecider: (
         authorizationHeader: String?,
         hello: EnvironmentControlFrame.AgentHello,
@@ -68,6 +75,13 @@ internal class MockBackendWsServer(
             maxFrameSize = 32L * 1024L * 1024L
         }
         routing {
+            if (manifestHandler != null) {
+                get(EnvironmentCliManifestPath) { manifestHandler.invoke(call) }
+            }
+            if (httpUpgradeRejection != null) {
+                get(AgentConnectWebSocketPath) { call.respond(httpUpgradeRejection) }
+                return@routing
+            }
             webSocket(AgentConnectWebSocketPath) {
                 val authHeader = call.request.headers[HttpHeaders.Authorization]
                 val firstFrame = incoming.receive() as? Frame.Text ?: return@webSocket

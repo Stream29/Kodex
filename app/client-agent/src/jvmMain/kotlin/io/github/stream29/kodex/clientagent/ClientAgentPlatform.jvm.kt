@@ -32,6 +32,20 @@ public actual fun defaultHostname(): String {
 
 internal actual fun currentExecutableDirectory(): String? = null
 
+internal actual fun currentLauncherTarget(): String? {
+    val os = System.getProperty("os.name").orEmpty().lowercase()
+    val arch = System.getProperty("os.arch").orEmpty().lowercase()
+    val x64 = arch == "amd64" || arch == "x86_64"
+    val arm64 = arch == "aarch64" || arch == "arm64"
+    return when {
+        os == "linux" && x64 -> "linux-x64"
+        os == "linux" && arm64 -> "linux-arm64"
+        (os.startsWith("mac") || os == "darwin") && arm64 -> "macos-arm64"
+        os.startsWith("windows") && x64 -> "windows-x64"
+        else -> null
+    }
+}
+
 internal actual fun installDaemonShutdownSignalHandler(): AutoCloseable {
     jvmShutdownRequested.set(false)
     val hook = Thread { jvmShutdownRequested.set(true) }

@@ -42,12 +42,14 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.ClosedSendChannelException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -82,6 +84,9 @@ public actual class ClientAgentDaemon internal constructor(
     public actual val config: ClientAgentConfig,
     suppliedExecutor: ClientAgentExecutor?,
     suppliedHttpClient: HttpClient?,
+    createAutoUpdater: (HttpClient) -> ClientAgentAutoUpdater? = {
+        ClientAgentAutoUpdater.create(config.backendUrl, it, ::environmentVariable)
+    },
 ) : CoroutineScope, AutoCloseable {
     private val daemonScope: CoroutineScope = parentScope.supervisorChildScope()
     public actual override val coroutineContext: CoroutineContext = daemonScope.coroutineContext
@@ -100,39 +105,25 @@ public actual class ClientAgentDaemon internal constructor(
         maxFrameBytes = config.capabilities.maxFrameBytes.toLong(),
     )
 
-    private val lifecycleMutex: Mutex = Mutex()
+    private val autoUpdater = createAutoUpdater(httpClient)
 
     private val mutableState: MutableStateFlow<ClientAgentSessionState> =
         MutableStateFlow(ClientAgentSessionState.Disconnected)
     public actual val state: StateFlow<ClientAgentSessionState> = mutableState.asStateFlow()
 
-    private var supervisorJob: Job? = null
-    private var activeSessionJob: Job? = null
     private var stdioMcpHost: ClientAgentStdioMcpHost? = null
     private var acpHost: ClientAgentAcpHost? = null
-    private var shuttingDown: Boolean = false
-    private var drainReason: String? = null
-
-    public actual fun start() {
-        if (shuttingDown || supervisorJob != null) return
-        supervisorJob = daemonScope.launch {
-            runConnectionLoop()
-        }
-    }
-
-    public actual suspend fun shutdown(reason: String) {
-        val jobToJoin = lifecycleMutex.withLock {
-            if (shuttingDown) {
-                supervisorJob
-            } else {
-                shuttingDown = true
-                drainReason = reason
-                activeSessionJob?.cancel(CancellationException("Graceful shutdown: $reason"))
-                supervisorJob
-            }
-        }
+    private val drainReason = MutableStateFlow<String?>(null)
+    private val supervisorJob = daemonScope.launch(start = CoroutineStart.LAZY) {
         try {
-            jobToJoin?.join()
+            coroutineScope {
+                val connectionJob = launch {
+                    if (drainReason.value == null) runConnectionLoop()
+                }
+                drainReason.first { it != null }
+                // The scope waits for both connected work and upgrades between sessions to be cancelled.
+                connectionJob.cancel()
+            }
         } finally {
             withContext(NonCancellable) {
                 finalizeResources()
@@ -140,29 +131,23 @@ public actual class ClientAgentDaemon internal constructor(
         }
     }
 
+    public actual fun start() {
+        supervisorJob.start()
+    }
+
+    public actual suspend fun shutdown(reason: String) {
+        requestShutdown(reason)
+        supervisorJob.join()
+    }
+
     public actual override fun close() {
-        if (!shuttingDown) {
-            shuttingDown = true
-            drainReason = "shutdown"
-            activeSessionJob?.cancel(CancellationException("Daemon closed"))
-        }
-        if (supervisorJob == null || supervisorJob?.isCompleted == true) {
-            stdioMcpHost?.releaseConfigurationNow()
-            stdioMcpHost = null
-            if (ownsHttpClient) {
-                runCatching { httpClient.close() }
-            }
-            if (ownsExecutor) {
-                runCatching { executor.close() }
-            }
-            mutableState.value = ClientAgentSessionState.Closed
-            daemonScope.cancel()
-        } else {
-            daemonScope.launch {
-                runCatching { supervisorJob?.join() }
-                finalizeResources()
-            }
-        }
+        requestShutdown("shutdown")
+    }
+
+    // Session work can request the same graceful shutdown without joining its own supervisor.
+    private fun requestShutdown(reason: String) {
+        drainReason.compareAndSet(null, reason)
+        supervisorJob.start()
     }
 
     private suspend fun finalizeResources() {
@@ -178,49 +163,50 @@ public actual class ClientAgentDaemon internal constructor(
     }
 
     private suspend fun runConnectionLoop() {
+        var reconnecting = false
         try {
-            while (!shuttingDown) {
-                currentCoroutineContext().ensureActive()
-                mutableState.value = ClientAgentSessionState.Connecting
-                var reconnectReason: String? = null
-                var terminalRejection: ClientAgentSessionState.Rejected? = null
-
-                val sessionJob = daemonScope.launch {
-                    try {
-                        runSingleSession()
-                    } catch (rejected: HandshakeTerminalRejection) {
-                        terminalRejection = ClientAgentSessionState.Rejected(rejected.code, rejected.reason)
-                    } catch (cancelled: CancellationException) {
-                        if (!shuttingDown) {
-                            reconnectReason = cancelled.message ?: "Session interrupted"
-                        }
-                    } catch (failure: Throwable) {
-                        val httpRejection = classifyHttpUpgradeRejection(failure)
-                        if (httpRejection != null) {
-                            terminalRejection = httpRejection
-                        } else if (failure is Error) {
-                            throw failure
-                        } else {
-                            reconnectReason = failure.message ?: failure::class.simpleName ?: "Connection error"
-                            DaemonLogger.warn(failure) {
-                                "ClientAgentDaemon (${config.environmentId}) connection error: $reconnectReason"
-                            }
-                        }
-                    }
-                }
-                activeSessionJob = sessionJob
-                sessionJob.join()
-                activeSessionJob = null
-
-                if (terminalRejection != null) {
-                    mutableState.value = terminalRejection
+            while (drainReason.value == null) {
+                if (reconnecting && autoUpdater?.checkBeforeReconnect() == true) {
+                    requestShutdown(AutoUpdateDrainReason)
                     return
                 }
-                if (shuttingDown) {
+                currentCoroutineContext().ensureActive()
+                if (drainReason.value != null) return
+                mutableState.value = ClientAgentSessionState.Connecting
+                var reconnectReason: String? = null
+                val terminalRejection = try {
+                    runSingleSession()
+                    null
+                } catch (rejected: HandshakeTerminalRejection) {
+                    ClientAgentSessionState.Rejected(rejected.code, rejected.reason)
+                } catch (cancelled: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    reconnectReason = cancelled.message ?: "Session interrupted"
+                    null
+                } catch (failure: Exception) {
+                    classifyHttpUpgradeRejection(failure) ?: run {
+                        reconnectReason = failure.message ?: failure::class.simpleName ?: "Connection error"
+                        DaemonLogger.warn(failure) {
+                            "ClientAgentDaemon (${config.environmentId}) connection error: $reconnectReason"
+                        }
+                        null
+                    }
+                }
+
+                if (drainReason.value != null) return
+                if (terminalRejection != null) {
+                    if (terminalRejection.code == HandshakeErrorCode.UNSUPPORTED_PROTOCOL &&
+                        autoUpdater?.checkAndStageUpgrade(force = true) == true
+                    ) {
+                        requestShutdown(AutoUpdateDrainReason)
+                    } else if (drainReason.value == null) {
+                        mutableState.value = terminalRejection
+                    }
                     return
                 }
                 val reason = reconnectReason ?: "Connection closed"
                 mutableState.value = ClientAgentSessionState.Reconnecting(reason)
+                reconnecting = true
                 delay(config.reconnectDelayMillis)
             }
         } finally {
@@ -229,10 +215,6 @@ public actual class ClientAgentDaemon internal constructor(
                 stdioMcpHost = null
                 runCatching { acpHost?.shutdownAndJoin() }
                 acpHost = null
-                if (shuttingDown) {
-                    runCatching { executor.cleanupDisconnected() }
-                    mutableState.value = ClientAgentSessionState.Closed
-                }
             }
         }
     }
@@ -339,6 +321,13 @@ public actual class ClientAgentDaemon internal constructor(
                 generation = welcome.connectionGeneration,
             )
 
+            if (autoUpdater != null) {
+                callsScope.launch {
+                    autoUpdater.awaitOnlineUpgrade()
+                    requestShutdown(AutoUpdateDrainReason)
+                }
+            }
+
             var lastPeerActivity = TimeSource.Monotonic.markNow()
             val heartbeatInterval = welcome.heartbeatIntervalMillis.coerceAtLeast(25L)
             val deadTimeout = welcome.deadTimeoutMillis.coerceAtLeast(50L)
@@ -439,7 +428,7 @@ public actual class ClientAgentDaemon internal constructor(
         } finally {
             withContext(NonCancellable) {
                 callsScope.cancel()
-                val draining = drainReason
+                val draining = drainReason.value
                 withTimeoutOrNull(SocketShutdownTimeoutMillis) {
                     if (draining != null && activeGeneration != null) {
                         runCatching {
@@ -779,6 +768,7 @@ internal fun httpBaseUrlFromAgentBackendUrl(backendUrl: String): String? =
     }.getOrNull()
 
 private val DaemonLogger = KotlinLogging.logger {}
+private const val AutoUpdateDrainReason = "auto-update"
 private const val ConnectTimeoutMillis: Long = 10_000L
 private const val HandshakeTimeoutMillis: Long = 15_000L
 private const val SocketShutdownTimeoutMillis: Long = 1_000L

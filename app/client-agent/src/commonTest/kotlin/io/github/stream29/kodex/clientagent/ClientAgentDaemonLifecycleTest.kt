@@ -520,7 +520,8 @@ class ClientAgentDaemonLifecycleTest {
                     callId = startCall,
                     agentId = null,
                     operation = EnvironmentOperation.ExecCommand(
-                        command = "printf 'before\\n'; sleep 0.25; printf 'stream-chunk\\n'; read line && printf 'done:%s\\n' \"\$line\"",
+                        command = "printf 'before\\n'; while [ ! -f emit-stream-chunk ]; do sleep 0.05; done; " +
+                            "printf 'stream-chunk\\n'; read line && printf 'done:%s\\n' \"\$line\"",
                         workingDirectory = tempDir.toString(),
                         tty = false,
                         yieldTimeMillis = 100L,
@@ -533,6 +534,8 @@ class ClientAgentDaemonLifecycleTest {
                 val sessionId = assertNotNull(startedShell.sessionId)
                 val nonce = assertNotNull(startedShell.registrationNonce)
 
+                // Release the chunk only once the shell has been promoted to a background session.
+                SystemCoroutineFileSystem.writeString(Path(tempDir, "emit-stream-chunk"), "")
                 val streamedText = buildString {
                     var chunk = server.awaitTerminalOutputPush(envId)
                     assertEquals(sessionId, chunk.sessionId)
