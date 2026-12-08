@@ -1,9 +1,14 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import kotlinx.coroutines.CancellationException
 import kotlin.test.assertEquals
 import kotlin.test.assertSame
+import kotlin.test.assertContains
 
 val cliFailureBoundaryTest by testSuite {
     test("successful invocation does not log or print") {
@@ -29,6 +34,17 @@ val cliFailureBoundaryTest by testSuite {
         }
         assertEquals(1, code)
         assertEquals(listOf("Unable to run Kodex: startup failed"), output)
+    }
+
+    test("startup rejection retains route, error code, and request ID in stderr") {
+        val output = mutableListOf<String>()
+        val failure = BusinessCallException(
+            BusinessCallFailure.Reported(BusinessError(BusinessErrorCode.UNAUTHENTICATED, "startup-request")),
+            "G01",
+        )
+        val result = runCliSafely({}, { output += it }) { throw failure }
+        assertEquals(1, result)
+        assertContains(output.single(), "[G01] HTTP 401 UNAUTHENTICATED requestId=startup-request")
     }
 
     test("early initialization failure retains fallback diagnostic") {

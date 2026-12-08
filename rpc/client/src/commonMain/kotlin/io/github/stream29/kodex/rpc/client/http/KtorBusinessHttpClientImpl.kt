@@ -111,7 +111,8 @@ private class KtorBusinessTransport(
                     awaitCancellation()
                 }
             } catch (failure: Exception) {
-                headers.completeExceptionally(BusinessTransportUnavailable())
+                if (failure is CancellationException) headers.completeExceptionally(failure)
+                else headers.completeExceptionally(BusinessTransportUnavailable("${request.method} ${request.target} failed", failure))
                 currentCoroutineContext().ensureActive()
                 if (failure is CancellationException) throw failure
             } finally {
@@ -138,9 +139,10 @@ private class KtorBusinessReply(
         var count: Int
         do { count = body.readAvailable(destination, offset, length) } while (count == 0)
         count
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
         currentCoroutineContext().ensureActive()
-        throw BusinessTransportUnavailable()
+        if (failure is CancellationException) throw failure
+        throw BusinessTransportUnavailable("Stream read failed (HTTP $status)", failure)
     }
 
     override fun close() {

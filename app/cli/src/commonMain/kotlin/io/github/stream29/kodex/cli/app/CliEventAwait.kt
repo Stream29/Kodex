@@ -38,6 +38,7 @@ internal suspend fun awaitCliEvents(
     suspend fun awaitResult(): AwaitEventsResult? {
         var reconnects = 0
         var backoff = 100.milliseconds
+        var transientFailure: BusinessCallException? = null
         while (true) {
             currentCoroutineContext().ensureActive()
             val remaining = remainingTime()
@@ -51,7 +52,6 @@ internal suspend fun awaitCliEvents(
                 request
             }
 
-            var transientFailure: BusinessCallException? = null
             val result = try {
                 global.awaitEvents(attempt).firstOrNull()
             } catch (failure: BusinessCallException) {
@@ -67,7 +67,10 @@ internal suspend fun awaitCliEvents(
             if (timeLeft != null && timeLeft <= Duration.ZERO) return null
             if (result != null) return result
             if (reconnects == EventReconnectLimit) {
-                throw IllegalStateException("Event wait could not reconnect after $reconnects retries.", transientFailure)
+                throw IllegalStateException(
+                    "Event wait could not reconnect after $reconnects retries.".withFailureDiagnostic(transientFailure),
+                    transientFailure,
+                )
             }
             delay(if (timeLeft == null) backoff else minOf(backoff, timeLeft))
             reconnects++

@@ -86,7 +86,8 @@ internal suspend fun executeAcpCommand(
                 throw cancelled
             } catch (failure: Exception) {
                 throw IllegalStateException(
-                    "No ACP submit receipt. Check `kodex acp status --session ${sessionId.value} --command-id $commandId` before resending.",
+                    "No ACP submit receipt. Check `kodex acp status --session ${sessionId.value} --command-id $commandId` before resending."
+                        .withFailureDiagnostic(failure),
                     failure,
                 )
             }
@@ -159,7 +160,7 @@ private inline fun <T> reportAcpClientConfigConflict(message: String, block: () 
 } catch (failure: BusinessCallException) {
     val reported = failure.failure as? BusinessCallFailure.Reported
     if (reported?.error?.code == BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT) {
-        throw IllegalStateException(message, failure)
+        throw IllegalStateException(message.withFailureDiagnostic(failure), failure)
     }
     throw failure
 }

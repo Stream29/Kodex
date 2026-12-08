@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpClientDeadlineGrace
@@ -87,7 +86,7 @@ private sealed interface MuxTerminal {
     data object Eof : MuxTerminal
     data class SubError(val error: BusinessError) : MuxTerminal
     data class StreamRejected(val rejected: RejectedReply) : MuxTerminal
-    data object TransportLost : MuxTerminal
+    data class TransportLost(val reason: String, val cause: Throwable? = null) : MuxTerminal
 }
 
 private sealed interface MuxStep {
@@ -118,7 +117,8 @@ private class ActiveClientSub(
     }
 }
 
-private class StreamResetSignal : Exception()
+private class StreamResetSignal(cause: Throwable) :
+    Exception("Multiplexed stream reset after subscription update failed: ${cause.message}", cause)
 private class IdleStreamCloseSignal : Exception()
 
 internal class ClientSubscriptionMultiplexer(
@@ -153,7 +153,7 @@ internal class ClientSubscriptionMultiplexer(
                 closed = true
                 wakeup.close()
                 for (sub in subs.values) {
-                    sub.terminal = MuxTerminal.TransportLost
+                    sub.terminal = MuxTerminal.TransportLost("Multiplexer closed")
                     sub.wake.trySend(Unit)
                     sub.closeWake()
                 }
@@ -208,18 +208,18 @@ internal class ClientSubscriptionMultiplexer(
                 when (step) {
                     MuxStep.Wait -> {
                         val waitWindow = if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow())
-                        timed(waitWindow) { sub.wake.receiveCatching() }
+                        timed(waitWindow, "waiting for multiplexed ${route.id} frame") { sub.wake.receiveCatching() }
                     }
                     MuxStep.Keepalive -> {
                         if (ready && first.elapsedNow() >= BusinessSseKeepaliveInterval) healthy()
                     }
                     is MuxStep.Item -> {
                         val decoded: R = if (route.response == BusinessHttpResponse.Text) {
-                            val textPayload = step.payload as? MuxPayload.Text ?: invalidReply()
+                            val textPayload = step.payload as? MuxPayload.Text ?: invalidReply("Expected multiplexed text payload")
                             @Suppress("UNCHECKED_CAST")
                             textPayload.text as R
                         } else {
-                            val snapPayload = step.payload as? MuxPayload.Snapshot ?: invalidReply()
+                            val snapPayload = step.payload as? MuxPayload.Snapshot ?: invalidReply("Expected multiplexed snapshot")
                             decodeReply { BusinessJson.decodeFromElement(route.responseSerializer, snapPayload.element) }
                         }
                         ready = true
@@ -230,12 +230,12 @@ internal class ClientSubscriptionMultiplexer(
                         serverFinished = true
                         when (val term = step.terminal) {
                             MuxTerminal.Eof -> {
-                                if (!finite) throw BusinessTransportUnavailable()
+                                if (!finite) throw BusinessTransportUnavailable("Multiplexed stream closed unexpectedly (EOF)")
                                 return true
                             }
                             is MuxTerminal.SubError -> throw validateSubError(route, sub.requestId, term.error)
                             is MuxTerminal.StreamRejected -> throw term.rejected
-                            MuxTerminal.TransportLost -> throw BusinessTransportUnavailable()
+                            is MuxTerminal.TransportLost -> throw BusinessTransportUnavailable(term.reason, term.cause)
                         }
                     }
                 }
@@ -274,7 +274,7 @@ internal class ClientSubscriptionMultiplexer(
             sub.keepalivePending = false
             return MuxStep.Keepalive
         }
-        if (sub.closed) return MuxStep.Done(MuxTerminal.TransportLost)
+        if (sub.closed) return MuxStep.Done(MuxTerminal.TransportLost("Multiplexed subscription closed"))
         return MuxStep.Wait
     }
 
@@ -286,7 +286,7 @@ internal class ClientSubscriptionMultiplexer(
         if (error.requestId != expectedRequestId ||
             (error.code !in CommonErrors && error.code !in route.domainErrors)
         ) {
-            invalidReply()
+            invalidReply("Inconsistent multiplexed error ${error.code} (requestId=${error.requestId}, expected $expectedRequestId)")
         }
         return RejectedReply(error, transient = error.code == BusinessErrorCode.UNAVAILABLE)
     }
@@ -328,14 +328,12 @@ internal class ClientSubscriptionMultiplexer(
                 continue
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: StreamResetSignal) {
-                notifyAllSubsAndClear(MuxTerminal.TransportLost)
-            } catch (_: BusinessTransportUnavailable) {
-                notifyAllSubsAndClear(MuxTerminal.TransportLost)
             } catch (rejected: RejectedReply) {
                 notifyAllSubsAndClear(MuxTerminal.StreamRejected(rejected))
-            } catch (_: Throwable) {
-                notifyAllSubsAndClear(MuxTerminal.TransportLost)
+            } catch (failure: Throwable) {
+                notifyAllSubsAndClear(MuxTerminal.TransportLost(
+                    failure.message ?: "Multiplexed stream lost (${failure::class.simpleName})", failure,
+                ))
             }
         }
     }
@@ -363,9 +361,11 @@ internal class ClientSubscriptionMultiplexer(
         val firstBudget = openRoute.wait + BusinessHttpClientDeadlineGrace
         val idle = checkNotNull(openRoute.budget.streamIdleTimeout)
 
-        val reply = timed(firstBudget) { transport.open(this, request) }
+        val reply = timed(firstBudget, "opening multiplexed stream") { transport.open(this, request) }
         reply.use {
-            timed(firstBudget - first.elapsedNow()) { reply.requireSuccess(openRoute, request) }
+            timed(firstBudget - first.elapsedNow(), "validating multiplexed stream response") {
+                reply.requireSuccess(openRoute, request)
+            }
             val reader = SseReader(reply)
             val streamRef = awaitOpenedFrame(openRoute, request, reply, reader, firstBudget - first.elapsedNow())
 
@@ -402,15 +402,16 @@ internal class ClientSubscriptionMultiplexer(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (callFailure: BusinessCallException) {
-                        val reported = (callFailure.failure as? BusinessCallFailure.Reported)?.error
+                        val reported = callFailure.reportedError
                         if (reported != null &&
-                            (reported.code == BusinessErrorCode.UNAUTHENTICATED || reported.code == BusinessErrorCode.FORBIDDEN)
+                            reported.code in setOf(BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.FORBIDDEN, BusinessErrorCode.BUSY)
                         ) {
-                            throw RejectedReply(reported, transient = false)
+                            throw RejectedReply(reported, transient = false, detail = "Multiplexed subscription update rejected",
+                                cause = callFailure)
                         }
-                        throw StreamResetSignal()
-                    } catch (_: Throwable) {
-                        throw StreamResetSignal()
+                        throw StreamResetSignal(callFailure)
+                    } catch (failure: Throwable) {
+                        throw StreamResetSignal(failure)
                     }
                 }
             }
@@ -452,7 +453,7 @@ internal class ClientSubscriptionMultiplexer(
                 null -> continue
                 is BusinessSseFrame.Error -> throw reportedError(openRoute, request, reply, decoded.error, committed = true)
                 is BusinessSseFrame.Value -> {
-                    val opened = decoded.value as? SubscriptionStreamFrame.Opened ?: invalidReply()
+                    val opened = decoded.value as? SubscriptionStreamFrame.Opened ?: invalidReply("Expected multiplexed Opened frame")
                     return opened.streamRef
                 }
             }
@@ -472,7 +473,7 @@ internal class ClientSubscriptionMultiplexer(
         var needWakeUpdater = false
         mutex.withLock {
             when (packet) {
-                is SubscriptionStreamFrame.Opened -> invalidReply()
+                is SubscriptionStreamFrame.Opened -> invalidReply("Received duplicate multiplexed Opened frame")
                 is SubscriptionStreamFrame.Snapshot -> {
                     val sub = subs[packet.subId] ?: return
                     if (sub.conflatable) {
@@ -488,7 +489,7 @@ internal class ClientSubscriptionMultiplexer(
                 }
                 is SubscriptionStreamFrame.Text -> {
                     val sub = subs[packet.subId] ?: return
-                    if (sub.conflatable) invalidReply()
+                    if (sub.conflatable) invalidReply("Received text for a multiplexed snapshot subscription")
                     if (sub.orderedQueue.size >= MaxOrderedSubQueueSize) {
                         evictOverflowedLocked(sub, sentOnStream)
                         needWakeUpdater = true
@@ -522,7 +523,7 @@ internal class ClientSubscriptionMultiplexer(
             pendingUnsubscribe.add(sub.subId)
         }
         sub.orderedQueue.clear()
-        sub.terminal = MuxTerminal.TransportLost
+        sub.terminal = MuxTerminal.TransportLost("Multiplexed subscription exceeded $MaxOrderedSubQueueSize queued frames")
         sub.wake.trySend(Unit)
         sub.closeWake()
     }

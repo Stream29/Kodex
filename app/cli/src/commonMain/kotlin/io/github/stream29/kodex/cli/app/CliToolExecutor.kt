@@ -238,8 +238,10 @@ internal suspend fun dispatchCliWithToolRpc(
                         currentCoroutineContext().ensureActive()
                         exitCode?.let { return@invokeTool it } // A known reply survives connection teardown failure.
                         if (entered) throw failure
-                        val reason = (failure as? MissingCloudBackendConfigurationException)?.message
-                            ?: "Could not connect to the selected backend."
+                        val reason = when (failure) {
+                            is MissingCloudBackendConfigurationException, is BusinessCallException -> failure.message
+                            else -> null
+                        } ?: "Could not connect to the selected backend."
                         if (toolLeaf is AgentSqlCommand) return@invokeTool writeAgentSqlError(
                             AgentSqlError.UNAVAILABLE, reason,
                         ) { output(it, false) }
@@ -800,7 +802,8 @@ private suspend inline fun <T> withRootScheduleTarget(agentId: AgentId, call: ()
     val error = (failure.failure as? BusinessCallFailure.Reported)?.error
     if (error?.code == BusinessErrorCode.INVALID_SCHEDULE && error.effect == BusinessEffect.NotApplied) {
         throw IllegalArgumentException(
-            "Invalid schedule for Agent ${agentId.value}: schedules require a root Session and a valid trigger.",
+            "Invalid schedule for Agent ${agentId.value}: schedules require a root Session and a valid trigger."
+                .withFailureDiagnostic(failure),
             failure,
         )
     }
@@ -1169,36 +1172,38 @@ private suspend fun executeSessionAgentOperation(
     } catch (rejected: OperationRejected) {
         return fail(rejected.code, rejected.diagnostic, CliOperationOutcome.Rejected)
     } catch (failure: BusinessCallException) {
+        fun failWithDiagnostic(code: String, message: String, outcome: CliOperationOutcome): Int =
+            fail(code, message.withFailureDiagnostic(failure), outcome)
         val reported = (failure.failure as? BusinessCallFailure.Reported)?.error
         if (reported?.code == BusinessErrorCode.SUBAGENT_NOTICE_FAILED) {
             phase = "notify"
-            return fail("completion_notice_failed", "Completion was recorded, but notifying the parent failed.", CliOperationOutcome.Failed)
+            return failWithDiagnostic("completion_notice_failed", "Completion was recorded, but notifying the parent failed.", CliOperationOutcome.Failed)
         }
         if (reported != null && reported.effect == BusinessEffect.NotApplied) {
             when (reported.code) {
                 BusinessErrorCode.ASK_ALREADY_ANSWERED ->
-                    return fail("already_answered", "The question has already been answered.", CliOperationOutcome.Rejected)
+                    return failWithDiagnostic("already_answered", "The question has already been answered.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.ASK_NOT_FOUND ->
-                    return fail("ask_not_found", "The question does not exist on the target ${if (acpSessionId != null) "ACP session" else "Agent"}.", CliOperationOutcome.Rejected)
+                    return failWithDiagnostic("ask_not_found", "The question does not exist on the target ${if (acpSessionId != null) "ACP session" else "Agent"}.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.SESSION_NOT_FOUND ->
-                    return fail("target_not_found", "The target does not exist.", CliOperationOutcome.Rejected)
+                    return failWithDiagnostic("target_not_found", "The target does not exist.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.AGENT_NOT_FOUND ->
-                    return fail("target_not_found", "The target Agent does not exist.", CliOperationOutcome.Rejected)
+                    return failWithDiagnostic("target_not_found", "The target Agent does not exist.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS ->
-                    return fail("session_has_running_subagents", "The Session has running subagents and was not deleted.", CliOperationOutcome.Rejected)
+                    return failWithDiagnostic("session_has_running_subagents", "The Session has running subagents and was not deleted.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.AGENT_NOT_ACTIVE ->
-                    return fail("agent_not_active", "The target Agent is no longer active.", CliOperationOutcome.Rejected)
+                    return failWithDiagnostic("agent_not_active", "The target Agent is no longer active.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.AGENT_COMPLETED ->
-                    return fail("agent_completed", "The completed Agent does not accept new work.", CliOperationOutcome.Rejected)
+                    return failWithDiagnostic("agent_completed", "The completed Agent does not accept new work.", CliOperationOutcome.Rejected)
                 BusinessErrorCode.FORBIDDEN ->
-                    return fail("forbidden", "The selected credential is not authorized for this operation.", CliOperationOutcome.Rejected)
+                    return failWithDiagnostic("forbidden", "The selected credential is not authorized for this operation.", CliOperationOutcome.Rejected)
                 else -> Unit
             }
         }
         return when {
-            phase == "input" -> fail("invalid_input", "Input must be valid, nonempty UTF-8 in the required format.", CliOperationOutcome.Rejected)
-            mutationStarted -> fail("result_unknown", "The selected backend did not confirm the operation. Do not replay it blindly.", CliOperationOutcome.Unknown)
-            else -> fail("operation_failed", "The selected backend did not complete this operation.", CliOperationOutcome.Failed)
+            phase == "input" -> failWithDiagnostic("invalid_input", "Input must be valid, nonempty UTF-8 in the required format.", CliOperationOutcome.Rejected)
+            mutationStarted -> failWithDiagnostic("result_unknown", "The selected backend did not confirm the operation. Do not replay it blindly.", CliOperationOutcome.Unknown)
+            else -> failWithDiagnostic("operation_failed", "The selected backend did not complete this operation.", CliOperationOutcome.Failed)
         }
     } catch (failure: Throwable) {
         if (failure is Error) throw failure

@@ -307,6 +307,6 @@ private fun mcpOAuthFailureMessage(failure: Throwable, serverName: String, isLog
             BusinessErrorCode.OAUTH_BUSY -> "An OAuth authorization attempt is already active for MCP server '$serverName'."
             BusinessErrorCode.INVALID_OAUTH_TARGET ->
                 "MCP server '$serverName' does not support OAuth login (ensure it is a Streamable HTTP server configured with --oauth)."
-            else -> "MCP ${if (isLogout) "logout" else "login"} rejected (${reported.code})."
-        }
+            else -> "MCP ${if (isLogout) "logout" else "login"} rejected."
+        }.withFailureDiagnostic(failure)
     }

@@ -42,9 +42,9 @@ internal suspend fun executeAgentSql(
         if (reported != null && (reported.code == BusinessErrorCode.FORBIDDEN ||
                 reported.code == BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER)
         ) {
-            return writeAgentSqlError(AgentSqlError.DENIED, "Agent SQL requires the local backend credential.", write)
+            return writeAgentSqlError(AgentSqlError.DENIED, "Agent SQL requires the local backend credential.".withFailureDiagnostic(failure), write)
         }
-        return writeAgentSqlError(AgentSqlError.UNAVAILABLE, "The selected backend did not return an SQL result.", write)
+        return writeAgentSqlError(AgentSqlError.UNAVAILABLE, checkNotNull(failure.message), write)
     } catch (failure: Throwable) {
         if (failure is Error) throw failure
         currentCoroutineContext().ensureActive()

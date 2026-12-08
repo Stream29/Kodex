@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
@@ -52,7 +53,9 @@ internal interface SessionHttpAttempts : BusinessHttpClient {
 public class InvalidSessionHttpReply internal constructor(
     public val routeId: String,
     public val requestId: String,
-) : Exception("Invalid backend response ($routeId, request $requestId).")
+    detail: String?,
+    cause: Throwable?,
+) : Exception("Invalid backend response ($routeId, request $requestId)" + (detail?.let { ": $it" } ?: ""), cause)
 
 /** Engine integration only. Must not redirect, perform auth challenges, or retry an ambiguous send. */
 public interface BusinessHttpTransport {
@@ -86,10 +89,16 @@ public interface BusinessHttpReply : AutoCloseable {
     override fun close()
 }
 
-/** Sent status is unknown; don't attach engine causes (they may contain wire data). */
-public class BusinessTransportUnavailable : Exception("Business HTTP transport unavailable")
+/** Sent status is unknown; diagnostics may include engine and wire data. */
+public class BusinessTransportUnavailable(
+    message: String = "HTTP transport error",
+    cause: Throwable? = null,
+) : Exception(message, cause)
 
 public expect fun businessHttpClient(transport: BusinessHttpTransport): BusinessHttpClient
+
+/** Observes validated call failures before a domain adapter can translate them. Never retries or changes the outcome. */
+public expect fun BusinessHttpClient.withFailureObserver(onFailure: (BusinessCallException) -> Unit): BusinessHttpClient
 
 /**
  * Multiplexes snapshot, OAuth, and active-text subscriptions onto a single shared SSE stream

@@ -117,8 +117,8 @@ val cloudAcpLocalCliAuthTest by testSuite(
                 }
                 val envList = listOf("environment", "list")
                 val rejected = f.child(sid, envList).failure()
-                assertContains(rejected, "Business call failed")
-                assertEquals(f.shell(envList).failure(), rejected)
+                assertContains(rejected, "UNAUTHENTICATED")
+                assertContains(f.shell(envList).failure(), "UNAUTHENTICATED")
                 f.replaceLogin()
                 assertContains(f.child(sid, listOf("environment", "list")).success(), "Native ACP fixture")
                 assertEquals(original, f.bridge(sid))

@@ -38,6 +38,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertContains
+import kotlin.test.assertTrue
 
 class MultiplexedBusinessHttpClientTest {
     private val streamRef = SubscriptionStreamRef("AAAAAAAAAAAAAAAAAAAAAA")
@@ -45,6 +47,72 @@ class MultiplexedBusinessHttpClientTest {
     private val agentId = AgentId(37)
     private val badAgentId = AgentId(99)
     private val textKey = TextKey("AAAAAAAAAAAAAAAAAAAAAg")
+
+    @Test
+    fun multiplexedSubEofNamesTheSubscriptionAndTheReason() = runTest {
+        val route = AgentBusinessRoutes.getStateFlow
+        val transport = object : BusinessHttpTransport {
+            override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
+                val sub = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
+                    .subscriptions.single()
+                val frames = Channel<String>(2)
+                frames.trySend(frame(SubscriptionStreamFrame.Opened(streamRef)))
+                frames.trySend(frame(SubscriptionStreamFrame.SubEof(sub.subId)))
+                return StreamingReply(200, BusinessSseContentType, request.requestId, frames)
+            }
+        }
+        withMultiplexedBusinessHttpClient(transport) { http ->
+            val failure = assertFailsWith<BusinessCallException> {
+                (http as SessionHttpAttempts).observeOnce(route, BusinessParameters.Agent(agentId), Unit) {}.toList()
+            }
+            assertEquals(BusinessCallFailure.Transient, failure.failure)
+            assertContains(failure.message.orEmpty(), "[${route.id}]")
+            assertContains(failure.message.orEmpty(), "Multiplexed stream closed unexpectedly (EOF)")
+        }
+    }
+
+    @Test
+    fun failedSubscriptionUpdatePreservesPhysicalFailureAndUnderlyingCause() = runTest {
+        val route = AgentBusinessRoutes.getStateFlow
+        val coreReady = CompletableDeferred<Unit>()
+        val rootCause = IllegalStateException("write to subscription socket failed")
+        val transport = object : BusinessHttpTransport {
+            override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
+                if (request.target.endsWith("/update")) throw BusinessTransportUnavailable("connection reset", rootCause)
+                val sub = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
+                    .subscriptions.single()
+                val frames = Channel<String>(2)
+                frames.trySend(frame(SubscriptionStreamFrame.Opened(streamRef)))
+                frames.trySend(frame(SubscriptionStreamFrame.Snapshot(
+                    sub.subId, BusinessJson.encodeToElement(route.responseSerializer, AgentStateSnapshot.AssistantMessage),
+                )))
+                return StreamingReply(200, BusinessSseContentType, request.requestId, frames)
+            }
+        }
+        withMultiplexedBusinessHttpClient(transport) { http ->
+            val attempts = http as SessionHttpAttempts
+            val first = async {
+                assertFailsWith<BusinessCallException> {
+                    attempts.observeOnce(route, BusinessParameters.Agent(agentId), Unit) {}.collect {
+                        coreReady.complete(Unit)
+                    }
+                }
+            }
+            coreReady.await()
+            val second = assertFailsWith<BusinessCallException> {
+                attempts.observeOnce(route, BusinessParameters.Agent(badAgentId), Unit) {}.toList()
+            }
+            for (failure in listOf(first.await(), second)) {
+                assertContains(failure.message.orEmpty(), "[${route.id}]")
+                assertContains(failure.message.orEmpty(), "Multiplexed stream reset after subscription update failed")
+                assertContains(failure.message.orEmpty(), "write to subscription socket failed")
+                assertTrue(generateSequence<Throwable>(failure) { it.cause }.any { it === rootCause })
+            }
+        }
+    }
+
+    private fun frame(value: SubscriptionStreamFrame) =
+        BusinessSse.frame(BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer(), value)
 
     @Test
     fun multiplexesConcurrentSubscriptionsIsolatesSubErrorAndConflatesSlowSnapshots() = runTest {

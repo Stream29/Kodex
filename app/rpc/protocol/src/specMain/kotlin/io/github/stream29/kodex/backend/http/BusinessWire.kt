@@ -114,7 +114,50 @@ public sealed interface BusinessCallFailure {
 }
 
 /** Failure carrier for transport adapters, not a substitute for domain result values. */
-public class BusinessCallException(public val failure: BusinessCallFailure) : Exception("Business call failed")
+public class BusinessCallException(
+    public val failure: BusinessCallFailure,
+    public val routeId: String? = null,
+    public val detail: String? = null,
+    cause: Throwable? = null,
+    /** Validated rejection, when known; it does not establish the effect of an ambiguous command. */
+    public val reportedError: BusinessError? = (failure as? BusinessCallFailure.Reported)?.error,
+) : Exception(formatBusinessCallFailureMessage(failure, routeId, detail, cause), cause)
+
+/** Human-readable diagnostics; callers must not use this text to classify failures. */
+public fun formatBusinessCallFailureMessage(
+    failure: BusinessCallFailure,
+    routeId: String? = null,
+    detail: String? = null,
+    cause: Throwable? = null,
+): String = buildString {
+    if (routeId != null) append("[$routeId] ")
+    when (failure) {
+        is BusinessCallFailure.Reported -> {
+            val error = failure.error
+            append("HTTP ${error.code.status} ${error.code}")
+            error.effect?.let { append(" effect=$it") }
+            error.details?.let { append(" details=$it") }
+            if (error.requestId.isNotEmpty()) append(" requestId=${error.requestId}")
+        }
+        BusinessCallFailure.NotSent -> append("Request not sent")
+        BusinessCallFailure.Unconfirmed -> append("Request outcome unconfirmed")
+        BusinessCallFailure.Transient -> append("Transient failure")
+    }
+    if (!detail.isNullOrBlank()) append(": $detail")
+    var next = cause
+    val seen = mutableListOf<Throwable>()
+    while (next != null) {
+        val current = next
+        if (seen.any { it === current }) break
+        val diagnostic = current::class.simpleName.orEmpty().ifEmpty { "Throwable" } +
+            (current.message?.let { ": $it" } ?: "")
+        if (seen.none { it.message?.contains(diagnostic) == true }) {
+            append(if (seen.isEmpty() && detail.isNullOrBlank()) ": " else "; caused by ").append(diagnostic)
+        }
+        seen += current
+        next = current.cause
+    }
+}
 
 public enum class BusinessSseEvent(public val wireName: String) {
     Snapshot("snapshot"), Text("text"), Error("error"),

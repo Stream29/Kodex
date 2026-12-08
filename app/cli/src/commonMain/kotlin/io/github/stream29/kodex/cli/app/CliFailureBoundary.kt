@@ -2,6 +2,9 @@ package io.github.stream29.kodex.cli.app
 
 import kotlinx.coroutines.CancellationException
 
+internal fun String.withFailureDiagnostic(failure: Throwable?): String =
+    failure?.message?.takeIf { it.isNotBlank() }?.let { "$this $it" } ?: this
+
 internal inline fun runCliSafely(
     reportFailure: (Throwable) -> Unit,
     output: (String) -> Unit,

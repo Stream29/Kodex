@@ -4,6 +4,7 @@ package io.github.stream29.kodex.rpc.browser
 
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.rpc.client.http.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.await
@@ -29,11 +30,12 @@ private object BrowserBusinessTransport : BusinessHttpTransport {
                 request.requestId, BusinessCommandNonceHeader, request.commandNonce, controller,
             ).await()
             return BrowserBusinessReply(response, controller, abortOnExit)
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
             abortOnExit.dispose()
             abort(controller)
             currentCoroutineContext().ensureActive()
-            throw BusinessTransportUnavailable()
+            if (failure is CancellationException) throw failure
+            throw BusinessTransportUnavailable("Fetch ${request.method} ${request.target} failed", failure)
         }
     }
 }
@@ -52,9 +54,10 @@ private class BrowserBusinessReply(
 
     override suspend fun read(destination: ByteArray, offset: Int, length: Int): Int = try {
         readChunk(destination, offset, length)
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
         currentCoroutineContext().ensureActive()
-        throw BusinessTransportUnavailable()
+        if (failure is CancellationException) throw failure
+        throw BusinessTransportUnavailable("Stream read failed (HTTP $status)", failure)
     }
 
     private suspend fun readChunk(destination: ByteArray, offset: Int, length: Int): Int {

@@ -18,6 +18,7 @@ import kotlinx.io.readByteArray
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
@@ -39,7 +40,7 @@ internal class HttpBusinessClient(
         val failure = try {
             return send(route, prepared)
         } catch (failure: BusinessTransportUnavailable) {
-            unconfirmedReply()
+            unconfirmedReply(route.id, failure)
         } catch (failure: RejectedReply) {
             failure
         }
@@ -48,8 +49,8 @@ internal class HttpBusinessClient(
         if (!mayRetry()) throw failure.publicFailure()
         return try {
             send(route, prepared)
-        } catch (_: BusinessTransportUnavailable) {
-            throw unconfirmedReply().publicFailure()
+        } catch (failure: BusinessTransportUnavailable) {
+            throw unconfirmedReply(route.id, failure).publicFailure()
         } catch (failure: RejectedReply) {
             throw failure.publicFailure()
         }
@@ -78,19 +79,25 @@ internal class HttpBusinessClient(
         send(route, prepared.request())
 
     private suspend fun <P, B, R> send(route: BusinessHttpRoute<P, B, R>, request: BusinessHttpRequest): R =
-        timed(route.wait + BusinessHttpClientDeadlineGrace) {
+        withReplyContext(route.id, request.requestId) {
+          timed(route.wait + BusinessHttpClientDeadlineGrace, "waiting for ${route.id} response") {
             coroutineScope {
                 transport.open(this, request).use { reply ->
                     reply.requireSuccess(route, request)
                     if (route.response == BusinessHttpResponse.NoContent) {
-                        if (reply.read(ByteArray(1), 0, 1) != -1) invalidReply()
+                        if (reply.read(ByteArray(1), 0, 1) != -1) {
+                            invalidReply("HTTP ${reply.status} contained a body; expected no content")
+                        }
                         @Suppress("UNCHECKED_CAST") // canonical 204 routes' response serializer is Unit
                         Unit as R
                     } else {
-                        decodeReply { route.decodeValue(reply.readBounded(route.budget.responseBytes)) }
+                        decodeReply("JSON response (HTTP ${reply.status})") {
+                            route.decodeValue(reply.readBounded(route.budget.responseBytes))
+                        }
                     }
                 }
             }
+          }
         }
 
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> {
@@ -102,17 +109,17 @@ internal class HttpBusinessClient(
             if (finite || single) {
                 try {
                     stream(route, prepared, {}) { emit(it); !single }
-                } catch (_: BusinessTransportUnavailable) {
-                    if (single) throw BusinessCallException(BusinessCallFailure.Transient)
-                    throw unconfirmedReply().publicFailure()
+                } catch (failure: BusinessTransportUnavailable) {
+                    if (single) throw BusinessCallException(BusinessCallFailure.Transient, route.id, cause = failure)
+                    throw unconfirmedReply(route.id, failure).publicFailure()
                 } catch (failure: RejectedReply) {
                     if (single && failure.transient && failure.error == null) {
-                        throw BusinessCallException(BusinessCallFailure.Transient)
+                        throw failure.publicFailure(BusinessCallFailure.Transient)
                     }
                     throw failure.publicFailure()
                 }
             } else {
-                recoverStream(mux) { _, healthy -> stream(route, prepared, healthy) { deliver { emit(it) }; true } }
+                recoverStream(route.id, mux) { _, healthy -> stream(route, prepared, healthy) { deliver { emit(it) }; true } }
             }
         }
     }
@@ -121,7 +128,7 @@ internal class HttpBusinessClient(
         val route = GlobalBusinessRoutes.observeOAuthAttempt
         val p = BusinessParameters.Attempt(ref)
         val prepared = prepare(route, p, Unit)
-        recoverStream(mux) { reconnect, healthy ->
+        recoverStream(route.id, mux) { reconnect, healthy ->
             if (reconnect) {
                 // Use a single GET inside the stream retry budget, not a second nested retry loop.
                 val read = GlobalBusinessRoutes.getOAuthAttempt
@@ -141,12 +148,14 @@ internal class HttpBusinessClient(
     ) {
         val route = AgentBusinessRoutes.followText
         var offset = start.offset
-        recoverStream(mux) { _, healthy ->
+        recoverStream(route.id, mux) { _, healthy ->
             if (!deliver(isCurrent)) return@recoverStream
             stream(route, prepare(route, start.copy(offset = offset), Unit), healthy) { text ->
                 if (!deliver(isCurrent)) return@stream false
                 val next = decodeReply { BusinessUtf8.advance(offset, text) }
-                if (next - offset > ActiveTextMaxChunkBytes.toUInt() || next > ActiveTextMaxFieldBytes.toUInt()) invalidReply()
+                if (next - offset > ActiveTextMaxChunkBytes.toUInt() || next > ActiveTextMaxFieldBytes.toUInt()) {
+                    invalidReply("Active text chunk or field exceeds its byte limit at offset $offset")
+                }
                 currentCoroutineContext().ensureActive()
                 deliver { apply(offset, text) }
                 offset = next
@@ -168,7 +177,7 @@ internal class HttpBusinessClient(
         request: BusinessHttpRequest,
         healthy: () -> Unit,
         onValue: suspend (R) -> Boolean,
-    ) = coroutineScope {
+    ) = withReplyContext(route.id, request.requestId) { coroutineScope {
         if (mux != null && route.isMultiplexableStream()) {
             if (mux.stream(route, prepared, request.requestId, healthy, onValue)) return@coroutineScope
         }
@@ -176,9 +185,9 @@ internal class HttpBusinessClient(
         // Server's admission/first payload clock wins; keep a small grace for its structured error.
         val firstBudget = route.wait + BusinessHttpClientDeadlineGrace
         val idle = checkNotNull(route.budget.streamIdleTimeout)
-        val reply = timed(firstBudget) { transport.open(this, request) }
+        val reply = timed(firstBudget, "opening ${route.id} stream") { transport.open(this, request) }
         reply.use {
-            timed(firstBudget - first.elapsedNow()) { reply.requireSuccess(route, request) }
+            timed(firstBudget - first.elapsedNow(), "validating ${route.id} stream response") { reply.requireSuccess(route, request) }
             val reader = SseReader(reply)
             val finite = route.recovery == BusinessRecovery.FiniteStream
             var ready = finite || route.recovery == BusinessRecovery.SingleSnapshot || route.response == BusinessHttpResponse.Text
@@ -186,7 +195,9 @@ internal class HttpBusinessClient(
                 val frame = reader.frame(
                     route.budget.responseBytes, if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow()), finite,
                 ) ?: break
-                when (val decoded = decodeReply { BusinessSse.decodeFrame(frame, checkNotNull(route.response.event), route.responseSerializer) }) {
+                when (val decoded = decodeReply("SSE frame (HTTP ${reply.status})") {
+                    BusinessSse.decodeFrame(frame, checkNotNull(route.response.event), route.responseSerializer)
+                }) {
                     null -> if (ready && first.elapsedNow() >= BusinessSseKeepaliveInterval) healthy()
                     is BusinessSseFrame.Error -> throw reportedError(route, request, reply, decoded.error, committed = true)
                     is BusinessSseFrame.Value -> {
@@ -197,7 +208,7 @@ internal class HttpBusinessClient(
                 }
             }
         }
-    }
+    } }
 }
 
 private class CallbackFailure(val original: Throwable) : Exception()
@@ -207,9 +218,32 @@ internal class RejectedReply(
     val error: BusinessError?,
     val transient: Boolean,
     val ambiguousCommandError: BusinessError? = null,
-) : Exception() {
-    fun publicFailure() = BusinessCallException(error?.let(BusinessCallFailure::Reported) ?: BusinessCallFailure.Unconfirmed)
+    val routeId: String? = null,
+    val detail: String? = null,
+    cause: Throwable? = null,
+    val requestId: String? = null,
+) : Exception(detail, cause) {
+    val diagnostic: String?
+        get() = listOfNotNull(
+            detail,
+            ambiguousCommandError?.let { formatBusinessCallFailureMessage(BusinessCallFailure.Reported(it)) },
+            requestId?.takeUnless { it == error?.requestId || it == ambiguousCommandError?.requestId || detail?.contains("requestId=$it") == true }
+                ?.let { "requestId=$it" },
+        ).joinToString("; ").ifEmpty { null }
+
+    fun publicFailure(failure: BusinessCallFailure = error?.let(BusinessCallFailure::Reported) ?: BusinessCallFailure.Unconfirmed) =
+        BusinessCallException(failure, routeId, diagnostic, cause, error ?: ambiguousCommandError)
 }
+
+private inline fun <T> withReplyContext(routeId: String, requestId: String, block: () -> T): T =
+    try { block() } catch (failure: RejectedReply) {
+        throw RejectedReply(
+            failure.error, failure.transient, failure.ambiguousCommandError,
+            routeId, failure.detail, failure.cause, failure.requestId ?: requestId,
+        )
+    } catch (failure: BusinessTransportUnavailable) {
+        throw BusinessTransportUnavailable("${failure.message}; requestId=$requestId", failure)
+    }
 
 private suspend inline fun <T> sessionAttempt(
     route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest, call: () -> T,
@@ -217,25 +251,28 @@ private suspend inline fun <T> sessionAttempt(
     call()
 } catch (failure: CallbackFailure) {
     throw failure.original
-} catch (_: BusinessTransportUnavailable) {
+} catch (failure: BusinessTransportUnavailable) {
     currentCoroutineContext().ensureActive()
     throw BusinessCallException(
         if (request.nonReplayable) BusinessCallFailure.Unconfirmed else BusinessCallFailure.Transient,
+        route.id, cause = failure,
     )
 } catch (failure: RejectedReply) {
     currentCoroutineContext().ensureActive()
     // This path only diagnoses A03 failure; the error must not assert any command effect.
     val error = failure.error ?: failure.ambiguousCommandError?.copy(effect = BusinessEffect.Unknown)
     throw when {
-        error != null -> BusinessCallException(BusinessCallFailure.Reported(error))
+        error != null -> BusinessCallException(BusinessCallFailure.Reported(error), route.id, failure.detail, failure.cause)
         failure.transient -> BusinessCallException(
             if (request.nonReplayable) BusinessCallFailure.Unconfirmed else BusinessCallFailure.Transient,
+            route.id, failure.diagnostic, failure.cause,
         )
-        else -> InvalidSessionHttpReply(route.id, request.requestId)
+        else -> InvalidSessionHttpReply(route.id, request.requestId, failure.detail, failure.cause)
     }
 }
 
 private suspend fun recoverStream(
+    routeId: String,
     mux: ClientSubscriptionMultiplexer?,
     run: suspend (reconnect: Boolean, healthy: () -> Unit) -> Unit,
 ) {
@@ -248,8 +285,8 @@ private suspend fun recoverStream(
             return
         } catch (failure: CallbackFailure) {
             throw failure.original
-        } catch (_: BusinessTransportUnavailable) {
-            BusinessCallException(BusinessCallFailure.Unconfirmed)
+        } catch (failure: BusinessTransportUnavailable) {
+            BusinessCallException(BusinessCallFailure.Unconfirmed, routeId, cause = failure)
         } catch (failure: RejectedReply) {
             if (!failure.transient) throw failure.publicFailure()
             failure.publicFailure()
@@ -264,11 +301,16 @@ private suspend fun recoverStream(
 private fun backoff(failures: Int, jitter: Double = Random.nextDouble(0.8, 1.2)): Duration =
     (BusinessSseInitialBackoff * (1 shl (failures - 1)) * jitter).coerceAtMost(BusinessSseMaxBackoff)
 
-internal inline fun <T> decodeReply(decode: () -> T): T =
-    try { decode() } catch (_: IllegalArgumentException) { invalidReply() }
+internal inline fun <T> decodeReply(label: String = "response payload", decode: () -> T): T =
+    try { decode() } catch (failure: IllegalArgumentException) {
+        invalidReply("Could not decode $label", failure)
+    }
 
-internal fun invalidReply(): Nothing = throw RejectedReply(null, transient = false)
-private fun unconfirmedReply(): RejectedReply = RejectedReply(null, transient = true)
+internal fun invalidReply(detail: String, cause: Throwable? = null): Nothing =
+    throw RejectedReply(null, transient = false, detail = detail, cause = cause)
+
+private fun unconfirmedReply(routeId: String, cause: Throwable, requestId: String? = null): RejectedReply =
+    RejectedReply(null, transient = true, routeId = routeId, cause = cause, requestId = requestId)
 
 internal suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest) {
     val media = contentType?.substringBefore(';')?.trim()?.lowercase()
@@ -278,19 +320,55 @@ internal suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*
             BusinessHttpResponse.Snapshot, BusinessHttpResponse.Text -> "text/event-stream"
             else -> BusinessJsonContentType
         }
-        if (media != expected) invalidReply()
+        if (media != expected) throw unexpectedReply(route, request, "expected Content-Type $expected")
         val charset = contentType?.split(';')?.drop(1)?.firstNotNullOfOrNull {
             val pair = it.trim().split('=', limit = 2)
             pair.getOrNull(1)?.trim()?.trim('"')?.takeIf { pair[0].trim().equals("charset", ignoreCase = true) }
         }
-        if (charset != null && !charset.equals("utf-8", ignoreCase = true)) invalidReply()
+        if (charset != null && !charset.equals("utf-8", ignoreCase = true)) {
+            throw unexpectedReply(route, request, "expected UTF-8, got charset=$charset")
+        }
         return
     }
     if (media == BusinessJsonContentType && requestId == request.requestId && status in 400..599) {
-        val error = decodeReply { BusinessJson.decode(BusinessError.serializer(), readBounded(MaxErrorBytes)) }
+        val bytes = readBounded(MaxErrorBytes)
+        val error = try {
+            BusinessJson.decode(BusinessError.serializer(), bytes)
+        } catch (failure: IllegalArgumentException) {
+            throw unexpectedReply(route, request, "invalid JSON error response", bytes.decodeToString(0, minOf(512, bytes.size)), failure)
+        }
         throw reportedError(route, request, this, error, committed = false)
     }
-    throw RejectedReply(null, transient = status == 502 || status == 503 || status == 504)
+    throw unexpectedReply(route, request, "expected HTTP ${route.response.status}")
+}
+
+private suspend fun BusinessHttpReply.unexpectedReply(
+    route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest, reason: String,
+    body: String? = null, cause: Throwable? = null,
+): RejectedReply {
+    var snippetFailure = cause
+    val snippet = ByteArray(512)
+    var size = 0
+    val text = body ?: run {
+        try {
+            timed(500.milliseconds, "reading HTTP error response sample") {
+                while (size < snippet.size) {
+                    val count = read(snippet, size, snippet.size - size)
+                    if (count <= 0) break
+                    size += count
+                }
+            }
+        } catch (failure: BusinessTransportUnavailable) {
+            snippetFailure = failure
+        }
+        snippet.decodeToString(0, size)
+    }
+    return RejectedReply(
+        null, transient = status in setOf(502, 503, 504), routeId = route.id,
+        detail = "Unexpected HTTP $status (${contentType ?: "no Content-Type"}): $reason" +
+            if (text.isEmpty()) "" else "\n$text",
+        cause = snippetFailure, requestId = request.requestId,
+    )
 }
 
 internal fun reportedError(
@@ -301,13 +379,16 @@ internal fun reportedError(
         (!committed && error.code.status != reply.status) ||
         (error.code !in CommonErrors && error.code !in route.domainErrors &&
             !(request.nonReplayable && error.code == BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED))
-    ) invalidReply()
+    ) invalidReply(
+        "Inconsistent HTTP ${reply.status} error response (header requestId=${reply.requestId}): " +
+            formatBusinessCallFailureMessage(BusinessCallFailure.Reported(error)),
+    )
     if (request.nonReplayable && (error.effect == BusinessEffect.Unknown || error.code in CommandUnconfirmedCodes)) {
         // An intermediary/engine might have resent the request after its first admission. Even a
         // validated 401 (e.g. after changing the password) cannot establish that it did not run.
-        return RejectedReply(null, transient = false, ambiguousCommandError = error)
+        return RejectedReply(null, transient = false, ambiguousCommandError = error, routeId = route.id)
     }
-    return RejectedReply(error, transient = error.code == BusinessErrorCode.UNAVAILABLE)
+    return RejectedReply(error, transient = error.code == BusinessErrorCode.UNAVAILABLE, routeId = route.id)
 }
 
 private val CommandUnconfirmedCodes = setOf(
@@ -330,7 +411,7 @@ private suspend fun BusinessHttpReply.readBounded(limit: Int): ByteArray {
     while (true) {
         val count = read(chunk, 0, minOf(chunk.size, limit - data.size.toInt() + 1))
         if (count == -1) return data.readByteArray()
-        if (count > limit - data.size) invalidReply()
+        if (count > limit - data.size) invalidReply("HTTP $status response body exceeds $limit bytes")
         data.write(chunk, endIndex = count)
     }
 }
@@ -348,17 +429,19 @@ internal class SseReader(private val reply: BusinessHttpReply) {
         var budget = limit
         while (true) {
             if (pos == end) {
-                end = timed(wait - startTime.elapsedNow()) { reply.read(chunk, 0, chunk.size) }
+                end = timed(wait - startTime.elapsedNow(), "reading SSE frame (HTTP ${reply.status})") {
+                    reply.read(chunk, 0, chunk.size)
+                }
                 if (end == -1) {
                     if (allowEof && frame.size == 0L) return null
-                    throw BusinessTransportUnavailable() // discard any unfinished frame
+                    throw BusinessTransportUnavailable("Unexpected EOF while reading SSE frame (HTTP ${reply.status})")
                 }
                 pos = 0
             }
             val start = pos
             while (pos < end) {
                 val isNewline = chunk[pos++] == 10.toByte()
-                if (frame.size + pos - start > budget) invalidReply()
+                if (frame.size + pos - start > budget) invalidReply("SSE frame (HTTP ${reply.status}) exceeds $budget bytes")
                 if (newline && isNewline) {
                     frame.write(chunk, start, pos)
                     return frame.readByteArray()
@@ -380,8 +463,9 @@ private fun prefixMatches(buffer: Buffer, bytes: ByteArray, start: Int, end: Int
         (start until end).all { bytes[it] == prefix[previous.size + it - start].code.toByte() }
 }
 
-internal suspend fun <T> timed(wait: Duration, block: suspend () -> T): T =
-    (withTimeoutOrNull(wait) { TimedResult(block()) } ?: throw BusinessTransportUnavailable()).value
+internal suspend fun <T> timed(wait: Duration, label: String, block: suspend () -> T): T =
+    (withTimeoutOrNull(wait) { TimedResult(block()) }
+        ?: throw BusinessTransportUnavailable("Timed out after ${wait.coerceAtLeast(Duration.ZERO)} $label")).value
 
 private class TimedResult<T>(val value: T)
 
@@ -406,9 +490,11 @@ internal fun <P, B, R> prepare(route: BusinessHttpRoute<P, B, R>, parameters: P,
     val target = if (fields.query.isEmpty()) path else path + fields.query.entries.joinToString("&", prefix = "?") {
         "${escape(it.key)}=${escape(it.value)}"
     }
-    require(BusinessUtf8.byteCount(target) <= BusinessMaxUrlBytes.toUInt())
+    require(BusinessUtf8.byteCount(target) <= BusinessMaxUrlBytes.toUInt()) { "Request URL exceeds $BusinessMaxUrlBytes bytes" }
     val payload = route.requestSerializer?.let { BusinessJson.encode(it, body) }
-    require(payload == null || BusinessUtf8.byteCount(payload) <= route.requestBytes.toUInt())
+    require(payload == null || BusinessUtf8.byteCount(payload) <= route.requestBytes.toUInt()) {
+        "Request body exceeds ${route.requestBytes} bytes"
+    }
     PreparedRequest(
         route.method, target, payload, if (route.response.event == null) BusinessJsonContentType else "text/event-stream",
         route.businessProtocol,
@@ -416,8 +502,8 @@ internal fun <P, B, R> prepare(route: BusinessHttpRoute<P, B, R>, parameters: P,
         pathParams = fields.path,
         queryParams = fields.query,
     )
-} catch (_: IllegalArgumentException) {
-    throw BusinessCallException(BusinessCallFailure.NotSent)
+} catch (failure: IllegalArgumentException) {
+    throw BusinessCallException(BusinessCallFailure.NotSent, route.id, cause = failure)
 }
 
 private fun escape(token: String): String = buildString {

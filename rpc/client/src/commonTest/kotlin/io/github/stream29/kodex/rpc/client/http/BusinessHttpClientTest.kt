@@ -22,6 +22,7 @@ import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AwaitEventsResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
@@ -33,8 +34,10 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -159,16 +162,80 @@ class BusinessHttpClientTest {
     @Test fun oversizeRequestIsNotSentAndAmbiguousCommandIsNotReplayed() = runTest {
         val badBody = Script { _, _ -> error("Must not open transport") }
         val oversized = directory.copy(path = "x".repeat(256 * 1024))
-        assertEquals(BusinessCallFailure.NotSent, assertFailsWith<BusinessCallException> {
+        val notSent = assertFailsWith<BusinessCallException> {
             badBody.http.unary(GlobalBusinessRoutes.validateDirectory, Unit, oversized)
-        }.failure)
+        }
+        assertEquals(BusinessCallFailure.NotSent, notSent.failure)
+        assertContains(notSent.message.orEmpty(), "[${GlobalBusinessRoutes.validateDirectory.id}]")
+        assertContains(notSent.message.orEmpty(), "Request body exceeds")
+        assertIs<IllegalArgumentException>(notSent.cause)
         assertTrue(badBody.seen.isEmpty())
 
         val missing = Script { _, _ -> awaitCancellation() }
-        assertEquals(BusinessCallFailure.Unconfirmed, assertFailsWith<BusinessCallException> {
+        val timeout = assertFailsWith<BusinessCallException> {
             missing.http.unary(AgentBusinessRoutes.submit, id, BusinessRequests.Submit(emptyList()))
-        }.failure)
+        }
+        assertEquals(BusinessCallFailure.Unconfirmed, timeout.failure)
+        assertContains(timeout.message.orEmpty(), "Timed out after")
+        assertContains(timeout.message.orEmpty(), "waiting for ${AgentBusinessRoutes.submit.id} response")
+        assertContains(timeout.message.orEmpty(), missing.seen.single().requestId)
         assertTrue(missing.seen.single().nonReplayable)
+    }
+
+    @Test fun proxyDiagnosticsReadAtMost512BytesEvenWhenReadsAreFragmented() = runTest {
+        val route = GlobalBusinessRoutes.validateDirectory
+        val prefix = "proxy gateway error\n".padEnd(512, '#')
+        for (status in listOf(200, 502, 503, 504)) {
+            val proxy = Script { _, request ->
+                reply(request, prefix + "outside diagnostic budget", status, "text/html", split = 13)
+            }
+            val failure = assertFailsWith<BusinessCallException> {
+                proxy.http.unary(route, Unit, directory) { false }
+            }
+            val message = failure.message.orEmpty()
+            assertContains(message, "[${route.id}]")
+            assertContains(message, "HTTP $status (text/html)")
+            assertContains(message, if (status == 200) "expected Content-Type" else "expected HTTP 200")
+            assertContains(message, prefix)
+            assertFalse("outside diagnostic budget" in message)
+            assertContains(message, proxy.seen.single().requestId)
+            assertTrue(proxy.replies.single().closed)
+        }
+    }
+
+    @Test fun preservesEngineAndDecodeCausesAndPerAttemptRequestId() = runTest {
+        val route = GlobalBusinessRoutes.validateDirectory
+        val engine = IllegalStateException("Connection reset by peer")
+        val transport = Script { _, _ -> throw BusinessTransportUnavailable("Connect failed", engine) }
+        val failure = assertFailsWith<BusinessCallException> { transport.http.unary(route, Unit, directory) { false } }
+        assertTrue(generateSequence<Throwable>(failure) { it.cause }.any { it === engine })
+        assertContains(failure.message.orEmpty(), "Connect failed")
+        assertContains(failure.message.orEmpty(), "IllegalStateException: Connection reset by peer")
+        assertContains(failure.message.orEmpty(), transport.seen.single().requestId)
+
+        val badJson = Script { _, request -> reply(request, "not JSON") }
+        val decode = assertFailsWith<BusinessCallException> { badJson.http.unary(route, Unit, directory) }
+        assertContains(decode.message.orEmpty(), "Could not decode JSON response (HTTP 200)")
+        assertContains(decode.message.orEmpty(), badJson.seen.single().requestId)
+        assertIs<IllegalArgumentException>(decode.cause)
+    }
+
+    @Test fun validationRejectionPreservesRaw422DetailsWithoutRetry() = runTest {
+        val route = GlobalBusinessRoutes.compareAndSetFrontendSettings
+        val settings = CliFrontendSettings()
+        val rejected = Script { _, request ->
+            val error = BusinessError(
+                BusinessErrorCode.INVALID_SETTINGS, request.requestId, BusinessEffect.NotApplied,
+                JsonPrimitive("backend validation detail: exchange unavailable"),
+            )
+            reply(request, BusinessJson.encode(BusinessError.serializer(), error), 422)
+        }
+        val failure = assertFailsWith<BusinessCallException> {
+            rejected.http.unary(route, Unit, BusinessRequests.CompareAndSet(settings, settings))
+        }
+        for (part in listOf("[${route.id}]", "HTTP 422 INVALID_SETTINGS", "effect=NotApplied",
+            "details=\"backend validation detail: exchange unavailable\"", rejected.seen.single().requestId,
+        )) assertContains(failure.message.orEmpty(), part)
     }
 
     @Test fun queryRetryOnlyOnTransientFailureAndSameOwner() = runTest {
@@ -199,9 +266,15 @@ class BusinessHttpClientTest {
         for (code in listOf(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.UNAUTHENTICATED)) {
             // Even an old/incorrect intermediary hint of NotApplied cannot rule out the first attempt.
             val error = Script { _, request -> errorReply(request, code, BusinessEffect.NotApplied) }
-            assertEquals(BusinessCallFailure.Unconfirmed, assertFailsWith<BusinessCallException> {
-                error.http.unary(AgentBusinessRoutes.submit, id, BusinessRequests.Submit(emptyList()))
-            }.failure)
+            var observed: BusinessCallException? = null
+            val failure = assertFailsWith<BusinessCallException> {
+                error.http.withFailureObserver { observed = it }
+                    .unary(AgentBusinessRoutes.submit, id, BusinessRequests.Submit(emptyList()))
+            }
+            assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
+            assertEquals(code, observed?.reportedError?.code)
+            assertContains(failure.message.orEmpty(), "HTTP ${code.status} $code")
+            assertContains(failure.message.orEmpty(), error.seen.single().requestId)
             assertEquals(1, error.seen.size)
         }
         val snapshots = Script { _, r -> reply(r, stateFrame, contentType = BusinessSseContentType) }
@@ -236,9 +309,12 @@ class BusinessHttpClientTest {
     @Test fun immediatelyClosingSnapshotsPauseRatherThanLoopDespiteReceivingFirstValues() = runTest {
         val script = Script { _, req -> reply(req, stateFrame, contentType = BusinessSseContentType, split = 1) }
         val values = mutableListOf<AgentStateSnapshot>()
-        assertEquals(BusinessCallFailure.Unconfirmed, assertFailsWith<BusinessCallException> {
+        val failure = assertFailsWith<BusinessCallException> {
             script.http.snapshots(AgentBusinessRoutes.getStateFlow, id, Unit).toList(values)
-        }.failure)
+        }
+        assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
+        assertContains(failure.message.orEmpty(), "Unexpected EOF")
+        assertContains(failure.message.orEmpty(), script.seen.last().requestId)
         assertEquals(BusinessSseMaxConsecutiveFailures, values.size)
         assertEquals(BusinessSseMaxConsecutiveFailures, script.seen.size)
         assertTrue(script.replies.all { it.closed })
