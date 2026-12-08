@@ -96,11 +96,13 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
     val wsConverter = session.converter ?: DefaultEnvironmentWsConverter
     val decodedFirst = try {
         wsConverter.deserialize<EnvironmentControlFrame>(firstFrame)
-    } catch (error: Exception) {
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
         sendHandshakeRejection(
             session = session,
             code = HandshakeErrorCode.INVALID_HELLO,
-            message = "Malformed agent_hello frame: ${error.message ?: "invalid JSON"}",
+            message = "Malformed agent_hello frame.",
         )
         return
     }
@@ -286,9 +288,12 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
         if (frame !is Frame.Text) continue
         val controlFrame = try {
             wsConverter.deserialize<EnvironmentControlFrame>(frame)
-        } catch (error: Exception) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A deserialization exception can quote the frame body.
             wsSessionLogger.warn {
-                "Ignoring malformed control frame from '${receivingSession.environmentId}': ${error.message}"
+                "Ignoring malformed control frame from '${receivingSession.environmentId}'."
             }
             continue
         }

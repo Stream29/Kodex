@@ -1,0 +1,464 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.classic.spi.ThrowableProxyUtil
+import ch.qos.logback.core.AppenderBase
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.TestConfig
+import de.infix.testBalloon.framework.core.disable
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.env.protocol.AcpBridgeState
+import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentAcpBridgeEnvironmentHeader
+import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
+import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
+import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.TokenRole
+import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
+import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
+import io.ktor.client.plugins.websocket.webSocket
+import io.ktor.client.request.header
+import io.ktor.server.application.install
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
+import io.ktor.server.websocket.WebSockets as ServerWebSockets
+import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import io.ktor.websocket.readText
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.takeWhile
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import org.slf4j.LoggerFactory
+import java.lang.management.ManagementFactory
+import java.util.Base64
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+import kotlin.test.fail
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+
+private const val KiB = 1024
+private const val MiB = 1024 * KiB
+private const val MaxChunk = 64 * KiB
+private const val AuthMarker = "fixture-only-ACP-auth-token-marker"
+private const val StderrMarker = "fixture-only-ACP-stderr-marker"
+private const val PayloadMarker = "fixture-only-ACP-payload-marker"
+private val FixtureEnv = EnvironmentId("acp-backpressure-fixture")
+private val pgConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig
+
+val environmentAcpBurstTest by testSuite(compartment = { TestCompartment.RealTime }, testConfig = pgConfig) {
+    for (chunkSize in listOf(1, 16 * KiB, MaxChunk)) {
+        test("paused reader accepts a 256-chunk burst of $chunkSize byte chunks in order") {
+            withBridgePeer {
+                val bridge = openBridge()
+                // Four unequal JSON-RPC lines, split at arbitrary chunk boundaries (including within UTF-8).
+                val expected = List(4) { i -> rpcLine(i, 64 * chunkSize + if (i % 2 == 0) 1 else -1) }
+                val wire = expected.joinToString("\n", postfix = "\n").encodeToByteArray()
+                assertEquals(256 * chunkSize, wire.size)
+                for (i in 0 until 256) {
+                    chunk(bridge, wire.copyOfRange(i * chunkSize, (i + 1) * chunkSize))
+                    val count = i + 1
+                    // Attribute the old failure to an exact frame, not just a timeout after the burst.
+                    if (count == 32 || count == 33 || count == 256) {
+                        barrier()
+                        assertTrue(bridge.isOpen, "bridge closed after $count valid $chunkSize-byte chunks")
+                    }
+                }
+                val sentinel = rpcLine(999, 64)
+                chunk(bridge, "$sentinel\n".encodeToByteArray())
+                val received = bridge.incomingLines.takeWhile { it != sentinel }.toList()
+                assertEquals(expected.size, received.size)
+                for ((i, line) in received.withIndex()) {
+                    assertTrue(line == expected[i], "JSON-RPC line $i differs or arrived out of order")
+                }
+                expectCloseFrame(bridge)
+                println("ACP burst: 256 x $chunkSize B, ${wire.size} payload B, four exact ordered lines")
+            }
+        }
+    }
+}
+
+val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.RealTime }, testConfig = pgConfig) {
+    test("a stalled bridge does not block another bridge, terminal events or heartbeats") {
+        withBridgePeer {
+            val stalled = openBridge()
+            val progressing = openBridge()
+            val filler = encode(ByteArray(MaxChunk) { 'a'.code.toByte() })
+            repeat(96) { encodedChunk(stalled, filler) }
+            val line = rpcLine(123, 64)
+            chunk(progressing, "$line\n".encodeToByteArray())
+            assertEquals(line, progressing.incomingLines.first())
+            expectCloseFrame(progressing)
+
+            coroutineScope {
+                val operation = EnvironmentOperation.ExecCommand("echo fixture", workingDirectory = "/fixture")
+                val call = async { hub.dispatchCall(FixtureEnv, operation) }
+                val dispatch = receive<EnvironmentControlFrame.DispatchCall>()
+                assertEquals(operation, dispatch.operation)
+                val output = EnvironmentOperationResult.ShellOutput(null, null, "fixture", 0, running = false)
+                send(EnvironmentControlFrame.CallResult(dispatch.callId, generation, EnvironmentCallOutcome.Succeeded(output)))
+                assertEquals(RemoteCallState.Succeeded(output), call.await())
+            }
+            val now = clock.millis.addAndGet(1_000)
+            send(EnvironmentControlFrame.Heartbeat(generation, now))
+            val terminal = barrier()
+            assertEquals("terminal output delivered", terminal.tailOutput)
+            assertEquals(17, terminal.exitCode)
+            assertEquals(now, hub.listEnvironments().single().lastHeartbeatEpochMillis)
+            assertEquals(now, receive<EnvironmentControlFrame.Heartbeat>().timestampEpochMillis)
+            assertTrue(stalled.isOpen)
+
+            stalled.close()
+            stalled.close() // Idempotent, with no second wire close.
+            expectCloseFrame(stalled)
+            assertClosed(stalled, "initiator=local-close", "Transport closed locally")
+            // Another open on the same socket must not encounter a duplicate close frame.
+            openBridge().close()
+        }
+    }
+
+    test("cancelling a stalled collector releases three batches of queued payload") {
+        captureBridgeLogs { logs ->
+            withBridgePeer {
+                val bridge = openBridge()
+                val enteredCollector = CompletableDeferred<Unit>()
+                coroutineScope {
+                    val reader = launch {
+                        bridge.incomingLines.collect {
+                            enteredCollector.complete(Unit)
+                            awaitCancellation()
+                        }
+                    }
+                    chunk(bridge, "${rpcLine(1, 64)}\n".encodeToByteArray())
+                    enteredCollector.await()
+                    val encoded = encode(ByteArray(MaxChunk) { 'a'.code.toByte() })
+                    val baseline = usedHeapAfterGc()
+                    val peaks = List(3) { batch ->
+                        repeat(256) { encodedChunk(bridge, encoded) }
+                        barrier()
+                        assertTrue(bridge.isOpen)
+                        val queuedBytes = (batch + 1) * 256 * MaxChunk
+                        val heap = usedHeapAfterGc()
+                        println("ACP backlog: queuedPayload=$queuedBytes B, heapUsed=$heap B, delta=${heap - baseline} B")
+                        heap
+                    }
+                    reader.cancelAndJoin()
+                    expectCloseFrame(bridge)
+                    assertClosed(bridge, "initiator=local-close", "Incoming stream collector stopped")
+                    logs.assertClose(bridge.bridgeId, "initiator=local-close", "Incoming stream collector stopped")
+                    val closed = usedHeapAfterGc()
+                    println(
+                        "ACP backlog after cancellation: queuedPayload=0 B, baselineHeap=$baseline B, " +
+                            "heapUsed=$closed B, delta=${closed - baseline} B, releasedSincePeak=${peaks.last() - closed} B",
+                    )
+                    // Keep the closed transport reachable across the heap measurement.
+                    assertFalse(bridge.isOpen)
+                }
+            }
+        }
+    }
+
+    test("remote exits report the exit code during startup and suppress the daemon message") {
+        captureBridgeLogs { logs ->
+            withBridgePeer {
+                coroutineScope {
+                    val opening = async { runCatching { provider.openTransport(FixtureEnv.value, "fixture", emptyList(), null) } }
+                    val open = receive<EnvironmentControlFrame.AcpBridgeOpen>()
+                    send(EnvironmentControlFrame.AcpBridgeStatePush(generation, open.bridgeId, AcpBridgeState.Exited(23, "$AuthMarker $StderrMarker")))
+                    val failure = opening.await().exceptionOrNull() ?: fail("An exited process must not open a bridge")
+                    assertDiagnostic(failure.message.orEmpty(), open.bridgeId, "initiator=remote-exit", "exitCode=23")
+                    barrier()
+                    logs.assertClose(open.bridgeId, "initiator=remote-exit", "exitCode=23")
+                }
+                val bridge = openBridge()
+                chunk(bridge, "$PayloadMarker\n".encodeToByteArray())
+                send(EnvironmentControlFrame.AcpBridgeStatePush(generation, bridge.bridgeId, AcpBridgeState.Exited(message = StderrMarker)))
+                barrier()
+                assertClosed(bridge, "initiator=remote-exit", "exitCode=unknown")
+                logs.assertClose(bridge.bridgeId, "initiator=remote-exit", "exitCode=unknown")
+                openBridge().close() // Remote exit must not be echoed as AcpBridgeClose.
+            }
+            logs.assertNoSecrets()
+        }
+    }
+
+    test("socket disconnect closes bridges with an environment reason and discards their queues") {
+        captureBridgeLogs { logs ->
+            withBridgePeer {
+                val bridges = List(2) { openBridge() }
+                for (bridge in bridges) chunk(bridge, "$PayloadMarker\n".encodeToByteArray())
+                barrier()
+                socket.close()
+                hub.environments.first { it.singleOrNull()?.status == EnvironmentStatus.Offline }
+                for (bridge in bridges) {
+                    assertClosed(bridge, "initiator=environment-disconnect", "SocketClosed")
+                    logs.assertClose(bridge.bridgeId, "initiator=environment-disconnect", "SocketClosed")
+                }
+            }
+            logs.assertNoSecrets()
+        }
+    }
+
+    test("invalid Base64 and oversized chunks close only the offending bridge without logging frame bodies") {
+        captureBridgeLogs { logs ->
+            withBridgePeer {
+                val healthy = openBridge()
+                val cases = listOf(
+                    "$AuthMarker!$PayloadMarker" to "Invalid ACP chunk Base64",
+                    encode(ByteArray(MaxChunk + 1)) to "ACP chunk exceeds 64 KiB", // Same encoded length as MaxChunk.
+                    encode(ByteArray(MaxChunk + 3)) to "ACP chunk exceeds 64 KiB", // Exceeds the encoded limit too.
+                )
+                for ((input, reason) in cases) {
+                    val bridge = openBridge()
+                    chunk(bridge, "$PayloadMarker\n".encodeToByteArray())
+                    encodedChunk(bridge, input)
+                    expectCloseFrame(bridge)
+                    assertClosed(bridge, "initiator=malformed-frame", reason)
+                    logs.assertClose(bridge.bridgeId, "initiator=malformed-frame", reason)
+                }
+                socket.send(Frame.Text(
+                    """{"frame_type":"acp_stream_chunk","generation":${generation.value},"bridgeId":"${healthy.bridgeId}","dataBase64":{"body":"$PayloadMarker"}}""",
+                ))
+                barrier()
+                assertTrue(logs.entries.any { "Ignoring malformed control frame" in it })
+                val line = rpcLine(123, 64)
+                chunk(healthy, "$line\n".encodeToByteArray())
+                assertEquals(line, healthy.incomingLines.first())
+                expectCloseFrame(healthy)
+            }
+            logs.assertNoSecrets()
+        }
+    }
+
+    test("a JSON-RPC line can be exactly 32 MiB but not one byte longer") {
+        captureBridgeLogs { logs ->
+            withBridgePeer {
+                val bridge = openBridge()
+                coroutineScope {
+                    val atLimit = CompletableDeferred<Int>()
+                    val reader = async {
+                        assertFailsWith<IllegalStateException> {
+                            bridge.incomingLines.collect { atLimit.complete(it.length) }
+                        }
+                    }
+                    val head = """{"jsonrpc":"2.0","id":1,"result":"$PayloadMarker""".encodeToByteArray()
+                    val filled = ByteArray(MaxChunk) { 'a'.code.toByte() }
+                    val first = encode(filled.copyOf().also { head.copyInto(it) })
+                    val middle = encode(filled)
+                    val last = encode(filled.copyOf().also { "\"}".encodeToByteArray().copyInto(it, it.size - 2) })
+                    suspend fun sendLine() {
+                        encodedChunk(bridge, first)
+                        repeat(32 * MiB / MaxChunk - 2) { encodedChunk(bridge, middle) }
+                        encodedChunk(bridge, last)
+                    }
+                    sendLine()
+                    chunk(bridge, byteArrayOf('\n'.code.toByte()))
+                    assertEquals(32 * MiB, atLimit.await())
+                    sendLine()
+                    chunk(bridge, "x\n".encodeToByteArray())
+                    val failure = reader.await()
+                    assertDiagnostic(failure.message.orEmpty(), bridge.bridgeId, "initiator=line-limit-exceeded", "32 MiB")
+                    expectCloseFrame(bridge)
+                    assertClosed(bridge, "initiator=line-limit-exceeded", "32 MiB")
+                    logs.assertClose(bridge.bridgeId, "initiator=line-limit-exceeded", "32 MiB")
+                }
+            }
+            logs.assertNoSecrets()
+        }
+    }
+}
+
+/** In-memory WebSocket peer with real frame serialization, hub admission/routing and ACP transport. */
+private fun withBridgePeer(block: suspend BridgePeer.() -> Unit) {
+    withCloudAuthTestDatabase { database ->
+        val clock = FixtureClock()
+        val auth = AuthenticatedTokenContext(AuthMarker, TokenRole.EnvironmentAgent, FixtureEnv)
+        val hub = EnvironmentConnectionHub(
+            PostgresDeviceTokenStore(database, clock = clock),
+            config = EnvironmentHubConfig(heartbeatIntervalMillis = 50, deadTimeoutMillis = 10_000),
+            clock = clock,
+        )
+        testApplication {
+            application {
+                install(ServerWebSockets)
+                routing {
+                    webSocket(AgentConnectWebSocketPath) { hub.handleAgentWebSocket(this, auth) }
+                }
+            }
+            createClient { install(ClientWebSockets) }.webSocket(
+                urlString = "ws://localhost$AgentConnectWebSocketPath",
+                request = {
+                    header(EnvironmentAcpClientProfilesHeader, "1")
+                    header(EnvironmentAcpBridgeEnvironmentHeader, "1")
+                },
+            ) {
+                withTimeout(30.seconds) {
+                    send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(
+                        EnvironmentControlFrame.AgentHello(
+                            EnvironmentControlProtocolVersion, hub.backendInstanceId, FixtureEnv,
+                            "ACP fixture", OsPlatform.Linux, "fixture-host", EnvironmentCapabilities(agyAcp = true),
+                        ),
+                    )))
+                    val welcome = receiveControl<EnvironmentControlFrame.BackendWelcome>()
+                    hub.environments.first { it.singleOrNull()?.status == EnvironmentStatus.Online }
+                    BridgePeer(this@webSocket, hub, welcome.connectionGeneration, clock).block()
+                }
+            }
+        }
+    }
+}
+
+private class FixtureClock : Clock {
+    val millis = AtomicLong(1_000)
+    override fun now(): Instant = Instant.fromEpochMilliseconds(millis.get())
+}
+
+private class BridgePeer(
+    val socket: DefaultClientWebSocketSession,
+    val hub: EnvironmentConnectionHub,
+    val generation: ConnectionGeneration,
+    val clock: FixtureClock,
+) {
+    val provider = HubAcpEnvironmentBridgeProvider(hub)
+    private var nextMarker = 0
+
+    suspend fun send(frame: EnvironmentControlFrame) {
+        socket.send(Frame.Text(EnvironmentControlJson.encodeToString(frame)))
+    }
+
+    suspend inline fun <reified T : EnvironmentControlFrame> receive(): T = socket.receiveControl<T>()
+
+    suspend fun openBridge(): EnvironmentAcpTransport = coroutineScope {
+        val pending = async { provider.openTransport(FixtureEnv.value, "fixture", emptyList(), null) }
+        val request = receive<EnvironmentControlFrame.AcpBridgeOpen>()
+        send(EnvironmentControlFrame.AcpBridgeStatePush(generation, request.bridgeId, AcpBridgeState.Ready))
+        val (openedGeneration, opened) = pending.await()
+        val transport = assertIs<EnvironmentAcpTransport>(opened)
+        assertEquals(generation.value, openedGeneration)
+        assertEquals(request.bridgeId, transport.bridgeId)
+        transport
+    }
+
+    suspend fun chunk(bridge: EnvironmentAcpTransport, bytes: ByteArray) = encodedChunk(bridge, encode(bytes))
+
+    suspend fun encodedChunk(bridge: EnvironmentAcpTransport, encoded: String) =
+        send(EnvironmentControlFrame.AcpStreamChunk(generation, bridge.bridgeId, encoded))
+
+    suspend fun expectCloseFrame(bridge: EnvironmentAcpTransport) {
+        val close = receive<EnvironmentControlFrame.AcpBridgeClose>()
+        assertEquals(bridge.bridgeId, close.bridgeId)
+        assertEquals(generation, close.generation)
+    }
+
+    /** Receipt from the actual hub for a frame sent after the batch on the same FIFO socket. */
+    suspend fun barrier(): EnvironmentTerminalExitedEvent = coroutineScope {
+        val id = ++nextMarker
+        val result = async(start = CoroutineStart.UNDISPATCHED) { hub.terminalExitedEvents.first { it.sessionId == id } }
+        send(EnvironmentControlFrame.TerminalExitedPush(
+            generation, sessionId = id, registrationNonce = "marker-$id", commandName = "fixture",
+            tailOutput = "terminal output delivered", exitCode = 17,
+        ))
+        result.await()
+    }
+}
+
+private suspend inline fun <reified T : EnvironmentControlFrame> DefaultClientWebSocketSession.receiveControl(): T {
+    for (frame in incoming) {
+        if (frame !is Frame.Text) continue
+        when (val control = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(frame.readText())) {
+            is T -> return control
+            is EnvironmentControlFrame.Heartbeat, is EnvironmentControlFrame.McpStdioConfigSync -> continue
+            else -> fail("Expected ${T::class.simpleName}, got ${control::class.simpleName}")
+        }
+    }
+    fail("Socket closed before ${T::class.simpleName}")
+}
+
+private suspend fun assertClosed(bridge: EnvironmentAcpTransport, initiator: String, reason: String) {
+    assertFalse(bridge.isOpen)
+    val failure = assertFailsWith<CancellationException> {
+        bridge.incomingLines.collect { fail("A closed transport must not deliver queued data") }
+    }
+    assertDiagnostic(failure.message.orEmpty(), bridge.bridgeId, initiator, reason)
+}
+
+private fun assertDiagnostic(text: String, bridgeId: String, initiator: String, reason: String) {
+    assertContains(text, "bridgeId=$bridgeId")
+    assertContains(text, initiator)
+    assertContains(text, reason)
+    assertNoSecrets(text)
+}
+
+private fun assertNoSecrets(text: String) {
+    for (marker in listOf(AuthMarker, StderrMarker, PayloadMarker, encode(PayloadMarker.encodeToByteArray()))) {
+        assertFalse(marker in text, "Diagnostic includes a sensitive fixture marker")
+    }
+}
+
+private class BridgeLogCapture : AppenderBase<ILoggingEvent>() {
+    val entries = ConcurrentLinkedQueue<String>()
+    override fun append(event: ILoggingEvent) {
+        entries += event.formattedMessage + event.throwableProxy?.let(ThrowableProxyUtil::asString).orEmpty()
+    }
+
+    fun assertClose(bridgeId: String, initiator: String, reason: String) {
+        val entry = entries.single { it.startsWith("ACP bridge closed: bridgeId=$bridgeId ") }
+        assertDiagnostic(entry, bridgeId, initiator, reason)
+    }
+
+    fun assertNoSecrets() = entries.forEach(::assertNoSecrets)
+}
+
+private fun captureBridgeLogs(block: (BridgeLogCapture) -> Unit) {
+    val logger = LoggerFactory.getLogger("io.github.stream29.kodex.app.cloudbackend") as Logger
+    val capture = BridgeLogCapture().apply { start() }
+    logger.addAppender(capture)
+    try {
+        block(capture)
+    } finally {
+        logger.detachAppender(capture)
+        capture.stop()
+    }
+}
+
+private fun rpcLine(id: Int, bytesWithNewline: Int): String {
+    val prefix = """{"jsonrpc":"2.0","id":$id,"result":"λ"""
+    return prefix + "a".repeat(bytesWithNewline - prefix.encodeToByteArray().size - 3) + "\"}"
+}
+
+private fun encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
+
+// Informational only: whole test JVM, not a bridge allocator metric or a GC timing assertion.
+private fun usedHeapAfterGc(): Long {
+    System.gc()
+    return ManagementFactory.getMemoryMXBean().heapMemoryUsage.used
+}

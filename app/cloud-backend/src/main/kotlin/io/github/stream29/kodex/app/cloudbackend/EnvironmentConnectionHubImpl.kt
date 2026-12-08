@@ -81,30 +81,27 @@ public class EnvironmentConnectionHub(
             } else live.acpBridges[bridgeId]
         }
 
-    internal suspend fun acceptAcpChunk(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpStreamChunk) {
+    internal fun acceptAcpChunk(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpStreamChunk) {
         val bridge = currentAcpBridge(live, frame.generation, frame.bridgeId) ?: return
-        if (!bridge.acceptChunk(frame.dataBase64)) {
-            endAcpBridge(live, bridge, "Invalid or overflowing ACP stream", notifyDaemon = true)
-        }
+        val cause = bridge.acceptChunk(frame.dataBase64) ?: return
+        endAcpBridge(live, bridge, cause)
     }
 
-    internal suspend fun acceptAcpState(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpBridgeStatePush) {
+    internal fun acceptAcpState(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpBridgeStatePush) {
         val bridge = currentAcpBridge(live, frame.generation, frame.bridgeId) ?: return
         when (val state = frame.state) {
             AcpBridgeState.Ready -> bridge.markReady()
-            is AcpBridgeState.Exited -> endAcpBridge(
-                live, bridge, state.message ?: "ACP process exited (${state.exitCode})", notifyDaemon = false,
-            )
+            // A daemon's free-form message may contain stderr or other sensitive data.
+            is AcpBridgeState.Exited -> endAcpBridge(live, bridge, AcpBridgeCloseCause.RemoteExit(state.exitCode))
         }
     }
 
     private fun endAcpBridge(
         live: LiveAgentSession,
         bridge: EnvironmentAcpTransport,
-        message: String,
-        notifyDaemon: Boolean,
+        cause: AcpBridgeCloseCause,
     ) {
-        if (!bridge.end(message, notifyDaemon)) return
+        if (!bridge.end(cause)) return
         // Do not block the WebSocket reader while other bridges await replies on this connection.
         live.wsSession.launch {
             notifyAcpDisconnected(live, bridge.bridgeId)
@@ -117,7 +114,10 @@ public class EnvironmentConnectionHub(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            hubLogger.warn(failure) { "ACP disconnect cleanup failed for ${live.environmentId}/${live.generation}." }
+            hubLogger.warn {
+                "ACP disconnect cleanup failed for ${live.environmentId}/${live.generation}" +
+                    (bridgeId?.let { " bridgeId=$it" } ?: "") + " (${failure.javaClass.simpleName})."
+            }
         }
     }
 
@@ -461,7 +461,7 @@ public class EnvironmentConnectionHub(
         }
         // End each transport before the first suspendable cleanup so its streams close even if
         // the disconnect handler is cancelled or terminal cleanup stalls.
-        for (bridge in acpBridges) bridge.end(message, notifyDaemon = false)
+        for (bridge in acpBridges) bridge.end(AcpBridgeCloseCause.EnvironmentDisconnect(reason))
         // Mark all managed terminals on this connection unavailable BEFORE completing call deferreds
         // (never forging exitCode = -1, releasing stale residency immediately).
         for (terminal in detachedTerminals) {
