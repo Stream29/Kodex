@@ -88,7 +88,8 @@ internal fun MosaicAcpHistoryIndex(
                 ),
             ) { focused, hovered, pressed ->
                 val label = entry.type.acpIndexLabel()
-                val summary = entry.summary.lineSequence().first().takeIf(String::isNotBlank)?.let { ": $it" }.orEmpty()
+                val summary = entry.summary.lineSequence().first().takeIf { it.isNotBlank() && it != label }
+                    ?.let { ": $it" }.orEmpty()
                 EllipsizedText(
                     "● $label$summary",
                     modifier = Modifier.fillMaxWidth(),
@@ -141,6 +142,7 @@ private fun AcpCommitType.acpIndexLabel(): String = when (this) {
     AcpCommitType.AskUserSnapshot -> "Ask User"
     AcpCommitType.Error -> "Error"
     AcpCommitType.TurnFinished -> "Turn finished"
+    AcpCommitType.Stopped -> "Stopped"
     AcpCommitType.Reasoning -> "Think"
     AcpCommitType.ToolCall -> "Tool"
 }

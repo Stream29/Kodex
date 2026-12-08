@@ -52,10 +52,9 @@ public actual fun MosaicAcpSession(
         val notice = error ?: when {
             session == null -> "Loading session…"
             !online && ask != null -> "You can still answer while the environment is offline"
-            !online -> "Environment offline (read only)"
-            composer.handoffPending -> composer.handoffNotice
+            !online -> "Environment offline; prompts queue until it reconnects"
             ask != null || composer.awaitingAnswer -> "New prompts are queued while awaiting an answer"
-            else -> composer.handoffNotice
+            else -> null
         }
         val choices = session?.configOptions.orEmpty().filter { it.type == "select" && it.options.isNotEmpty() }.map { option ->
             key(option.id) { option to rememberTuiDropdownState() }
@@ -91,7 +90,7 @@ public actual fun MosaicAcpSession(
                         text = composer.text,
                         cursorOffset = composer.cursorOffset,
                         revision = composer.revision,
-                        readOnly = !online || composer.submission == AcpComposerSubmission.Submitting,
+                        readOnly = session == null || composer.submission == AcpComposerSubmission.Submitting,
                         autoFocus = ask == null && !composer.awaitingAnswer,
                         maximumLines = layout.composerRows,
                         submitKey = newLineKey.submitKey,
@@ -108,7 +107,7 @@ public actual fun MosaicAcpSession(
                     )
                 }
                 AcpStatusBar(
-                    columns, state, composer, choices, canConfigure, queued.size,
+                    columns, state, composer.canSubmit, choices, canConfigure,
                     onSubmit = submit, onStop = model::stopSession, onOpenSettings = onOpenSettings,
                 )
             }
@@ -136,24 +135,29 @@ private fun AcpQueuePreview(queued: List<QueuedAcpPrompt>, rows: Int) {
 private fun AcpStatusBar(
     columns: Int,
     state: AcpSessionTabState,
-    composer: AcpComposerState,
+    canSubmit: Boolean,
     choices: List<Pair<AcpConfigOption, TuiDropdownState>>,
     canConfigure: Boolean,
-    queuedCount: Int,
     onSubmit: () -> Unit,
     onStop: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val session = state.session
-    val running = session?.state as? AcpSessionStateValue.Running
-    val hasQueued = queuedCount > 0 || (session?.pendingInputCount ?: 0) > 0
-    val showStop = running != null || hasQueued || composer.handoffPending
-    val submitLabel = if (composer.submitStopsCurrentTurn) "Submit to stop and continue" else "Submit"
+    val canStop = state.canStop
+    val statuses = buildList {
+        if (canStop && state.stopping) add("Stopping…")
+        if (session?.state == AcpSessionStateValue.Stopped) add("Stopped")
+        if (state.awaitingRecovery) add("Awaiting recovery")
+    }
     val metricsLabel = session?.usage?.let {
         terminalStatusMetricsLabel(
             AgentStatusMetrics(it.used, it.size, null),
             columns,
-            if (showStop) listOf(buttonWidth(submitLabel), buttonWidth("Stop")) else listOf(buttonWidth(submitLabel)),
+            buildList {
+                add(buttonWidth("Submit"))
+                if (canStop) add(buttonWidth("Stop"))
+                statuses.forEach { add(it.length) }
+            },
             buttonWidth(SettingsLabel),
         )
     }
@@ -165,14 +169,11 @@ private fun AcpStatusBar(
             Modifier.weight(1f).horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(1),
         ) {
-            TuiButton(submitLabel, enabled = composer.canSubmit, onClick = onSubmit)
-            if (showStop) {
-                TuiButton(
-                    "Stop", enabled = session?.online == true && !state.stopping &&
-                        (running?.phase != AcpRunningPhase.Cancelling || hasQueued || composer.handoffPending),
-                    onClick = onStop,
-                )
+            TuiButton("Submit", enabled = canSubmit, onClick = onSubmit)
+            if (canStop) {
+                TuiButton("Stop", enabled = !state.stopping, onClick = onStop)
             }
+            statuses.forEach { Text(it, textStyle = TuiTheme.typography.supporting) }
             if (!metricsLabel.isNullOrEmpty()) Text(metricsLabel)
             for ((option, dropdown) in choices) {
                 key(option.id) {

@@ -471,6 +471,66 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
 
+    test("ACP Stop works during offline detached recovery, is disabled while stopping, and disappears once stopped") {
+        val detached = acpSummary(AcpSessionStateValue.Detached(), online = false)
+        val model = RecordingAcpTab(detached.copy(awaitingRecovery = true))
+        runSettingsRootTest {
+            state.size.value = Terminal.Size(100, 24)
+            val history = LazyListState()
+            val recovering = setContentAndSnapshot {
+                WithMosaicComponentRenderers { MosaicAcpSession(model, history, 100, 24, NewLineKey.ShiftEnter) {} }
+            }
+            assertTrue(recovering.lines().any { "[Stop]" in it && "Awaiting recovery" in it }, recovering)
+            clickText(recovering, "[Stop]")
+            assertEquals(1, model.stops)
+
+            model.state.value = model.state.value.copy(stopping = true)
+            val stopping = awaitRootText("Stopping…")
+            val row = stopping.lines().indexOfFirst { "[Stop]" in it }
+            assertTrue(row >= 0, stopping)
+            val column = stopping.lines()[row].indexOf("[Stop]") + 1
+            sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Release))
+            draw()
+            assertEquals(1, model.stops)
+
+            model.state.value = AcpSessionTabState(detached.copy(state = AcpSessionStateValue.Stopped))
+            val stopped = awaitRootText("Stopped", absent = "[Stop]")
+            assertTrue(stopped.lines().any { "Stopped" in it && "[Settings]" in it }, stopped)
+            assertFalse("Awaiting recovery" in stopped, stopped)
+        }
+    }
+
+    test("offline detached ACP composer displays queued prompts and accepts keyboard and button submission") {
+        val queued = QueuedAcpPrompt("queued-1", listOf(AcpPromptPart.Text("First line\nSecond line")), 0)
+        val model = RecordingAcpTab(acpSummary(AcpSessionStateValue.Detached(), online = false).copy(
+            pendingInputs = listOf(queued),
+        ))
+        runSettingsRootTest {
+            state.size.value = Terminal.Size(100, 24)
+            val history = LazyListState()
+            val snapshot = setContentAndSnapshot {
+                WithMosaicComponentRenderers { MosaicAcpSession(model, history, 100, 24, NewLineKey.ShiftEnter) {} }
+            }
+            for (text in listOf("Queued (1)", "First line Second line", "Environment offline; prompts queue until it reconnects")) {
+                assertTrue(text in snapshot, snapshot)
+            }
+            assertFalse("Awaiting recovery" in snapshot, snapshot)
+
+            sendKeyEvent(KeyboardEvent(codepoint = 'a'.code))
+            awaitRootText("> a")
+            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            awaitRootText("[Submit]", absent = "> a")
+            assertEquals(listOf("a"), model.composer.submissions)
+
+            model.composer.update("Second prompt")
+            clickText(awaitRootText("> Second prompt"), "[Submit]")
+            assertEquals(listOf("a", "Second prompt"), model.composer.submissions)
+            clickText(awaitRootText("[Stop]"), "[Stop]")
+            assertEquals(1, model.stops)
+        }
+    }
+
     test("offline structured Ask focuses Other, masks secrets, and submits independently of the composer") {
         val model = RecordingAcpTab(acpSummary(AcpSessionStateValue.Detached(), online = false))
         model.composer.update("Unsent composer draft")
@@ -539,16 +599,6 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitRootText("[Model: Careful]")
             assertEquals(listOf("model" to "careful"), model.configs)
-
-            model.askUser.state.value = AcpAskUserState.Idle
-            model.state.value = model.state.value.copy(session = acpSummary(AcpSessionStateValue.Detached(), online = false))
-            val offline = awaitRootText("Environment offline (read only)").lines()
-            val row = offline.indexOfFirst { "[Submit]" in it }
-            val col = offline[row].indexOf("[Submit]") + 1
-            sendMouseEvent(MouseEvent(col, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            sendMouseEvent(MouseEvent(col, row, MouseEvent.Type.Release))
-            draw()
-            assertEquals(1, model.composer.submissions.size)
         }
     }
 
@@ -673,14 +723,14 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
 
-    test("selected ACP History Index previews and clicks an unloaded early anchor without exposing built-in terminals") {
+    test("selected ACP History Index previews and jumps to an unloaded stop without exposing built-in terminals") {
         withSettingsApplication { app ->
             val tab = RecordingAcpTab(acpSummary())
             val newest = (319 downTo 128).map { AcpHistoryItem.User(it, fixtureTime, "LATEST_$it", 0) }
             tab.history.window.value = TestAcpHistoryWindow(newest, hasOlder = true)
-            val first = AcpHistoryItem.User(0, fixtureTime, "First committed prompt", 0)
+            val first = AcpHistoryItem.Stopped(0, fixtureTime, "user_stop")
             tab.historyIndex.window.value = AcpHistoryIndexWindow(listOf(
-                AcpHistoryIndexEntry(0, AcpCommitType.UserMessage, "Early anchor", "Full early prompt preview", fixtureTime),
+                AcpHistoryIndexEntry(0, AcpCommitType.Stopped, "Stopped", "Stopped: user_stop", fixtureTime),
                 AcpHistoryIndexEntry(319, AcpCommitType.UserMessage, "Recent anchor", "Full recent prompt preview", fixtureTime),
             ))
             val navigated = mutableListOf<Int>()
@@ -704,17 +754,18 @@ val acpTuiTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 val rendered = setContentAndSnapshot {
                     SessionTreeCliScreen(root, MutableStateFlow(NewLineKey.ShiftEnter), app.sidebarSettings)
                 }
-                assertFalse(first.text in rendered, rendered)
+                assertFalse("Stopped by user" in rendered, rendered)
                 clickText(rendered, "[History]")
-                val index = awaitRootText("User: Early anchor")
-                val row = index.lines().indexOfFirst { "User: Early anchor" in it }
-                val column = index.lines()[row].indexOf("User: Early anchor") + 1
+                val index = awaitRootText("● Stopped")
+                val row = index.lines().indexOfFirst { "● Stopped" in it }
+                val column = index.lines()[row].indexOf("Stopped") + 1
                 sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Motion))
-                val preview = awaitRootText("Full early prompt preview")
+                val preview = awaitRootText("Stopped: user_stop")
                 assertTrue("Index: 0" in preview && "History Index" in preview, preview)
                 assertTrue(0 in tab.historyIndex.visible)
-                clickText(preview, "User: Early anchor")
-                val checkedOut = awaitRootText(first.text)
+                sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Motion))
+                clickText(awaitRootText("● Stopped", absent = "Stopped: user_stop"), "● Stopped")
+                val checkedOut = awaitRootText("Stopped by user")
                 assertTrue("[Jump to latest]" in checkedOut, checkedOut)
                 withTimeout(5_000) {
                     while (tab.history.acknowledged.isEmpty()) withTimeoutOrNull(50) { awaitSnapshot() }
@@ -746,7 +797,7 @@ private class RecordingAcpTab(summary: AcpSessionSummary) : AcpSessionTabViewMod
     override val history = RecordingAcpHistory()
     override val historyIndex = RecordingAcpIndex()
     override val askUser = RecordingAcpAsk()
-    override val composer = RecordingAcpComposer { state.value.session?.online == true }
+    override val composer = RecordingAcpComposer(summary.pendingInputs)
     val configs = mutableListOf<Pair<String, String>>()
     var stops = 0
 
@@ -769,20 +820,19 @@ private class RecordingAcpTab(summary: AcpSessionSummary) : AcpSessionTabViewMod
     override fun close() = Unit
 }
 
-private class RecordingAcpComposer(private val online: () -> Boolean) : AcpComposerViewModel {
+private class RecordingAcpComposer(pending: List<QueuedAcpPrompt>) : AcpComposerViewModel {
     override val state = MutableStateFlow(AcpComposerState())
-    override val pendingInputs = MutableStateFlow<List<QueuedAcpPrompt>>(emptyList())
+    override val pendingInputs = MutableStateFlow(pending)
     val submissions = mutableListOf<String>()
 
     override fun update(text: String, cursorOffset: Int) {
         state.value = state.value.copy(
             text = text, cursorOffset = cursorOffset, revision = state.value.revision + 1,
-            canSubmit = text.isNotBlank() && online(),
+            canSubmit = text.isNotBlank(),
         )
     }
     override fun setImages(images: List<AcpPromptPart.Image>) = error("Unexpected image")
     override fun submit(expectedRevision: Long) {
-        assertTrue(online())
         val draft = state.value
         assertEquals(draft.revision, expectedRevision)
         assertTrue(draft.canSubmit)
@@ -938,8 +988,6 @@ private class RecordingAcpBusiness(profiles: List<AcpClientConfig>) : AcpBusines
     override suspend fun submitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int, answers: AcpAskUserAnswer): Nothing =
         error("Unexpected answer")
     override suspend fun awaitAcpAskUserAnswer(sessionId: AcpSessionId, askId: Int): Nothing = error("Unexpected ask wait")
-    override suspend fun getSubmitReceipt(sessionId: AcpSessionId, commandId: String): Nothing = error("Unexpected submit receipt lookup")
-    override suspend fun getLatestHandoff(sessionId: AcpSessionId): Nothing = error("Unexpected handoff lookup")
     override suspend fun keepSessionAlive(sessionId: AcpSessionId) = Unit
 
     private val clients = profiles.associateBy { it.id }.toMutableMap()

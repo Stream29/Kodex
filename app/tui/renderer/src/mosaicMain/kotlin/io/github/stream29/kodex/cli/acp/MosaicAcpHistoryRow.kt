@@ -92,6 +92,11 @@ internal fun MosaicAcpHistoryRow(
                         AcpHistoryMarkerText(if (item.stopReason == "cancelled" || item.stopReason == "canceled") "Cancelled" else "Interrupted")
                         item.turnDuration?.let { HistoryTurnTimeMarkerRow(it) }
                     }
+                    is AcpHistoryItem.Stopped -> AcpHistoryMarkerText(when (item.reason) {
+                        "user_stop" -> "Stopped by user"
+                        "stopped", "" -> "Stopped"
+                        else -> "Stopped: ${item.reason}"
+                    })
                     is AcpWorkItem, is AcpWorkGroupItem -> error("Work history owns its disclosure")
                 }
             }
