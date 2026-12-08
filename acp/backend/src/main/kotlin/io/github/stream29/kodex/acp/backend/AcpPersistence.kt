@@ -42,6 +42,7 @@ public data class StoredAcpSession(
     public val externalSessionId: String,
     public val cwd: String,
     public val title: String,
+    public val manuallyRenamed: Boolean = false,
     public val archived: Boolean,
     public val lastConfig: List<AcpConfigOption>,
     public val lastUsage: AcpContextUsage?,
@@ -119,10 +120,12 @@ public interface AcpStore {
 
     public suspend fun updateSessionSnapshots(
         sessionId: AcpSessionId,
-        title: String? = null,
         lastConfig: List<AcpConfigOption>? = null,
         lastUsage: AcpContextUsage? = null,
     ): StoredAcpSession?
+
+    /** Updates the session title from an external/automatic source unless the user manually renamed it. */
+    public suspend fun updateAutoTitle(sessionId: AcpSessionId, title: String): StoredAcpSession?
 
     public suspend fun renameSession(sessionId: AcpSessionId, title: String): StoredAcpSession?
 
@@ -647,7 +650,6 @@ public class PostgresAcpStore(
 
     override suspend fun updateSessionSnapshots(
         sessionId: AcpSessionId,
-        title: String?,
         lastConfig: List<AcpConfigOption>?,
         lastUsage: AcpContextUsage?,
     ): StoredAcpSession? = withContext(Dispatchers.IO) {
@@ -658,7 +660,7 @@ public class PostgresAcpStore(
             conn.prepareStatement(
                 """
                 WITH updated AS (
-                    UPDATE sessions SET name = COALESCE(?, name), updated_at = ?
+                    UPDATE sessions SET updated_at = ?
                     WHERE acp_session_id = ? RETURNING acp_session_id
                 ), snapshots(config_json, usage_json) AS (VALUES (?::text, ?::text))
                 UPDATE acp_session_runtime r
@@ -669,19 +671,52 @@ public class PostgresAcpStore(
                   AND (snapshots.config_json IS NOT NULL OR snapshots.usage_json IS NOT NULL)
                 """.trimIndent(),
             ).use { ps ->
-                ps.setString(1, title)
-                ps.setTimestamp(2, Timestamp(now.toEpochMilliseconds()))
-                ps.setInt(3, sessionId.value)
-                ps.setString(4, configJson)
-                ps.setString(5, usageJson)
+                ps.setTimestamp(1, Timestamp(now.toEpochMilliseconds()))
+                ps.setInt(2, sessionId.value)
+                ps.setString(3, configJson)
+                ps.setString(4, usageJson)
                 ps.executeUpdate()
             }
         }
         getSession(sessionId)
     }
 
+    override suspend fun updateAutoTitle(sessionId: AcpSessionId, title: String): StoredAcpSession? =
+        withContext(Dispatchers.IO) {
+            val now = Clock.System.now()
+            val updated = dataSource.connection.use { conn ->
+                conn.prepareStatement(
+                    """
+                    UPDATE sessions
+                    SET name = ?, updated_at = ?
+                    WHERE acp_session_id = ? AND NOT manually_renamed AND name IS DISTINCT FROM ?
+                    """.trimIndent(),
+                ).use { ps ->
+                    ps.setString(1, title)
+                    ps.setTimestamp(2, Timestamp(now.toEpochMilliseconds()))
+                    ps.setInt(3, sessionId.value)
+                    ps.setString(4, title)
+                    ps.executeUpdate()
+                }
+            }
+            if (updated == 0) null else getSession(sessionId)
+        }
+
     override suspend fun renameSession(sessionId: AcpSessionId, title: String): StoredAcpSession? =
-        updateSessionSnapshots(sessionId, title = title)
+        withContext(Dispatchers.IO) {
+            val now = Clock.System.now()
+            val updated = dataSource.connection.use { conn ->
+                conn.prepareStatement(
+                    "UPDATE sessions SET name = ?, manually_renamed = TRUE, updated_at = ? WHERE acp_session_id = ?",
+                ).use { ps ->
+                    ps.setString(1, title)
+                    ps.setTimestamp(2, Timestamp(now.toEpochMilliseconds()))
+                    ps.setInt(3, sessionId.value)
+                    ps.executeUpdate()
+                }
+            }
+            if (updated == 0) null else getSession(sessionId)
+        }
 
     override suspend fun setArchived(sessionId: AcpSessionId, archived: Boolean): StoredAcpSession? =
         withContext(Dispatchers.IO) {
@@ -849,6 +884,7 @@ public class PostgresAcpStore(
             externalSessionId = rs.getString("external_session_id"),
             cwd = rs.getString("cwd"),
             title = rs.getString("title"),
+            manuallyRenamed = rs.getBoolean("manually_renamed"),
             archived = rs.getBoolean("archived"),
             lastConfig = AcpContractJson.decodeFromString(configListSerializer, rs.getString("last_config_json")),
             lastUsage = rs.getString("last_usage_json")?.let { AcpContractJson.decodeFromString(AcpContextUsage.serializer(), it) },
@@ -862,7 +898,7 @@ public class PostgresAcpStore(
 }
 
 private const val AcpSessionColumns =
-    "s.acp_session_id, s.client_config_id, s.cwd, COALESCE(s.name, '') AS title, s.archived, s.created_at, s.updated_at, " +
+    "s.acp_session_id, s.client_config_id, s.cwd, COALESCE(s.name, '') AS title, s.manually_renamed, s.archived, s.created_at, s.updated_at, " +
         "r.external_session_id, r.last_config_json, r.last_usage_json, cfg.name AS client_name, cfg.environment_id, cfg.command, cfg.args_json"
 private const val AcpSessionJoin =
     "sessions s JOIN acp_session_runtime r ON r.acp_session_id = s.acp_session_id " +
@@ -1004,13 +1040,11 @@ public class InMemoryAcpStore : AcpStore {
 
     override suspend fun updateSessionSnapshots(
         sessionId: AcpSessionId,
-        title: String?,
         lastConfig: List<AcpConfigOption>?,
         lastUsage: AcpContextUsage?,
     ): StoredAcpSession? = mutex.withLock {
         val current = sessions[sessionId] ?: return@withLock null
         val updated = current.copy(
-            title = title ?: current.title,
             lastConfig = lastConfig ?: current.lastConfig,
             lastUsage = lastUsage ?: current.lastUsage,
             updatedAt = Clock.System.now(),
@@ -1019,8 +1053,20 @@ public class InMemoryAcpStore : AcpStore {
         updated
     }
 
-    override suspend fun renameSession(sessionId: AcpSessionId, title: String): StoredAcpSession? =
-        updateSessionSnapshots(sessionId, title = title)
+    override suspend fun updateAutoTitle(sessionId: AcpSessionId, title: String): StoredAcpSession? = mutex.withLock {
+        val current = sessions[sessionId] ?: return@withLock null
+        if (current.manuallyRenamed || current.title == title) return@withLock null
+        val updated = current.copy(title = title, updatedAt = Clock.System.now())
+        sessions[sessionId] = updated
+        updated
+    }
+
+    override suspend fun renameSession(sessionId: AcpSessionId, title: String): StoredAcpSession? = mutex.withLock {
+        val current = sessions[sessionId] ?: return@withLock null
+        val updated = current.copy(title = title, manuallyRenamed = true, updatedAt = Clock.System.now())
+        sessions[sessionId] = updated
+        updated
+    }
 
     override suspend fun setArchived(sessionId: AcpSessionId, archived: Boolean): StoredAcpSession? = mutex.withLock {
         val current = sessions[sessionId] ?: return@withLock null

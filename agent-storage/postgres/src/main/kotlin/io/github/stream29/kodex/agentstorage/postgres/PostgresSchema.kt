@@ -61,6 +61,7 @@ private val CoreDdl = listOf(
         archived BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMPTZ,
         updated_at TIMESTAMPTZ,
+        manually_renamed BOOLEAN NOT NULL DEFAULT FALSE,
         CONSTRAINT sessions_built_in_root_fk
             FOREIGN KEY (root_agent_id, root_agent_id) REFERENCES agents(agent_id, root_agent_id) ON DELETE CASCADE,
         CONSTRAINT sessions_acp_client_pair_unique UNIQUE (acp_session_id, client_config_id),
@@ -166,7 +167,7 @@ private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
     requireTable(
         "sessions", "session_id:int8!", "kind:text!", "root_agent_id:int4", "acp_session_id:int4",
         "environment_id:text", "client_config_id:text", "name:text", "cwd:text", "archived:bool!",
-        "created_at:timestamptz", "updated_at:timestamptz",
+        "created_at:timestamptz", "updated_at:timestamptz", "manually_renamed:bool!",
     )
     requireTable("schedules", "schedule_id:int8!", "session_id:int8!", "trigger_at:timestamptz", "cron:text", "description:text!", "created_at:timestamptz!")
     requireTable("agent_await_deadlines", "agent_id:int4!", "snapshot_commit_index:int4!", "call_id:text!", "deadline:timestamptz!")

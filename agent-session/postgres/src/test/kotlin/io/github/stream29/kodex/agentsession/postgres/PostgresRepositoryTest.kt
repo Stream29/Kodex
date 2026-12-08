@@ -528,4 +528,27 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
             }
         }
     }
+
+    test("root manually_renamed flag persists across reopen and stays root-scoped") {
+        pgFixture { db ->
+            testKodexAgentDependencies().use { dependencies ->
+                var rootId = AgentId(0)
+                var childId = AgentId(0)
+                PostgresKodexSessionRepository(db, dependencies).use { repo ->
+                    rootId = repo.create(TestDaemonId)
+                    childId = repo.createChild(rootId).agentId
+                    assertEquals(false, repo.isManuallyRenamed(rootId))
+                    assertEquals(false, repo.isManuallyRenamed(childId))
+                    repo.markManuallyRenamed(childId)
+                    assertEquals(false, repo.isManuallyRenamed(rootId))
+                    repo.markManuallyRenamed(rootId)
+                    assertEquals(true, repo.isManuallyRenamed(rootId))
+                }
+                PostgresKodexSessionRepository(db, dependencies).use { reopened ->
+                    assertEquals(true, reopened.isManuallyRenamed(rootId))
+                    assertEquals(false, reopened.isManuallyRenamed(childId))
+                }
+            }
+        }
+    }
 }

@@ -23,8 +23,10 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.creat
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.discardUninitializedChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.idsInSession
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.isRootManuallyRenamed
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.markChildCompleted
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.markRootManuallyRenamed
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -201,6 +203,14 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun getSessionEnvironmentId(agentId: AgentId): String? = dbTransaction {
         queryAgentEnvironmentId(agentId)
+    }
+
+    public override suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean = dbTransaction {
+        isRootManuallyRenamed(rootAgentId)
+    }
+
+    public override suspend fun markManuallyRenamed(rootAgentId: AgentId) {
+        dbTransaction { markRootManuallyRenamed(rootAgentId) }
     }
 
     public override suspend fun create(): AgentId = create(environmentId = null)

@@ -224,6 +224,7 @@ class AcpCatalogReadTest {
                                     "external_session_id" to "test-${row.number}",
                                     "cwd" to "/fixture",
                                     "title" to "fixture",
+                                    "manually_renamed" to false,
                                     "archived" to row.archived,
                                     "last_config_json" to "[]",
                                     "created_at" to Timestamp(0),

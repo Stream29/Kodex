@@ -280,7 +280,11 @@ internal class BackendAgentRuntimeRpc(
             } else {
                 update
             }
-            runtime.compareAndSetSettings(expect, validatedUpdate)
+            val changed = runtime.compareAndSetSettings(expect, validatedUpdate)
+            if (changed && validatedUpdate.name != expect.name && repository.getAgentRecord(agentId)?.parentAgentId == null) {
+                withContext(NonCancellable) { repository.markManuallyRenamed(agentId) }
+            }
+            changed
         }
 
     override fun attachActiveTextSink(sink: ActiveTextSink) {

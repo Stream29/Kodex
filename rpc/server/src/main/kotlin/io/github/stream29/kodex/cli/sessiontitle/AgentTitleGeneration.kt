@@ -27,12 +27,14 @@ internal fun attachSessionTitleGeneration(
     agentState: KodexAgentState,
     settings: () -> SessionTitleSettings,
     generator: SessionTitleGenerator,
+    manuallyRenamed: suspend () -> Boolean = { false },
 ): Job {
     val controller = SessionTitleGenerationController(
         scope = scope,
         agentState = agentState,
         settings = settings,
         generator = generator,
+        manuallyRenamed = manuallyRenamed,
     )
     return controller.attach()
 }
@@ -42,6 +44,7 @@ private class SessionTitleGenerationController(
     private val agentState: KodexAgentState,
     private val settings: () -> SessionTitleSettings,
     private val generator: SessionTitleGenerator,
+    private val manuallyRenamed: suspend () -> Boolean,
 ) {
     private val observableStorage = agentState.storage as? ObservableKodexAgentStorage
     private val mutex = Mutex()
@@ -160,6 +163,7 @@ private class SessionTitleGenerationController(
         if (latestIndex < 0) return
         val currentSettings = settings()
         if (!currentSettings.enabled) return
+        if (manuallyRenamed()) return
         val expectedName = agentState.storage.getSettingsAt(latestIndex).name
         if (!expectedName.isDefaultSessionTitle()) return
 
@@ -206,6 +210,7 @@ private class SessionTitleGenerationController(
                 if (observableStorage != null && observableStorage.cacheNonce.value != expectedNonce) return
                 val latest = agentState.latestIndex.value
                 if (latest < 0) return
+                if (manuallyRenamed()) return
                 val current = agentState.storage.getSettingsAt(latest)
                 if (current.name != expectedName) return
                 if (agentState.compareAndSetSettings(current, current.copy(name = title))) return

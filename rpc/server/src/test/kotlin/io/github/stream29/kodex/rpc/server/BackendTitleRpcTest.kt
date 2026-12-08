@@ -182,6 +182,33 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
             }
         }
     }
+
+    test("manual rename locks built-in session against auto-title even when renamed to a Session N pattern") {
+        var calls = 0
+        withTitleFrontend(SessionTitleGenerator { _, _, _ ->
+            calls++
+            SessionTitleGenerationResult.Generated("Should not overwrite manual title")
+        }) { services, _ ->
+            val views = RpcSessionViews(this, services, MutableStateFlow(services.global.getModels()), { throw it })
+            try {
+                val agentId = services.global.createSession(".", FixtureDaemonId)
+                val view = views.open(agentId)
+                val initial = checkNotNull(view.current().storage.getSettingsAt(0))
+                val targetName = "Session ${agentId.value + 999}"
+                assertTrue(view.current().settings.compareAndSet(initial, initial.copy(name = targetName)))
+                view.current().settings.first { it.name == targetName }
+                view.current().submit(listOf(ContentItem.InputText("Trigger auto title if unlocked")))
+                services.runtime.getRunningTurnFlow(agentId).first { !it }
+                assertEquals(0, calls)
+                assertEquals(targetName, services.global.getSessionCatalog(false).single().name)
+            } finally {
+                withContext(NonCancellable) {
+                    views.close()
+                    views.join()
+                }
+            }
+        }
+    }
 }
 
 /** Only external suppliers are mocked; Session, runtime, storage and both RPC services are real. */

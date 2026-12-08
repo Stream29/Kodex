@@ -119,9 +119,16 @@ class PostgresAcpStoreTest {
             val rejected = assertFailsWith<IllegalStateException> {
                 legacy.connection.use(PostgresAcpSchema::ensureSchema)
             }
-            assertTrue(rejected.message.orEmpty().contains("acp_submit_commands"))
+            assertTrue(rejected.message.orEmpty().contains("Unexpected columns for 'sessions'"))
             assertEquals(before, schema(legacy), "Startup must not mutate the legacy schema")
             tool("psql", legacy, "-X", "-v", "target_schema=public", "-f", maintenance.resolve("acp-control-queue-and-stopped.sql").toString())
+            val preRenameSchema = schema(legacy)
+            val missingManuallyRenamed = assertFailsWith<IllegalStateException> {
+                legacy.connection.use(PostgresAcpSchema::ensureSchema)
+            }
+            assertTrue(missingManuallyRenamed.message.orEmpty().contains("Unexpected columns for 'sessions'"))
+            assertEquals(preRenameSchema, schema(legacy), "Startup must not mutate pre-manually_renamed schema")
+            tool("psql", legacy, "-X", "-v", "target_schema=public", "-f", maintenance.resolve("sessions-manually-renamed.sql").toString())
 
             legacy.connection.use(PostgresAcpSchema::ensureSchema)
             fresh.connection.use(PostgresAcpSchema::ensureSchema)
@@ -217,7 +224,15 @@ class PostgresAcpStoreTest {
             val snapshots = assertNotNull(store.updateSessionSnapshots(reserved, lastUsage = usage, lastConfig = config))
             assertEquals(usage, snapshots.lastUsage)
             assertEquals(config, snapshots.lastConfig)
-            assertEquals("renamed", store.renameSession(reserved, "renamed")?.title)
+            assertEquals(false, snapshots.manuallyRenamed)
+            assertEquals("auto title", store.updateAutoTitle(reserved, "auto title")?.title)
+            assertNull(store.updateAutoTitle(reserved, "auto title"))
+            assertEquals(false, store.getSession(reserved)?.manuallyRenamed)
+            val renamed = assertNotNull(store.renameSession(reserved, "renamed"))
+            assertEquals("renamed", renamed.title)
+            assertEquals(true, renamed.manuallyRenamed)
+            assertNull(store.updateAutoTitle(reserved, "stale client title"))
+            assertEquals("renamed", store.getSession(reserved)?.title)
             execute("UPDATE sessions SET name = 'built-in renamed', archived = TRUE WHERE root_agent_id = 1")
             assertEquals("renamed", store.getSession(reserved)?.title)
             assertEquals(false, store.getSession(reserved)?.archived)

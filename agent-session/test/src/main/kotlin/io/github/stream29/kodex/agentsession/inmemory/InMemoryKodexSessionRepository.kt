@@ -272,6 +272,16 @@ public class InMemoryKodexSessionRepository internal constructor(
         sessions[node.rootAgentId]?.environmentId
     }
 
+    override suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean = entriesMutex.withLock {
+        requireOpen()
+        sessions[rootAgentId]?.takeIf { it.parentAgentId == null }?.manuallyRenamed == true
+    }
+
+    override suspend fun markManuallyRenamed(rootAgentId: AgentId): Unit = entriesMutex.withLock {
+        requireOpen()
+        sessions[rootAgentId]?.takeIf { it.parentAgentId == null }?.manuallyRenamed = true
+    }
+
     override suspend fun createAgentFork(
         sourceAgentId: AgentId,
         expectedOwner: KodexAgentSession?,
@@ -690,6 +700,7 @@ internal class SessionNode(
 ) {
     val deleted = MutableStateFlow(false)
     var archived: Boolean = false
+    var manuallyRenamed: Boolean = false
     var completed: Boolean = false
     var environmentId: String = TestDaemonId
 

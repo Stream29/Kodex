@@ -152,6 +152,12 @@ public interface KodexSessionRepository : CoroutineScope {
      */
     public suspend fun getSessionEnvironmentId(agentId: AgentId): String? = null
 
+    /** Returns whether this root Session has been explicitly renamed by the user. */
+    public suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean = false
+
+    /** Marks this root Session as explicitly renamed so automatic titles will not overwrite its name. */
+    public suspend fun markManuallyRenamed(rootAgentId: AgentId): Unit = Unit
+
     /**
      * Copies the effective history of the exact source Agent to a new root. A null boundary
      * captures the latest window; otherwise the boundary is exclusive. Returns null for a

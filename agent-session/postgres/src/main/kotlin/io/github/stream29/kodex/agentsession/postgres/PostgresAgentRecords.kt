@@ -99,6 +99,20 @@ internal object PostgresAgentRecords {
             it[SessionsTable.archived] = archived
         } != 0
 
+    fun JdbcTransaction.isRootManuallyRenamed(rootAgentId: AgentId): Boolean =
+        SessionsTable
+            .select(SessionsTable.manuallyRenamed)
+            .where { SessionsTable.rootAgentId eq rootAgentId.value }
+            .singleOrNull()
+            ?.get(SessionsTable.manuallyRenamed) == true
+
+    fun JdbcTransaction.markRootManuallyRenamed(rootAgentId: AgentId): Boolean =
+        SessionsTable.update({
+            (SessionsTable.rootAgentId eq rootAgentId.value) and (SessionsTable.manuallyRenamed eq false)
+        }) {
+            it[SessionsTable.manuallyRenamed] = true
+        } != 0
+
     fun JdbcTransaction.createChild(parentAgentId: AgentId): StoredAgent {
         val parentRootId = AgentsTable
             .select(AgentsTable.rootAgentId)

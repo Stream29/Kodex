@@ -88,6 +88,7 @@ public object SessionsTable : Table("sessions") {
     public val archived: Column<Boolean> = bool("archived").default(false)
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
+    public val manuallyRenamed: Column<Boolean> = bool("manually_renamed").default(false)
 
     override val primaryKey: PrimaryKey = PrimaryKey(sessionId)
 }

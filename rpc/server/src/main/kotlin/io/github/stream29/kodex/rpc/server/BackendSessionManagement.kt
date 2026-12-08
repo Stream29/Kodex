@@ -288,6 +288,7 @@ internal class BackendSessionManagement(
                     agentState = session.runtime,
                     settings = titleSettings,
                     generator = titleGenerator,
+                    manuallyRenamed = { repository.isManuallyRenamed(rootAgentId) },
                 )
             }
             return rootAgentId to session

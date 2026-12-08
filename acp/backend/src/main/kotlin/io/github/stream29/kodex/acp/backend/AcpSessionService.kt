@@ -1331,9 +1331,7 @@ public class AcpSessionService(
             }
             "session_info_update" -> {
                 val title = obj.stringField("title")?.takeIf { it.isNotBlank() } ?: return null
-                if (title != store.getSession(sid)?.title) {
-                    metadataChanged = store.updateSessionSnapshots(sid, title = title) != null
-                }
+                metadataChanged = store.updateAutoTitle(sid, title) != null
             }
             "plan" -> {
                 flushText(sid, buffer)

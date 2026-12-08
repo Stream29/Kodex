@@ -28,5 +28,7 @@ tasks.withType<Test>().configureEach {
     inputs.files(
         layout.projectDirectory.file("../../scripts/maintenance/acp-control-queue-and-stopped.sql"),
         layout.projectDirectory.file("../../scripts/maintenance/test-acp-control-queue-and-stopped.sh"),
+        layout.projectDirectory.file("../../scripts/maintenance/sessions-manually-renamed.sql"),
+        layout.projectDirectory.file("../../scripts/maintenance/test-sessions-manually-renamed.sh"),
     ).withPathSensitivity(PathSensitivity.RELATIVE)
 }
