@@ -41,7 +41,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.netty.Netty
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.request.header
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
@@ -158,8 +158,8 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
             )
 
             val server = embeddedServer(
-                Netty,
-                configure = { connector { host = "127.0.0.1"; port = 0 } },
+                Jetty,
+                configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } },
             ) {
                 routing {
                     get("/api/models") {
@@ -545,8 +545,8 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
 
                 // Node A owns G82 SSE and forwards G83 updates to node B.
                 val nodeB = embeddedServer(
-                    Netty,
-                    configure = { connector { host = "127.0.0.1"; port = 0 } },
+                    Jetty,
+                    configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } },
                 ) {
                     routing {
                         post("/api/subscriptions/streams/{ref}/update") {
@@ -577,8 +577,8 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
 
                 val proxyClient = HttpClient(CIO)
                 val nodeA = embeddedServer(
-                    Netty,
-                    configure = { connector { host = "127.0.0.1"; port = 0 } },
+                    Jetty,
+                    configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } },
                 ) {
                     routing {
                         post("/api/subscriptions/streams") {

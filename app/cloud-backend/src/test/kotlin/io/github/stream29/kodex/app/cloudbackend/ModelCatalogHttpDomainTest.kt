@@ -31,7 +31,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.netty.Netty
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
@@ -56,7 +56,7 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
         val upstreamHits = AtomicInteger(0)
         val upstreamStatus = MutableStateFlow(HttpStatusCode.ServiceUnavailable)
         val upstreamBody = MutableStateFlow("<html><body>secret-upstream-html-body</body></html>")
-        val upstreamServer = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+        val upstreamServer = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
             routing {
                 get("/models") {
                     upstreamHits.incrementAndGet()
@@ -83,7 +83,7 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
             coroutineScope {
                 val catalog = ownedOpenAiModelCatalog(openAiClient, authStore)
                 val subscriptions = CloudBusinessSubscriptions(this, CloudBackendServerConfig())
-                val backendServer = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+                val backendServer = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
                     routing {
                         installCloudBusinessRoutes(
                             authentication = { call ->

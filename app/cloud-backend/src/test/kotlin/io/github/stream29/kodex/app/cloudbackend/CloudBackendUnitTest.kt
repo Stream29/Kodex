@@ -26,7 +26,7 @@ import io.ktor.http.headersOf
 import io.ktor.server.application.install
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.netty.Netty
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
 import io.ktor.server.plugins.origin
 import io.ktor.server.request.receiveNullable
@@ -431,7 +431,7 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 trustedProxies = listOf("127.0.0.1/32"),
             )
             val trustedAllowlist = validateTransportConfig(trustedCfg)
-            val trustedEngine = embeddedServer(Netty, configure = { connector { host = "127.0.0.1"; port = 0 } }) {
+            val trustedEngine = embeddedServer(Jetty, configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } }) {
                 installTrustedForwardedHeaders(trustedAllowlist)
                 routing {
                     get("/origin") {
@@ -450,7 +450,7 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                 trustedProxies = listOf("10.99.0.0/16"),
             )
             val untrustedAllowlist = validateTransportConfig(untrustedCfg)
-            val untrustedEngine = embeddedServer(Netty, configure = { connector { host = "127.0.0.1"; port = 0 } }) {
+            val untrustedEngine = embeddedServer(Jetty, configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } }) {
                 installTrustedForwardedHeaders(untrustedAllowlist)
                 routing {
                     get("/origin") {

@@ -14,7 +14,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
-/** Direct TLS certificate and private key paths for Ktor Netty HTTPS/WSS serving. */
+/** Direct TLS certificate and private key paths for Ktor Jetty HTTPS/WSS serving. */
 public data class CloudTlsConfig(
     public val certificatePath: String,
     public val privateKeyPath: String,

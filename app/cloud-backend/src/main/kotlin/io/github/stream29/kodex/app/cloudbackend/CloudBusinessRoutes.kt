@@ -135,7 +135,9 @@ internal class CloudBusinessRoutes(
                 }
                 // A process credential can expire or lose its host while decoding or admitting a command.
                 context.identity.recheckProcessCredential()
-                val value = observation.measure(BusinessStage.Handler) { context.handle(parameters, body) }
+                val value = observation.measure(BusinessStage.Handler) {
+                    withClientDisconnectCancellation { context.handle(parameters, body) }
+                }
                 if (spec.response == BusinessHttpResponse.NoContent) {
                     respond(HttpStatusCode.NoContent)
                 } else {
@@ -278,9 +280,8 @@ private suspend fun <P, B, R> RoutingCall.readBody(spec: BusinessHttpRoute<P, B,
             ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
     }
     val serializer = spec.requestSerializer
-    val emptyHttp2 = businessHttp2Head()?.endsRequest == true
     if (serializer == null) {
-        if ((length ?: 0) > 0 || (!emptyHttp2 && receiveChannel().readAvailable(ByteArray(1), 0, 1) != -1)) {
+        if ((length ?: 0) > 0 || receiveChannel().readAvailable(ByteArray(1), 0, 1) != -1) {
             rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         }
         @Suppress("UNCHECKED_CAST")
@@ -297,7 +298,6 @@ private suspend fun <P, B, R> RoutingCall.readBody(spec: BusinessHttpRoute<P, B,
     if (contentType == null || contentType.withoutParameters() != ContentType.Application.Json ||
         contentType.parameters.any { it.name.equals("charset", true) && !it.value.equals("utf-8", true) }
     ) rejectBusiness(BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE)
-    if (emptyHttp2) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
 
     val channel = receiveChannel()
     val output = ByteArrayOutputStream()

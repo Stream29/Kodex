@@ -29,7 +29,7 @@ import io.ktor.client.request.header
 import io.ktor.http.HttpHeaders
 import io.ktor.server.application.install
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.netty.Netty
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.webSocket
@@ -347,7 +347,7 @@ private class StdioControlWire {
     val cancels = Channel<EnvironmentControlFrame.CancelCall>(Channel.UNLIMITED)
 
     fun start(httpClient: HttpClient, baseWs: String, token: String) =
-        embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+        embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
             install(WebSockets)
             routing {
                 webSocket(AgentConnectWebSocketPath) {

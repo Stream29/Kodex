@@ -54,7 +54,7 @@ import io.ktor.http.ContentType
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
-import io.ktor.server.netty.Netty
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
@@ -675,7 +675,8 @@ private suspend fun withOAuthServerOnFixture(
                 createPostgresBackendPersistence(owner, fixture.database, deps, adm, environmentBridge = bridge)
             },
         ) { services ->
-            val netty = embeddedServer(Netty, configure = {
+            val netty = embeddedServer(Jetty, configure = {
+                configureCloudJetty(enableHttp2 = true)
                 sslConnector(
                     keyStore = loadedTls.keyStore,
                     keyAlias = loadedTls.keyAlias,
@@ -685,7 +686,6 @@ private suspend fun withOAuthServerOnFixture(
                     host = "127.0.0.1"
                     port = 0
                 }
-                channelPipelineConfig = { captureBusinessHttp2Head() }
             }) {
                 installTrustedForwardedHeaders(proxies)
                 installCloudJsonAndStatusPages()
@@ -936,7 +936,7 @@ private class DeadlineGate {
 private class MockMcpOAuthServer(val origin: String)
 
 private suspend fun withMockMcpOAuthServer(block: suspend (MockMcpOAuthServer) -> Unit) {
-    val server = embeddedServer(Netty, configure = { connector { host = "127.0.0.1"; port = 0 } }) {
+    val server = embeddedServer(Jetty, configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } }) {
         routing {
             post("/token") {
                 call.respondText(

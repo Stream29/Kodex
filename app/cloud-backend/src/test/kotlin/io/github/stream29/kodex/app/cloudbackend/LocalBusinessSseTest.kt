@@ -9,6 +9,7 @@ import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
 import java.net.http.HttpClient
@@ -144,6 +145,41 @@ val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }
                 }
                 awaitSseState { fixture.subscriptions.isIdle() }
             }
+        }
+    }
+
+    test("real HTTP_2 concurrent unary and reset streams flush promptly alongside an active SSE stream") {
+        withLocalBusinessSse(HttpClient.Version.HTTP_2) { fixture, client ->
+            client.openLocal(fixture, localSidebar, track = "sse").use { sse ->
+                assertEquals(HttpClient.Version.HTTP_2, sse.response.version())
+                assertEquals("event: snapshot\ndata: \"0\"\n\n", sse.nextEvent())
+                val sseConnection = assertNotNull(fixture.trackedConnections["sse"])
+                withTimeout(5.seconds) {
+                    coroutineScope {
+                        val burst = List(16) { idx ->
+                            async {
+                                client.openLocal(fixture, localUnary, track = "burst-$idx").use {
+                                    assertEquals(200, it.status)
+                                    assertEquals("[]", it.body())
+                                }
+                            }
+                        }
+                        client.openLocal(fixture, localModels, credential = 1).use { cancelled ->
+                            assertEquals("event: snapshot\ndata: []\n\n", cancelled.nextEvent())
+                        }
+                        burst.awaitAll()
+                    }
+                }
+                awaitSseState { fixture.subscriptions.snapshot().open == 1 }
+                withTimeout(2.seconds) {
+                    client.openLocal(fixture, localUnary, track = "after").use {
+                        assertEquals(200, it.status)
+                        assertEquals("[]", it.body())
+                    }
+                }
+                assertEquals(sseConnection, fixture.trackedConnections["after"])
+            }
+            awaitSseState { fixture.subscriptions.isIdle() }
         }
     }
 }

@@ -35,8 +35,7 @@ import io.ktor.http.content.OutgoingContent
 import io.ktor.http.contentType
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.netty.Netty
-import io.ktor.server.netty.NettyApplicationCall
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.request.path
 import io.ktor.server.response.ApplicationSendPipeline
 import io.ktor.server.routing.RoutingPipelineCall
@@ -116,9 +115,9 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                 val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, "fhp04-mux-${UUID.randomUUID()}")
                 val envTerminalStore = checkNotNull(hub.terminalStore)
                 val notice = launch { listenForBrowserRevocations(database) { subscriptions.reverifyActive(browserOnly = true) } }
-                val netty = embeddedServer(Netty, configure = {
+                val netty = embeddedServer(Jetty, configure = {
                     connector { host = "127.0.0.1"; port = 0 }
-                    channelPipelineConfig = { captureBusinessHttp2Head() }
+                    configureCloudJetty(enableHttp2 = true)
                 }) {
                     installTrustedForwardedHeaders(proxies)
                     installCloudJsonAndStatusPages()
@@ -130,7 +129,7 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                         if (path == "/api/sessions" && (content.status ?: context.response.status()) == HttpStatusCode.OK &&
                             dropCreate.compareAndSet(true, false)
                         ) {
-                            (context as RoutingPipelineCall).let { (it.engineCall as NettyApplicationCall).context.close() }
+                            context.abortBusinessTransport()
                             finish()
                             throw CancellationException("Test drops the real G44 receipt after handler completion")
                         }

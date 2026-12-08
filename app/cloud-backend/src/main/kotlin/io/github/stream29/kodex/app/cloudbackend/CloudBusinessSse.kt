@@ -39,7 +39,8 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
     lease: CloudBusinessSubscriptions.Lease,
     timing: BusinessIoTiming,
     open: suspend () -> Flow<R>,
-) = coroutineScope {
+) = withClientDisconnectCancellation {
+    coroutineScope {
     val event = checkNotNull(spec.response.event)
     val idle = checkNotNull(spec.budget.streamIdleTimeout)
     fun frame(value: R): BusinessFrame {
@@ -132,6 +133,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                 } catch (failure: IOException) {
                     observation.finish(BusinessOutcome.Cancelled, 200)
                     channel.cancel(failure)
+                    abortBusinessTransport()
                 } catch (failure: Exception) {
                     // Known read/authorization error between complete frames; no second HTTP response.
                     val error = observation.error(failure, 200)
@@ -158,6 +160,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
         pendingFirst?.close()
         reader.cancel()
         updates.cancel()
+    }
     }
 }
 

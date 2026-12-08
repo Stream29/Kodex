@@ -40,7 +40,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.netty.Netty
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.routing.routing
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.cancel
@@ -348,7 +348,7 @@ private suspend fun withAwaitHttp(
         isLiveHost = { it == agentHost },
     )
     val subscriptions = CloudBusinessSubscriptions(this, config)
-    val netty = embeddedServer(Netty, configure = { connector { host = config.host; port = config.port } }) {
+    val netty = embeddedServer(Jetty, configure = { configureCloudJetty(); connector { host = config.host; port = config.port } }) {
         installCloudSessionCredentials(config)
         routing {
             installCloudBusinessRoutes(

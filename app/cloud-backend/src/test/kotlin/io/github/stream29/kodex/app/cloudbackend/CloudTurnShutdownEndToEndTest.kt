@@ -46,7 +46,7 @@ import io.ktor.client.request.get
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.netty.Netty
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.respondText
 import io.ktor.server.response.respondTextWriter
@@ -298,7 +298,7 @@ private class ShutdownModelEndpoint {
     val stoppedRequest = CompletableDeferred<Unit>()
     @Volatile var recovering = false
 
-    private val server = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+    private val server = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
         routing {
             get("/models") { call.respondText("""{"models":[]}""", ContentType.Application.Json) }
             post("/responses") {

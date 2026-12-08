@@ -316,7 +316,7 @@ dependencies {
     implementation(libs.ktor.server.core)
     implementation(libs.ktor.server.default.headers)
     implementation(libs.ktor.server.forwarded.header)
-    implementation(libs.ktor.server.netty)
+    implementation(libs.ktor.server.jetty.jakarta)
     implementation(libs.ktor.server.sessions)
     implementation(libs.ktor.server.status.pages)
     implementation(libs.ktor.server.websockets)
@@ -377,7 +377,7 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 
 tasks.register<JavaExec>("frontendHttpFixture") {
     group = "verification"
-    description = "Runs the isolated, test-only FHP wire fixture on a loopback Netty listener."
+    description = "Runs the isolated, test-only FHP wire fixture on a loopback Jetty listener."
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass.set("io.github.stream29.kodex.app.cloudbackend.FrontendHttpFixtureMain")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
@@ -385,7 +385,7 @@ tasks.register<JavaExec>("frontendHttpFixture") {
 
 tasks.register<JavaExec>("localSseCapacity") {
     group = "verification"
-    description = "Measures bounded SSE capacity against isolated, in-memory loopback Netty listeners."
+    description = "Measures bounded SSE capacity against isolated, in-memory loopback Jetty listeners."
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass.set("io.github.stream29.kodex.app.cloudbackend.LocalSseCapacityMain")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })

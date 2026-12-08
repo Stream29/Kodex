@@ -46,8 +46,7 @@ import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
-import io.ktor.server.netty.Netty
-import io.ktor.server.netty.NettyApplicationCall
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.request.path
 import io.ktor.server.response.ApplicationSendPipeline
 import io.ktor.server.response.respond
@@ -417,8 +416,7 @@ private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
             (content.status ?: context.response.status()) == HttpStatusCode.NoContent &&
             fixture.dropReceipt.compareAndSet(true, false)
         ) {
-            val netty = (context as RoutingPipelineCall).engineCall as NettyApplicationCall
-            netty.context.close()
+            context.abortBusinessTransport()
             finish()
             throw CancellationException("Fixture discarded the accepted command receipt")
         }
@@ -426,8 +424,7 @@ private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
             (content.status ?: context.response.status()) == HttpStatusCode.NoContent &&
             fixture.dropLogoutReceipt.compareAndSet(true, false)
         ) {
-            val netty = (context as RoutingPipelineCall).engineCall as NettyApplicationCall
-            netty.context.close()
+            context.abortBusinessTransport()
             finish()
             throw CancellationException("Fixture discarded the browser revocation receipt")
         }
@@ -566,8 +563,8 @@ internal suspend fun <R> withFrontendHttpFixture(
                 val passkey = CloudPasskeyAuth(adminStore, CloudPasskeyStore(db), tokenStore, hub.backendInstanceId)
                 val access = CloudAccessOperationsImpl(tokenStore, passkey.store, adminStore, password, "fixture", subscriptions::revokeDevice)
                 registry.setRevocationListener(subscriptions::revokeAgentCli)
-                val engine = embeddedServer(Netty, configure = {
-                    channelPipelineConfig = { captureBusinessHttp2Head() }
+                val engine = embeddedServer(Jetty, configure = {
+                    configureCloudJetty(enableHttp2 = true)
                     if (keyStore == null) connector { this.host = host; port = 0 }
                     else sslConnector(
                         keyStore.keyStore, keyStore.keyAlias, { keyStore.keyStorePassword }, { keyStore.privateKeyPassword },

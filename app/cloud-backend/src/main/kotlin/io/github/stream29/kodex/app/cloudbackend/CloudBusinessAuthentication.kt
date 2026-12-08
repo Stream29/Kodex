@@ -87,7 +87,7 @@ internal class CloudBusinessAuthentication(
         if (headers.getAll(HttpHeaders.Host)?.let { it.singleOrNull()?.let(::isValidAuthority) != true } == true) {
             rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
-        val authority = call.businessHttp2Head()?.authority
+        val authority = call.businessHttp2Authority()
         if (authority?.let(::isValidAuthority) == false || (authority == null && headers[HttpHeaders.Host] == null)) {
             rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }

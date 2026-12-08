@@ -281,7 +281,8 @@ internal class CloudSubscriptionMultiplexer(
         context: CloudBusinessCall,
         initialRequest: OpenSubscriptionStreamRequest,
         lookupStreamById: (String) -> RegisteredBusinessStream<*, *, *>?,
-    ) = coroutineScope {
+    ) = call.withClientDisconnectCancellation {
+        coroutineScope {
         if (closed.get()) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
         val idle = checkNotNull(spec.budget.streamIdleTimeout)
         val streamRef = nextSubscriptionStreamRef()
@@ -442,6 +443,7 @@ internal class CloudSubscriptionMultiplexer(
                     } catch (failure: IOException) {
                         observation.finish(BusinessOutcome.Cancelled, 200)
                         channel.cancel(failure)
+                        call.abortBusinessTransport()
                     } catch (failure: Exception) {
                         val error = observation.error(failure, 200)
                         try {
@@ -481,6 +483,7 @@ internal class CloudSubscriptionMultiplexer(
                     }
                 }
             }
+        }
         }
     }
 

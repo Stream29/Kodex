@@ -14,12 +14,10 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.OutputPresentation
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
-import io.ktor.server.netty.Netty
-import io.ktor.server.netty.NettyApplicationCall
+import io.ktor.server.jetty.jakarta.Jetty
+import org.eclipse.jetty.server.ServerConnector
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.routing
-import io.netty.handler.codec.http2.Http2FrameCodec
-import io.netty.handler.codec.http2.Http2StreamChannel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -82,9 +80,8 @@ internal class LocalBusinessSseFixture(
     private val floodState by lazy { localSnapshot(1024 * 1024) }
 
     suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
-        val channel = (call.pipelineCall.engineCall as NettyApplicationCall).context.channel()
-        val connection = if (channel is Http2StreamChannel) channel.parent() else channel
-        val id = connection.id().asLongText()
+        val request = checkNotNull(call.jettyRequestOrNull())
+        val id = request.connectionMetaData.id
         connections += id
         call.request.headers["X-Fixture-Track"]?.let { trackedConnections[it] = id }
         val key = credentials[call.request.headers["X-Fixture-Credential"]] ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
@@ -155,17 +152,22 @@ internal suspend fun <T> withLocalBusinessSse(
         val keys = loadPemKeyStore(tls.config)
         val subscriptions = CloudBusinessSubscriptions(this, config, frameBudget = frameBudget)
         val fixture = LocalBusinessSseFixture(subscriptions, verifyDelay)
-        val engine = embeddedServer(Netty, configure = {
-            connectionGroupSize = 1
-            workerGroupSize = 2
-            callGroupSize = 2
-            enableHttp2 = version == HttpClient.Version.HTTP_2
-            channelPipelineConfig = {
-                captureBusinessHttp2Head()
-                get(Http2FrameCodec::class.java)?.decoder()?.localSettings()?.let {
-                    fixture.http2Settings += "maxConcurrentStreams=${it.maxConcurrentStreams() ?: "unset"}"
-                }
-            }
+        val engine = embeddedServer(Jetty, configure = {
+            configureCloudJetty(
+                enableHttp2 = version == HttpClient.Version.HTTP_2,
+                onServerConfigured = { server ->
+                    for (connector in server.connectors.filterIsInstance<ServerConnector>()) {
+                        for (factory in connector.connectionFactories) {
+                            if (factory.protocol.equals("h2", ignoreCase = true)) {
+                                val maxStreams = runCatching {
+                                    factory.javaClass.getMethod("getMaxConcurrentStreams").invoke(factory)
+                                }.getOrNull()
+                                fixture.http2Settings += "maxConcurrentStreams=${maxStreams ?: "unset"}"
+                            }
+                        }
+                    }
+                },
+            )
             sslConnector(keys.keyStore, keys.keyAlias, { keys.keyStorePassword }, { keys.privateKeyPassword }) {
                 host = "127.0.0.1"
                 port = 0

@@ -91,7 +91,7 @@ internal class KodexCloudBackendCommand : CoreCliktCommand(name = "kodex-cloud-b
     override val printHelpOnEmptyArgs: Boolean = true
 
     override fun help(context: Context): String =
-        "Kodex Cloud JVM Backend (Ktor Netty + Pre-compressed Wasm + PostgreSQL + Redis)."
+        "Kodex Cloud JVM Backend (Ktor Jetty + Pre-compressed Wasm + PostgreSQL + Redis)."
 
     override fun run() = Unit
 }

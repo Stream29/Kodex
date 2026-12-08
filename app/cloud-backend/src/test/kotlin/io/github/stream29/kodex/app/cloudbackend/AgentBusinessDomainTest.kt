@@ -103,9 +103,9 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.OutgoingContent
 import io.ktor.server.response.ApplicationSendPipeline
+import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.netty.Netty
-import io.ktor.server.netty.NettyApplicationCall
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.request.path
 import io.ktor.server.routing.RoutingPipelineCall
 import io.ktor.server.routing.routing
@@ -275,7 +275,10 @@ private suspend fun withRealAgentHttp(
                             services.sessionRepository.getSessionEnvironmentId(host.agentId) == host.environmentId.value &&
                             services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive
                     }
-                    val http = embeddedServer(Netty, host = "127.0.0.1", port = 0) {
+                    val http = embeddedServer(Jetty, configure = {
+                        configureCloudJetty(enableHttp2 = true)
+                        connector { host = "127.0.0.1"; port = 0 }
+                    }) {
                         installCloudCallObservabilityAndCompression()
                         installCloudSecurityAndAuthPlugins(cfg, validateTransportConfig(cfg), f.database, f.tokens, registry)
                         sendPipeline.intercept(ApplicationSendPipeline.After) {
@@ -287,7 +290,7 @@ private suspend fun withRealAgentHttp(
                                     it == HttpStatusCode.NoContent || it == HttpStatusCode.OK
                                 } &&
                                 drop.compareAndSet(selected, null)) {
-                                ((context as RoutingPipelineCall).engineCall as NettyApplicationCall).context.close()
+                                context.abortBusinessTransport()
                                 finish()
                                 throw CancellationException("FHP-05 discarded the actual receipt")
                             }

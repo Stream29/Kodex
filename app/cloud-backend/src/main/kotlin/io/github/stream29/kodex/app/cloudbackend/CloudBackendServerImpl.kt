@@ -37,7 +37,7 @@ import io.ktor.server.auth.principal
 import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
-import io.ktor.server.netty.Netty
+import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
 import io.ktor.server.routing.route
@@ -64,7 +64,7 @@ import kotlin.time.Duration.Companion.seconds
 private val serverLogger = KotlinLogging.logger {}
 
 /**
- * Starts the Ktor Netty Cloud Backend server serving static pre-compressed Wasm assets,
+ * Starts the Ktor Jetty Cloud Backend server serving static pre-compressed Wasm assets,
  * health/readiness probes, role-scoped device-token / cookie authentication, HTTP/SSE
  * business routes (`/api/...`), retired `/rpc/v1` stub, Environment Agent execution control
  * WebSocket (`/agent/v1/connect`), and Cloud OAuth callback endpoints, and stops it cleanly
@@ -221,9 +221,9 @@ public suspend fun <R> withCloudBackendServer(
         )
 
     val engine = embeddedServer(
-        factory = Netty,
+        factory = Jetty,
         configure = {
-            channelPipelineConfig = { captureBusinessHttp2Head() }
+            configureCloudJetty(enableHttp2 = true)
             if (loadedTls != null) {
                 sslConnector(
                     keyStore = loadedTls.keyStore,

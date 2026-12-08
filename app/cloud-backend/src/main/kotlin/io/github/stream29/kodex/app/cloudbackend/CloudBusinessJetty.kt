@@ -1,0 +1,180 @@
+@file:OptIn(InternalAPI::class)
+
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.jetty.jakarta.JettyApplicationCall
+import io.ktor.server.jetty.jakarta.JettyApplicationEngineBase
+import io.ktor.server.routing.RoutingCall
+import io.ktor.server.routing.RoutingPipelineCall
+import io.ktor.utils.io.InternalAPI
+import io.ktor.utils.io.ReaderJob
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
+import org.eclipse.jetty.http.HttpVersion
+import org.eclipse.jetty.io.AbstractEndPoint
+import org.eclipse.jetty.server.HttpStream
+import org.eclipse.jetty.server.Request
+import org.eclipse.jetty.server.Response
+import org.eclipse.jetty.server.Server
+import org.eclipse.jetty.server.ServerConnector
+import org.eclipse.jetty.server.SslConnectionFactory
+import org.eclipse.jetty.server.internal.HttpChannelState
+import org.eclipse.jetty.util.BufferUtil
+import org.eclipse.jetty.util.Callback
+import java.io.IOException
+import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration.Companion.seconds
+
+private val JettyResponseField: Field = JettyApplicationCall.JettyApplicationResponse::class.java
+    .getDeclaredField("response")
+    .apply { isAccessible = true }
+
+private val JettyResponseBodyJobField: Field = JettyApplicationCall.JettyApplicationResponse::class.java
+    .getDeclaredField("responseBodyJob")
+    .apply { isAccessible = true }
+
+private val ChannelRequestHttpStreamMethod: Method = HttpChannelState.ChannelRequest::class.java
+    .getDeclaredMethod("getHttpStream")
+    .apply { isAccessible = true }
+
+internal fun JettyApplicationEngineBase.Configuration.configureCloudJetty(
+    enableHttp2: Boolean = true,
+    onServerConfigured: (Server) -> Unit = {},
+) {
+    idleTimeout = 120.seconds
+    secureRequestCustomizer = {
+        isSniHostCheck = false
+    }
+    configureServer = {
+        if (!enableHttp2) {
+            for (connector in connectors.filterIsInstance<ServerConnector>()) {
+                val toRemove = connector.connectionFactories.filter { factory ->
+                    val proto = factory.protocol.lowercase()
+                    proto == "h2" || proto == "h2c" || proto == "alpn"
+                }
+                for (factory in toRemove) {
+                    connector.removeConnectionFactory(factory.protocol)
+                }
+                val sslFactory = connector.connectionFactories.filterIsInstance<SslConnectionFactory>().singleOrNull()
+                if (sslFactory != null) {
+                    val http11 = connector.connectionFactories.firstOrNull { it.protocol.equals("http/1.1", ignoreCase = true) }
+                    if (http11 != null) {
+                        val replacement = SslConnectionFactory(sslFactory.sslContextFactory, http11.protocol)
+                        connector.removeConnectionFactory(sslFactory.protocol)
+                        connector.addFirstConnectionFactory(replacement)
+                        connector.defaultProtocol = replacement.protocol
+                    }
+                } else {
+                    connector.defaultProtocol = "http/1.1"
+                }
+            }
+        }
+        onServerConfigured(this)
+    }
+}
+
+internal fun ApplicationCall.jettyCallOrNull(): JettyApplicationCall? = when (this) {
+    is RoutingCall -> pipelineCall.engineCall
+    is RoutingPipelineCall -> engineCall
+    else -> this
+} as? JettyApplicationCall
+
+internal fun ApplicationCall.jettyResponseOrNull(): Response? {
+    val engineCall = jettyCallOrNull() ?: return null
+    return JettyResponseField.get(engineCall.response) as? Response
+}
+
+internal fun ApplicationCall.jettyRequestOrNull(): Request? = jettyResponseOrNull()?.request
+
+internal suspend fun <T> ApplicationCall.withClientDisconnectCancellation(
+    block: suspend () -> T,
+): T = coroutineScope {
+    val scopeJob = coroutineContext.job
+    val response = jettyResponseOrNull()
+    if (response == null) return@coroutineScope block()
+    val request = response.request
+    request.addFailureListener { failure ->
+        scopeJob.cancel(CancellationException("Client disconnected", failure))
+    }
+    if (request.connectionMetaData.httpVersion == HttpVersion.HTTP_2) {
+        return@coroutineScope block()
+    }
+    val endPoint = request.connectionMetaData.connection.endPoint
+    // Jetty EndPoint.fill expects a buffer in flush mode (position == 0, limit == 0).
+    val probe = BufferUtil.allocate(1)
+    val armed = AtomicBoolean(true)
+    val watcherPending = AtomicBoolean(false)
+    val watcher = object : Callback {
+        override fun succeeded() {
+            watcherPending.set(false)
+            if (!armed.get() || !scopeJob.isActive) return
+            BufferUtil.clear(probe)
+            val read = runCatching { endPoint.fill(probe) }.getOrElse { -1 }
+            if (read < 0 || endPoint.isInputShutdown || !endPoint.isOpen) {
+                armed.set(false)
+                scopeJob.cancel(CancellationException("Client disconnected"))
+            } else if (armed.get() && scopeJob.isActive) {
+                if (endPoint.tryFillInterested(this)) {
+                    watcherPending.set(true)
+                }
+            }
+        }
+
+        override fun failed(x: Throwable) {
+            watcherPending.set(false)
+            if (armed.compareAndSet(true, false) && scopeJob.isActive) {
+                scopeJob.cancel(CancellationException("Client disconnected", x))
+            }
+        }
+    }
+    if (endPoint.tryFillInterested(watcher)) {
+        watcherPending.set(true)
+    }
+    try {
+        block()
+    } finally {
+        armed.set(false)
+        if (watcherPending.compareAndSet(true, false)) {
+            (endPoint as? AbstractEndPoint)?.fillInterest?.let { fi ->
+                if (fi.isInterested) fi.fillable()
+            }
+        }
+    }
+}
+
+internal fun RoutingCall.businessHttp2Authority(): String? {
+    val request = jettyRequestOrNull() ?: return null
+    if (request.connectionMetaData.httpVersion != HttpVersion.HTTP_2) return null
+    return request.httpURI?.authority
+}
+
+internal fun ApplicationCall.abortBusinessTransport() {
+    val engineCall = jettyCallOrNull() ?: return
+    val response = JettyResponseField.get(engineCall.response) as? Response ?: return
+    val originalRequest = Request.unWrap(response.request)
+    val failure = IOException("Business transport aborted")
+    if (originalRequest.connectionMetaData.httpVersion == HttpVersion.HTTP_2) {
+        // HTTP/2 owns one HttpStream per stream; reset only this stream and never close the shared connection.
+        originalRequest.fail(failure)
+        val stream = (originalRequest as? HttpChannelState.ChannelRequest)?.let {
+            ChannelRequestHttpStreamMethod.invoke(it) as? HttpStream
+        }
+        if (stream != null) {
+            stream.failed(failure)
+        }
+        (Response.getOriginalResponse(response) as? Callback)?.failed(failure)
+    } else {
+        originalRequest.fail(failure)
+        (Response.getOriginalResponse(response) as? Callback)?.failed(failure)
+        originalRequest.connectionMetaData.connection.endPoint.close()
+    }
+    @Suppress("UNCHECKED_CAST")
+    val bodyJobLazy = JettyResponseBodyJobField.get(engineCall.response) as? Lazy<ReaderJob>
+    if (bodyJobLazy != null && bodyJobLazy.isInitialized()) {
+        bodyJobLazy.value.job.cancel(CancellationException("Business transport aborted", failure))
+    }
+}
