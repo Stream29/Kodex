@@ -50,8 +50,6 @@ import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemView
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
-import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
-import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.cli.history.*
@@ -90,7 +88,6 @@ internal class DisclosureFocusOwner(private val item: HistoryItemViewModel) {
 }
 
 internal val LocalDisclosureFocusOwner = staticCompositionLocalOf<DisclosureFocusOwner?> { null }
-private val LocalCollapsedCommand = staticCompositionLocalOf { false }
 
 @Composable
 internal fun HistoryDisclosureButton(
@@ -160,10 +157,6 @@ private class ComposeHistoryItemRenderer(
     @Composable override fun Entry(item: HistoryItemViewModel, storageIndex: Int, content: @Composable () -> Unit) {
         val origin = remember(HistoryOriginKey(item)) { ComposeMenuOrigin() }
         val disclosure = remember(HistoryOriginKey(item)) { DisclosureFocusOwner(item) }
-        val toolState = (item as? ToolHistoryItemViewModel)?.state?.collectAsState()?.value
-        val toolHeader = (toolState as? ToolHistoryItemState.Collapsed)?.header
-        val collapsedCommand = toolHeader is ToolHistoryItemHeader.CommandExecution &&
-            toolHeader.action is CommandExecutionHistoryAction.Run
         LaunchedEffect(disclosure, item) {
             val updates: Flow<*>? = when (item) {
                 is ToolHistoryItemViewModel -> item.state
@@ -243,7 +236,6 @@ private class ComposeHistoryItemRenderer(
             CompositionLocalProvider(
                 LocalDisclosureFocusOwner provides disclosure,
                 LocalHistoryPatchTitle provides (item is PatchHistoryItemViewModel),
-                LocalCollapsedCommand provides collapsedCommand,
                 LocalHistoryFrameState provides null,
             ) {
                 if (readyUser != null) {
@@ -327,8 +319,8 @@ private class ComposeHistoryItemRenderer(
                 Text(
                     summary, Modifier.weight(1f),
                     style = if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
-                    maxLines = if (LocalCollapsedCommand.current) 1 else Int.MAX_VALUE,
-                    overflow = if (LocalCollapsedCommand.current) TextOverflow.Ellipsis else TextOverflow.Clip,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     color = color,
                 )
                 Text(

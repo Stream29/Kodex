@@ -210,7 +210,7 @@ private class ComposeHistoryContentRenderer(
     ) {
         Disclosure(
             summary, status, expansionKey, "History tool: $summary",
-            singleLineWhenCollapsed = rawName == "exec_command", expandedSummary = expandedSummary,
+            singleLineWhenCollapsed = true, expandedSummary = expandedSummary,
         ) {
             val details = remember(expansionKey, detailStyle) { ComposeHistoryToolDetails(detailStyle) }
             rawName?.takeIf(String::isNotBlank)?.let {

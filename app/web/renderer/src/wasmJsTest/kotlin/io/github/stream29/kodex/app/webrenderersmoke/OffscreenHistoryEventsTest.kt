@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
@@ -321,16 +322,24 @@ val offscreenHistoryEventsTest by testSuite {
                     val heading = scene.text(title).boundsInRoot
                     assertTrue(mark.width > 0f && mark.right <= heading.left)
                     assertTrue(abs(mark.top - heading.top) <= 1f)
-                    val layouts = mutableListOf<TextLayoutResult>()
-                    assertTrue(assertNotNull(scene.text(title).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
-                    assertTrue(layouts.single().lineCount > 1)
-                    assertEquals(layouts.single().getLineLeft(0), layouts.single().getLineLeft(1))
+                    val collapsedLayouts = mutableListOf<TextLayoutResult>()
+                    assertTrue(assertNotNull(scene.text(title).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(collapsedLayouts))
+                    val collapsedLayout = collapsedLayouts.single()
+                    assertEquals(1, collapsedLayout.lineCount)
+                    assertEquals(TextOverflow.Ellipsis, collapsedLayout.layoutInput.overflow)
+                    assertTrue(collapsedLayout.hasVisualOverflow)
+                    assertTrue(collapsedLayout.getLineEnd(0, visibleEnd = true) < title.length)
                     scene.key(Key.Tab)
                     scene.settle { tool().config.getOrNull(SemanticsProperties.Focused) == true }
                     scene.key(Key.Enter)
                     scene.settle { marks("Expanded").size == 1 && scene.hasText("Arguments") }
                     assertEquals("$status; Expanded", tool().config.getOrNull(SemanticsProperties.StateDescription))
                     assertEquals(1, marks("Collapsed").size)
+                    val expandedLayouts = mutableListOf<TextLayoutResult>()
+                    assertTrue(assertNotNull(scene.text(title).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(expandedLayouts))
+                    val expandedLayout = expandedLayouts.single()
+                    assertTrue(expandedLayout.lineCount > 1)
+                    assertEquals(expandedLayout.getLineLeft(0), expandedLayout.getLineLeft(1))
                     scene.click("Arguments")
                     scene.settle { marks("Expanded").size == 2 && scene.hasText("Full private fixture details") }
                 } finally { scene.close() }

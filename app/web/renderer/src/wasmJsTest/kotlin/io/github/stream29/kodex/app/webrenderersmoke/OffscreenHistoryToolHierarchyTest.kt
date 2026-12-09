@@ -12,6 +12,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -38,6 +39,73 @@ private fun OffscreenScene.hierarchyLayout(value: String): TextLayoutResult {
 }
 
 val offscreenHistoryToolHierarchyTest by testSuite {
+    for (width in listOf(180, 360)) for (dark in listOf(false, true)) {
+        test("ACP stored collapsed title is one ellipsized line and expands width=$width dark=$dark") { offscreenTest {
+            val summary = "执行命令 🧪 " + "long-title-".repeat(20) + "\nsecond line"
+            val event = StableAcpToolCall(
+                toolCallId = "acp-title", title = summary, kind = "execute", status = "completed",
+                rawOutput = JsonPrimitive("complete output"),
+            )
+            val header = ToolHistoryItemHeader.Summary(summary, "completed", 0.milliseconds)
+            val states = MutableStateFlow<ToolHistoryItemState>(ToolHistoryItemState.Collapsed(header))
+            val item = object : ToolHistoryItemViewModel {
+                override val index = 1
+                override val state = states
+                override fun expand() { states.value = ToolHistoryItemState.Expanded(header, event) }
+                override fun collapse() { states.value = ToolHistoryItemState.Collapsed(header) }
+            }
+            val scene = OffscreenScene.create(width = width, height = 1000) {
+                MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+                    HistoryItemContent(item, rememberComposeHistoryItemRenderer())
+                }
+            }
+            try {
+                scene.settle { scene.hasDescription("Expand History item: $summary") }
+                val layout = scene.hierarchyLayout(summary)
+                assertEquals(summary, layout.layoutInput.text.text)
+                assertEquals(1, layout.layoutInput.maxLines)
+                assertEquals(TextOverflow.Ellipsis, layout.layoutInput.overflow)
+                assertEquals(1, layout.lineCount)
+                assertTrue(layout.hasVisualOverflow)
+                assertTrue(layout.getLineEnd(0, visibleEnd = true) < summary.length)
+                scene.clickDescription("Expand History item: $summary")
+                scene.settle { scene.hasDescription("History tool: $summary") }
+                assertTrue(scene.hierarchyLayout(summary).lineCount > 1)
+                scene.clickDescription("History tool: $summary")
+                scene.settle { scene.hasDescription("Expand History item: $summary") }
+                assertEquals(1, scene.hierarchyLayout(summary).lineCount)
+            } finally { scene.close() }
+        } }
+
+        test("ACP pending collapsed title is one ellipsized line and expands width=$width dark=$dark") { offscreenTest {
+            val summary = "运行中 🧪 " + "long-title-".repeat(20) + "\nsecond line"
+            val event = PendingAcpToolCall(
+                toolCallId = "pending-acp-title", title = summary, kind = "execute",
+                rawInput = JsonPrimitive("full input"),
+            )
+            val scene = OffscreenScene.create(width = width, height = 1000) {
+                MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+                    HistoryEventContent(event, rememberComposeHistoryItemRenderer())
+                }
+            }
+            try {
+                scene.settle { scene.hasDescription("History tool: $summary") }
+                val layout = scene.hierarchyLayout(summary)
+                assertEquals(summary, layout.layoutInput.text.text)
+                assertEquals(1, layout.layoutInput.maxLines)
+                assertEquals(TextOverflow.Ellipsis, layout.layoutInput.overflow)
+                assertEquals(1, layout.lineCount)
+                assertTrue(layout.hasVisualOverflow)
+                assertTrue(layout.getLineEnd(0, visibleEnd = true) < summary.length)
+                scene.clickDescription("History tool: $summary")
+                scene.settle { scene.hasText("Tool: execute") }
+                assertTrue(scene.hierarchyLayout(summary).lineCount > 1)
+                scene.clickDescription("History tool: $summary")
+                scene.settle { !scene.hasText("Tool: execute") }
+                assertEquals(1, scene.hierarchyLayout(summary).lineCount)
+            } finally { scene.close() }
+        } }
+    }
     for (width in listOf(180, 360)) for (failed in listOf(false, true)) {
         test("collapsed command stays one visual line and expanded command remains complete width=$width failed=$failed") { offscreenTest {
             val preview = "printf " + "long-command-".repeat(12)
