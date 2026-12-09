@@ -11,6 +11,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 public sealed interface LlmRequestMeta : AgentCommit {
     public val totalTokens: Long
+    public val contextWindowTokens: Long? get() = null
 
     /** Usage-only snapshot (e.g., ACP `usage_update` or legacy usage-only records). */
     @Serializable
@@ -19,7 +20,7 @@ public sealed interface LlmRequestMeta : AgentCommit {
         @SerialName("total_tokens")
         override val totalTokens: Long,
         @SerialName("context_window_tokens")
-        public val contextWindowTokens: Long? = null,
+        override val contextWindowTokens: Long? = null,
     ) : LlmRequestMeta {
         init {
             require(contextWindowTokens == null || contextWindowTokens > 0) {
@@ -43,6 +44,15 @@ public sealed interface LlmRequestMeta : AgentCommit {
     ) : LlmRequestMeta
 
     @Serializable
+    public enum class ResponseTimingScope {
+        @SerialName("model_response")
+        ModelResponse,
+
+        @SerialName("prompt_turn")
+        PromptTurn,
+    }
+
+    @Serializable
     @SerialName("llm_request_meta_response")
     public data class Response(
         @SerialName("total_tokens")
@@ -56,10 +66,17 @@ public sealed interface LlmRequestMeta : AgentCommit {
         public val retries: Int = 0,
         @SerialName("latency_ms")
         public val latencyMs: Long? = null,
+        @SerialName("context_window_tokens")
+        override val contextWindowTokens: Long? = null,
+        @SerialName("timing_scope")
+        public val timingScope: ResponseTimingScope = ResponseTimingScope.ModelResponse,
     ) : LlmRequestMeta {
         init {
             require(elapsedNanoseconds > 0) { "Response elapsed_ns must be positive." }
             require(outputTokens >= 0) { "Response output_tokens must be nonnegative." }
+            require(contextWindowTokens == null || contextWindowTokens > 0) {
+                "Response context_window_tokens must be positive when present."
+            }
         }
     }
 }

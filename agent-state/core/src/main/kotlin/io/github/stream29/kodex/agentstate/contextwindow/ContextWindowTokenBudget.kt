@@ -16,7 +16,7 @@ import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
  * Calculates the current model-context status from one storage snapshot.
  *
  * - For `Responses` runners: resolves `runner.model` against [modelResolver] (defaulting to [modelCatalog]).
- * - For `Acp` runners: uses [LlmRequestMeta.Usage.contextWindowTokens] when present; auto-compaction
+ * - For `Acp` runners: uses [LlmRequestMeta.contextWindowTokens] when present; auto-compaction
  *   limit is populated ONLY when `settings.autoCompactionTokenLimit != null` so Kodex never hijacks
  *   an external ACP agent's native context management.
  */
@@ -42,7 +42,7 @@ public suspend fun KodexAgentState.contextWindowTokenStatus(
         }
 
         is AgentRunnerSettings.Acp -> {
-            val reportedWindow = (meta as? LlmRequestMeta.Usage)?.contextWindowTokens
+            val reportedWindow = meta.contextWindowTokens
             val effectiveWindow = reportedWindow?.let { it * DefaultEffectiveContextWindowPercent / 100L }
             val explicitLimit = settings.autoCompactionTokenLimit
             val tokensUntilCompaction = explicitLimit?.let { limit ->

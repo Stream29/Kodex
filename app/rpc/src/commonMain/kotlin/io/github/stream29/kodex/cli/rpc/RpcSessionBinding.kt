@@ -494,7 +494,7 @@ internal suspend fun <T> CoroutineScope.visibleValue(
 }
 
 /**
- * Only completed responses supply a speed sample; usage-only and compaction metadata do not.
+ * Loads the latest completed response or prompt turn with a speed sample.
  */
 internal fun CoroutineScope.observeLatestResponseTpsSample(
     storage: ObservableKodexAgentStorage,
@@ -502,7 +502,7 @@ internal fun CoroutineScope.observeLatestResponseTpsSample(
 ): StateFlow<ResponseTpsSample?> = auxiliaryVisibleValue(storage, sync) { index ->
     if (index < 0) null
     else (storage.getCommitAtOrBefore(index, setOf(AgentCommitType.LlmRequestMetaResponse))?.commit as? LlmRequestMeta.Response)
-        ?.let { ResponseTpsSample(it.outputTokens, it.elapsedNanoseconds) }
+        ?.let { ResponseTpsSample(it.outputTokens, it.elapsedNanoseconds, it.timingScope) }
 }
 
 /**

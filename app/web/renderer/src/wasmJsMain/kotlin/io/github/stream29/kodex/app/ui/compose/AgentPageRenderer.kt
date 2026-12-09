@@ -41,16 +41,12 @@ internal fun rememberComposeAgentPageRenderer(
     workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     onRetryWorkspaceSync: () -> Unit = {},
     sessionTitle: String? = null,
-    sessionConfigOpen: Boolean = false,
-    onToggleSessionConfig: (() -> Unit)? = null,
     onCancel: (() -> Unit)? = null,
     acpConfigOptions: List<AcpConfigOption> = emptyList(),
     executionUnavailable: ExecutionUnavailableReason? = null,
 ): AgentPageRenderer {
     val currentSyncState = rememberUpdatedState(workspaceSyncState)
     val currentTitle = rememberUpdatedState(sessionTitle)
-    val currentConfigOpen = rememberUpdatedState(sessionConfigOpen)
-    val currentToggleConfig = rememberUpdatedState(onToggleSessionConfig)
     val currentCancel = rememberUpdatedState(onCancel)
     val currentAcpOptions = rememberUpdatedState(acpConfigOptions)
     val currentUnavailable = rememberUpdatedState(executionUnavailable)
@@ -65,8 +61,6 @@ internal fun rememberComposeAgentPageRenderer(
             onOpenStreamingHistoryContextMenu = onOpenStreamingHistoryContextMenu,
             workspaceSyncState = currentSyncState,
             sessionTitle = currentTitle,
-            sessionConfigOpen = currentConfigOpen,
-            onToggleSessionConfig = currentToggleConfig,
             onCancel = currentCancel,
             acpConfigOptions = currentAcpOptions,
             executionUnavailable = currentUnavailable,
@@ -98,8 +92,6 @@ private class ComposeAgentPageRenderer(
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val workspaceSyncState: State<AgentWorkspaceSyncState>,
     private val sessionTitle: State<String?>,
-    private val sessionConfigOpen: State<Boolean>,
-    private val onToggleSessionConfig: State<(() -> Unit)?>,
     private val onCancel: State<(() -> Unit)?>,
     private val acpConfigOptions: State<List<AcpConfigOption>>,
     private val executionUnavailable: State<ExecutionUnavailableReason?>,
@@ -113,8 +105,6 @@ private class ComposeAgentPageRenderer(
                     sessionTitle = sessionTitle.value,
                     inputs = inputs,
                     workspaceSyncState = workspaceSyncState.value,
-                    sessionConfigOpen = sessionConfigOpen.value,
-                    onToggleSessionConfig = onToggleSessionConfig.value,
                     acpConfigOptions = acpConfigOptions.value,
                     executionUnavailable = executionUnavailable.value,
                 )

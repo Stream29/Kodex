@@ -133,14 +133,14 @@ val offscreenSessionLayoutTest by testSuite {
             assertDocked()
             val body = scene.layoutDescription("Session surface").boundsInWindow
             val tokens = scene.text("123t").boundsInWindow
-            val headerToggle = scene.layoutDescription("Toggle Session Config").boundsInWindow
+            val headerModel = scene.text("test-model medium").boundsInWindow
             assertTrue(tokens.left >= body.left && tokens.right <= body.right)
-            assertTrue(headerToggle.left >= body.left && headerToggle.right <= body.right)
+            assertTrue(headerModel.left >= body.left && headerModel.right <= body.right)
             assertFalse(scene.hasDescription("Session settings"))
             assertFalse(scene.hasDescription("Runtime model: test-model max fast"))
 
-            scene.clickDescription("Toggle Session Config")
-            scene.settle("Session Config right panel opens") {
+            scene.clickDescription("Session Config")
+            scene.settle("Session Config right panel opens from the rail") {
                 scene.hasDescription("Session config panel") &&
                     scene.hasDescription("Runtime model: test-model max fast") &&
                     scene.hasDescription("Questions: ask user") &&

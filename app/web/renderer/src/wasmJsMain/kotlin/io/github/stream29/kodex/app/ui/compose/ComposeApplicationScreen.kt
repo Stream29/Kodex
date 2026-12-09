@@ -434,8 +434,6 @@ private fun GraphicalApplication(
                                             workspaceSyncState = workspaceSyncState,
                                             onRetryWorkspaceSync = retryWorkspaceSync,
                                             sessionTitle = selectedTitle,
-                                            sessionConfigOpen = rightShown && rightTool == ToolWindowId.SessionConfig,
-                                            onToggleSessionConfig = { toggle(ToolWindowId.SessionConfig) },
                                             onCancel = cancelAgent,
                                             acpConfigOptions = acpConfigOptions,
                                             executionUnavailable = executionUnavailable,

@@ -31,7 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val offscreenSessionConfigPanelTest by testSuite {
-    test("built-in session header toggles Session Config panel, reuses RuntimeCascadeMenu, and purifies Composer") {
+    test("built-in session header shows model text, and the Session Config rail opens the runtime panel") {
         runtimeScene { ports, runtime, owner ->
             val base = pageAgent("config-panel", runtime, owner)
             val descriptor = EnvironmentDescriptor(
@@ -71,10 +71,10 @@ val offscreenSessionConfigPanelTest by testSuite {
                 }
             }
             try {
-                scene.settle("header telemetry and purified composer rendered") {
+                scene.settle("header telemetry, model text, and purified composer rendered") {
                     scene.hasDescription("Session header") &&
                         scene.hasText("64000t/256000t(25%) 20tps") &&
-                        scene.hasDescription("Toggle Session Config") &&
+                        scene.hasText("test-model medium") &&
                         scene.hasText("Send")
                 }
                 assertFalse(scene.hasDescription("Session config panel"))
@@ -89,9 +89,8 @@ val offscreenSessionConfigPanelTest by testSuite {
                 base.running.value = false
                 scene.settle { scene.hasText("Send") }
 
-                // Clicking the header model chip opens the right Session Config panel.
-                scene.clickDescription("Toggle Session Config")
-                scene.settle("Session Config panel opens from header chip") {
+                scene.clickDescription("Session Config")
+                scene.settle("Session Config panel opens from the right rail") {
                     scene.hasDescription("Session config panel") &&
                         scene.hasText("Runtime") &&
                         scene.hasText("Context & Usage") &&
@@ -141,7 +140,7 @@ val offscreenSessionConfigPanelTest by testSuite {
                 scene.settle { sidebars.state.value.activeRight == ToolWindowId.HistoryIndex && !scene.hasDescription("Session config panel") }
                 scene.clickDescription("Session Config")
                 scene.settle { sidebars.state.value.activeRight == ToolWindowId.SessionConfig && scene.hasDescription("Session config panel") }
-                scene.clickDescription("Toggle Session Config")
+                scene.clickDescription("Session Config")
                 scene.settle { sidebars.state.value.activeRight == null && !scene.hasDescription("Session config panel") }
             } finally {
                 try { scene.close() } finally { base.closeFixture() }

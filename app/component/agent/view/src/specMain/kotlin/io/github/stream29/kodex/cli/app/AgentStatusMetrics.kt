@@ -1,7 +1,19 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
+import io.github.stream29.kodex.openai.ModelInfo
 import kotlin.math.roundToLong
+
+/** Projects the current context usage and latest speed sample for all session renderers. */
+public expect fun agentPageStatusMetrics(
+    usedTokens: Long?,
+    runner: AgentRunnerSettings,
+    models: List<ModelInfo>,
+    sample: ResponseTpsSample?,
+    llmRequestMeta: LlmRequestMeta? = null,
+): AgentStatusMetrics?
 
 public class AgentStatusMetrics(
     public val usedTokens: Long?,
@@ -10,12 +22,17 @@ public class AgentStatusMetrics(
 ) {
     public val effectiveContextWindow: Long? = effectiveContextWindow?.takeIf { it > 0L }
 
-    private val percent: String? = this.effectiveContextWindow?.let { window ->
+    public val contextUsagePercentLabel: String? = this.effectiveContextWindow?.let { window ->
         usedTokens?.let { "${(it * 100.0 / window).roundToLong()}%" }
     }
     private val tps: Long? = latestResponseTpsSample?.let {
         (it.outputTokens * 1_000_000_000.0 / it.elapsedNanoseconds).roundToLong()
     }
+    private val isPromptTurn: Boolean = latestResponseTpsSample?.timingScope == LlmRequestMeta.ResponseTimingScope.PromptTurn
+    public val outputSpeedTitle: String
+        get() = if (isPromptTurn) "Latest turn output speed" else "Latest output speed"
+    public val outputSpeedLabel: String?
+        get() = tps?.let { "$it tps" }
 
     public fun fullLabel(): String = label(AgentStatusMetricsFormat.Full)
 
@@ -23,11 +40,12 @@ public class AgentStatusMetrics(
         val compact = format != AgentStatusMetricsFormat.Full
         val usage = when (format) {
             AgentStatusMetricsFormat.Full, AgentStatusMetricsFormat.CompactK -> usedTokens?.let { used ->
-                effectiveContextWindow?.let { window -> "${used.tokens(compact)}/${window.tokens(compact)}($percent)" }
-                    ?: used.tokens(compact)
+                effectiveContextWindow?.let { window ->
+                    "${used.tokens(compact)}/${window.tokens(compact)}($contextUsagePercentLabel)"
+                } ?: used.tokens(compact)
             }
             AgentStatusMetricsFormat.PercentAndTps, AgentStatusMetricsFormat.PercentOnly ->
-                percent ?: usedTokens?.tokens(compact)
+                contextUsagePercentLabel ?: usedTokens?.tokens(compact)
         }
         return listOfNotNull(
             usage,
@@ -37,12 +55,18 @@ public class AgentStatusMetrics(
 
     public fun tooltipText(): String = listOfNotNull(
         usedTokens?.let { used ->
-            effectiveContextWindow?.let { "Current context: $used of $it tokens ($percent of the effective context window)." }
-                ?: "Current context: $used tokens (context window size unknown)."
+            effectiveContextWindow?.let {
+                "Current context: $used of $it tokens ($contextUsagePercentLabel of the effective context window)."
+            } ?: "Current context: $used tokens (context window size unknown)."
         },
-        tps?.let {
-            "Estimated output speed of the latest completed response: $it tps " +
-                "(based on client-observed response time, not live generation speed)."
+        outputSpeedLabel?.let {
+            if (isPromptTurn) {
+                "Average output speed of the latest completed ACP turn: $it " +
+                    "(reported output tokens divided by the time from sending the prompt request to receiving its reply)."
+            } else {
+                "Estimated output speed of the latest completed response: $it " +
+                    "(based on client-observed response time, not live generation speed)."
+            }
         },
     ).joinToString("\n")
 }

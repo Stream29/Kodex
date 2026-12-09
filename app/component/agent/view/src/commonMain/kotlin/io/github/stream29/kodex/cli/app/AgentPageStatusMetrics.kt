@@ -7,20 +7,19 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.effectiveContextWindow
 
-internal fun agentPageStatusMetrics(
+public actual fun agentPageStatusMetrics(
     usedTokens: Long?,
     runner: AgentRunnerSettings,
     models: List<ModelInfo>,
     sample: ResponseTpsSample?,
-    llmRequestMeta: LlmRequestMeta? = null,
+    llmRequestMeta: LlmRequestMeta?,
 ): AgentStatusMetrics? {
     val effectiveUsed = usedTokens ?: llmRequestMeta?.totalTokens
     if (effectiveUsed == null && sample == null) return null
-    val metaWindow = (llmRequestMeta as? LlmRequestMeta.Usage)?.contextWindowTokens
-    val catalogWindow = (runner as? AgentRunnerSettings.Responses)?.let { responses ->
+    val window = llmRequestMeta?.contextWindowTokens ?: (runner as? AgentRunnerSettings.Responses)?.let { responses ->
         models.firstOrNull { it.slug == responses.model }?.effectiveContextWindow()
     }
-    return AgentStatusMetrics(effectiveUsed, metaWindow ?: catalogWindow, sample)
+    return AgentStatusMetrics(effectiveUsed, window, sample)
 }
 
 internal fun agentPageStatusMetrics(
