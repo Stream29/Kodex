@@ -1,24 +1,45 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
+import de.infix.testBalloon.framework.core.TestCompartment
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO as ClientCIO
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.network.selector.SelectorManager
+import io.ktor.network.sockets.aSocket
+import io.ktor.network.sockets.openReadChannel
+import io.ktor.network.sockets.openWriteChannel
 import io.ktor.server.request.path
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.Route
+import io.ktor.utils.io.readFully
+import io.ktor.utils.io.readLineStrict
+import io.ktor.utils.io.readBuffer
+import io.ktor.utils.io.writeFully
+import io.ktor.utils.io.writeStringUtf8
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.io.Buffer
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -32,6 +53,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 internal val GzipScript: ByteArray = Base64.decode("H4sIAAAAAAAC/0vOzyvOz0nVy8lP1zDUtAYAPe4jIA8AAAA=")
 private val Wasm = byteArrayOf(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0)
@@ -210,18 +232,36 @@ val desktopWebCacheTest by testSuite {
             suspend fun store(cache: DesktopWebCache, path: String, value: String, time: Long): DesktopWebCacheEntry {
                 val data = value.encodeToByteArray()
                 val entry = DesktopWebCacheEntry("\"$value\"", "text/plain", desktopAssetSha256(data), false, time)
-                cache.store(path, entry, data)
+                cache.stage().use { part ->
+                    part.sink.write(data)
+                    part.publish(path, entry)
+                }
                 return entry
+            }
+            suspend fun contents(cache: DesktopWebCache, path: String, entry: DesktopWebCacheEntry): String {
+                val asset = assertNotNull(cache.read(path, entry))
+                return asset.reader.use {
+                    val bytes = ByteArray(asset.size)
+                    it.read(0, bytes, bytes.size)
+                    bytes.decodeToString()
+                }
             }
             val hot = store(a, "hot.txt", "aaaa", 1)
             store(a, "alias.txt", "aaaa", 2)
             val old = store(b, "old.txt", "bbbb", 3)
             assertNotNull(b.lookup("old.txt"))
-            assertEquals("aaaa", a.read("hot.txt", hot)?.decodeToString())
-            val later = store(b, "later.txt", "cccc", 4)
+            assertEquals("aaaa", contents(a, "hot.txt", hot))
+            val later = b.stage().use { active ->
+                val stale = Path(scratch, desktopAssetSha256("https://b.invalid".encodeToByteArray()).take(16), ".part-stale")
+                fs.sink(stale).close()
+                store(b, "later.txt", "cccc", 4).also {
+                    assertTrue(!fs.exists(stale))
+                    active.openReader().close()
+                }
+            }
             assertNull(b.lookup("old.txt"))
             assertNull(b.read("old.txt", old))
-            assertEquals("cccc", b.read("later.txt", later)?.decodeToString())
+            assertEquals("cccc", contents(b, "later.txt", later))
             assertNotNull(a.lookup("alias.txt"))
             val blobs = fs.list(scratch).filter { fs.metadataOrNull(it)?.isDirectory == true }.flatMap {
                 fs.list(Path(it, "blobs"))
@@ -233,11 +273,172 @@ val desktopWebCacheTest by testSuite {
     }
 
     test("gzip decoder verifies the trailer and caps decoded size") {
+        fun inflateDesktopGzip(input: ByteArray, limit: Int): ByteArray = DesktopGzipInflater(limit).use { gzip ->
+            val result = Buffer()
+            for (chunk in input.asList().chunked(3)) {
+                val bytes = chunk.toByteArray()
+                gzip.push(bytes, bytes.size) { decoded, count -> result.write(decoded, 0, count) }
+            }
+            gzip.finish()
+            result.readByteArray()
+        }
         assertEquals("console.log(1);", inflateDesktopGzip(GzipScript, 15).decodeToString())
         assertFails { inflateDesktopGzip(GzipScript, 14) }
         assertFails { inflateDesktopGzip(GzipScript.copyOf(GzipScript.size - 1), 15) }
         assertFails { inflateDesktopGzip(GzipScript.copyOf().apply { this[lastIndex - 7] = 0 }, 15) }
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", desktopAssetSha256("abc".encodeToByteArray()))
+    }
+}
+
+private val LargeGzip = Base64.decode(
+    "H4sIAAAAAAAAA+3HsREAEBAAsFUYjfOlxn9je4NIumSdGDtWm7cie0t3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3f/8g+JZD8vAAABAA==",
+)
+
+val desktopStaticStreamingTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("cold concurrent clients receive bytes before EOF from one upstream GET") {
+        val chunk = ByteArray(DesktopAssetChunkBytes + 1024) { (it % 113).toByte() }
+        val release = CompletableDeferred<Unit>()
+        val requests = MutableStateFlow(0)
+        withStreamingFixture({
+            get("/stream.ttf") {
+                requests.update { it + 1 }
+                call.respondBytesWriter(ContentType("font", "ttf")) {
+                    writeFully(chunk)
+                    flush()
+                    release.await()
+                    writeFully(chunk)
+                }
+            }
+        }) { browser, origin, cookie, _ ->
+            coroutineScope {
+                val firstBytes = List(2) { CompletableDeferred<Unit>() }
+                val downloads = firstBytes.map { signal ->
+                    async {
+                        browser.prepareGet("$origin/stream.ttf") { header(HttpHeaders.Cookie, cookie) }.execute { reply ->
+                            assertEquals(HttpStatusCode.OK, reply.status)
+                            val channel = reply.bodyAsChannel()
+                            val prefix = ByteArray(1024)
+                            channel.readFully(prefix)
+                            signal.complete(Unit)
+                            val rest = ByteArray(chunk.size * 2 - prefix.size)
+                            channel.readFully(rest)
+                            prefix + rest
+                        }
+                    }
+                }
+                try {
+                    withTimeout(10.seconds) { firstBytes.forEach { it.await() } }
+                    assertEquals(1, requests.value)
+                } finally {
+                    release.complete(Unit)
+                }
+                downloads.forEach { assertContentEquals(chunk + chunk, it.await()) }
+            }
+        }
+    }
+
+    test("a corrupt gzip trailer aborts the committed body and discards the part") {
+        val corrupt = LargeGzip.copyOf().apply { this[size - 8] = (this[size - 8].toInt() xor 1).toByte() }
+        val release = CompletableDeferred<Unit>()
+        withStreamingFixture({
+            get("/corrupt.ttf") {
+                call.response.header(HttpHeaders.ContentEncoding, "gzip")
+                call.respondBytesWriter(ContentType("font", "ttf")) {
+                    writeFully(corrupt, 0, corrupt.size - 8)
+                    flush()
+                    release.await()
+                    writeFully(corrupt, corrupt.size - 8)
+                }
+            }
+        }) { _, origin, cookie, directory ->
+            try {
+                withTimeout(10.seconds) {
+                    val port = origin.substringAfterLast(':').toInt()
+                    SelectorManager(Dispatchers.Default).use { selector ->
+                        aSocket(selector).tcp().connect("127.0.0.1", port).use { socket ->
+                            val request = socket.openWriteChannel(autoFlush = true)
+                            request.writeStringUtf8("GET /corrupt.ttf HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nCookie: $cookie\r\n\r\n")
+                            val response = socket.openReadChannel()
+                            assertEquals("HTTP/1.1 200 OK", response.readLineStrict())
+                            var chunked = false
+                            while (true) {
+                                val line = checkNotNull(response.readLineStrict())
+                                if (line.isEmpty()) break
+                                if (line.equals("Transfer-Encoding: chunked", ignoreCase = true)) chunked = true
+                            }
+                            assertTrue(chunked)
+                            val firstSize = checkNotNull(response.readLineStrict()).toInt(16)
+                            val first = ByteArray(firstSize)
+                            response.readFully(first)
+                            assertTrue(first.decodeToString().startsWith("streamed bytes! "))
+                            assertEquals("", response.readLineStrict())
+                            release.complete(Unit)
+                            // The CIO client accepts EOF between chunks. Check the HTTP framing directly.
+                            val remainder = response.readBuffer().readByteArray().decodeToString()
+                            assertTrue(remainder != "0\r\n\r\n" && !remainder.endsWith("\r\n0\r\n\r\n"))
+                        }
+                    }
+                }
+            } finally {
+                release.complete(Unit)
+            }
+            assertTrue(SystemFileSystem.list(directory).isEmpty())
+        }
+    }
+
+    test("slow progress survives 60 seconds and no progress expires at the idle timeout") {
+        val chunk = ByteArray(DesktopAssetChunkBytes + 1)
+        withStreamingFixture({
+            get("/slow.ttf") {
+                call.respondBytesWriter {
+                    repeat(4) { index ->
+                        if (index > 0) delay(21.seconds)
+                        writeFully(chunk)
+                        flush()
+                    }
+                }
+            }
+            get("/idle.ttf") {
+                call.respondBytesWriter {
+                    writeFully(byteArrayOf(1))
+                    flush()
+                    delay(90.seconds)
+                }
+            }
+        }) { browser, origin, cookie, _ ->
+            withTimeout(80.seconds) {
+                coroutineScope {
+                    val slow = async { browser.get("$origin/slow.ttf") { header(HttpHeaders.Cookie, cookie) }.bodyAsBytes() }
+                    val idle = async {
+                        withTimeout(45.seconds) {
+                            browser.get("$origin/idle.ttf") { header(HttpHeaders.Cookie, cookie) }.status
+                        }
+                    }
+                    assertEquals(HttpStatusCode.BadGateway, idle.await())
+                    assertEquals(chunk.size * 4, slow.await().size)
+                }
+            }
+        }
+    }
+}
+
+private suspend fun withStreamingFixture(
+    routes: Route.() -> Unit,
+    block: suspend (HttpClient, String, String, Path) -> Unit,
+) = withDesktopTestBackend(routes) { upstream ->
+    val directory = Path(desktopWebCacheRoot(), desktopAssetSha256(upstream.encodeToByteArray()).take(16))
+    try {
+        HttpClient(ClientCIO) {
+            followRedirects = false
+            engine { requestTimeout = 0 }
+        }.use { browser ->
+            withCloudDesktopFrontendHost(upstream, "fixture-token", "test", ::newDesktopSecret) { launch ->
+                val origin = launch.substringBefore(DesktopRelayLaunchRoute)
+                block(browser, origin, launchDesktopTestSession(browser, launch), directory)
+            }
+        }
+    } finally {
+        if (SystemFileSystem.exists(directory)) deleteDesktopTestTree(directory)
     }
 }
 

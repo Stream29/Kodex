@@ -18,8 +18,10 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
+import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.request.uri
 import io.ktor.server.response.header
 import io.ktor.server.response.respondRedirect
@@ -224,7 +226,7 @@ private suspend fun <R> withDesktopRelay(
     }
     val businessHttp = newDesktopUpstreamHttpClient()
     val staticHttp = newDesktopStaticHttpClient()
-    val staticProxy = DesktopStaticProxy(staticHttp, ::desktopWebCacheRoot)
+    val staticProxy = DesktopStaticProxy(this, staticHttp, ::desktopWebCacheRoot)
 
     val connectJob = connectOptions?.let { Job(coroutineContext.job) }
     val connect = if (connectOptions != null) {
@@ -455,8 +457,8 @@ private suspend fun <R> withDesktopRelay(
                 }
                 staticProxy.serve(call, backend.endpoint.httpBaseUrl, assetPath)
             }
-            get("/", serveAsset)
-            get("/{path...}", serveAsset)
+            get("/", serveAsset).install(HttpRequestLifecycle) { cancelCallOnClose = true }
+            get("/{path...}", serveAsset).install(HttpRequestLifecycle) { cancelCallOnClose = true }
         }
     }
 
@@ -482,6 +484,7 @@ private suspend fun <R> withDesktopRelay(
             }
             cleanup { connectJob?.cancelAndJoin() }
             cleanup { engine.stopSuspend() }
+            cleanup { staticProxy.closeAndJoin() }
             cleanup { businessHttp.close() }
             cleanup { staticHttp.close() }
             cleanup { probeHttp.close() }

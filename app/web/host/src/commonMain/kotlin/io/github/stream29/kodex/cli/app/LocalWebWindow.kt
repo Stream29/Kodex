@@ -7,7 +7,7 @@ import kotlinx.coroutines.*
 
 internal expect val defaultLocalAppEngine: LocalAppEngine
 internal expect val chromeAppSupported: Boolean
-internal expect suspend fun runChromeApp(url: String, stopRequested: () -> Boolean): Int
+internal expect suspend fun withChromeApp(stopRequested: () -> Boolean, block: suspend (suspend (String) -> Int) -> Int): Int
 
 public actual fun resolveLocalAppEngine(requested: LocalAppEngine): LocalAppEngine {
     val resolved = if (requested == LocalAppEngine.Default) defaultLocalAppEngine else requested
@@ -22,7 +22,20 @@ public actual suspend fun runLocalWebFrontend(
     window: Boolean,
     stopRequested: () -> Boolean,
     engine: LocalAppEngine,
-): Int = coroutineScope {
+): Int = withLocalWebFrontend(window, stopRequested, engine) { open -> open(url) }
+
+public actual suspend fun withLocalWebFrontend(
+    window: Boolean,
+    stopRequested: () -> Boolean,
+    engine: LocalAppEngine,
+    block: suspend (open: suspend (String) -> Int) -> Int,
+): Int = if (window && resolveLocalAppEngine(engine) == LocalAppEngine.Chrome) {
+    withChromeApp(stopRequested, block)
+} else {
+    block { url -> openSystemFrontend(url, window, stopRequested) }
+}
+
+private suspend fun openSystemFrontend(url: String, window: Boolean, stopRequested: () -> Boolean): Int = coroutineScope {
     if (!window) {
         when (val opened = openExternalUrl(url)) {
             OpenExternalUrlResult.Started ->
@@ -31,8 +44,6 @@ public actual suspend fun runLocalWebFrontend(
         }
         while (!stopRequested()) delay(100)
         130
-    } else if (resolveLocalAppEngine(engine) == LocalAppEngine.Chrome) {
-        runChromeApp(url, stopRequested)
     } else {
         val frontend = WebViewWindow(url, "Kodex")
         val signals = launch(Dispatchers.Default) {

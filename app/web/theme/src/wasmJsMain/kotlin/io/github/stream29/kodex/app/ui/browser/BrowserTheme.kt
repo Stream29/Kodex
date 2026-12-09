@@ -52,14 +52,14 @@ public actual fun BrowserTheme(content: @Composable () -> Unit) {
         try {
             var completedBeforeCurrent = 0L
             var totalBytes = TOTAL_PACKAGED_FONT_BYTES
+            val canFetch = canFetchBrowserResources()
 
             suspend fun loadAsset(path: String, fallbackSize: Long, stage: String): ByteArray {
                 var assetExpected = fallbackSize
                 var assetLoaded = 0L
-                val url = resolveDomResourceUri(Res.getUri(path))
-                val bytes = try {
+                val bytes = if (canFetch) {
                     val arr = fetchBytesWithProgress(
-                        url = url,
+                        url = resolveDomResourceUri(Res.getUri(path)),
                         onTotal = { actual ->
                             if (actual > 0) {
                                 totalBytes = (totalBytes - assetExpected + actual.toLong()).coerceAtLeast(1L)
@@ -78,9 +78,7 @@ public actual fun BrowserTheme(content: @Composable () -> Unit) {
                         },
                     ).await<Int8Array>()
                     ByteArray(arr.length) { arr[it] }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
+                } else {
                     Res.readBytes(path)
                 }
                 if (bytes.size.toLong() != assetExpected) {
@@ -127,7 +125,7 @@ public actual fun BrowserTheme(content: @Composable () -> Unit) {
             resolver.preload(sansFamily)
             resolver.preload(monoFamily)
             resolver.preload(FontFamily(Font("NotoSansMath", mathBytes)))
-            domFonts.await()
+            if (canFetch) domFonts.await()
             value = FontStatus.Ready(sansFamily, monoFamily)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -289,6 +287,10 @@ private fun resolveDomResourceUri(uri: String): String = js("""
     new URL(uri.startsWith(location.href) ? uri.slice(location.href.length) : uri, document.baseURI).href
 """)
 
+private fun canFetchBrowserResources(): Boolean = js(
+    """typeof fetch === "function" && typeof document !== "undefined" && typeof location !== "undefined"""",
+)
+
 private fun fetchBytesWithProgress(
     url: String,
     onTotal: (Int) -> Unit,
@@ -297,7 +299,8 @@ private fun fetchBytesWithProgress(
     (async () => {
         const response = await fetch(url);
         if (!response.ok) throw new Error("HTTP " + response.status);
-        const header = response.headers.get("Content-Length");
+        const encoding = response.headers.get("Content-Encoding");
+        const header = !encoding || encoding.toLowerCase() === "identity" ? response.headers.get("Content-Length") : null;
         const contentLength = header ? parseInt(header, 10) : 0;
         if (contentLength > 0) onTotal(contentLength);
         if (!response.body || typeof response.body.getReader !== "function") {

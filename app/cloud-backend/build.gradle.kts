@@ -173,7 +173,7 @@ abstract class PrecompressWebResourcesTask : DefaultTask() {
             from(sourceDistribution)
             into(staticWebDir)
         }
-        val compressibleExtensions = setOf("wasm", "js", "html", "css", "json", "svg", "txt", "map")
+        val compressibleExtensions = setOf("wasm", "js", "html", "css", "json", "svg", "txt", "map", "ttf")
         val targetFiles = staticWebDir.walkTopDown()
             .filter { it.isFile && it.extension.lowercase() in compressibleExtensions }
             .sortedBy { it.relativeTo(staticWebDir).invariantSeparatorsPath }
@@ -193,7 +193,7 @@ abstract class PrecompressWebResourcesTask : DefaultTask() {
                 const fs = require('fs');
                 const path = require('path');
                 const zlib = require('zlib');
-                const exts = new Set(['.wasm', '.js', '.html', '.css', '.json', '.svg', '.txt', '.map']);
+                const exts = new Set(['.wasm', '.js', '.html', '.css', '.json', '.svg', '.txt', '.map', '.ttf']);
                 const root = process.argv[1];
                 function walk(dir) {
                   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

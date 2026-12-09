@@ -45,3 +45,11 @@ public expect suspend fun runLocalWebFrontend(
     stopRequested: () -> Boolean,
     engine: LocalAppEngine = LocalAppEngine.Default,
 ): Int
+
+/** Admits the window before preparing its URL and holds ownership through host cleanup. */
+public expect suspend fun withLocalWebFrontend(
+    window: Boolean,
+    stopRequested: () -> Boolean,
+    engine: LocalAppEngine,
+    block: suspend (open: suspend (String) -> Int) -> Int,
+): Int

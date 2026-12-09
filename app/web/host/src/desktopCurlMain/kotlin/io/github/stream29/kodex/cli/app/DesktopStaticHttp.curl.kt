@@ -3,11 +3,8 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.http.BusinessHttpConnectTimeout
-import io.ktor.http.Headers
+import io.ktor.http.HeadersBuilder
 import io.ktor.http.HttpHeaders
-import io.ktor.http.cio.parseHeaders
-import io.ktor.utils.io.ByteReadChannel
-import io.ktor.utils.io.readLineStrict
 import kotlinx.cinterop.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -15,9 +12,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
-import kotlinx.io.Buffer
-import kotlinx.io.readByteArray
 import libcurl.*
+import platform.posix.memcpy
 import platform.posix.size_t
 
 internal actual fun newDesktopStaticHttpClient(): DesktopStaticHttp = RawCurlStaticHttp
@@ -29,10 +25,14 @@ internal actual fun newDesktopStaticHttpClient(): DesktopStaticHttp = RawCurlSta
 private object RawCurlStaticHttp : DesktopStaticHttp {
     private val initialized by lazy { curl_global_init(CURL_GLOBAL_ALL.convert()) == CURLE_OK }
 
-    override suspend fun get(url: String, etag: String?): DesktopStaticReply = withContext(Dispatchers.IO) {
+    override suspend fun get(
+        url: String, etag: String?,
+        receiveHeaders: (DesktopStaticHeaders) -> Unit,
+        receiveBody: (ByteArray, Int) -> Unit,
+    ): Unit = withContext(Dispatchers.IO) {
         check(initialized) { "Could not initialize Curl." }
         val handle = checkNotNull(curl_easy_init())
-        val transfer = StaticTransfer(coroutineContext.job)
+        val transfer = StaticTransfer(coroutineContext.job, receiveHeaders, receiveBody)
         val ref = StableRef.create(transfer)
         var headers: CPointer<curl_slist>? = null
         try {
@@ -47,7 +47,9 @@ private object RawCurlStaticHttp : DesktopStaticHttp {
             curl_easy_setopt(handle, CURLOPT_SSL_VERIFYHOST, 2L).checkOption()
             curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L).checkOption()
             curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, BusinessHttpConnectTimeout.inWholeMilliseconds).checkOption()
-            curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, 60_000L).checkOption()
+            curl_easy_setopt(handle, CURLOPT_LOW_SPEED_LIMIT, 1L).checkOption()
+            curl_easy_setopt(handle, CURLOPT_LOW_SPEED_TIME, DesktopAssetIdleSeconds).checkOption()
+            curl_easy_setopt(handle, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L).checkOption()
             curl_easy_setopt(handle, CURLOPT_MAXFILESIZE_LARGE, DesktopAssetMaxWireBytes.toLong()).checkOption()
             curl_easy_setopt(handle, CURLOPT_HEADERDATA, ref.asCPointer()).checkOption()
             curl_easy_setopt(handle, CURLOPT_HEADERFUNCTION, staticCFunction(::captureStaticHeader)).checkOption()
@@ -58,20 +60,10 @@ private object RawCurlStaticHttp : DesktopStaticHttp {
             curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L).checkOption()
             val result = curl_easy_perform(handle)
             ensureActive()
-            check(result == CURLE_OK) { "Static transfer failed." }
-            val channel = ByteReadChannel(transfer.headers.readByteArray())
-            val status = checkNotNull(channel.readLineStrict()).split(' ', limit = 3)[1].toInt()
-            val parsed = parseHeaders(channel)
-            val responseHeaders = try {
-                Headers.build {
-                    for (name in listOf(HttpHeaders.ETag, HttpHeaders.ContentType, HttpHeaders.ContentEncoding)) {
-                        parsed.getAll(name).forEach { append(name, it.toString()) }
-                    }
-                }
-            } finally {
-                parsed.release()
-            }
-            DesktopStaticReply(status, responseHeaders, transfer.body.readByteArray())
+            transfer.failure?.let { throw it }
+            check(transfer.finishedHeaders && (result == CURLE_OK ||
+                (transfer.status != 200 && result == CURLE_WRITE_ERROR))
+            ) { "Static transfer failed: $result." }
         } finally {
             curl_easy_cleanup(handle)
             curl_slist_free_all(headers)
@@ -84,30 +76,55 @@ private fun CURLcode.checkOption() {
     check(this == CURLE_OK) { "Could not configure static transfer." }
 }
 
-private class StaticTransfer(val job: Job) {
-    val headers = Buffer()
-    val body = Buffer()
+private class StaticTransfer(
+    val job: Job,
+    val receiveHeaders: (DesktopStaticHeaders) -> Unit,
+    val receiveBody: (ByteArray, Int) -> Unit,
+) {
+    val chunk = ByteArray(DesktopAssetChunkBytes)
+    var headers = HeadersBuilder()
+    var headerBytes = 0
+    var status = 0
     var finishedHeaders = false
+    var failure: Throwable? = null
 }
+
+private val StaticHeaders = listOf(HttpHeaders.ETag, HttpHeaders.ContentType, HttpHeaders.ContentEncoding, HttpHeaders.ContentLength)
 
 private fun captureStaticHeader(data: CPointer<ByteVar>?, size: size_t, count: size_t, user: COpaquePointer?): size_t {
     val bytes = (size * count).toInt()
     if (data == null || user == null || bytes !in 1..65_536) return 0.convert()
     val transfer = user.asStableRef<StaticTransfer>().get()
     return runCatching {
-        val line = data.readBytes(bytes)
-        // A new status line replaces proxy/1xx headers. Trailers cannot override validators.
-        if (bytes >= 5 && line.decodeToString(endIndex = 5) == "HTTP/") {
-            transfer.headers.clear()
-            transfer.finishedHeaders = false
-        }
-        if (!transfer.finishedHeaders) {
-            check(transfer.headers.size + bytes <= 65_536)
-            transfer.headers.write(line)
-            transfer.finishedHeaders = bytes == 2 && line[0] == 13.toByte() && line[1] == 10.toByte()
+        // Ignore trailers, and never allow them to change the representation we accepted.
+        if (transfer.finishedHeaders) return size * count
+        transfer.headerBytes += bytes
+        check(transfer.headerBytes <= 65_536) { "Oversized static asset headers." }
+        val line = data.readBytes(bytes).decodeToString().trimEnd('\r', '\n')
+        when {
+            line.startsWith("HTTP/") -> {
+                transfer.status = line.split(' ', limit = 3)[1].toInt()
+                transfer.headers = HeadersBuilder()
+            }
+            line.isEmpty() -> {
+                if (transfer.status !in 100..199 || transfer.status == 101) {
+                    transfer.receiveHeaders(DesktopStaticHeaders(transfer.status, transfer.headers.build()))
+                    transfer.finishedHeaders = true
+                    // A 304/404 needs no body, even if the server keeps sending one.
+                    if (transfer.status != 200) return 0.convert()
+                }
+            }
+            else -> {
+                val split = line.indexOf(':')
+                if (split > 0) {
+                    val name = line.substring(0, split)
+                    val accepted = StaticHeaders.firstOrNull { it.equals(name, ignoreCase = true) }
+                    if (accepted != null) transfer.headers.append(accepted, line.substring(split + 1).trim())
+                }
+            }
         }
         size * count
-    }.getOrElse { 0.convert() }
+    }.getOrElse { transfer.failure = it; 0.convert() }
 }
 
 private fun captureStaticBytes(data: CPointer<ByteVar>?, size: size_t, count: size_t, user: COpaquePointer?): size_t {
@@ -115,10 +132,17 @@ private fun captureStaticBytes(data: CPointer<ByteVar>?, size: size_t, count: si
     if (data == null || user == null || bytes <= 0) return 0.convert()
     val transfer = user.asStableRef<StaticTransfer>().get()
     return runCatching {
-        check(transfer.body.size + bytes <= DesktopAssetMaxWireBytes)
-        transfer.body.write(data.readBytes(bytes))
+        check(transfer.finishedHeaders && transfer.status == 200)
+        transfer.job.ensureActive()
+        var offset = 0
+        while (offset < bytes) {
+            val length = minOf(transfer.chunk.size, bytes - offset)
+            transfer.chunk.usePinned { memcpy(it.addressOf(0), data + offset, length.convert()) }
+            transfer.receiveBody(transfer.chunk, length)
+            offset += length
+        }
         size * count
-    }.getOrElse { 0.convert() }
+    }.getOrElse { transfer.failure = it; 0.convert() }
 }
 
 @Suppress("UNUSED_PARAMETER") // Curl supplies the four progress counters.

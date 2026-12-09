@@ -1,3 +1,5 @@
+@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+
 package io.github.stream29.kodex.cli.app
 
 import io.ktor.http.ContentType
@@ -6,6 +8,7 @@ import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.io.buffered
+import kotlinx.io.Sink
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.readByteArray
@@ -16,6 +19,7 @@ import org.kotlincrypto.hash.sha2.SHA256
 import kotlin.time.Clock
 
 internal const val DesktopAssetMaxBytes = 64 * 1024 * 1024
+internal const val DesktopAssetChunkBytes = 16 * 1024
 private const val WebCacheMaxBytes = 256L * 1024 * 1024
 private const val MaxMetadataBytes = 4L * 1024 * 1024
 private val BlobHash = Regex("[a-f0-9]{64}")
@@ -31,6 +35,21 @@ internal fun desktopWebCacheRoot(): Path {
 }
 
 internal expect suspend fun <T> withDesktopCacheLock(root: Path, block: () -> T): T
+
+internal expect class DesktopFileLease : AutoCloseable {
+    override fun close()
+
+    companion object {
+        fun tryAcquire(path: Path): DesktopFileLease?
+    }
+}
+
+internal expect class DesktopAssetReader(path: Path) : AutoCloseable {
+    fun read(offset: Int, bytes: ByteArray, count: Int)
+    override fun close()
+}
+
+internal class VerifiedDesktopAsset(val reader: DesktopAssetReader, val size: Int)
 
 @Serializable
 internal data class DesktopWebCacheEntry(
@@ -53,31 +72,85 @@ internal class DesktopWebCache(
 
     suspend fun lookup(path: String): DesktopWebCacheEntry? = onDisk { load(origin)[path] }
 
-    suspend fun read(path: String, candidate: DesktopWebCacheEntry): ByteArray? = onDisk {
+    // Verify via the same open handle served downstream. Eviction may unlink the file after
+    // the root lock is released, but it cannot change which file the handle reads.
+    suspend fun read(path: String, candidate: DesktopWebCacheEntry): VerifiedDesktopAsset? = onDisk {
         val entries = load(origin)
         val entry = entries[path] ?: return@onDisk null
         if (entry.etag != candidate.etag || entry.sha256 != candidate.sha256) return@onDisk null
         val file = blob(origin, entry.sha256)
         val size = fs.metadataOrNull(file)?.size ?: return@onDisk null
         if (size !in 0L..DesktopAssetMaxBytes.toLong()) return@onDisk null
-        val bytes = fs.source(file).buffered().use { it.readByteArray() }
-        if (desktopAssetSha256(bytes) != entry.sha256) return@onDisk null
-        // A failed access-time update does not invalidate verified content.
-        runCatching {
-            entries[path] = entry.copy(lastAccess = Clock.System.now().toEpochMilliseconds())
-            save(origin, entries)
+        val reader = DesktopAssetReader(file)
+        var verified = false
+        try {
+            val hash = SHA256()
+            val chunk = ByteArray(DesktopAssetChunkBytes)
+            var offset = 0
+            while (offset < size) {
+                val count = minOf(chunk.size, size.toInt() - offset)
+                reader.read(offset, chunk, count)
+                hash.update(chunk, 0, count)
+                offset += count
+            }
+            if (hash.digest().toHexString() != entry.sha256) return@onDisk null
+            runCatching {
+                entries[path] = entry.copy(lastAccess = Clock.System.now().toEpochMilliseconds())
+                save(origin, entries)
+            }
+            verified = true
+            VerifiedDesktopAsset(reader, size.toInt())
+        } finally {
+            if (!verified) reader.close()
         }
-        bytes
     }
 
-    suspend fun store(path: String, entry: DesktopWebCacheEntry, bytes: ByteArray) {
-        onDisk {
+    suspend fun stage(): Part = withDesktopCacheLock(root) {
+        fs.createDirectories(origin)
+        val file = Path(origin, ".part-${newDesktopSecret()}")
+        val lease = checkNotNull(DesktopFileLease.tryAcquire(file))
+        try {
+            Part(file, lease, fs.sink(file).buffered())
+        } catch (failure: Throwable) {
+            lease.close()
+            fs.delete(file, mustExist = false)
+            throw failure
+        }
+    }
+
+    inner class Part(private val file: Path, private val lease: DesktopFileLease, val sink: Sink) : AutoCloseable {
+        private var writing = true
+        private var promoted = false
+
+        fun openReader(): DesktopAssetReader = DesktopAssetReader(file)
+
+        suspend fun publish(path: String, entry: DesktopWebCacheEntry) = withDesktopCacheLock(root) {
+            finishWriting()
             val entries = load(origin)
             fs.createDirectories(Path(origin, "blobs"))
-            atomicWrite(blob(origin, entry.sha256), bytes)
+            fs.atomicMove(file, blob(origin, entry.sha256))
+            promoted = true
             entries[path] = entry
             save(origin, entries)
             prune()
+        }
+
+        private fun finishWriting() {
+            if (!writing) return
+            writing = false
+            try {
+                sink.close()
+            } finally {
+                lease.close()
+            }
+        }
+
+        override fun close() {
+            try {
+                finishWriting()
+            } finally {
+                if (!promoted) fs.delete(file, mustExist = false)
+            }
         }
     }
 
@@ -130,6 +203,14 @@ internal class DesktopWebCache(
         }
         for ((dir, entries) in indexes) {
             removeTemps(dir)
+            for (path in fs.list(dir)) {
+                if (path.name.startsWith(".part-")) {
+                    // An active download can belong to another process and run for any duration.
+                    runCatching { DesktopFileLease.tryAcquire(path) }.getOrNull()?.use {
+                        fs.delete(path, mustExist = false)
+                    }
+                }
+            }
             val latest = entries.values.groupBy { it.sha256 }.mapValues { (_, refs) -> refs.maxOf { it.lastAccess } }
             val blobs = Path(dir, "blobs")
             if (!fs.exists(blobs)) continue

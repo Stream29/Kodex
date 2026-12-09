@@ -15,20 +15,24 @@ internal suspend fun runDesktopFrontendWithLogin(
     window: Boolean,
     engine: LocalAppEngine,
 ): Int {
+    installDesktopSignals()
+    return withLocalWebFrontend(window, ::desktopStopSignalReceived, engine) { openFrontend ->
+        serveDesktopFrontendWithLogin(target, home, window, openFrontend)
+    }
+}
+
+private suspend fun serveDesktopFrontendWithLogin(
+    target: CliBackendTarget?,
+    home: Path,
+    window: Boolean,
+    openFrontend: suspend (String) -> Int,
+): Int {
     val config = try {
         resolveCloudBackendConfig(target, defaultHome = { home })
     } catch (_: MissingCloudBackendConfigurationException) {
         null
     }
 
-    suspend fun openFrontend(url: String): Int = runLocalWebFrontend(
-        url = url,
-        window = window,
-        stopRequested = ::desktopStopSignalReceived,
-        engine = engine,
-    )
-
-    installDesktopSignals()
     if (config != null) {
         try {
             return withLauncherPreflight(config.backendUrl) {

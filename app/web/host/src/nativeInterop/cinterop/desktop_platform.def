@@ -4,6 +4,7 @@ linkerOpts.mingw = -lbcrypt
 #include <stdint.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 static volatile sig_atomic_t kodex_desktop_signal_value;
 static void kodex_desktop_signal_handler(int value) { kodex_desktop_signal_value = value; }
@@ -41,16 +42,21 @@ static inline void kodex_desktop_install_signals(void) {
 static inline int kodex_desktop_random(void *data, int count) {
     return BCryptGenRandom(NULL, (PUCHAR)data, (ULONG)count, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 ? 0 : -1;
 }
-static inline intptr_t kodex_desktop_cache_lock(const char *path) {
+static inline HANDLE kodex_desktop_open_file(const char *path, DWORD access, DWORD share, DWORD creation) {
     int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
-    if (units == 0) return -1;
+    if (units == 0) return INVALID_HANDLE_VALUE;
     WCHAR *wide = (WCHAR *)malloc(units * sizeof(WCHAR));
-    if (!wide) return -1;
+    if (!wide) return INVALID_HANDLE_VALUE;
     int converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, units);
     HANDLE file = converted == 0 ? INVALID_HANDLE_VALUE : CreateFileW(
-        wide, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        wide, access, share, NULL, creation, FILE_ATTRIBUTE_NORMAL, NULL);
     free(wide);
+    return file;
+}
+
+static inline intptr_t kodex_desktop_cache_lock(const char *path) {
+    HANDLE file = kodex_desktop_open_file(
+        path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_ALWAYS);
     if (file == INVALID_HANDLE_VALUE) return -1;
     OVERLAPPED offset = {0};
     if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset)) return (intptr_t)file;
@@ -60,6 +66,38 @@ static inline intptr_t kodex_desktop_cache_lock(const char *path) {
 
 static inline void kodex_desktop_cache_unlock(intptr_t handle) {
     CloseHandle((HANDLE)handle);
+}
+
+// Lock beyond the asset's maximum size so Windows readers and writers can use the whole payload.
+static inline intptr_t kodex_desktop_try_lock(const char *path) {
+    HANDLE file = kodex_desktop_open_file(path, GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_ALWAYS);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    OVERLAPPED offset = {0};
+    offset.OffsetHigh = 1;
+    if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &offset))
+        return (intptr_t)file;
+    DWORD reason = GetLastError();
+    CloseHandle(file);
+    return reason == ERROR_LOCK_VIOLATION ? -2 : -1;
+}
+
+static inline intptr_t kodex_desktop_asset_open(const char *path) {
+    return (intptr_t)kodex_desktop_open_file(path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING);
+}
+
+static inline int kodex_desktop_asset_read(intptr_t file, int offset, void *bytes, int count) {
+    LARGE_INTEGER position;
+    position.QuadPart = offset;
+    DWORD read = 0;
+    if (!SetFilePointerEx((HANDLE)file, position, NULL, FILE_BEGIN) ||
+        !ReadFile((HANDLE)file, bytes, count, &read, NULL)) return -1;
+    return (int)read;
+}
+
+static inline void kodex_desktop_asset_close(intptr_t file) {
+    CloseHandle((HANDLE)file);
 }
 
 #else
@@ -100,5 +138,37 @@ static inline intptr_t kodex_desktop_cache_lock(const char *path) {
 
 static inline void kodex_desktop_cache_unlock(intptr_t handle) {
     close((int)handle);
+}
+
+// Keep the lock file in place so competing opens always refer to the same inode.
+static inline intptr_t kodex_desktop_try_lock(const char *path) {
+    int fd = open(path, O_CREAT | O_CLOEXEC | O_RDWR, 0600);
+    if (fd < 0) return -1;
+    int result;
+    do { result = flock(fd, LOCK_EX | LOCK_NB); } while (result < 0 && errno == EINTR);
+    if (result == 0) return fd;
+    int reason = errno;
+    close(fd);
+    return reason == EWOULDBLOCK || reason == EAGAIN ? -2 : -1;
+}
+
+static inline intptr_t kodex_desktop_asset_open(const char *path) {
+    return open(path, O_RDONLY | O_CLOEXEC);
+}
+
+static inline int kodex_desktop_asset_read(intptr_t file, int offset, void *bytes, int count) {
+    int total = 0;
+    while (total < count) {
+        ssize_t result = pread((int)file, (char *)bytes + total, count - total, offset + total);
+        if (result < 0 && errno == EINTR) continue;
+        if (result < 0) return -1;
+        if (result == 0) break;
+        total += (int)result;
+    }
+    return total;
+}
+
+static inline void kodex_desktop_asset_close(intptr_t file) {
+    close((int)file);
 }
 #endif

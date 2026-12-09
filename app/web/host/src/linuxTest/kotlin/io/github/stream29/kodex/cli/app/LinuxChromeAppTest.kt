@@ -60,7 +60,7 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 "http://example.invalid:23456/launch?ticket=$fixtureTicket" to null,
             )
             for ((input, rewritten) in cases) {
-                assertEquals(0, runLinuxChromeApp(input, { false }, executable.toString()))
+                assertEquals(0, runLinuxChromeApp(input, { false }, executable.toString(), Path(root, "chrome-profile")))
                 assertTrue(
                     SystemCoroutineFileSystem.readString(appArg) == "--app=${rewritten ?: input}",
                     "Chrome app argument did not preserve the expected URL.",
@@ -69,7 +69,7 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
         }
     }
 
-    test("isolated Chrome profile and its child are cleaned after the window process exits") {
+    test("Chrome profile persists and its child is cleaned after the window exits") {
         chromeFixture { root, executable ->
             val profileMarker = Path(root, "profile")
             val release = Path(root, "release")
@@ -90,10 +90,11 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 exit 0
             """.trimIndent())
             coroutineScope {
-                val running = async { runLinuxChromeApp("http://127.0.0.1/private", { false }, executable.toString()) }
+                val expected = Path(root, "chrome-profile")
+                val running = async { runLinuxChromeApp("http://127.0.0.1/private", { false }, executable.toString(), expected) }
                 waitForFile(profileMarker)
                 val profile = SystemCoroutineFileSystem.readString(profileMarker)
-                assertTrue(profile.startsWith("/tmp/kodex-app-chrome-"))
+                assertEquals(expected.toString(), profile)
                 assertEquals(0x1c0, memScoped {
                     val attributes = alloc<stat>()
                     check(stat(profile, attributes.ptr) == 0)
@@ -102,13 +103,13 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 SystemCoroutineFileSystem.writeString(release, "continue")
                 assertEquals(0, withTimeout(10_000) { running.await() })
                 val child = SystemCoroutineFileSystem.readString(childMarker).toInt()
-                assertFalse(SystemCoroutineFileSystem.exists(Path(profile)))
+                assertTrue(SystemCoroutineFileSystem.exists(expected))
                 assertTrue(kill(child, 0) != 0 || isZombie(child), "Owned Chrome descendant must not remain running.")
             }
         }
     }
 
-    test("stop kills the owned Chrome group and deletes only its private profile") {
+    test("duplicate admission leaves the first instance alone and stop releases the persistent profile") {
         chromeFixture { root, executable ->
             val profileMarker = Path(root, "profile")
             writeExecutable(executable, """
@@ -117,6 +118,7 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
                     case "${'$'}arg" in --user-data-dir=*) profile=${'$'}{arg#*=};; esac
                 done
                 printf '%s' "${'$'}profile" > "$profileMarker"
+                printf 'started\n' >> "$root/starts"
                 count=0
                 while [ "${'$'}count" -lt 10 ]; do
                     count=${'$'}((count + 1))
@@ -125,12 +127,26 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
             """.trimIndent())
             val stop = MutableStateFlow(false)
             coroutineScope {
-                val running = async { runLinuxChromeApp("http://127.0.0.1/private", { stop.value }, executable.toString()) }
+                val profile = Path(root, "chrome-profile")
+                val running = async {
+                    runLinuxChromeApp("http://127.0.0.1/private", { stop.value }, executable.toString(), profile)
+                }
                 waitForFile(profileMarker)
-                val profile = SystemCoroutineFileSystem.readString(profileMarker)
+                assertEquals(0, withLinuxChromeApp({ false }, executable.toString(), profile) {
+                    error("The duplicate must exit before setting up the host or starting Chrome.")
+                })
+                assertFalse(running.isCompleted)
+                assertEquals("started\n", SystemCoroutineFileSystem.readString(Path(root, "starts")))
                 stop.value = true
                 assertEquals(130, withTimeout(10_000) { running.await() })
-                assertFalse(SystemCoroutineFileSystem.exists(Path(profile)))
+                assertTrue(SystemCoroutineFileSystem.exists(profile))
+                val retained = Path(profile, "retained-profile-data")
+                SystemCoroutineFileSystem.writeString(retained, "valid")
+                assertEquals(42, withLinuxChromeApp({ false }, executable.toString(), profile) {
+                    assertEquals("valid", SystemCoroutineFileSystem.readString(retained))
+                    42
+                })
+                SystemCoroutineFileSystem.delete(retained)
             }
         }
     }
@@ -138,7 +154,9 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
     test("missing Chrome is reported instead of falling back to a different engine") {
         chromeFixture { root, _ ->
             val failure = assertFailsWith<IllegalStateException> {
-                runLinuxChromeApp("http://127.0.0.1/private", { false }, Path(root, "missing").toString())
+                runLinuxChromeApp(
+                    "http://127.0.0.1/private", { false }, Path(root, "missing").toString(), Path(root, "chrome-profile"),
+                )
             }
             assertTrue(failure.message.orEmpty().contains("not found"))
         }
