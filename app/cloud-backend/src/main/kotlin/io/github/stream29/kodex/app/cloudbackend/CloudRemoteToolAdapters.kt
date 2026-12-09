@@ -8,6 +8,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpBridgeTurnDriver
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
@@ -91,6 +93,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -113,6 +116,13 @@ private const val CloseShellSessionTimeoutMillis: Long = 1_000L
 
 private val remoteToolLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger {}
 
+internal class MountedEnvironmentHub(
+    val hub: EnvironmentConnectionHub,
+    private val fallbackBackendUrl: () -> String = { "" },
+) {
+    fun backendUrl(): String = hub.backendUrlProvider().ifBlank(fallbackBackendUrl)
+}
+
 /**
  * Explicitly injected runtime bridge connecting Cloud Backend sessions to [EnvironmentConnectionHub].
  *
@@ -129,15 +139,12 @@ public class CloudEnvironmentRuntimeBridge(
     @Volatile
     internal var isSessionManuallyRenamed: suspend (AgentId) -> Boolean = { false }
 
-    @Volatile
-    internal var injectKodexSystemPromptForAcp: Boolean = true
-
     internal val terminalRedis: SharedRedisClient? = sharedRedis
     @Volatile
     private var attachedTerminalStore: EnvironmentTerminalStore? = null
     private val fallbackTerminalStore: EnvironmentTerminalStore? by lazy { sharedRedis?.let(::EnvironmentTerminalStore) }
-    private val hubState: MutableStateFlow<EnvironmentConnectionHub?> = MutableStateFlow(initialHub)
-    internal val hubs: StateFlow<EnvironmentConnectionHub?> get() = hubState
+    private val hubState = MutableStateFlow(initialHub?.let { MountedEnvironmentHub(it) })
+    internal val hubs: Flow<EnvironmentConnectionHub?> = hubState.map { it?.hub }.distinctUntilChanged()
     private val stdioSettingsLock = Any()
     private var stdioSettings: StateFlow<BackendSettings>? = null
 
@@ -146,51 +153,58 @@ public class CloudEnvironmentRuntimeBridge(
     }
 
     internal fun currentTerminalStore(): EnvironmentTerminalStore? =
-        attachedTerminalStore ?: hubState.value?.terminalStore ?: fallbackTerminalStore?.also { store ->
-            hubState.value?.let { if (it.terminalStore == null) it.attachTerminalStore(store) }
+        attachedTerminalStore ?: currentHub()?.terminalStore ?: fallbackTerminalStore?.also { store ->
+            currentHub()?.let { if (it.terminalStore == null) it.attachTerminalStore(store) }
         }
 
-    public fun attachHub(hub: EnvironmentConnectionHub): Unit = synchronized(stdioSettingsLock) {
-        hubState.value?.takeIf { it !== hub }?.stdioMcp?.bindTargets(null)
+    public fun attachHub(hub: EnvironmentConnectionHub): Unit = attachHub(hub) { "" }
+
+    internal fun attachHub(hub: EnvironmentConnectionHub, fallbackBackendUrl: () -> String): Unit = synchronized(stdioSettingsLock) {
+        currentHub()?.takeIf { it !== hub }?.stdioMcp?.bindTargets(null)
         hub.stdioMcp.bindTargets(stdioSettings?.let { settings -> { settings.value.enabledStdioTargets() } })
-        hubState.value = hub
+        hubState.value = MountedEnvironmentHub(hub, fallbackBackendUrl)
     }
 
     public fun detachHub(hub: EnvironmentConnectionHub): Unit = synchronized(stdioSettingsLock) {
-        if (hubState.compareAndSet(hub, null)) hub.stdioMcp.bindTargets(null)
+        if (currentHub() === hub) {
+            hubState.value = null
+            hub.stdioMcp.bindTargets(null)
+        }
     }
 
     internal fun bindStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
         check(stdioSettings == null) { "An MCP service is already bound to this environment bridge." }
         stdioSettings = settings
-        hubState.value?.stdioMcp?.bindTargets { settings.value.enabledStdioTargets() }
+        currentHub()?.stdioMcp?.bindTargets { settings.value.enabledStdioTargets() }
     }
 
     internal fun refreshStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
-        if (stdioSettings === settings) hubState.value?.stdioMcp?.refreshTargets()
+        if (stdioSettings === settings) currentHub()?.stdioMcp?.refreshTargets()
     }
 
     internal fun unbindStdioSettings(settings: StateFlow<BackendSettings>) = synchronized(stdioSettingsLock) {
         if (stdioSettings === settings) {
             stdioSettings = null
-            hubState.value?.stdioMcp?.bindTargets(null)
+            currentHub()?.stdioMcp?.bindTargets(null)
         }
     }
 
-    internal fun currentHub(): EnvironmentConnectionHub? = hubState.value
+    internal fun currentHub(): EnvironmentConnectionHub? = currentMount()?.hub
+
+    internal fun currentMount(): MountedEnvironmentHub? = hubState.value
 
     public suspend fun getEnvironments(): List<EnvironmentDescriptor> {
-        val hub = hubState.value ?: return emptyList()
+        val hub = currentHub() ?: return emptyList()
         return withContext(dispatcher) { hub.refreshEnvironments() }
     }
 
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
-        hubState.flatMapLatest { hub ->
+        hubs.flatMapLatest { hub ->
             hub?.environments ?: flowOf(emptyList())
         }.distinctUntilChanged()
 
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
-        val hub = hubState.value ?: return false
+        val hub = currentHub() ?: return false
         return hub.revokeEnvironment(environmentId)
     }
 
@@ -198,7 +212,7 @@ public class CloudEnvironmentRuntimeBridge(
         hook: io.github.stream29.kodex.rpc.models.NotificationHook,
         payloadJson: String,
     ) {
-        val hub = hubState.value ?: return
+        val hub = currentHub() ?: return
         val gateway = RemoteEnvironmentExecutionGateway(
             hub = hub,
             environmentId = EnvironmentId(hook.environmentId),
@@ -219,11 +233,16 @@ public class CloudEnvironmentRuntimeBridge(
     }
 
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
-        val hub = hubState.value ?: return null
+        val hub = currentHub() ?: return null
         return hub.renameEnvironment(environmentId, displayName)
     }
 
-    public fun wrapDependencies(base: KodexAgentDependencies): KodexAgentDependencies = KodexAgentDependencies(
+    internal fun wrapDependencies(
+        base: KodexAgentDependencies,
+        configService: AcpClientConfigService,
+        envProvider: AcpEnvironmentBridgeProvider,
+        injectKodexSystemPrompt: Boolean,
+    ): KodexAgentDependencies = KodexAgentDependencies(
         client = base.client,
         modelCatalog = base.modelCatalog,
         contextSettings = base.contextSettings,
@@ -236,7 +255,8 @@ public class CloudEnvironmentRuntimeBridge(
                 ?: createRemoteToolSet(state, invocationId, boundEnvironmentId, dependencies.clock)
         },
         acpDriverFactory = { state, dependencies ->
-            base.acpDriverFactory?.invoke(state, dependencies) ?: createAcpTurnDriver(state, dependencies.clock)
+            base.acpDriverFactory?.invoke(state, dependencies)
+                ?: createAcpTurnDriver(state, dependencies.clock, configService, envProvider, injectKodexSystemPrompt)
         },
         remoteContextProvider = { agentId, boundEnvironmentId, cwd, sources ->
             base.remoteContextProvider?.invoke(agentId, boundEnvironmentId, cwd, sources)
@@ -249,20 +269,20 @@ public class CloudEnvironmentRuntimeBridge(
         modelResolver = base.modelResolver,
     )
 
-    internal fun createAcpTurnDriver(
+    private fun createAcpTurnDriver(
         state: KodexAgentState,
         clock: Clock,
-    ): AcpTurnDriver? {
-        val hub = currentHub() ?: return null
-        val configService = hub.acpClientConfigService ?: return null
-        val envProvider = hub.acpEnvironmentProvider ?: return null
+        configService: AcpClientConfigService,
+        envProvider: AcpEnvironmentBridgeProvider,
+        injectKodexSystemPrompt: Boolean,
+    ): AcpTurnDriver {
         val agentId = state.agentId
         return AcpBridgeTurnDriver(
             scope = state,
             agentId = agentId,
             configService = configService,
             envProvider = envProvider,
-            injectKodexSystemPrompt = injectKodexSystemPromptForAcp,
+            injectKodexSystemPrompt = injectKodexSystemPrompt,
             onAutoTitleUpdate = { title ->
                 val id = agentId ?: return@AcpBridgeTurnDriver
                 if (isSessionManuallyRenamed(id)) return@AcpBridgeTurnDriver
@@ -292,7 +312,7 @@ public class CloudEnvironmentRuntimeBridge(
             val workspace = workspaceStorage?.getWorkspace()
                 ?: PostgresAgentWorkspace(sessionEnvId, state.storage.getSettingsAt(state.storage.latestIndex()).cwd)
             val environmentId = EnvironmentId(workspace.environmentId)
-            val gateway = hubState.value?.let { hub ->
+            val gateway = currentHub()?.let { hub ->
                 RemoteEnvironmentExecutionGateway(
                     hub = hub,
                     environmentId = environmentId,
@@ -327,7 +347,7 @@ public class CloudEnvironmentRuntimeBridge(
         require(sessionEnvId.isNotEmpty()) { "Missing environment binding for agent $agentId." }
 
         val targetEnvId = EnvironmentId(sessionEnvId)
-        val hub = hubState.value ?: return RemoteContextScan.Offline(null, emptyList())
+        val hub = currentHub() ?: return RemoteContextScan.Offline(null, emptyList())
         val gateway = RemoteEnvironmentExecutionGateway(
             hub = hub,
             environmentId = targetEnvId,
@@ -360,7 +380,7 @@ public class CloudEnvironmentRuntimeBridge(
     }
 
     private fun offlineContext(boundId: EnvironmentId, cwd: String): RemoteContextScan.Offline {
-        val hub = hubState.value
+        val hub = currentHub()
         val environments = hub?.listEnvironments().orEmpty()
         val online = environments.groupBy(EnvironmentDescriptor::displayName).values
             .mapNotNull { it.singleOrNull() }
@@ -425,7 +445,7 @@ public class CloudEnvironmentRuntimeBridge(
             is DirectoryValidationResult.Failure ->
                 return DirectoryListResult.Failure(validated.reason, validated.parentDirectory)
         }
-        val hub = hubState.value ?: return DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+        val hub = currentHub() ?: return DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
         val gateway = RemoteEnvironmentExecutionGateway(hub, EnvironmentId(environmentId))
         return when (val result = gateway.listDirectories(EnvironmentOperation.ListDirectories(canonicalDir))) {
             is RemoteExecutionResult.Success -> {

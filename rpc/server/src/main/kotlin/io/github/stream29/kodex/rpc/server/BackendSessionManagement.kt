@@ -106,16 +106,13 @@ internal class BackendSessionManagement(
             }
             val defaults = newSessionDefaults()
             val runner: AgentRunnerSettings = if (normalizedAcpId != null) {
-                val config = acpClientConfigService?.getClientConfig(normalizedAcpId)
-                    ?: throw globalRejection(
-                        BusinessErrorCode.INVALID_REQUEST,
-                        "ACP client profile '$normalizedAcpId' does not exist.",
-                    )
-                if (config.environmentId != normalizedEnvId) {
-                    throw globalRejection(
-                        BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
-                        "ACP client profile '${config.name}' is bound to environment '${config.environmentId}', not '$normalizedEnvId'.",
-                    )
+                val config = when (val binding = acpClientConfigService.resolveBinding(normalizedAcpId, normalizedEnvId)) {
+                    is AcpClientBinding.Valid -> binding.config
+                    is AcpClientBinding.Unknown -> throw globalRejection(BusinessErrorCode.INVALID_REQUEST, binding.message)
+                    is AcpClientBinding.EnvironmentMismatch ->
+                        throw globalRejection(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, binding.message)
+                    AcpClientBinding.Unavailable ->
+                        throw globalRejection(BusinessErrorCode.UNAVAILABLE, AcpClientBinding.Unavailable.message)
                 }
                 AgentRunnerSettings.Acp(
                     clientConfigId = config.id,
@@ -206,30 +203,19 @@ internal class BackendSessionManagement(
             val defaults = newSessionDefaults()
             val inheritedResponses = inherited?.runner as? AgentRunnerSettings.Responses
             val inheritedAcp = inherited?.runner as? AgentRunnerSettings.Acp
+            val inheritedAcpBinding = inheritedAcp?.takeIf {
+                requestedProviderId == null && requestedAcpId == null && request.model == null &&
+                    request.reasoningEffort == null && request.serviceTier == null
+            }
+            val acpId = requestedAcpId ?: inheritedAcpBinding?.clientConfigId
 
             val runner: AgentRunnerSettings = when {
-                requestedAcpId != null -> {
-                    val config = acpClientConfigService?.getClientConfig(requestedAcpId)
+                acpId != null -> {
+                    val config = acpClientConfigService.resolveBinding(acpId, effectiveEnvironmentId).configForSpawn()
                         ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-                    if (config.environmentId != effectiveEnvironmentId) {
-                        return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-                    }
                     AgentRunnerSettings.Acp(
                         clientConfigId = config.id,
-                        configOverrides = config.defaults + request.acpConfigOverrides,
-                    )
-                }
-
-                requestedProviderId == null && request.model == null && request.reasoningEffort == null &&
-                    request.serviceTier == null && inheritedAcp != null -> {
-                    val config = acpClientConfigService?.getClientConfig(inheritedAcp.clientConfigId)
-                        ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-                    if (config.environmentId != effectiveEnvironmentId) {
-                        return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-                    }
-                    AgentRunnerSettings.Acp(
-                        clientConfigId = inheritedAcp.clientConfigId,
-                        configOverrides = inheritedAcp.configOverrides + request.acpConfigOverrides,
+                        configOverrides = (inheritedAcpBinding?.configOverrides ?: config.defaults) + request.acpConfigOverrides,
                     )
                 }
 

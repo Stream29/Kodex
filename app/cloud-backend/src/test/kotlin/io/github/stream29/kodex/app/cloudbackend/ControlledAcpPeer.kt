@@ -15,8 +15,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocket
@@ -30,16 +28,18 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.util.Base64
+import java.io.File
 import kotlin.test.assertTrue
 
 /** An ACP v1 endpoint with explicitly controlled prompt replies, over the actual environment socket. */
-internal class ControlledAcpPeer {
+internal class ControlledAcpPeer(private val trustCertFile: File? = null) {
     data class Request(val bridgeId: String, val message: JsonObject) {
         val method get() = message.getValue("method").jsonPrimitive.content
         val params get() = message.getValue("params").jsonObject
@@ -48,12 +48,15 @@ internal class ControlledAcpPeer {
     }
 
     val requests = Channel<Request>(Channel.UNLIMITED)
+    val bridgeOpens = Channel<EnvironmentControlFrame.AcpBridgeOpen>(Channel.UNLIMITED)
+    val bridgeCloses = Channel<EnvironmentControlFrame.AcpBridgeClose>(Channel.UNLIMITED)
     private lateinit var socket: DefaultClientWebSocketSession
     private var generation: ConnectionGeneration = ConnectionGeneration(1)
 
     suspend fun connected(handle: CloudBackendHandle, id: EnvironmentId, token: String, block: suspend () -> Unit) {
-        HttpClient(CIO) { install(WebSockets) }.use { client ->
-            client.webSocket("ws://127.0.0.1:${handle.boundPort}$AgentConnectWebSocketPath", request = {
+        createTestBusinessHttpClient(trustCertFile) { install(WebSockets) }.use { client ->
+            val scheme = if (handle.isTls) "wss" else "ws"
+            client.webSocket("$scheme://127.0.0.1:${handle.boundPort}$AgentConnectWebSocketPath", request = {
                 bearerAuth(token)
                 header(EnvironmentAcpBridgeEnvironmentHeader, "1")
                 header(EnvironmentAcpClientProfilesHeader, "1")
@@ -68,8 +71,10 @@ internal class ControlledAcpPeer {
                 val reader = launch {
                     while (true) {
                         when (val frame = receiveControl()) {
-                            is EnvironmentControlFrame.AcpBridgeOpen ->
+                            is EnvironmentControlFrame.AcpBridgeOpen -> {
+                                bridgeOpens.send(frame)
                                 sendControl(EnvironmentControlFrame.AcpBridgeStatePush(generation, frame.bridgeId, AcpBridgeState.Ready))
+                            }
                             is EnvironmentControlFrame.AcpStreamChunk ->
                                 onRequest(frame.bridgeId, Base64.getDecoder().decode(frame.dataBase64).decodeToString())
                             is EnvironmentControlFrame.DispatchCall -> {
@@ -83,7 +88,8 @@ internal class ControlledAcpPeer {
                                 sendControl(EnvironmentControlFrame.CallResult(frame.callId, generation, EnvironmentCallOutcome.Succeeded(result)))
                             }
                             is EnvironmentControlFrame.Heartbeat -> sendControl(frame)
-                            is EnvironmentControlFrame.AcpBridgeClose, is EnvironmentControlFrame.McpStdioConfigSync -> Unit
+                            is EnvironmentControlFrame.AcpBridgeClose -> bridgeCloses.send(frame)
+                            is EnvironmentControlFrame.McpStdioConfigSync -> Unit
                             else -> error("Unexpected environment frame $frame")
                         }
                     }
@@ -105,6 +111,16 @@ internal class ControlledAcpPeer {
         val request = Request(bridgeId, AcpContractJson.parseToJsonElement(line).jsonObject)
         when (request.method) {
             "initialize", "session/resume", "session/load", "session/close" -> reply(request, buildJsonObject {})
+            "session/new" -> reply(request, buildJsonObject {
+                put("sessionId", "external-$bridgeId")
+                put("configOptions", buildJsonArray {
+                    add(buildJsonObject {
+                        put("id", "fixture-option")
+                        put("currentValue", "ready")
+                    })
+                })
+            })
+            "session/set_config_option" -> reply(request, buildJsonObject {})
             "session/prompt", "session/cancel" -> requests.send(request)
             else -> error("Unexpected ACP method ${request.method}")
         }

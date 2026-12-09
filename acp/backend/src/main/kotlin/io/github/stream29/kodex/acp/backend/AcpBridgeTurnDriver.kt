@@ -89,7 +89,7 @@ public class AcpBridgeTurnDriver(
     scope: CoroutineScope,
     agentId: AgentId?,
     private val configService: AcpClientConfigService,
-    envProvider: AcpEnvironmentBridgeProvider,
+    private val envProvider: AcpEnvironmentBridgeProvider,
     injectKodexSystemPrompt: Boolean = true,
     private val onAutoTitleUpdate: suspend (String) -> Unit = {},
     private val clock: Clock = Clock.System,
@@ -665,7 +665,9 @@ public class AcpBridgeTurnDriver(
     ): String {
         val clientConfig = configService.getClientConfig(runner.clientConfigId)
         val externalSessionId = runner.externalSessionId
-        if (clientConfig != null && clientConfig.online && externalSessionId != null) {
+        if (clientConfig != null && externalSessionId != null &&
+            envProvider.resolveEnvironmentById(clientConfig.environmentId)?.online == true
+        ) {
             val liveSummary = runCatching {
                 val attached = handle.ensureAttached(
                     clientConfig = clientConfig,

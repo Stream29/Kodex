@@ -525,9 +525,11 @@ private suspend fun createInitializedUnopenedRootAgent(
 }
 
 private suspend fun DualCloudContext.createAcpRoot(): AgentId {
-    checkNotNull(nodeB.handle.environmentHub.acpClientConfigService).upsertClientConfig(
-        "controlled-acp", "Controlled ACP", TurnControlDaemonId.value, "controlled-peer", emptyList(), emptyMap(),
-    )
+    withTestBearerBusiness("http://127.0.0.1:${nodeB.handle.boundPort}", operatorToken) { api ->
+        api.global.upsertAcpClientConfig(
+            "controlled-acp", "Controlled ACP", TurnControlDaemonId.value, "controlled-peer", emptyList(), emptyMap(),
+        )
+    }
     return createInitializedUnopenedRootAgent(
         this,
         runner = AgentRunnerSettings.Acp(clientConfigId = "controlled-acp", externalSessionId = "external-acp"),

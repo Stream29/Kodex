@@ -3,6 +3,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
+import io.github.stream29.kodex.acp.backend.PostgresAcpClientConfigStore
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
@@ -39,7 +41,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -50,7 +51,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -68,6 +68,8 @@ public suspend fun createPostgresBackendPersistence(
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
     environmentHub: EnvironmentConnectionHub? = null,
     environmentBridge: CloudEnvironmentRuntimeBridge? = null,
+    acpConfigStore: AcpClientConfigStore = PostgresAcpClientConfigStore(database.jdbcDataSource),
+    injectKodexSystemPromptForAcp: Boolean = true,
 ): BackendPersistence {
     val activeBridge = environmentBridge ?: CloudEnvironmentRuntimeBridge(
         dispatcher = dispatcher,
@@ -86,7 +88,13 @@ public suspend fun createPostgresBackendPersistence(
         owner.coroutineContext.minusKey(Job) + SupervisorJob() +
             AwaitLifecycleObserverContext(lifecycle),
     )
-    val effectiveDependencies = activeBridge.wrapDependencies(dependencies)
+    val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeBridge) { id ->
+        sessions.openSessions.value[id]?.runtime?.invocationId
+    }
+    val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments)
+    val effectiveDependencies = activeBridge.wrapDependencies(
+        dependencies, acpClientConfigService, acpEnvironments, injectKodexSystemPromptForAcp,
+    )
     lateinit var schedules: PostgresScheduleRepository
     sessions = try {
         persistenceScope.PostgresKodexSessionRepository(
@@ -127,6 +135,7 @@ public suspend fun createPostgresBackendPersistence(
         checkAdmission = checkAdmission,
         dispatcher = dispatcher,
         environmentBridge = activeBridge,
+        acpClientConfigService = acpClientConfigService,
     )
 }
 
@@ -171,6 +180,7 @@ internal class PostgresBackendPersistence(
     private val checkAdmission: () -> Unit,
     private val dispatcher: CoroutineDispatcher,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
+    override val acpClientConfigService: AcpClientConfigService,
 ) : BackendPersistence {
     private val runnerMutex = Mutex()
     private val drainMutex = Mutex()
@@ -188,9 +198,6 @@ internal class PostgresBackendPersistence(
         database = database,
         dispatcher = dispatcher,
     )
-    override val acpClientConfigService: AcpClientConfigService?
-        get() = environmentBridge.currentHub()?.acpClientConfigService
-
     override suspend fun onAgentEnvironmentChanged(
         agentId: AgentId,
         previousEnvironmentId: String,
@@ -205,13 +212,11 @@ internal class PostgresBackendPersistence(
 
     private val catalog = PostgresUnifiedSessionCatalog(database, dispatcher, sessions, environmentBridge)
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     override val unifiedSessionCatalogNonce = flow {
         var nonce = 0L
         combine(
             sessions.sessionCatalogNonce,
-            environmentBridge.hubs.flatMapLatest { it?.acpClientConfigServices ?: flowOf(null) }
-                .flatMapLatest { it?.streamCatalogNonce() ?: flowOf(0L) },
+            acpClientConfigService.streamCatalogNonce(),
             schedules.changesNonce,
             environmentBridge.getEnvironmentsFlow().map { environments ->
                 environments.filter { it.status == EnvironmentStatus.Online }.map { it.environmentId }.toSet()

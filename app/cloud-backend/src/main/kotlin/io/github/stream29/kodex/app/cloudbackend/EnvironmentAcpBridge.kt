@@ -51,19 +51,21 @@ internal sealed class AcpBridgeCloseCause(
 }
 
 internal class HubAcpEnvironmentBridgeProvider(
-    private val hub: EnvironmentConnectionHub,
+    private val runtimeBridge: CloudEnvironmentRuntimeBridge,
     private val invocationIdForAgent: (AgentId) -> String? = { null },
-    private val backendUrlProvider: () -> String = hub.backendUrlProvider,
 ) : AcpEnvironmentBridgeProvider {
-    override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> = hub.listEnvironments().map { env ->
-        val generation = hub.activeGeneration(env.environmentId)
-        AcpEnvironmentDescriptor(
-            environmentId = env.environmentId.value,
-            displayName = env.displayName,
-            online = env.status == EnvironmentStatus.Online && generation == env.connectionGeneration,
-            agyAcp = env.capabilities.agyAcp,
-            generation = generation?.value,
-        )
+    override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> {
+        val hub = runtimeBridge.currentHub() ?: return emptyList()
+        return hub.listEnvironments().map { env ->
+            val generation = hub.activeGeneration(env.environmentId)
+            AcpEnvironmentDescriptor(
+                environmentId = env.environmentId.value,
+                displayName = env.displayName,
+                online = env.status == EnvironmentStatus.Online && generation == env.connectionGeneration,
+                agyAcp = env.capabilities.agyAcp,
+                generation = generation?.value,
+            )
+        }
     }
 
     override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
@@ -82,6 +84,8 @@ internal class HubAcpEnvironmentBridgeProvider(
         agentId: AgentId?,
     ): Pair<Long, AcpTransport> {
         require(command.isNotBlank()) { "ACP bridge command must not be blank." }
+        val mount = runtimeBridge.currentMount() ?: error("The ACP environment is no longer available.")
+        val hub = mount.hub
         val (live, transport) = synchronized(hub.stateLock) {
             val live = hub.liveSessions[EnvironmentId(environmentId)]?.takeIf { !it.closed }
                 ?: error("The ACP environment is no longer available.")
@@ -94,30 +98,30 @@ internal class HubAcpEnvironmentBridgeProvider(
             live.acpBridges[transport.bridgeId] = transport
             live to transport
         }
-        val environment = agentId?.let { id ->
-            val backendUrl = backendUrlProvider().trim()
-            check(backendUrl.isNotEmpty()) { "The ACP backend URL is not available." }
-            val invocationId = invocationIdForAgent(id)
-            val scopedToken = if (invocationId != null) {
-                hub.agentCliRegistry.issue(
-                    hostKey = AgentCliHostKey(
-                        agentId = id,
-                        invocationId = invocationId,
-                        environmentId = live.environmentId,
-                        connectionGeneration = live.generation,
-                    ),
-                    ttl = kotlin.time.Duration.Companion.run { kotlin.time.Duration.parse("12h") },
-                ).plaintextToken
-            } else {
-                ""
-            }
-            mapOf(
-                "KODEX_AGENT_ID" to id.value.toString(),
-                "KODEX_BACKEND_URL" to backendUrl,
-                "KODEX_BACKEND_TOKEN" to scopedToken,
-            )
-        }.orEmpty()
         try {
+            val environment = agentId?.let { id ->
+                val backendUrl = mount.backendUrl().trim()
+                check(backendUrl.isNotEmpty()) { "The ACP backend URL is not available." }
+                val invocationId = invocationIdForAgent(id)
+                val scopedToken = if (invocationId != null) {
+                    hub.agentCliRegistry.issue(
+                        hostKey = AgentCliHostKey(
+                            agentId = id,
+                            invocationId = invocationId,
+                            environmentId = live.environmentId,
+                            connectionGeneration = live.generation,
+                        ),
+                        ttl = kotlin.time.Duration.Companion.run { kotlin.time.Duration.parse("12h") },
+                    ).plaintextToken
+                } else {
+                    ""
+                }
+                mapOf(
+                    "KODEX_AGENT_ID" to id.value.toString(),
+                    "KODEX_BACKEND_URL" to backendUrl,
+                    "KODEX_BACKEND_TOKEN" to scopedToken,
+                )
+            }.orEmpty()
             val ready = withTimeoutOrNull(10_000) {
                 live.outgoing.send(
                     EnvironmentControlFrame.AcpBridgeOpen(live.generation, transport.bridgeId, command, args, environment),

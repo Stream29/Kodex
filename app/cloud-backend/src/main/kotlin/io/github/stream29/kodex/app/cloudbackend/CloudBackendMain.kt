@@ -458,6 +458,7 @@ internal open class ServeCommand(
                                             dependencies = dependencies,
                                             checkAdmission = checkAdmission,
                                             environmentBridge = environmentBridge,
+                                            injectKodexSystemPromptForAcp = serverConfig.injectKodexSystemPrompt,
                                         )
                                     },
                                 ) { services ->

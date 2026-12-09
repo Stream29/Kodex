@@ -61,6 +61,7 @@ public interface BackendPersistence {
     public val scheduleRepository: ScheduleRepository
     public val runnerFailure: Deferred<Throwable>
     public val agentSql: BackendAgentSqlService?
+    /** Stable for this persistence lifetime. Null denotes a host without ACP support. */
     public val acpClientConfigService: AcpClientConfigService? get() = null
 
     public suspend fun onAgentEnvironmentChanged(

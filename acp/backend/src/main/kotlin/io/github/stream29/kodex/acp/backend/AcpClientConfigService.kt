@@ -20,7 +20,7 @@ public data class AcpEnvironmentDescriptor(
     public val generation: Long? = null,
 )
 
-/** Environment lookup and transport factory injected by Cloud Backend's `EnvironmentConnectionHub`. */
+/** Live environment lookup and transport factory. */
 public interface AcpEnvironmentBridgeProvider {
     public fun listAcpEnvironments(): List<AcpEnvironmentDescriptor>
     public fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor?
@@ -58,10 +58,8 @@ public class AcpClientConfigService(
         return store.listClientConfigs().map { it.withEnvironment(environments[it.environmentId]) }
     }
 
-    public suspend fun getClientConfig(id: String): AcpClientConfig? {
-        val stored = store.getClientConfig(id) ?: return null
-        return stored.withEnvironment(envProvider.resolveEnvironmentById(stored.environmentId))
-    }
+    /** Looks up the registration independently of daemon availability. */
+    public suspend fun getClientConfig(id: String): AcpClientConfig? = store.getClientConfig(id)
 
     public suspend fun upsertClientConfig(
         id: String?,
@@ -85,7 +83,7 @@ public class AcpClientConfigService(
 
     public suspend fun probeClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig {
         require(cwd == null || cwd.isNotBlank()) { "ACP probe cwd must not be blank." }
-        val config = requireNotNull(store.getClientConfig(id)) { "ACP client profile '$id' was not found." }
+        val config = requireNotNull(getClientConfig(id)) { "ACP client profile '$id' was not found." }
         check(envProvider.resolveEnvironmentById(config.environmentId)?.online == true) {
             "ACP client environment is offline."
         }
@@ -111,7 +109,7 @@ public class AcpClientConfigService(
         val visible = filterVisibleAcpConfigOptions(options, isAgyCommand(observed.command))
         val updated = store.cacheClientConfigOptions(observed, visible)
         if (updated != null) notifyCatalogChanged()
-        return updated?.withEnvironment(envProvider.resolveEnvironmentById(updated.environmentId))
+        return updated
     }
 
     private fun AcpClientConfig.withEnvironment(env: AcpEnvironmentDescriptor?): AcpClientConfig =

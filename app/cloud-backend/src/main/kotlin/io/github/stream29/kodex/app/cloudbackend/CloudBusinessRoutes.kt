@@ -24,6 +24,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -445,12 +446,13 @@ internal fun classifyBusinessException(
     requestId: String,
     unconfirmedCommand: Boolean = false,
 ): BusinessError {
+    val rejection = if (failure is IllegalArgumentException) failure.cause as? GlobalOperationRejected else null
     val code = when (failure) {
         is BusinessRejected -> failure.code
         is BusinessSubscriptionStopped -> failure.reason.code
         is PostgresFailure -> BusinessErrorCode.UNAVAILABLE
-        else -> BusinessErrorCode.INTERNAL
+        else -> rejection?.code ?: BusinessErrorCode.INTERNAL
     }
-    val effect = if (unconfirmedCommand) BusinessEffect.Unknown else (failure as? BusinessRejected)?.effect
+    val effect = if (unconfirmedCommand) BusinessEffect.Unknown else (failure as? BusinessRejected)?.effect ?: rejection?.effect
     return BusinessError(code, requestId, effect)
 }

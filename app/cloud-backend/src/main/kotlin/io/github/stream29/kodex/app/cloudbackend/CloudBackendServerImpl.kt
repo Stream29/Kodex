@@ -5,9 +5,6 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.acp.backend.AcpClientConfigService
-import io.github.stream29.kodex.acp.backend.InMemoryAcpClientConfigStore
-import io.github.stream29.kodex.acp.backend.PostgresAcpClientConfigStore
 import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -84,11 +81,6 @@ public suspend fun <R> withCloudBackendServer(
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
     val trustedProxies = validateTransportConfig(config)
-    val acpConfigStore = if (config.acpInMemory) {
-        InMemoryAcpClientConfigStore()
-    } else {
-        PostgresAcpClientConfigStore(database.jdbcDataSource)
-    }
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
     val oauthAttemptStore = RedisOAuthAttemptStore(sharedRedis, namespace = config.commandAdmissionNamespace)
     val subscriptionMultiplexer = CloudSubscriptionMultiplexer(sharedRedis, namespace = config.commandAdmissionNamespace)
@@ -111,12 +103,12 @@ public suspend fun <R> withCloudBackendServer(
     }
     val passwordAuth = CloudPasswordAuth(adminStore, bootstrapCode)
 
-    var resolvedBackendUrl = config.publicBaseUrl?.trimEnd('/').orEmpty()
+    val resolvedBackendUrl = AtomicReference(config.publicBaseUrl?.trimEnd('/').orEmpty())
     val effectiveRegistry = environmentHub?.agentCliRegistry ?: agentCliRegistry ?: AgentCliCredentialRegistry()
     val activeHub = environmentHub ?: EnvironmentConnectionHub(
         tokenStore = tokenStore,
         config = config.environmentHub,
-        backendUrlProvider = { resolvedBackendUrl },
+        backendUrlProvider = resolvedBackendUrl::get,
         agentCliRegistry = effectiveRegistry,
     )
     val environmentTerminalStore = (sharedRedis ?: environmentBridge?.terminalRedis)?.let {
@@ -128,7 +120,7 @@ public suspend fun <R> withCloudBackendServer(
     }
     val passkeyAuth = CloudPasskeyAuth(adminStore, CloudPasskeyStore(database), tokenStore, activeHub.backendInstanceId)
     val deviceAuth = CloudDeviceAuth()
-    environmentBridge?.attachHub(activeHub)
+    environmentBridge?.attachHub(activeHub, resolvedBackendUrl::get)
     environmentTerminalStore?.let {
         activeHub.attachTerminalStore(it)
         environmentBridge?.attachTerminalStore(it)
@@ -144,25 +136,11 @@ public suspend fun <R> withCloudBackendServer(
     }
 
     val backgroundScope = supervisorChildScope()
-    val acpEnvironments = HubAcpEnvironmentBridgeProvider(
-        hub = activeHub,
-        invocationIdForAgent = { id -> services.sessionRepository.openSessions.value[id]?.runtime?.invocationId },
-    ) {
-        activeHub.backendUrlProvider().ifBlank { resolvedBackendUrl }
-    }
-    val acpClientConfigService = AcpClientConfigService(
-        scope = backgroundScope,
-        store = acpConfigStore,
-        envProvider = acpEnvironments,
-    )
-    activeHub.acpClientConfigService = acpClientConfigService
-    activeHub.acpEnvironmentProvider = acpEnvironments
     activeHub.onAcpEnvironmentDisconnected = { envId, generation ->
         for (session in services.sessionRepository.openSessions.value.values) {
             runCatching { session.runtime.onEnvironmentDisconnected(envId, generation) }
         }
     }
-    environmentBridge?.injectKodexSystemPromptForAcp = config.injectKodexSystemPrompt
     val awaitEventSources = CloudAwaitEventSources(
         environmentTerminalStore,
         services.sessionRepository,
@@ -327,9 +305,9 @@ public suspend fun <R> withCloudBackendServer(
             serverLogger.warn { "No administrator is configured. One-time browser setup code: $bootstrapCode" }
         }
         val boundPort = engine.engine.resolvedConnectors().single().port
-        if (resolvedBackendUrl.isEmpty()) {
+        if (resolvedBackendUrl.get().isEmpty()) {
             val scheme = if (loadedTls != null) "https" else "http"
-            resolvedBackendUrl = "$scheme://${config.host}:$boundPort"
+            resolvedBackendUrl.set("$scheme://${config.host}:$boundPort")
         }
         backgroundScope.launch(CoroutineName("cloud-browser-revocations")) {
             listenForBrowserRevocations(database) {
@@ -411,8 +389,6 @@ public suspend fun <R> withCloudBackendServer(
                     try {
                         engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
                     } finally {
-                        activeHub.acpClientConfigService = null
-                        activeHub.acpEnvironmentProvider = null
                         activeHub.onAcpEnvironmentDisconnected = null
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }

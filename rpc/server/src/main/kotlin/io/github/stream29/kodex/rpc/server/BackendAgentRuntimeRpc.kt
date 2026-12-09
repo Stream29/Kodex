@@ -438,7 +438,23 @@ internal class BackendAgentRuntimeRpc(
         }
 
         // Validate target runner availability and environment consistency.
-        val targetRunner = request.targetRunner
+        val targetRunner = when (val requested = request.targetRunner) {
+            is AgentRunnerSettings.Responses -> requested
+            is AgentRunnerSettings.Acp -> when (
+                val binding = persistence?.acpClientConfigService.resolveBinding(requested.clientConfigId, targetEnvId)
+            ) {
+                is AcpClientBinding.Valid -> requested.copy(configOverrides = binding.config.defaults + requested.configOverrides)
+                is AcpClientBinding.Unknown -> return ReconfigureAgentExecutionResult.Rejected(
+                    ReconfigureAgentExecutionRejection.AcpClientUnavailable, binding.message,
+                )
+                is AcpClientBinding.EnvironmentMismatch -> return ReconfigureAgentExecutionResult.Rejected(
+                    ReconfigureAgentExecutionRejection.AcpEnvironmentMismatch, binding.message,
+                )
+                AcpClientBinding.Unavailable -> return ReconfigureAgentExecutionResult.Rejected(
+                    ReconfigureAgentExecutionRejection.Unsupported, AcpClientBinding.Unavailable.message,
+                )
+            }
+        }
         val targetLlmExecution = when (targetRunner) {
             is AgentRunnerSettings.Responses -> {
                 val resolved = providerStore?.resolveLlmExecutionTarget(targetRunner.providerId)
@@ -451,20 +467,7 @@ internal class BackendAgentRuntimeRpc(
                 resolved
             }
 
-            is AgentRunnerSettings.Acp -> {
-                val config = persistence?.acpClientConfigService?.getClientConfig(targetRunner.clientConfigId)
-                    ?: return ReconfigureAgentExecutionResult.Rejected(
-                        ReconfigureAgentExecutionRejection.AcpClientUnavailable,
-                        "ACP client profile '${targetRunner.clientConfigId}' does not exist.",
-                    )
-                if (config.environmentId != targetEnvId) {
-                    return ReconfigureAgentExecutionResult.Rejected(
-                        ReconfigureAgentExecutionRejection.AcpEnvironmentMismatch,
-                        "ACP client '${config.name}' belongs to environment '${config.environmentId}', not '$targetEnvId'.",
-                    )
-                }
-                null
-            }
+            is AgentRunnerSettings.Acp -> null
         }
 
         val currentRunner = currentSettings.runner

@@ -348,7 +348,7 @@ private class BridgePeer(
     val generation: ConnectionGeneration,
     val clock: FixtureClock,
 ) {
-    val provider = HubAcpEnvironmentBridgeProvider(hub)
+    val provider = HubAcpEnvironmentBridgeProvider(CloudEnvironmentRuntimeBridge(initialHub = hub))
     private var nextMarker = 0
 
     suspend fun send(frame: EnvironmentControlFrame) {

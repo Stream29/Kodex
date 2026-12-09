@@ -263,8 +263,7 @@ internal class BackendGlobalRpc(
         args: List<String>,
         defaults: Map<String, String>,
     ): AcpClientConfig = inBackend {
-        val service = persistence.acpClientConfigService
-            ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "ACP client profiles are not available.")
+        val service = persistence.acpClientConfigService.requireAcpClientConfigService()
         try {
             service.upsertClientConfig(id, name, environmentId, command, args, defaults)
         } catch (failure: IllegalArgumentException) {
@@ -273,8 +272,7 @@ internal class BackendGlobalRpc(
     }
 
     override suspend fun deleteAcpClientConfig(id: String): Boolean = inBackend {
-        val service = persistence.acpClientConfigService
-            ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "ACP client profiles are not available.")
+        val service = persistence.acpClientConfigService.requireAcpClientConfigService()
         try {
             service.deleteClientConfig(id)
         } catch (failure: IllegalStateException) {
@@ -283,8 +281,7 @@ internal class BackendGlobalRpc(
     }
 
     override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig = inBackend {
-        val service = persistence.acpClientConfigService
-            ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "ACP client profiles are not available.")
+        val service = persistence.acpClientConfigService.requireAcpClientConfigService()
         try {
             service.probeClientConfigOptions(id, cwd)
         } catch (failure: IllegalArgumentException) {

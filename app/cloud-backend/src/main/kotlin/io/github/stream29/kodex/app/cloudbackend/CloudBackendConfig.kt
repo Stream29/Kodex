@@ -69,7 +69,6 @@ public data class CloudBackendServerConfig(
     public val turnWakeupPrefetch: Int = DefaultTurnWakeupPrefetch,
     public val authReverifyIntervalMs: Long = DefaultAuthReverifyIntervalMs,
     public val commandAdmissionNamespace: String = "default",
-    public val acpInMemory: Boolean = false,
     public val injectKodexSystemPrompt: Boolean = true,
     public val sseMaxPerCredential: Int = DefaultSseMaxPerCredential,
     public val sseMaxPerInstance: Int = DefaultSseMaxPerInstance,

@@ -104,7 +104,7 @@ internal class BackendSubagentSpawner(
             hasLlmProvider = { id ->
                 providerStore?.getProviderRecord(id)?.let { ProviderCapability.Llm in it.capabilities } ?: true
             },
-            resolveAcpClientConfig = { id -> acpClientConfigService?.getClientConfig(id) },
+            resolveAcpClientConfig = { id -> acpClientConfigService.resolveBinding(id, sessionEnvId).configForSpawn() },
             models = models,
             resolveDirectory = { value, _ ->
                 val result = validateEnvironmentDirectory(

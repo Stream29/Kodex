@@ -3,8 +3,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.TestConfig
+import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -14,6 +18,9 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
@@ -32,6 +39,7 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
 import io.github.stream29.kodex.openai.OpenAiLoginResult
@@ -42,6 +50,17 @@ import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnSource
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
@@ -50,10 +69,12 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.request.get
+import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.HttpResponse
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -80,6 +101,7 @@ import java.nio.file.Files
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
 import java.util.Base64
+import java.util.UUID
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import kotlin.random.Random
@@ -228,6 +250,7 @@ private suspend fun withLiveTlsCloudBackend(
                         checkTurnWakeupWorkerReady = { true },
                         environmentBridge = environmentBridge,
                         sharedRedis = sharedRedis,
+                        drainSessionsOnShutdown = services::shutdownSessions,
                     ) { handle ->
                         assertTrue(handle.isTls, "Expected Direct TLS HTTPS/WSS server")
                         val baseHttps = "https://127.0.0.1:${handle.boundPort}"
@@ -348,6 +371,221 @@ private fun minimalJpegBytes(): ByteArray = byteArrayOf(
     0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
     0xFF.toByte(), 0xD9.toByte(),
 )
+
+private val acpSessionCloudEnv = loadOrchestrationCloudEnvOrNull()
+
+private suspend fun LiveTlsCloudContext.readRunner(agentId: AgentId): AgentRunnerSettings {
+    val storage = assertNotNull(services.sessionRepository.openSessions.value[agentId]).storage
+    return storage.getSettingsAt(storage.latestIndex()).runner
+}
+
+private suspend inline fun <reified T> LiveTlsCloudContext.postAcpCommand(
+    operator: String,
+    route: String,
+    body: T,
+): HttpResponse = httpClient.post("$baseHttps/api/$route") {
+    bearerAuth(operator)
+    header(BusinessCommandNonceHeader, "${System.currentTimeMillis()}.${UUID.randomUUID()}")
+    contentType(ContentType.Application.Json)
+    setBody(OrchestrationJson.encodeToString(body))
+}
+
+private suspend fun HttpResponse.assertAcpRejection(expected: BusinessErrorCode) {
+    val body = bodyAsText()
+    assertEquals(expected.status, status.value, body)
+    val error = OrchestrationJson.decodeFromString<BusinessError>(body)
+    assertEquals(expected, error.code)
+    assertEquals(BusinessEffect.NotApplied, error.effect)
+}
+
+val cloudAcpNewSessionTest by testSuite(
+    compartment = { TestCompartment.RealTime },
+    testConfig = if (acpSessionCloudEnv == null) TestConfig.disable() else TestConfig,
+) {
+    test("a listed and probed ACP client can create a root through G44 and run on the current daemon generation") {
+        withTimeout(60.seconds) {
+            lateinit var cloud: LiveTlsCloudContext
+            val environmentId = EnvironmentId("new-session-acp")
+            withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
+                cloud = ctx
+                val daemon = ctx.tokenStore.createToken("acp-daemon", TokenRole.EnvironmentAgent, environmentId)
+                val operator = ctx.tokenStore.createToken("acp-operator", TokenRole.FrontendClient).plaintextToken
+                val peer = ControlledAcpPeer(ctx.certFile)
+                val cwd = "/fixture"
+                lateinit var configId: String
+                lateinit var external: String
+                var root = AgentId(0)
+                peer.connected(ctx.handle, environmentId, daemon.plaintextToken) {
+                    withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
+                        val stored = api.global.upsertAcpClientConfig(
+                            null, "Fixture ACP", environmentId.value, "fixture-acp", listOf("--test"), mapOf("default" to "stored"),
+                        )
+                        val selected = api.global.listAcpClientConfigs().single()
+                        configId = selected.id
+                        assertEquals(stored.id, selected.id)
+                        assertTrue(selected.online)
+                        assertTrue(api.global.listAcpEnvironments().single().online)
+                        val probed = api.global.probeAcpClientConfigOptions(selected.id, cwd)
+                        assertEquals(selected.id, probed.id)
+                        assertEquals("fixture-option", probed.cachedConfigOptions.single().id)
+                        assertEquals(probed.cachedConfigOptions, api.global.listAcpClientConfigs().single().cachedConfigOptions)
+                        val probeOpen = peer.bridgeOpens.receive()
+                        assertEquals(probeOpen.bridgeId, peer.bridgeCloses.receive().bridgeId)
+                        assertTrue(probeOpen.environment.isEmpty())
+
+                        val response = ctx.postAcpCommand(operator, "sessions", BusinessRequests.CreateSession(
+                            cwd, environmentId.value, acpClientConfigId = configId,
+                            acpConfigOverrides = mapOf("parent" to "retained"),
+                        ))
+                        val body = response.bodyAsText()
+                        assertEquals(HttpStatusCode.OK, response.status, "G102 and G105 succeeded, then G44 returned $body")
+                        root = OrchestrationJson.decodeFromString<AgentId>(body)
+                        assertEquals(root, api.global.getSessionCatalog(includeArchived = false).single().rootAgentId)
+                        assertEquals(environmentId.value, api.global.getSessionEnvironmentId(root))
+                        assertEquals(AgentRunnerSettings.Acp(configId, configOverrides = mapOf("default" to "stored", "parent" to "retained")), ctx.readRunner(root))
+                        synchronized(ctx.handle.environmentHub.stateLock) {
+                            assertTrue(ctx.handle.environmentHub.liveSessions.getValue(environmentId).acpBridges.isEmpty())
+                        }
+
+                        api.agent.submit(root, listOf(ContentItem.InputText("first prompt")))
+                        val opened = peer.bridgeOpens.receive()
+                        assertEquals(probeOpen.generation, opened.generation)
+                        assertEquals(stored.command, opened.command)
+                        assertEquals(stored.args, opened.args)
+                        assertEquals(ctx.baseHttps, opened.environment["KODEX_BACKEND_URL"])
+                        assertEquals(root.value.toString(), opened.environment["KODEX_AGENT_ID"])
+                        assertTrue(opened.environment.getValue("KODEX_BACKEND_TOKEN").isNotBlank())
+                        val prompt = peer.requests.receive()
+                        assertEquals(opened.bridgeId, prompt.bridgeId, "G44 itself should not open a separate bridge")
+                        assertEquals("session/prompt", prompt.method)
+                        assertEquals(listOf("first prompt"), prompt.texts)
+                        external = prompt.sessionId
+                        peer.finish(prompt)
+                        api.agent.getRunningTurnFlow(root).first { !it }
+                        assertEquals(external, assertIs<AgentRunnerSettings.Acp>(ctx.readRunner(root)).externalSessionId)
+                    }
+                }
+                ctx.handle.environmentHub.environments.first { it.single().status == EnvironmentStatus.Offline }
+                withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
+                    val offline = api.global.listAcpClientConfigs().single()
+                    assertEquals(configId, offline.id)
+                    assertFalse(offline.online)
+                    ctx.postAcpCommand(operator, "acp/clients/probe", BusinessRequests.ProbeAcpClientConfig(configId, cwd))
+                        .assertAcpRejection(BusinessErrorCode.UNAVAILABLE)
+                    ctx.postAcpCommand(operator, "sessions", BusinessRequests.CreateSession(cwd, environmentId.value, acpClientConfigId = configId))
+                        .assertAcpRejection(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
+                    assertEquals(root, api.global.getSessionCatalog(false).single().rootAgentId)
+                }
+                val replacement = ControlledAcpPeer(ctx.certFile)
+                replacement.connected(ctx.handle, environmentId, daemon.plaintextToken) {
+                    withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
+                        assertTrue(api.global.listAcpClientConfigs().single().online)
+                        api.agent.submit(root, listOf(ContentItem.InputText("after reconnect")))
+                        val opened = replacement.bridgeOpens.receive()
+                        assertEquals(ConnectionGeneration(2L), opened.generation)
+                        val prompt = replacement.requests.receive()
+                        assertEquals(opened.bridgeId, prompt.bridgeId)
+                        assertEquals(external, prompt.sessionId)
+                        assertEquals(listOf("after reconnect"), prompt.texts)
+
+                        // Drain while the prompt is still active and the daemon can receive its close frame.
+                        ctx.services.shutdownSessions()
+                        assertTrue(ctx.services.sessionRepository.openSessions.value.isEmpty())
+                        assertEquals(opened.bridgeId, replacement.bridgeCloses.receive().bridgeId)
+                    }
+                }
+            }
+            assertTrue(cloud.services.sessionRepository.openSessions.value.isEmpty())
+            assertNull(cloud.handle.environmentHub.activeGeneration(environmentId))
+        }
+    }
+
+    test("G45 A01 and A38 validate the registered ACP binding before writing") {
+        withTimeout(60.seconds) {
+            withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
+                val environment = EnvironmentId("acp-binding")
+                val other = EnvironmentId("acp-binding-other")
+                val daemon = ctx.tokenStore.createToken("binding daemon", TokenRole.EnvironmentAgent, environment)
+                val otherDaemon = ctx.tokenStore.createToken("other binding daemon", TokenRole.EnvironmentAgent, other)
+                val operator = ctx.tokenStore.createToken("binding operator", TokenRole.FrontendClient).plaintextToken
+                val peer = ControlledAcpPeer(ctx.certFile)
+                val cwd = "/fixture"
+                peer.connected(ctx.handle, environment, daemon.plaintextToken) {
+                    ControlledAcpPeer(ctx.certFile).connected(ctx.handle, other, otherDaemon.plaintextToken) {
+                        withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
+                            val configured = api.global.upsertAcpClientConfig(
+                                "chosen", "Chosen", environment.value, "fixture-acp", emptyList(), mapOf("shared" to "default"),
+                            )
+                            val wrong = api.global.upsertAcpClientConfig(
+                                "other-profile", "Other", other.value, "fixture-other", emptyList(), emptyMap(),
+                            )
+                            val root = api.global.createSession(cwd, environment.value, acpClientConfigId = configured.id,
+                                acpConfigOverrides = mapOf("parent" to "only", "shared" to "parent"))
+                            val builtIn = api.global.createSession(cwd, environment.value)
+                            val originalBuiltIn = assertIs<AgentRunnerSettings.Responses>(ctx.readRunner(builtIn))
+                            val source = SessionSpawnSource(root, ctx.services.sessionRepository.openSessions.value.getValue(root).runtime.invocationId)
+                            val spawn = SessionSpawnRequest(cwd, workingDirectory = cwd, source = source, acpConfigOverrides = mapOf("shared" to "request"))
+                            val child = SubagentSpawnRequest(source, "delegated", "child", acpConfigOverrides = mapOf("shared" to "request"))
+                            val switch = ReconfigureAgentExecutionRequest(targetEnvironmentId = environment.value, targetCwd = cwd,
+                                targetRunner = AgentRunnerSettings.Acp(configured.id, configOverrides = mapOf("switch" to "only"), externalSessionId = "not-owned"))
+
+                            val before = api.global.queryAgentSql("SELECT agent_id FROM agents ORDER BY agent_id")
+                            assertNotNull(before.rows)
+                            for (id in listOf("missing-profile", wrong.id)) {
+                                ctx.postAcpCommand(operator, "sessions", BusinessRequests.CreateSession(cwd, environment.value, acpClientConfigId = id))
+                                    .assertAcpRejection(
+                                    if (id == wrong.id) BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY else BusinessErrorCode.INVALID_REQUEST,
+                                )
+                                assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration),
+                                    api.global.spawnSession(spawn.copy(acpClientConfigId = id)))
+                                assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidConfiguration),
+                                    api.agent.spawnSubagent(child.copy(acpClientConfigId = id)))
+                                val rejected = assertIs<ReconfigureAgentExecutionResult.Rejected>(
+                                    api.agent.reconfigureAgentExecution(builtIn, switch.copy(targetRunner = AgentRunnerSettings.Acp(id))),
+                                )
+                                assertEquals(if (id == wrong.id) ReconfigureAgentExecutionRejection.AcpEnvironmentMismatch
+                                    else ReconfigureAgentExecutionRejection.AcpClientUnavailable, rejected.reason)
+                            }
+                            assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration),
+                                api.global.spawnSession(spawn.copy(environmentId = other.value)))
+                            assertEquals(before.rows, api.global.queryAgentSql("SELECT agent_id FROM agents ORDER BY agent_id").rows)
+                            assertEquals(originalBuiltIn, ctx.readRunner(builtIn))
+                            assertEquals(environment.value, api.global.getSessionEnvironmentId(builtIn))
+
+                            api.agent.submit(root, listOf(ContentItem.InputText("parent")))
+                            val parentPrompt = peer.requests.receive()
+                            peer.finish(parentPrompt)
+                            api.agent.getRunningTurnFlow(root).first { !it }
+                            val explicitOptions = mapOf("shared" to "request")
+                            val inheritedOptions = explicitOptions + ("parent" to "only")
+                            for ((selection, expected) in listOf(configured.id to explicitOptions, null to inheritedOptions)) {
+                                val spawned = assertIs<SessionSpawnResult.Created>(api.global.spawnSession(spawn.copy(acpClientConfigId = selection)))
+                                assertEquals(AgentRunnerSettings.Acp(configured.id, configOverrides = expected), ctx.readRunner(spawned.rootAgentId))
+                                val spawnedChild = assertIs<SubagentSpawnResult.Created>(api.agent.spawnSubagent(child.copy(acpClientConfigId = selection)))
+                                val childPrompt = peer.requests.receive()
+                                assertEquals("session/prompt", childPrompt.method)
+                                assertEquals(listOf("delegated"), childPrompt.texts)
+                                assertTrue(childPrompt.sessionId != parentPrompt.sessionId)
+                                val runner = assertIs<AgentRunnerSettings.Acp>(ctx.readRunner(spawnedChild.agentId))
+                                assertEquals(configured.id, runner.clientConfigId)
+                                assertEquals(expected, runner.configOverrides)
+                                peer.finish(childPrompt)
+                                api.agent.getRunningTurnFlow(spawnedChild.agentId).first { !it }
+                            }
+                            val switched = assertIs<ReconfigureAgentExecutionResult.Updated>(
+                                api.agent.reconfigureAgentExecution(builtIn, switch),
+                            )
+                            assertEquals(AgentRunnerSettings.Acp(configured.id, configOverrides = mapOf("shared" to "default", "switch" to "only")), switched.runner)
+                            assertEquals(switched.runner, ctx.readRunner(builtIn))
+                            assertTrue(api.global.deleteAcpClientConfig(wrong.id))
+                            assertEquals(configured.id, api.global.listAcpClientConfigs().single().id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("Dual real ClientAgentDaemons over Direct TLS WSS isolate tools, context, patch, media, dirs, hooks, AgentCliToken PG SQL, and Browser Cookie SQL gate") {

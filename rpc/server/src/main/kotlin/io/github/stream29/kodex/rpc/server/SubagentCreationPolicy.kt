@@ -52,16 +52,17 @@ internal suspend fun decideSubagentCreation(
     val cwd = resolveDirectory(rawTarget, mustBeAbsolute)
         ?: return SubagentCreationDecision.Rejected.InvalidDirectory
 
+    val inheritedAcpBinding = (parent.runner as? AgentRunnerSettings.Acp)?.takeIf {
+        acpClientConfigIdOverride == null && providerIdOverride == null && modelOverride == null && effortOverride == null
+    }
+    val acpId = acpClientConfigIdOverride ?: inheritedAcpBinding?.clientConfigId
     val runner: AgentRunnerSettings = when {
-        acpClientConfigIdOverride != null -> {
-            val config = resolveAcpClientConfig(acpClientConfigIdOverride)
+        acpId != null -> {
+            val config = resolveAcpClientConfig(acpId)
                 ?: return SubagentCreationDecision.Rejected.InvalidConfiguration
-            if (config.environmentId != environmentId) {
-                return SubagentCreationDecision.Rejected.InvalidConfiguration
-            }
             AgentRunnerSettings.Acp(
                 clientConfigId = config.id,
-                configOverrides = config.defaults + acpConfigOverrides,
+                configOverrides = (inheritedAcpBinding?.configOverrides ?: config.defaults) + acpConfigOverrides,
             )
         }
 
@@ -84,19 +85,6 @@ internal suspend fun decideSubagentCreation(
                 model = model,
                 reasoning = Reasoning(effort = effort),
                 serviceTier = tier,
-            )
-        }
-
-        parent.runner is AgentRunnerSettings.Acp -> {
-            val parentAcp = parent.runner as AgentRunnerSettings.Acp
-            val config = resolveAcpClientConfig(parentAcp.clientConfigId)
-                ?: return SubagentCreationDecision.Rejected.InvalidConfiguration
-            if (config.environmentId != environmentId) {
-                return SubagentCreationDecision.Rejected.InvalidConfiguration
-            }
-            AgentRunnerSettings.Acp(
-                clientConfigId = parentAcp.clientConfigId,
-                configOverrides = parentAcp.configOverrides + acpConfigOverrides,
             )
         }
 
