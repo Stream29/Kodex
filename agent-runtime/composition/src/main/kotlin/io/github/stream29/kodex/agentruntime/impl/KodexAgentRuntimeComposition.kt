@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
 import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
@@ -30,6 +31,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
@@ -407,7 +410,16 @@ private class AgentRuntimeImpl(
     ) {
         var completedNormally = false
         var started = false
-        withRunningTurn(onStopped = { if (started) delegate.clearPending() }) { lease ->
+        withRunningTurn(
+            onStopped = {
+                if (started) {
+                    delegate.clearPending()
+                    if (currentRunnerOrNull() is AgentRunnerSettings.Acp) {
+                        commitAcpCancelledIfNonTerminal()
+                    }
+                }
+            },
+        ) { lease ->
             val before = delegate.latestIndex.value
             val acceptedStart = isAcceptedResumeStart(before)
             if (onAccepted != null) {
@@ -488,6 +500,16 @@ private class AgentRuntimeImpl(
             } catch (cancellation: CancellationException) {
                 logger.info { "Agent turn cancelled." }
                 throw cancellation
+            } catch (recoverable: RecoverableTurnInterruptionException) {
+                if (recoverInterruptedTurns) {
+                    logger.warn(recoverable) { "Agent turn interrupted by recoverable failure; releasing for Watchdog recovery." }
+                } else {
+                    if (acceptedStart && mutableStopEvents.tryEmit(AgentStopEvent.UnhandledError(recoverable.message))) {
+                        onFailureReported?.invoke()
+                    }
+                    logger.error(recoverable) { "Agent turn failed." }
+                }
+                throw recoverable
             } catch (failure: Throwable) {
                 if (acceptedStart && mutableStopEvents.tryEmit(AgentStopEvent.UnhandledError(failure.message))) {
                     onFailureReported?.invoke()
@@ -505,6 +527,28 @@ private class AgentRuntimeImpl(
         val latest = delegate.latestIndex.value
         if (latest < 0) return null
         return runCatching { delegate.storage.getSettingsAt(latest).runner }.getOrNull()
+    }
+
+    private suspend fun commitAcpCancelledIfNonTerminal() {
+        delegate.modify { storage ->
+            val latest = storage.latestIndex()
+            if (latest < 0) return@modify
+            val lastType = storage.getLastCommitsIn(0..latest, AgentCommitType.StatePhaseCommitTypes, limit = 1)
+                .lastOrNull()
+                ?.commit
+                ?.commitType
+            if (lastType != null && lastType !in AgentCommitType.TurnTerminalTypes) {
+                storage.commit(
+                    listOf(
+                        StableTurnAborted(
+                            reason = TurnAbortReason.Cancelled,
+                            message = "ACP turn cancelled.",
+                        ),
+                    ),
+                    clock.now(),
+                )
+            }
+        }
     }
 
     override suspend fun compact(
@@ -800,6 +844,7 @@ private class AgentRuntimeImpl(
         var turnId: String? = null
         var releasedTurnStore = false
         var cancellation: CancellationException? = null
+        var recoverableInterruption: RecoverableTurnInterruptionException? = null
         var heartbeatJob: Job? = null
         var cancelWatcherJob: Job? = null
         var controlMirrorJob: Job? = null
@@ -886,6 +931,9 @@ private class AgentRuntimeImpl(
         } catch (cancelled: CancellationException) {
             cancellation = cancelled
             throw cancelled
+        } catch (recoverable: RecoverableTurnInterruptionException) {
+            recoverableInterruption = recoverable
+            throw recoverable
         } finally {
             withContext(NonCancellable) {
                 heartbeatJob?.cancel()
@@ -897,11 +945,17 @@ private class AgentRuntimeImpl(
                 val id = turnId
                 if (id != null && !releasedTurnStore) {
                     try {
-                        finishInterruptedTurn(id, cancellation != null, onStopped)
+                        finishInterruptedTurn(
+                            id = id,
+                            cancelled = cancellation != null,
+                            recoverableFailure = recoverableInterruption != null,
+                            onStopped = onStopped,
+                        )
                     } catch (_: TurnInvalidException) {
                         // The lease expired or was deleted. Do not mutate history under another owner.
                     } catch (failure: Throwable) {
                         cancellation?.takeIf { it !== failure }?.addSuppressed(failure)
+                        recoverableInterruption?.takeIf { it !== failure }?.addSuppressed(failure)
                         logger.warn(failure) { "Failed to release Agent turn $id." }
                     }
                 }
@@ -911,17 +965,24 @@ private class AgentRuntimeImpl(
         }
     }
 
-    private suspend fun finishInterruptedTurn(id: String, cancelled: Boolean, onStopped: suspend () -> Unit) {
-        if (cancelled && recoverInterruptedTurns) {
+    private suspend fun finishInterruptedTurn(
+        id: String,
+        cancelled: Boolean,
+        recoverableFailure: Boolean,
+        onStopped: suspend () -> Unit,
+    ) {
+        var explicitStop = cancelled
+        if ((cancelled || recoverableFailure) && recoverInterruptedTurns) {
             try {
                 turnStore.releaseTurnForRecovery(turnAgentId, id)
                 return
             } catch (_: TurnCancellingException) {
-                // Stop won the race with teardown. Retire the turn instead of scheduling recovery.
+                // Stop won the race with teardown or disconnect. Retire the turn instead of scheduling recovery.
+                explicitStop = true
             }
         }
         try {
-            if (cancelled) onStopped()
+            if (explicitStop) onStopped()
         } finally {
             turnStore.finishTurn(turnAgentId, id, force = true)
         }

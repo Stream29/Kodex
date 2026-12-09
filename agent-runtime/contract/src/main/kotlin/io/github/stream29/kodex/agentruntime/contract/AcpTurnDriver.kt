@@ -9,6 +9,16 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import kotlinx.coroutines.flow.StateFlow
 
 /**
+ * Signals that a turn failed due to a recoverable infrastructure interruption (for example, a
+ * remote ACP environment going offline or a mid-turn bridge disconnect) and should be handed back
+ * to `TurnWatchdog` via `TurnStore.releaseTurnForRecovery` rather than sealed as terminal.
+ */
+public open class RecoverableTurnInterruptionException(
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+/**
  * Polymorphic turn driver for [io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings.Acp]
  * sessions, scoped 1:1 to a single resident [AgentRuntime].
  *

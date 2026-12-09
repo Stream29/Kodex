@@ -3,6 +3,7 @@ package io.github.stream29.kodex.acp.backend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -23,6 +24,13 @@ public class AcpClientUnavailableException(
     public val clientConfigId: String,
     message: String = "ACP client profile '$clientConfigId' is unavailable.",
 ) : IllegalStateException(message)
+
+/** Thrown when the remote environment hosting an ACP client is temporarily offline or disconnected. */
+public class AcpEnvironmentOfflineException(
+    public val environmentId: String,
+    message: String = "Environment '$environmentId' is offline.",
+    cause: Throwable? = null,
+) : RecoverableTurnInterruptionException(message, cause)
 
 /** Outcome of attaching or opening an ACP external session on [AcpBridgeHandle]. */
 public sealed interface AcpAttachResult {
@@ -98,16 +106,23 @@ public class AcpBridgeHandle(
     public val isAttached: Boolean
         get() = attachment?.let { isAttachmentCurrent(it) } == true
 
+    public fun ensureEnvironmentOnline(clientConfig: AcpClientConfig) {
+        val env = envProvider.resolveEnvironmentById(clientConfig.environmentId)
+        if (env?.online != true) {
+            throw AcpEnvironmentOfflineException(
+                environmentId = clientConfig.environmentId,
+                message = "Environment '${env?.displayName ?: clientConfig.environmentId}' is offline.",
+            )
+        }
+    }
+
     public suspend fun ensureAttached(
         clientConfig: AcpClientConfig,
         cwd: String,
         expectedExternalSessionId: String?,
         configOverrides: Map<String, String>,
     ): AcpAttachResult = mutex.withLock {
-        val env = envProvider.resolveEnvironmentById(clientConfig.environmentId)
-        check(env?.online == true) {
-            "Environment '${env?.displayName ?: clientConfig.environmentId}' is offline."
-        }
+        ensureEnvironmentOnline(clientConfig)
         val current = attachment
         if (current != null &&
             isAttachmentCurrent(current) &&
@@ -122,12 +137,25 @@ public class AcpBridgeHandle(
 
         closeAttachmentLocked()
 
-        val (generation, transport) = envProvider.openTransport(
-            environmentId = clientConfig.environmentId,
-            command = clientConfig.command,
-            args = clientConfig.args,
-            agentId = agentId,
-        )
+        val (generation, transport) = try {
+            envProvider.openTransport(
+                environmentId = clientConfig.environmentId,
+                command = clientConfig.command,
+                args = clientConfig.args,
+                agentId = agentId,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            if (isRecoverableConnectionFailure(clientConfig.environmentId, failure, transportOpen = false)) {
+                throw AcpEnvironmentOfflineException(
+                    environmentId = clientConfig.environmentId,
+                    message = failure.message ?: "ACP environment '${clientConfig.environmentId}' disconnected while opening transport.",
+                    cause = failure,
+                )
+            }
+            throw failure
+        }
         val bridge = AcpV1Bridge(
             scope = scope,
             transport = transport,
@@ -205,8 +233,21 @@ public class AcpBridgeHandle(
                 )
                 AcpAttachResult.Resumed(expectedExternalSessionId, visible)
             }
-        } catch (failure: Throwable) {
+        } catch (cancelled: CancellationException) {
             runCatching { bridge.close() }
+            throw cancelled
+        } catch (failure: Throwable) {
+            val transportOpen = transport.isOpen
+            runCatching { bridge.close() }
+            if (failure !is RecoverableTurnInterruptionException &&
+                isRecoverableConnectionFailure(clientConfig.environmentId, failure, transportOpen = transportOpen)
+            ) {
+                throw AcpEnvironmentOfflineException(
+                    environmentId = clientConfig.environmentId,
+                    message = failure.message ?: "ACP bridge disconnected while attaching session.",
+                    cause = failure,
+                )
+            }
             throw failure
         }
     }
@@ -308,12 +349,31 @@ public class AcpBridgeHandle(
         return env.online && (env.generation == null || env.generation == current.generation)
     }
 
+    private fun isRecoverableConnectionFailure(
+        environmentId: String,
+        failure: Throwable,
+        transportOpen: Boolean,
+    ): Boolean {
+        if (!transportOpen) return true
+        if (envProvider.resolveEnvironmentById(environmentId)?.online != true) return true
+        return isDisconnectError(failure)
+    }
+
     public companion object {
         internal fun isExternalMissingError(failure: Throwable): Boolean {
             val message = failure.message ?: return false
             return message.contains("not found", ignoreCase = true) ||
                 message.contains("unknown session", ignoreCase = true) ||
                 message.contains("no such session", ignoreCase = true)
+        }
+
+        internal fun isDisconnectError(failure: Throwable): Boolean {
+            val message = failure.message ?: return false
+            return message.contains("ACP transport closed", ignoreCase = true) ||
+                message.contains("environment is no longer available", ignoreCase = true) ||
+                message.contains("is offline", ignoreCase = true) ||
+                message.contains("Environment disconnected", ignoreCase = true) ||
+                message.contains("bridge disconnected", ignoreCase = true)
         }
     }
 }

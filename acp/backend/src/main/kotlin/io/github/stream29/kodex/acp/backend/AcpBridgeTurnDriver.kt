@@ -7,6 +7,7 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
 import io.github.stream29.kodex.agentruntime.contract.AcpTurnDriver
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.AgentStreamKind
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
@@ -73,6 +74,8 @@ private const val AcpCompactionSummaryPrompt =
     "Summarize our work so far into a concise, self-contained handoff brief for continuing in a fresh session. " +
         "Preserve all confirmed requirements, key file paths, design decisions, completed changes, test results, " +
         "and exact remaining next steps. Respond only with the structured handoff summary."
+public const val AcpRecoveryContinuationPrompt: String =
+    "Connection was briefly interrupted; please continue your previous task."
 
 /**
  * Polymorphic [AcpTurnDriver] backed by [AcpBridgeHandle] + [KodexAgentState.withStreamingTurn].
@@ -108,6 +111,10 @@ public class AcpBridgeTurnDriver(
         val clientConfig = configService.getClientConfig(runner.clientConfigId)
             ?: throw AcpClientUnavailableException(runner.clientConfigId)
 
+        // Fail with a recoverable offline error before consuming steer so queued user inputs
+        // remain intact in TurnStore until the environment reconnects.
+        handle.ensureEnvironmentOnline(clientConfig)
+
         val steer = state.consumeSteer()
         val indexAfterSteer = state.latestIndex.value
         if (steer.isEmpty()) {
@@ -139,6 +146,13 @@ public class AcpBridgeTurnDriver(
             parts = finalParts,
         )
 
+        maybeAutoCompact(state, latestUsage)
+    }
+
+    private suspend fun maybeAutoCompact(
+        state: KodexAgentState,
+        latestUsage: AcpContextUsage?,
+    ) {
         // Auto-compaction for ACP ONLY triggers when the user explicitly configured a token threshold.
         val limit = state.currentSettings().autoCompactionTokenLimit
         if (limit != null && latestUsage != null && latestUsage.used >= limit) {
@@ -162,12 +176,28 @@ public class AcpBridgeTurnDriver(
         if (!hadResumeControl && !hasUnansweredPrompt) return
 
         if (runner.externalSessionId != null) {
-            // Remote side effects are unknown after interruption: never speculatively replay.
-            commitTurnAborted(
+            val (externalSessionId, seedPrefix) = attachOrRebuildSession(
                 state = state,
-                reason = TurnAbortReason.Interrupted,
-                message = "ACP turn was interrupted.",
+                settings = settings,
+                runner = runner,
+                clientConfig = clientConfig,
+                seedBeforeIndex = state.latestIndex.value,
             )
+            val continuationParts = if (seedPrefix.isNullOrBlank()) {
+                listOf(AcpPromptPart.Text(AcpRecoveryContinuationPrompt))
+            } else {
+                listOf(
+                    AcpPromptPart.Text(seedPrefix),
+                    AcpPromptPart.Text(AcpRecoveryContinuationPrompt),
+                )
+            }
+            val latestUsage = executeStreamingPrompt(
+                state = state,
+                clientConfig = clientConfig,
+                externalSessionId = externalSessionId,
+                parts = continuationParts,
+            )
+            maybeAutoCompact(state, latestUsage)
             return
         }
 
@@ -181,12 +211,13 @@ public class AcpBridgeTurnDriver(
         )
         check(attached is AcpAttachResult.Created) { "Expected fresh ACP session creation." }
         persistExternalSessionId(state, attached.externalSessionId)
-        executeStreamingPrompt(
+        val latestUsage = executeStreamingPrompt(
             state = state,
             clientConfig = clientConfig,
             externalSessionId = attached.externalSessionId,
             parts = listOf(AcpPromptPart.Text(seedPrompt)),
         )
+        maybeAutoCompact(state, latestUsage)
     }
 
     private suspend fun attachOrRebuildSession(
@@ -382,17 +413,20 @@ public class AcpBridgeTurnDriver(
                             activePendingTools.clear()
                             cleanup += UnstableSnapshot(emptyList())
                         }
-                        cleanup += StableTurnAborted(
-                            reason = TurnAbortReason.Cancelled,
-                            message = cancelled.message ?: "ACP turn cancelled.",
-                        )
-                        runCatching { turnScope.commitInFlight(cleanup) }
+                        // Do not seal the timeline with TurnAborted here: graceful shutdown hands the
+                        // lease back to TurnWatchdog via releaseTurnForRecovery, while explicit user Stop
+                        // commits TurnAborted(Cancelled) inside KodexAgentRuntimeComposition.onStopped.
+                        if (cleanup.isNotEmpty()) {
+                            runCatching { turnScope.commitInFlight(cleanup) }
+                        }
                     }
                 }
                 throw cancelled
             } catch (failure: Throwable) {
+                val disconnected = !handle.isAttached ||
+                    failure is RecoverableTurnInterruptionException ||
+                    AcpBridgeHandle.isDisconnectError(failure)
                 withContext(NonCancellable) {
-                    val disconnected = !handle.isAttached
                     turnMutex.withLock {
                         flushBuffers(finalMessage = false)
                         val cleanup = mutableListOf<AgentCommit>()
@@ -403,15 +437,26 @@ public class AcpBridgeTurnDriver(
                             activePendingTools.clear()
                             cleanup += UnstableSnapshot(emptyList())
                         }
-                        cleanup += StableTurnAborted(
-                            reason = if (disconnected) TurnAbortReason.Interrupted else TurnAbortReason.Failed,
-                            message = failure.message ?: "ACP turn failed.",
-                        )
-                        runCatching { turnScope.commitInFlight(cleanup) }
+                        if (!disconnected) {
+                            cleanup += StableTurnAborted(
+                                reason = TurnAbortReason.Failed,
+                                message = failure.message ?: "ACP turn failed.",
+                            )
+                        }
+                        if (cleanup.isNotEmpty()) {
+                            runCatching { turnScope.commitInFlight(cleanup) }
+                        }
                     }
                     if (disconnected) {
                         runCatching { handle.closeBridge() }
                     }
+                }
+                if (disconnected) {
+                    throw (failure as? RecoverableTurnInterruptionException
+                        ?: RecoverableTurnInterruptionException(
+                            failure.message ?: "ACP bridge disconnected.",
+                            failure,
+                        ))
                 }
                 throw failure
             } finally {
@@ -701,19 +746,6 @@ public class AcpBridgeTurnDriver(
                         runner = runner.copy(externalSessionId = null),
                     ),
                 ),
-                clock.now(),
-            )
-        }
-    }
-
-    private suspend fun commitTurnAborted(
-        state: KodexAgentState,
-        reason: TurnAbortReason,
-        message: String,
-    ) {
-        state.modify { storage ->
-            storage.commit(
-                listOf(StableTurnAborted(reason = reason, message = message)),
                 clock.now(),
             )
         }
