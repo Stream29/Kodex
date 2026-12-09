@@ -59,6 +59,24 @@ IN ACCESS EXCLUSIVE MODE;
 -- Drop old commit type check so migrated 34-type commits can be written before re-applying the new CHECK.
 ALTER TABLE agent_commits DROP CONSTRAINT IF EXISTS agent_commits_type_check;
 
+-- Helper to safely parse JSON TEXT containing NUL (\u0000) or lone UTF-16 surrogates into JSONB
+-- without disturbing backslash parity in surrounding JSON strings.
+CREATE OR REPLACE FUNCTION pg_temp.safe_jsonb(raw TEXT) RETURNS JSONB
+LANGUAGE plpgsql IMMUTABLE AS $$
+DECLARE
+    cleaned TEXT;
+BEGIN
+    RETURN raw::JSONB;
+EXCEPTION WHEN untranslatable_character OR invalid_text_representation THEN
+    cleaned := replace(raw, '\u0000', '\uFFFD');
+    BEGIN
+        RETURN cleaned::JSONB;
+    EXCEPTION WHEN untranslatable_character OR invalid_text_representation THEN
+        RETURN regexp_replace(cleaned, '\\u[dD][89aAbBcCdDeEfF][0-9a-fA-F]{2}', '\uFFFD', 'g')::JSONB;
+    END;
+END;
+$$;
+
 -- Step 1: Allocate new root agents for every ACP session and record mapping.
 CREATE TEMP TABLE acp_to_agent_map (
     acp_session_id INTEGER PRIMARY KEY,
@@ -162,6 +180,18 @@ ALTER TABLE schedules ALTER COLUMN root_agent_id SET NOT NULL;
 
 DROP VIEW IF EXISTS session_catalog_view;
 DROP VIEW IF EXISTS acp_sessions;
+DO $$
+DECLARE
+    fk RECORD;
+BEGIN
+    FOR fk IN
+        SELECT conrelid::regclass AS tbl, conname
+        FROM pg_constraint
+        WHERE contype = 'f' AND confrelid = to_regclass('sessions')
+    LOOP
+        EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', fk.tbl, fk.conname);
+    END LOOP;
+END $$;
 DROP TABLE sessions;
 
 CREATE TABLE sessions (
@@ -231,13 +261,13 @@ BEGIN
         cfg_overrides := '{}'::JSONB;
         IF m.last_config_json IS NOT NULL AND btrim(m.last_config_json) <> '' THEN
             BEGIN
-                IF jsonb_typeof(m.last_config_json::JSONB) = 'array' THEN
+                IF jsonb_typeof(pg_temp.safe_jsonb(m.last_config_json)) = 'array' THEN
                     SELECT COALESCE(jsonb_object_agg(elem->>'id', elem->>'currentValue'), '{}'::JSONB)
                     INTO cfg_overrides
-                    FROM jsonb_array_elements(m.last_config_json::JSONB) AS elem
+                    FROM jsonb_array_elements(pg_temp.safe_jsonb(m.last_config_json)) AS elem
                     WHERE elem ? 'id' AND elem ? 'currentValue';
-                ELSIF jsonb_typeof(m.last_config_json::JSONB) = 'object' THEN
-                    cfg_overrides := m.last_config_json::JSONB;
+                ELSIF jsonb_typeof(pg_temp.safe_jsonb(m.last_config_json)) = 'object' THEN
+                    cfg_overrides := pg_temp.safe_jsonb(m.last_config_json);
                 END IF;
             EXCEPTION WHEN OTHERS THEN
                 cfg_overrides := '{}'::JSONB;
@@ -276,7 +306,7 @@ BEGIN
             WHERE acp_session_id = m.acp_session_id
             ORDER BY commit_index ASC
         LOOP
-            payload := c.payload_json::JSONB;
+            payload := pg_temp.safe_jsonb(c.payload_json);
             next_type := NULL;
             next_payload := NULL;
 
@@ -471,7 +501,7 @@ BEGIN
         -- Trailing last_usage_json -> llm_request_meta_usage (normalizing size <= 0 to NULL).
         IF m.last_usage_json IS NOT NULL AND btrim(m.last_usage_json) <> '' THEN
             BEGIN
-                usage_json := m.last_usage_json::JSONB;
+                usage_json := pg_temp.safe_jsonb(m.last_usage_json);
                 usage_used := GREATEST(COALESCE((usage_json->>'used')::BIGINT, 0), 0);
                 usage_size := COALESCE((usage_json->>'size')::BIGINT, 0);
                 INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json)
@@ -504,12 +534,12 @@ SET
                 'type', 'input_text',
                 'text',
                 'Agent #' || COALESCE(
-                    (SELECT m.new_agent_id::TEXT FROM acp_to_agent_map m WHERE m.acp_session_id = (ac.payload_json::JSONB->>'acp_session_id')::INTEGER),
-                    (ac.payload_json::JSONB->>'acp_session_id')
+                    (SELECT m.new_agent_id::TEXT FROM acp_to_agent_map m WHERE m.acp_session_id = (pg_temp.safe_jsonb(ac.payload_json)->>'acp_session_id')::INTEGER),
+                    (pg_temp.safe_jsonb(ac.payload_json)->>'acp_session_id')
                 )
-                    || ' stopped turn ' || COALESCE(ac.payload_json::JSONB->>'turn_id', '')
-                    || ': ' || COALESCE(ac.payload_json::JSONB->>'stop_reason', 'stopped')
-                    || COALESCE(E'\n' || NULLIF(ac.payload_json::JSONB->>'summary', ''), '')
+                    || ' stopped turn ' || COALESCE(pg_temp.safe_jsonb(ac.payload_json)->>'turn_id', '')
+                    || ': ' || COALESCE(pg_temp.safe_jsonb(ac.payload_json)->>'stop_reason', 'stopped')
+                    || COALESCE(E'\n' || NULLIF(pg_temp.safe_jsonb(ac.payload_json)->>'summary', ''), '')
             )
         )
     )::TEXT
@@ -528,7 +558,7 @@ BEGIN
         FROM agent_commits
         WHERE type = 'tool_await_event' AND payload_json LIKE '%acp_session_stopped%'
     LOOP
-        doc := rec.payload_json::JSONB;
+        doc := pg_temp.safe_jsonb(rec.payload_json);
         SELECT COALESCE(jsonb_agg(
             CASE
                 WHEN ev->>'type' = 'acp_session_stopped' THEN
@@ -586,7 +616,7 @@ BEGIN
         FROM agent_commits
         WHERE type IN ('tool_json', 'tool_text', 'tool_custom')
     LOOP
-        doc := rec.payload_json::JSONB;
+        doc := pg_temp.safe_jsonb(rec.payload_json);
         tool_name := COALESCE(doc->>'name', '');
         tool_ns := NULLIF(COALESCE(doc->>'namespace', ''), '');
 
@@ -721,9 +751,9 @@ BEGIN
         JOIN agents a ON a.agent_id = ac.agent_id
         JOIN sessions s ON s.root_agent_id = a.root_agent_id
         WHERE ac.type = 'settings_snapshot'
-          AND NOT (ac.payload_json::JSONB ? 'runner')
+          AND NOT (pg_temp.safe_jsonb(ac.payload_json) ? 'runner')
     LOOP
-        doc := rec.payload_json::JSONB;
+        doc := pg_temp.safe_jsonb(rec.payload_json);
         runner_obj := jsonb_strip_nulls(jsonb_build_object(
             'type', 'responses',
             'providerId', doc->'providerId',
@@ -759,7 +789,7 @@ UPDATE agent_commits
 SET
     type = 'llm_request_meta_usage',
     payload_json = (
-        (payload_json::JSONB - 'type') || jsonb_build_object('type', 'llm_request_meta_usage')
+        (pg_temp.safe_jsonb(payload_json) - 'type') || jsonb_build_object('type', 'llm_request_meta_usage')
     )::TEXT
 WHERE type = 'llm_request_meta_legacy';
 
@@ -781,7 +811,7 @@ BEGIN
               OR payload_json LIKE '%acp_session_stopped%'
           )
     LOOP
-        arr := rec.payload_json::JSONB;
+        arr := pg_temp.safe_jsonb(rec.payload_json);
         IF jsonb_typeof(arr) <> 'array' THEN
             CONTINUE;
         END IF;
