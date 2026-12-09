@@ -12,6 +12,7 @@ kotlin {
             api(project(":acp-contract"))
             api(project(":app-rpc-protocol"))
             api(project(":openai-models"))
+            api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
         }
         commonTest.dependencies { implementation(libs.kotlinx.coroutines.test) }

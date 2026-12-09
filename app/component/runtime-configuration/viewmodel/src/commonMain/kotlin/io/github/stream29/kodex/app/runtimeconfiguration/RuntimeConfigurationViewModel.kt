@@ -53,7 +53,7 @@ private class DefaultRuntimeConfigurationViewModel(
         if (!owner.isActive) close()
     }
 
-    override suspend fun select(selection: RuntimeMenuSelection) {
+    override suspend fun select(selection: RuntimeMenuSelection): RuntimeConfigurationResult =
         when (selection) {
             is RuntimeMenuSelection.ResponsesModel -> updateModelConfiguration(
                 providerId = selection.providerId,
@@ -61,38 +61,42 @@ private class DefaultRuntimeConfigurationViewModel(
                 effort = selection.effort,
                 tier = selection.tier,
             )
-            is RuntimeMenuSelection.QuestionsMode -> updateRequestUserInputMode(selection.mode)
-            is RuntimeMenuSelection.AcpOption -> updateAcpConfigOption(selection.configId, selection.value)
+            is RuntimeMenuSelection.QuestionsMode -> submit {
+                dependencies.updateRequestUserInputMode(selection.mode)
+                RuntimeConfigurationResult.Applied
+            }
+            is RuntimeMenuSelection.AcpOption -> submit {
+                dependencies.updateAcpConfigOption(selection.configId, selection.value)
+                RuntimeConfigurationResult.Applied
+            }
         }
-    }
 
     override suspend fun updateModelConfiguration(
         providerId: String?,
         model: OpenAiModelId,
         effort: ReasoningEffort,
         tier: ServiceTier,
-    ) {
+    ): RuntimeConfigurationResult =
         submit { dependencies.updateModelConfiguration(providerId, model, effort, tier) }
-    }
 
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) {
-        submit { dependencies.updateRequestUserInputMode(mode) }
+        select(RuntimeMenuSelection.QuestionsMode(mode))
     }
 
     override suspend fun updateAcpConfigOption(configId: String, value: String) {
-        submit { dependencies.updateAcpConfigOption(configId, value) }
+        select(RuntimeMenuSelection.AcpOption(configId, value))
     }
 
     // This scope is a child of the CALLER, not the observation owner. Tracking its job lets close
     // cancel only this local wait, without cancelling the caller's unrelated work or borrowed owner.
-    private suspend fun submit(action: suspend () -> Unit) {
-        if (!active) return
-        coroutineScope {
+    private suspend fun submit(action: suspend () -> RuntimeConfigurationResult): RuntimeConfigurationResult {
+        if (!active) return RuntimeConfigurationResult.Closed
+        return coroutineScope {
             currentCoroutineContext().ensureActive()
             val wait = currentCoroutineContext().job
             waits += wait
             try {
-                if (active) action()
+                if (active) action() else RuntimeConfigurationResult.Closed
             } finally {
                 waits -= wait
             }

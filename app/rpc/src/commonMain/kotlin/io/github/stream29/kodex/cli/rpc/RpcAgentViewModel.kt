@@ -25,6 +25,7 @@ import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogSt
 import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceSyncState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -380,6 +381,13 @@ internal class RpcAgentViewModel(
     private suspend fun reconfigureResponses(
         transform: (AgentRunnerSettings.Responses) -> AgentRunnerSettings.Responses,
     ) {
+        val result = tryReconfigureResponses(transform)
+        if (result is RuntimeConfigurationResult.Rejected) error(result.message)
+    }
+
+    private suspend fun tryReconfigureResponses(
+        transform: (AgentRunnerSettings.Responses) -> AgentRunnerSettings.Responses,
+    ): RuntimeConfigurationResult {
         owner.ensureActive()
         binding.ensureActive()
         val current = settings.value
@@ -389,11 +397,15 @@ internal class RpcAgentViewModel(
             ?: environmentId.value.takeIf(String::isNotBlank)
             ?: current.environmentId
         val targetCwd = workspace.value?.workingDirectory?.takeIf(String::isNotBlank) ?: current.cwd
-        reconfigureExecution(
+        return when (val result = reconfigureExecutionResult(
             targetEnvironmentId = targetEnvId,
             targetCwd = targetCwd,
             targetRunner = transform(currentResponses),
-        )
+        )) {
+            is ReconfigureAgentExecutionResult.Updated -> RuntimeConfigurationResult.Applied
+            is ReconfigureAgentExecutionResult.Rejected ->
+                RuntimeConfigurationResult.Rejected(result, rejectionMessage(result, targetEnvId, targetCwd))
+        }
     }
 
     override suspend fun updateModel(model: OpenAiModelId): Unit =
@@ -420,7 +432,30 @@ internal class RpcAgentViewModel(
         targetEnvironmentId: String,
         targetCwd: String,
         targetRunner: AgentRunnerSettings,
-    ): KodexAgentSettings {
+    ): KodexAgentSettings = when (val result = reconfigureExecutionResult(targetEnvironmentId, targetCwd, targetRunner)) {
+        is ReconfigureAgentExecutionResult.Updated -> {
+            val observed = binding.settings.value
+            if (observed.environmentId == result.workspace.environmentId &&
+                observed.cwd == result.workspace.workingDirectory &&
+                observed.runner == result.runner
+            ) {
+                observed
+            } else {
+                observed.copy(
+                    environmentId = result.workspace.environmentId,
+                    cwd = result.workspace.workingDirectory,
+                    runner = result.runner,
+                )
+            }
+        }
+        is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, targetEnvironmentId, targetCwd))
+    }
+
+    private suspend fun reconfigureExecutionResult(
+        targetEnvironmentId: String,
+        targetCwd: String,
+        targetRunner: AgentRunnerSettings,
+    ): ReconfigureAgentExecutionResult {
         owner.ensureActive()
         binding.ensureActive()
         val request = ReconfigureAgentExecutionRequest(
@@ -438,38 +473,36 @@ internal class RpcAgentViewModel(
             }
             throw failure
         }
-        return when (result) {
+        currentCoroutineContext().ensureActive()
+        owner.ensureActive()
+        binding.ensureActive()
+        when (result) {
             is ReconfigureAgentExecutionResult.Updated -> {
                 applyConfirmedWorkspaceUpdate(result.workspace)
                 if (binding.latestIndex.value < result.commitIndex) {
                     binding.latestIndex.first { it >= result.commitIndex }
-                }
-                val observed = binding.settings.value
-                if (observed.environmentId == result.workspace.environmentId &&
-                    observed.cwd == result.workspace.workingDirectory &&
-                    observed.runner == result.runner
-                ) {
-                    observed
-                } else {
-                    observed.copy(
-                        environmentId = result.workspace.environmentId,
-                        cwd = result.workspace.workingDirectory,
-                        runner = result.runner,
-                    )
                 }
             }
             is ReconfigureAgentExecutionResult.Rejected -> {
                 if (result.reason == ReconfigureAgentExecutionRejection.BaselineMismatch && binding.hasWorkspaceApi) {
                     refreshWorkspaceAfterAmbiguousWrite()
                 }
-                val displayName = environments.value
-                    .firstOrNull { it.environmentId.value == targetEnvironmentId }
-                    ?.displayName
-                    ?.takeIf(String::isNotBlank)
-                val targetLabel = displayName?.let { "$it:$targetCwd" } ?: targetCwd
-                error(result.message?.takeIf(String::isNotBlank) ?: result.reason.toUserMessage(targetLabel))
             }
         }
+        return result
+    }
+
+    private fun rejectionMessage(
+        result: ReconfigureAgentExecutionResult.Rejected,
+        targetEnvironmentId: String,
+        targetCwd: String,
+    ): String {
+        val displayName = environments.value
+            .firstOrNull { it.environmentId.value == targetEnvironmentId }
+            ?.displayName
+            ?.takeIf(String::isNotBlank)
+        val targetLabel = displayName?.let { "$it:$targetCwd" } ?: targetCwd
+        return result.message?.takeIf(String::isNotBlank) ?: result.reason.toUserMessage(targetLabel)
     }
 
     override suspend fun setAcpConfigOption(configId: String, value: String) {
@@ -541,7 +574,17 @@ internal class RpcAgentViewModel(
         model: OpenAiModelId,
         reasoningEffort: ReasoningEffort,
         serviceTier: ServiceTier,
-    ): Unit = reconfigureResponses {
+    ) {
+        val result = tryUpdateRuntimeModelConfiguration(providerId, model, reasoningEffort, serviceTier)
+        if (result is RuntimeConfigurationResult.Rejected) error(result.message)
+    }
+
+    internal suspend fun tryUpdateRuntimeModelConfiguration(
+        providerId: String?,
+        model: OpenAiModelId,
+        reasoningEffort: ReasoningEffort,
+        serviceTier: ServiceTier,
+    ): RuntimeConfigurationResult = tryReconfigureResponses {
         it.copy(
             providerId = providerId,
             model = model,

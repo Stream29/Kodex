@@ -46,7 +46,7 @@ val sessionViewportTest by testSuite {
                                     )
                                 },
                             )
-                            RuntimeConfigurationMenus(draft.runtimeConfiguration, currentDropdowns)
+                            RuntimeConfigurationMenus(draft.runtimeConfiguration, currentDropdowns, onOperationFailure = { throw it })
                         }
                     }
                 }

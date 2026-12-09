@@ -20,6 +20,8 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningEffortPreset
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +40,28 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val runtimeConfigurationViewModelTest by testSuite {
+    test("model selection preserves the original structured rejection and only invokes the port once") {
+        runTest {
+            val dependencies = RuntimePorts()
+            val vm = createRuntimeConfigurationViewModel(dependencies, backgroundScope)
+            val selection = RuntimeMenuSelection.ResponsesModel(
+                "provider", OpenAiModelId("next"), ReasoningEffort.High, ServiceTier.Fast,
+            )
+            val original = vm.state.value
+            for (reason in listOf(ReconfigureAgentExecutionRejection.AgentBusy, ReconfigureAgentExecutionRejection.ProviderUnavailable)) {
+                val rejection = ReconfigureAgentExecutionResult.Rejected(reason, "Backend detail")
+                val result = RuntimeConfigurationResult.Rejected(rejection, "Backend detail")
+                dependencies.result = result
+                assertSame(result, vm.select(selection))
+                assertEquals(original, vm.state.value)
+            }
+            dependencies.result = RuntimeConfigurationResult.Applied
+            assertEquals(RuntimeConfigurationResult.Applied, vm.select(selection))
+            vm.close()
+            assertEquals(RuntimeConfigurationResult.Closed, vm.select(selection))
+            assertEquals(List(3) { ModelTuple("provider", OpenAiModelId("next"), ReasoningEffort.High, ServiceTier.Fast) }, dependencies.tuples)
+        }
+    }
     test("multi-provider catalog isolates models per provider, filters non-LLM providers, and projects 4-level cascade") {
         runTest {
             val deps = RuntimePorts()
@@ -448,6 +472,7 @@ private class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseable {
     val acpUpdates = mutableListOf<Pair<String, String>>()
     var gate: CompletableDeferred<Unit>? = null
     var failure: Throwable? = null
+    var result: RuntimeConfigurationResult = RuntimeConfigurationResult.Applied
     var cancelled = 0
     var completed = 0
     var borrowedOwnerClosed = false
@@ -457,10 +482,11 @@ private class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseable {
         model: OpenAiModelId,
         effort: ReasoningEffort,
         tier: ServiceTier,
-    ) {
+    ): RuntimeConfigurationResult {
         failure?.let { throw it }
         tuples += ModelTuple(providerId, model, effort, tier)
         waitForReceipt()
+        return result
     }
 
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) {

@@ -53,6 +53,8 @@ internal fun ComposeBuiltInSessionConfigBody(
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
     onRetryWorkspaceSync: () -> Unit,
+    onOperationFailure: (Throwable) -> Unit,
+    isCurrent: () -> Boolean,
 ) {
     val state by agent.state.collectAsState()
     val coreSync by agent.coreSync.collectAsState()
@@ -90,7 +92,7 @@ internal fun ComposeBuiltInSessionConfigBody(
             executionUnavailable?.let { reason ->
                 ExecutionUnavailableBanner(reason)
             }
-            RuntimeConfigurationMenuContent(agent.runtimeConfiguration) { menu ->
+            RuntimeConfigurationMenuContent(agent.runtimeConfiguration, onOperationFailure, isCurrent) { menu ->
                 if (menu.controls.isEmpty() && settings.runner is AgentRunnerSettings.Acp) {
                     Text(
                         "No configurable options reported by this client.",

@@ -30,6 +30,7 @@ import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
@@ -328,6 +329,10 @@ public actual fun SessionTreeCliScreen(
                                         onSubmit = submit,
                                         onBrowseWorkingDirectory = { rootActions.browseWorkingDirectory(draft) },
                                         onOpenSettings = { rootActions.openSettings(null) },
+                                        onOperationFailure = onOperationFailure,
+                                        isConfigurationCurrent = {
+                                            viewModel.navigation.value.selection == ApplicationTabSelection.NewSession
+                                        },
                                     )
                                 },
                                 agentTab = { selected ->
@@ -498,6 +503,11 @@ public actual fun SessionTreeCliScreen(
                 RuntimeConfigurationMenus(
                     viewModel = runtimeConfiguration,
                     dropdowns = runtimeDropdowns,
+                    onOperationFailure = onOperationFailure,
+                    isCurrent = {
+                        val tab = navigation.selectedTab
+                        tab != null && viewModel.navigation.value.selectedTab === tab && tab.agent.value === selectedAgent
+                    },
                 )
             }
             MosaicFrontendToasts(toasts, columns, rows, dismissToast)

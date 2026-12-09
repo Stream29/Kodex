@@ -49,10 +49,16 @@ internal fun rememberComposeAgentStatusRenderer(
     workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     onRetryWorkspaceSync: () -> Unit = {},
     heroComposer: Boolean = false,
+    onOperationFailure: (Throwable) -> Unit = { throw it },
+    isConfigurationCurrent: () -> Boolean = { true },
 ): AgentStatusRenderer {
     val currentSyncState = rememberUpdatedState(workspaceSyncState)
     val currentRetry = rememberUpdatedState(onRetryWorkspaceSync)
-    return remember(heroComposer) { ComposeAgentStatusRenderer(currentSyncState, currentRetry, heroComposer) }
+    val report = rememberUpdatedState(onOperationFailure)
+    val configurationCurrent = rememberUpdatedState(isConfigurationCurrent)
+    return remember(heroComposer) {
+        ComposeAgentStatusRenderer(currentSyncState, currentRetry, heroComposer, report, configurationCurrent)
+    }
 }
 
 @Composable
@@ -142,6 +148,8 @@ private class ComposeAgentStatusRenderer(
     private val workspaceSyncState: State<AgentWorkspaceSyncState>,
     private val onRetryWorkspaceSync: State<() -> Unit>,
     private val heroComposer: Boolean,
+    private val onOperationFailure: State<(Throwable) -> Unit>,
+    private val isConfigurationCurrent: State<() -> Boolean>,
 ) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
@@ -180,7 +188,7 @@ private class ComposeAgentStatusRenderer(
 
     @Composable
     override fun Configuration(viewModel: RuntimeConfigurationViewModel) {
-        RuntimeConfigurationMenuContent(viewModel) { menu ->
+        RuntimeConfigurationMenuContent(viewModel, onOperationFailure.value, isConfigurationCurrent.value) { menu ->
             RuntimeConfigurationFields(menu)
         }
     }

@@ -22,6 +22,7 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.Constraints
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationModelOption
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
@@ -33,6 +34,8 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
@@ -40,9 +43,55 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val runtimeConfigurationRendererTest by testSuite {
+    test("runtime failures report once and the same TUI menu can retry") {
+        val busy = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "Backend busy")
+        val vm = RuntimeFakeViewModel().apply {
+            modelResult = RuntimeConfigurationResult.Rejected(busy, "Backend busy")
+        }
+        val unexpected = IllegalArgumentException("Unexpected reconfiguration failure")
+        val failures = mutableListOf<Throwable>()
+        runMosaicTest {
+            setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
+                    TuiPopupHost(modifier = Modifier.width(60).height(12)) {
+                        SpacedTriggers(vm, dropdowns)
+                        RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { failures += it })
+                    }
+                }
+            }
+            suspend fun chooseFast() {
+                val snapshot = awaitSnapshotContaining("[test-model max]")
+                click(snapshot.indexOf("[test-model max]") + 1)
+                awaitSnapshotContaining("[test-model >]")
+                sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
+                awaitSnapshotContaining("[max >]")
+                sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
+                awaitSnapshotContaining("[default]")
+                sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
+            }
+            chooseFast()
+            awaitRuntimeCondition { failures.size == 1 }
+            assertEquals("The current turn is still running. Try again after it finishes.", failures.single().message)
+            assertEquals(ServiceTier.Default, vm.responsesRunner.tier)
+            vm.modelFailure = unexpected
+            chooseFast()
+            awaitRuntimeCondition { failures.size == 2 }
+            assertSame(unexpected, failures.last())
+            vm.modelFailure = null
+            vm.modelResult = RuntimeConfigurationResult.Applied
+            chooseFast()
+            awaitSnapshotContaining("[test-model max fast]")
+            assertEquals(3, vm.tuples.size)
+            assertEquals(2, failures.size)
+        }
+    }
+
     test("labels preserve custom effort and omit only default tier") {
         val model = OpenAiModelId("gpt-5.6-sol")
         assertEquals("gpt-5.6-sol max", runtimeConfigurationLabel(model, ReasoningEffort.Max, ServiceTier.Default))
@@ -62,7 +111,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(60).height(12)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -94,7 +143,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(60).height(8)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -122,7 +171,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(32).height(14)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -163,7 +212,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(75).height(12)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -204,7 +253,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(65).height(12)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -284,7 +333,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 handles = RuntimeConfigurationDropdowns.remember(current)
                 TuiPopupHost(modifier = Modifier.width(60).height(12)) {
                     SpacedTriggers(current, handles)
-                    RuntimeConfigurationMenus(current, handles)
+                    RuntimeConfigurationMenus(current, handles, onOperationFailure = { throw it })
                 }
             }
             }
@@ -337,7 +386,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(60).height(12)) {
                     SpacedTriggers(vm, dropdowns, enabled)
-                    RuntimeConfigurationMenus(vm, dropdowns)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -359,7 +408,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(70).height(12)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -396,7 +445,7 @@ val runtimeConfigurationRendererTest by testSuite {
                     val dropdowns = RuntimeConfigurationDropdowns.remember(current)
                     TuiPopupHost(modifier = Modifier.width(60).height(12)) {
                         SpacedTriggers(current, dropdowns)
-                        RuntimeConfigurationMenus(current, dropdowns)
+                        RuntimeConfigurationMenus(current, dropdowns, onOperationFailure = { throw it })
                     }
                 } else {
                     Text("unmounted")
@@ -476,19 +525,32 @@ private class RuntimeFakeViewModel : RuntimeConfigurationViewModel {
     var cancelled = 0
     var completed = 0
     var gate: CompletableDeferred<Unit>? = null
-    override suspend fun select(selection: RuntimeMenuSelection) {
+    var modelResult: RuntimeConfigurationResult = RuntimeConfigurationResult.Applied
+    var modelFailure: Throwable? = null
+    override suspend fun select(selection: RuntimeMenuSelection): RuntimeConfigurationResult =
         when (selection) {
             is RuntimeMenuSelection.ResponsesModel ->
                 updateModelConfiguration(selection.providerId, selection.model, selection.effort, selection.tier)
-            is RuntimeMenuSelection.QuestionsMode -> updateRequestUserInputMode(selection.mode)
-            is RuntimeMenuSelection.AcpOption -> updateAcpConfigOption(selection.configId, selection.value)
+            is RuntimeMenuSelection.QuestionsMode -> {
+                updateRequestUserInputMode(selection.mode)
+                RuntimeConfigurationResult.Applied
+            }
+            is RuntimeMenuSelection.AcpOption -> {
+                updateAcpConfigOption(selection.configId, selection.value)
+                RuntimeConfigurationResult.Applied
+            }
         }
-    }
-    override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) {
+    override suspend fun updateModelConfiguration(
+        providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier,
+    ): RuntimeConfigurationResult {
         tuples += MenuTuple(model, effort, tier)
         waitForReceipt()
-        state.value = state.value.copy(runner = responsesRunner.copy(providerId = providerId, model = model, reasoning = effort, tier = tier))
-        controls.value = projectRuntimeMenuControls(state.value)
+        modelFailure?.let { throw it }
+        if (modelResult == RuntimeConfigurationResult.Applied) {
+            state.value = state.value.copy(runner = responsesRunner.copy(providerId = providerId, model = model, reasoning = effort, tier = tier))
+            controls.value = projectRuntimeMenuControls(state.value)
+        }
+        return modelResult
     }
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) {
         modes += mode

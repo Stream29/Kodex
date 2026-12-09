@@ -52,10 +52,16 @@ public data class RuntimeConfigurationMenu(
         get() = controls.firstOrNull { it.id == "questions" }?.roots.orEmpty()
 }
 
-/** Shared callback wiring for hosts mounting runtime configuration triggers and menus. */
+/**
+ * Commands and their feedback belong to this mount and exact [viewModel].
+ * [isCurrent] lets the host also check selection and binding before the next composition.
+ * Cancellation propagates without invoking [onOperationFailure].
+ */
 @Composable
 public expect fun RuntimeConfigurationMenuContent(
     viewModel: RuntimeConfigurationViewModel,
+    onOperationFailure: (Throwable) -> Unit,
+    isCurrent: () -> Boolean = { true },
     content: @Composable (RuntimeConfigurationMenu) -> Unit,
 ): Unit
 

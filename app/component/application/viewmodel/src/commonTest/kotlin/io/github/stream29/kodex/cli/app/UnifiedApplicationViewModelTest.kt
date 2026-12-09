@@ -15,6 +15,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
@@ -298,8 +299,9 @@ private class FakeRuntimeConfiguration : RuntimeConfigurationViewModel {
         ),
     )
     override val controls = MutableStateFlow<List<RuntimeMenuControl>>(emptyList())
-    override suspend fun select(selection: RuntimeMenuSelection) = Unit
-    override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) = Unit
+    override suspend fun select(selection: RuntimeMenuSelection) = RuntimeConfigurationResult.Applied
+    override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) =
+        RuntimeConfigurationResult.Applied
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
     override suspend fun updateAcpConfigOption(configId: String, value: String) = Unit
     override fun close() = Unit

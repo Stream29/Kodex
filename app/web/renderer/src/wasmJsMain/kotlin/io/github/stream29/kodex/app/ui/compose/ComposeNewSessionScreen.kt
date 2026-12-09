@@ -37,6 +37,8 @@ internal fun ComposeNewSessionScreen(
     onSubmit: (Long) -> Unit,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOperationFailure: (Throwable) -> Unit,
+    isConfigurationCurrent: () -> Boolean,
 ) {
     val environments by viewModel.environments.collectAsState()
     Box(
@@ -98,7 +100,11 @@ internal fun ComposeNewSessionScreen(
                         }
                     },
                 )
-                val baseStatus = rememberComposeAgentStatusRenderer(heroComposer = true)
+                val baseStatus = rememberComposeAgentStatusRenderer(
+                    heroComposer = true,
+                    onOperationFailure = onOperationFailure,
+                    isConfigurationCurrent = isConfigurationCurrent,
+                )
                 val flowStatus = remember(baseStatus) {
                     object : AgentStatusRenderer by baseStatus {
                         @Composable

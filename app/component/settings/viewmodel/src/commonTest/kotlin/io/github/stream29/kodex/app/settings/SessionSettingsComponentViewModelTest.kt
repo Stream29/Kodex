@@ -206,6 +206,50 @@ val sessionSettingsComponentViewModelTest by testSuite {
         }
     }
 
+    test("reconfigure sends unexpected failure to the existing reporter once and cancellation closes the local wait") {
+        runTest {
+            val source = SettingsSource()
+            val reports = mutableListOf<Pair<Throwable, String>>()
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source, MutableStateFlow(emptyList()),
+                    reportUnhandledError = { failure, cwd -> reports += failure to cwd },
+                ),
+                this,
+            )
+            try {
+                val unexpected = IllegalStateException("Reconfiguration failed")
+                source.onWrite = { throw unexpected }
+                vm.updateModel(7, OpenAiModelId("next"))
+                runCurrent()
+                assertEquals(listOf<Pair<Throwable, String>>(unexpected to "/initial"), reports)
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).reconfigureError)
+
+                source.onWrite = {}
+                vm.updateModel(7, OpenAiModelId("next"))
+                runCurrent()
+                assertEquals(2, source.reconfigures.size)
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).reconfigureError)
+
+                val entered = CompletableDeferred<Unit>()
+                val cancelled = CompletableDeferred<Unit>()
+                source.onWrite = {
+                    entered.complete(Unit)
+                    try { awaitCancellation() } finally { cancelled.complete(Unit) }
+                }
+                vm.updateModel(7, OpenAiModelId("later"))
+                runCurrent()
+                assertTrue(entered.isCompleted)
+                vm.close()
+                runCurrent()
+                assertTrue(cancelled.isCompleted)
+                assertEquals(listOf<Pair<Throwable, String>>(unexpected to "/initial"), reports)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
     test("stale unavailable and noneditable config admission never creates browsers or writes") {
         runTest {
             val source = SettingsSource()

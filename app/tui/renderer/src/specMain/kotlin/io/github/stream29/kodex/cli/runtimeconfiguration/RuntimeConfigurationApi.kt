@@ -30,4 +30,6 @@ public expect class RuntimeConfigurationDropdowns {
 public expect fun BoxScope.RuntimeConfigurationMenus(
     viewModel: RuntimeConfigurationViewModel,
     dropdowns: RuntimeConfigurationDropdowns,
+    onOperationFailure: (Throwable) -> Unit,
+    isCurrent: () -> Boolean = { true },
 ): Unit

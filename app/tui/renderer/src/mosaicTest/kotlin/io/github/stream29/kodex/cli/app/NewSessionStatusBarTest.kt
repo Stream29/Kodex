@@ -71,8 +71,9 @@ private fun configurationViewModel(settings: KodexAgentSettings): RuntimeConfigu
             responses.model, responses.reasoning.effort, responses.serviceTier, settings.requestUserInputMode, responses.providerId,
         )))
         override val controls = MutableStateFlow(projectRuntimeMenuControls(state.value))
-        override suspend fun select(selection: RuntimeMenuSelection) = Unit
-        override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) = Unit
+        override suspend fun select(selection: RuntimeMenuSelection) = RuntimeConfigurationResult.Applied
+        override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) =
+            RuntimeConfigurationResult.Applied
         override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
         override suspend fun updateAcpConfigOption(configId: String, value: String) = Unit
         override fun close() = Unit

@@ -42,6 +42,8 @@ public actual fun MosaicNewSessionPage(
     onSubmit: (Long) -> Unit,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOperationFailure: (Throwable) -> Unit,
+    isConfigurationCurrent: () -> Boolean,
 ) {
     if (columns <= 0 || rows <= 0) return
     val workspace = viewModel.workspace?.collectAsState()?.value
@@ -92,7 +94,7 @@ public actual fun MosaicNewSessionPage(
             }
         }
         if (target is WorkspaceTarget.BuiltIn) {
-            RuntimeConfigurationMenus(viewModel.runtimeConfiguration, dropdowns)
+            RuntimeConfigurationMenus(viewModel.runtimeConfiguration, dropdowns, onOperationFailure, isConfigurationCurrent)
         } else if (acp != null && acp.notice() == null) {
             for (option in options.filter { it.editable }) key(target, option.id) {
                 TuiDropdownMenu(

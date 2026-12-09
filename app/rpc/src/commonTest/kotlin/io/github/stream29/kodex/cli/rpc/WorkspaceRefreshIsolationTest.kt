@@ -17,6 +17,8 @@ import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -38,6 +40,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
@@ -57,6 +61,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
@@ -85,6 +90,92 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("A38 model reconfiguration distinguishes rejection, unconfirmed receipt, cancellation and success") {
+        val originalWorkspace = AgentWorkspaceSnapshot("local", "/workspace")
+        val http = WorkspaceFaultHttpClient(originalWorkspace)
+        http.enqueueG39Stream(initialNonce = 1L)
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = originalWorkspace.workingDirectory) { app ->
+            val tab = app.viewModel.openSession(WorkspaceTestSessionId)
+            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+            val vm = agent.runtimeConfiguration
+            val selection = RuntimeMenuSelection.ResponsesModel(
+                null, OpenAiModelId("reconfigured"), ReasoningEffort.High, ServiceTier.Fast,
+            )
+            val originalRunner = agent.settings.value.runner
+            val busy = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "Server busy")
+            http.a38Handler = { busy }
+            val rejection = assertIs<RuntimeConfigurationResult.Rejected>(vm.select(selection))
+            assertEquals(busy, rejection.rejection)
+            assertEquals(originalRunner, agent.settings.value.runner)
+            assertEquals(originalWorkspace, agent.workspace.value)
+            assertEquals(1, http.count("A38"))
+
+            http.a38Handler = { throw BusinessCallException(BusinessCallFailure.Unconfirmed) }
+            val refreshed = AgentWorkspaceSnapshot("local", "/confirmed-by-read")
+            http.backendWorkspace = refreshed
+            val unknown = assertFailsWith<IllegalStateException> { vm.select(selection) }
+            assertTrue(unknown.message.orEmpty().contains("Could not confirm"))
+            assertEquals(refreshed, agent.workspace.value)
+            assertEquals(2, http.count("A38"))
+
+            val cancellation = CancellationException("Configuration caller cancelled")
+            http.a38Handler = { throw cancellation }
+            val observed = assertFailsWith<CancellationException> { vm.select(selection) }
+            assertSame(cancellation, generateSequence(observed as Throwable) { it.cause }.last())
+            assertEquals(3, http.count("A38"))
+
+            http.a38Handler = { request ->
+                assertEquals(refreshed.workingDirectory, request.targetCwd)
+                val runner = assertIs<AgentRunnerSettings.Responses>(request.targetRunner)
+                assertEquals(selection.model, runner.model)
+                assertEquals(selection.tier, runner.serviceTier)
+                ReconfigureAgentExecutionResult.Updated(http.latestIndexFlow.value, refreshed, runner)
+            }
+            assertEquals(RuntimeConfigurationResult.Applied, vm.select(selection))
+            assertEquals(4, http.count("A38"))
+        }
+    }
+
+    test("workspace picker retains its original A38 target across failed, cancelled and successful attempts") {
+        val original = AgentWorkspaceSnapshot("local", "/workspace")
+        val http = WorkspaceFaultHttpClient(original)
+        http.enqueueG39Stream(initialNonce = 1L)
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = original.workingDirectory) { app ->
+            val root = app.viewModel
+            val tab = root.openSession(WorkspaceTestSessionId)
+            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+            val target = AgentPageActionTarget(tab, agent) { root.navigation.value.selectedTab === tab }
+            val popup = assertNotNull(root.openAgentWorkingDirectoryPopup(target))
+            val picker = assertIs<TargetDirectoryViewModel>(popup.viewModel)
+
+            val busyMessage = "Cannot reconfigure execution while a turn is running."
+            http.a38Handler = { ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, busyMessage) }
+            assertEquals(false, picker.select(picker.draft.value, "/busy"))
+            assertEquals(busyMessage, picker.draft.value.error)
+            assertEquals(original, agent.workspace.value)
+            assertSame(popup, root.popup.value)
+
+            val unexpected = IllegalStateException("Workspace transport failure")
+            http.a38Handler = { throw unexpected }
+            assertEquals(false, picker.select(picker.draft.value, "/failure"))
+            assertEquals(unexpected.message, picker.draft.value.error)
+
+            val cancellation = CancellationException("Workspace submission cancelled")
+            http.a38Handler = { throw cancellation }
+            val observed = assertFailsWith<CancellationException> { picker.select(picker.draft.value, "/cancelled") }
+            assertSame(cancellation, generateSequence(observed as Throwable) { it.cause }.last())
+            assertEquals(false, picker.draft.value.submitting)
+            assertSame(popup, root.popup.value)
+
+            http.a38Handler = null
+            assertTrue(picker.select(picker.draft.value, "/confirmed"))
+            assertEquals(AgentWorkspaceSnapshot("local", "/confirmed"), agent.workspace.value)
+            assertEquals(4, http.count("A38"))
+        }
+    }
+
     test("A35 retry exhaustion isolates workspace sync, preserves tab/history/draft/subscriptions, blocks writes, and recovers on change or manual retry") {
         val http = WorkspaceFaultHttpClient(
             initialWorkspace = AgentWorkspaceSnapshot("local", "/workspace-1"),
@@ -845,6 +936,7 @@ private class WorkspaceFaultHttpClient(
 
     var backendWorkspace: AgentWorkspaceSnapshot = initialWorkspace
     var a35Handler: (suspend () -> AgentWorkspaceSnapshot)? = null
+    var a38Handler: (suspend (ReconfigureAgentExecutionRequest) -> ReconfigureAgentExecutionResult)? = null
     val cacheNonceFlow = MutableStateFlow(100L)
     val latestIndexFlow = MutableStateFlow(2)
     val runningFlow = MutableStateFlow(false)
@@ -923,13 +1015,16 @@ private class WorkspaceFaultHttpClient(
             }
             A.reconfigureAgentExecution -> {
                 val req = body as ReconfigureAgentExecutionRequest
-                backendWorkspace = AgentWorkspaceSnapshot(req.targetEnvironmentId, req.targetCwd)
-                ReconfigureAgentExecutionResult.Updated(
-                    commitIndex = latestIndexFlow.value,
-                    workspace = backendWorkspace,
-                    runner = req.targetRunner,
-                    compacted = false,
-                )
+                val handler = a38Handler
+                if (handler != null) handler(req) else {
+                    backendWorkspace = AgentWorkspaceSnapshot(req.targetEnvironmentId, req.targetCwd)
+                    ReconfigureAgentExecutionResult.Updated(
+                        commitIndex = latestIndexFlow.value,
+                        workspace = backendWorkspace,
+                        runner = req.targetRunner,
+                        compacted = false,
+                    )
+                }
             }
             A.compareAndSetWorkspace -> {
                 val req = body as BusinessRequests.CompareAndSet<AgentWorkspaceSnapshot>

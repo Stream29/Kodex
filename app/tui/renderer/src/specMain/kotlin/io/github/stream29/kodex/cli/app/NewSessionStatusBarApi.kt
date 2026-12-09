@@ -39,4 +39,6 @@ public expect fun MosaicNewSessionPage(
     onSubmit: (Long) -> Unit,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOperationFailure: (Throwable) -> Unit,
+    isConfigurationCurrent: () -> Boolean,
 )

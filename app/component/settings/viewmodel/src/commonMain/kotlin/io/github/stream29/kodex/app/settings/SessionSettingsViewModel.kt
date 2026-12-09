@@ -68,8 +68,11 @@ private class SessionSettingsViewModelImpl(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
-                        dependencies.reportUnhandledError?.invoke(failure, command.cwd)
-                            ?: logger.error(failure) { "Failed to persist a Settings update." }
+                        ensureActive()
+                        if (active) {
+                            dependencies.reportUnhandledError?.invoke(failure, command.cwd)
+                                ?: logger.error(failure) { "Failed to persist a Settings update." }
+                        }
                     }
                 }
             } finally {

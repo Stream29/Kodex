@@ -318,6 +318,11 @@ private fun GraphicalApplication(
                                                         openSettings { viewModel.openAgentSettingsPopup(pageTarget) }
                                                     },
                                                     onRetryWorkspaceSync = retryWorkspaceSync,
+                                                    onOperationFailure = onOperationFailure,
+                                                    isCurrent = {
+                                                        viewModel.navigation.value.selectedTab === selectedBuiltIn &&
+                                                            pageTarget.isCurrent()
+                                                    },
                                                 )
                                             }
                                         }
@@ -376,6 +381,10 @@ private fun GraphicalApplication(
                                         onSubmit = submit,
                                         onBrowseWorkingDirectory = { actions.browseWorkingDirectory(draft) },
                                         onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.NewSession) } },
+                                        onOperationFailure = onOperationFailure,
+                                        isConfigurationCurrent = {
+                                            viewModel.navigation.value.selection == ApplicationTabSelection.NewSession
+                                        },
                                     )
                                 },
                                 agentTab = { selected ->

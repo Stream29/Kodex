@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationDependencies
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.createRuntimeConfigurationViewModel
@@ -65,7 +66,12 @@ internal fun createBoundRuntimeConfigurationViewModel(
                 model: OpenAiModelId,
                 effort: ReasoningEffort,
                 tier: ServiceTier,
-            ) = target.updateModelConfiguration(providerId, model, effort, tier)
+            ): RuntimeConfigurationResult = if (target is RpcAgentViewModel) {
+                target.tryUpdateRuntimeModelConfiguration(providerId, model, effort, tier)
+            } else {
+                target.updateModelConfiguration(providerId, model, effort, tier)
+                RuntimeConfigurationResult.Applied
+            }
 
             override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) =
                 target.updateRequestUserInputMode(mode)

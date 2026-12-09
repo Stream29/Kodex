@@ -113,8 +113,10 @@ internal fun RuntimeConfigurationStatusItemsWithoutSpacing(
 public actual fun BoxScope.RuntimeConfigurationMenus(
     viewModel: RuntimeConfigurationViewModel,
     dropdowns: RuntimeConfigurationDropdowns,
+    onOperationFailure: (Throwable) -> Unit,
+    isCurrent: () -> Boolean,
 ) {
-    RuntimeConfigurationMenuContent(viewModel) { menu ->
+    RuntimeConfigurationMenuContent(viewModel, onOperationFailure, isCurrent) { menu ->
         RuntimeConfigurationMenus(menu, dropdowns)
     }
 }

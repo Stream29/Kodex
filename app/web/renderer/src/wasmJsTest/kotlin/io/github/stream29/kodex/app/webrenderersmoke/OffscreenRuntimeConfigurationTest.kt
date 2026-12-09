@@ -11,17 +11,85 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.input.key.Key
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.compose.RuntimeConfigurationFields
+import io.github.stream29.kodex.app.ui.compose.ComposeBuiltInSessionConfigBody
+import io.github.stream29.kodex.app.ui.compose.rememberComposeAgentStatusRenderer
 import io.github.stream29.kodex.cli.runtimeconfiguration.*
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenRuntimeConfigurationTest by testSuite {
+    for (panel in listOf(true, false)) {
+        test("runtime rejection reports once and rendered controls stay interactive panel=$panel") { runtimeScene { ports, child, _ ->
+            val failures = mutableListOf<Throwable>()
+            val rejection = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "Backend busy")
+            ports.modelResult = RuntimeConfigurationResult.Rejected(rejection, "Backend busy")
+            val unexpected = IllegalArgumentException("Unexpected reconfiguration failure")
+            val agent = object : SidebarTestAgent() {
+                override val runtimeConfiguration = child
+                override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.AssistantMessage)
+                override val running = MutableStateFlow(true)
+                override val tokenCount = MutableStateFlow<Long?>(null)
+                override val settings = MutableStateFlow(
+                    KodexAgentSettings(
+                        environmentId = "local",
+                        cwd = "/workspace",
+                        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                    ),
+                )
+                override val models = MutableStateFlow(emptyList<ModelInfo>())
+            }
+            var current = true
+            val scene = OffscreenScene.create(width = 480, height = 500) {
+                val report: (Throwable) -> Unit = { failures += it }
+                if (panel) ComposeBuiltInSessionConfigBody(agent, {}, {}, {}, report) { current }
+                else rememberComposeAgentStatusRenderer(
+                    onOperationFailure = report, isConfigurationCurrent = { current },
+                ).Configuration(child)
+            }
+            try {
+                selectDefaultTier(scene)
+                scene.settle { failures.size == 1 }
+                assertEquals("The current turn is still running. Try again after it finishes.", failures.single().message)
+                assertEquals(ServiceTier.Fast, child.state.value.responsesConfiguration?.tier)
+                assertTrue(agent.running.value)
+
+                ports.modelFailure = unexpected
+                selectDefaultTier(scene)
+                scene.settle { failures.size == 2 }
+                assertSame(unexpected, failures.last())
+
+                ports.modelFailure = null
+                ports.gate = CompletableDeferred()
+                selectDefaultTier(scene)
+                scene.settle { ports.tuples.size == 3 }
+                current = false
+                ports.gate?.complete(Unit)
+                scene.settle { ports.completed == 3 }
+                assertEquals(2, failures.size)
+
+                current = true
+                ports.modelResult = RuntimeConfigurationResult.Applied
+                agent.running.value = false
+                selectDefaultTier(scene)
+                scene.settle { ports.tuples.size == 4 && ports.completed == 4 }
+                assertEquals(2, failures.size)
+            } finally {
+                scene.close()
+            }
+        } }
+    }
+
     for ((width, height) in listOf(240 to 120, 320 to 160)) {
         for (fontScale in listOf(1f, 1.5f)) {
             test("short narrow cascade scrolls focused rows and commits one exact leaf ${width}x$height font=$fontScale") { offscreenTest {
@@ -130,7 +198,7 @@ val offscreenRuntimeConfigurationTest by testSuite {
             supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Low, "Low")),
         )))
         val scene = OffscreenScene.create(width = 800, height = 240) {
-            RuntimeConfigurationMenuContent(child) { RuntimeConfigurationFields(it) }
+            RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
             val trigger = "Runtime model: test-model max fast"
@@ -183,7 +251,7 @@ val offscreenRuntimeConfigurationTest by testSuite {
     } }
     test("both runtime triggers preserve measured focus and keyboard menu return") { runtimeScene { ports, child, _ ->
         val scene = OffscreenScene.create(width = 500, height = 240) {
-            RuntimeConfigurationMenuContent(child) { RuntimeConfigurationFields(it) }
+            RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
             val model = "Runtime model: test-model max fast"
@@ -209,7 +277,9 @@ val offscreenRuntimeConfigurationTest by testSuite {
         } finally { scene.close() }
     } }
     test("runtime navigation keeps selected focus and writes one tuple only at tier leaf") { runtimeScene { ports, child, owner ->
-        val scene = OffscreenScene.create { RuntimeConfigurationMenuContent(child) { RuntimeConfigurationFields(it) } }
+        val scene = OffscreenScene.create {
+            RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
+        }
         try {
             scene.settle { scene.hasDescription("Runtime model: test-model max fast") }
             scene.clickDescription("Runtime model: test-model max fast")
@@ -256,7 +326,9 @@ val offscreenRuntimeConfigurationTest by testSuite {
             requestUserInputMode = RequestUserInputMode.AskUser,
         )
         ports.providerCatalog.value = emptyList()
-        val scene = OffscreenScene.create { RuntimeConfigurationMenuContent(child) { RuntimeConfigurationFields(it) } }
+        val scene = OffscreenScene.create {
+            RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
+        }
         try {
             scene.settle { scene.hasDescription("Runtime model: missing provider-effort flex") }
             assertTrue(ports.tuples.isEmpty())
@@ -282,7 +354,9 @@ val offscreenRuntimeConfigurationTest by testSuite {
             val replacement = createRuntimeConfigurationViewModel(replacementPorts, owner)
             val selected = MutableStateFlow(child)
             val scene = OffscreenScene.create {
-                RuntimeConfigurationMenuContent(selected.collectAsState().value) { RuntimeConfigurationFields(it) }
+                RuntimeConfigurationMenuContent(selected.collectAsState().value, onOperationFailure = { throw it }) {
+                    RuntimeConfigurationFields(it)
+                }
             }
             var sceneClosed = false
             try {
@@ -371,6 +445,15 @@ private fun OffscreenScene.focusedDescription(description: String): Boolean = no
         it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(description) == true
 }
 
+private suspend fun selectDefaultTier(scene: OffscreenScene) {
+    val path = listOf("test-model max fast", "Default", "test-model", "max", "default")
+    for (label in path) {
+        val description = "Runtime model: $label"
+        scene.settle { scene.hasDescription(description) }
+        scene.clickDescription(description)
+    }
+}
+
 internal suspend fun runtimeScene(
     block: suspend (RuntimePorts, RuntimeConfigurationViewModel, CoroutineScope) -> Unit,
 ) = offscreenTest {
@@ -429,11 +512,17 @@ internal class RuntimePorts : RuntimeConfigurationDependencies {
     val modes = mutableListOf<RequestUserInputMode>()
     val acpOptions = mutableListOf<Pair<String, String>>()
     var gate: CompletableDeferred<Unit>? = null
+    var modelResult: RuntimeConfigurationResult = RuntimeConfigurationResult.Applied
+    var modelFailure: Throwable? = null
     var cancelled = 0
     var completed = 0
-    override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) {
+    override suspend fun updateModelConfiguration(
+        providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier,
+    ): RuntimeConfigurationResult {
         tuples += Triple(model, effort, tier)
         try { gate?.await(); completed++ } catch (failure: CancellationException) { cancelled++; throw failure }
+        modelFailure?.let { throw it }
+        return modelResult
     }
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) { modes += mode }
     override suspend fun updateAcpConfigOption(configId: String, value: String) { acpOptions += configId to value }

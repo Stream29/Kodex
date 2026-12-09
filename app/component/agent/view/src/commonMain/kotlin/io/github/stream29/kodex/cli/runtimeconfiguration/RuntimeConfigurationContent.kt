@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.runtimeconfiguration
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
@@ -11,23 +12,55 @@ import io.github.stream29.kodex.app.runtimeconfiguration.formatResponsesTriggerL
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.app.runtimeconfiguration.toMenuOptions
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 @Composable
 public actual fun RuntimeConfigurationMenuContent(
     viewModel: RuntimeConfigurationViewModel,
+    onOperationFailure: (Throwable) -> Unit,
+    isCurrent: () -> Boolean,
     content: @Composable (RuntimeConfigurationMenu) -> Unit,
 ) {
-    key(viewModel) {
+    key(RuntimeConfigurationOwnerKey(viewModel)) {
         val state = viewModel.state.collectAsState().value
         val scope = rememberCoroutineScope()
         runtimeConfigurationMenu(
             state = state,
             onSelect = { selection ->
-                scope.launch { viewModel.select(selection) }
+                scope.launch {
+                    if (!isCurrent() || viewModel.state.value.closed) return@launch
+                    val failure = try {
+                        when (val result = viewModel.select(selection)) {
+                            RuntimeConfigurationResult.Applied, RuntimeConfigurationResult.Closed -> null
+                            is RuntimeConfigurationResult.Rejected -> IllegalStateException(
+                                if (result.rejection.reason == ReconfigureAgentExecutionRejection.AgentBusy) {
+                                    "The current turn is still running. Try again after it finishes."
+                                } else {
+                                    result.message
+                                },
+                            )
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        failure
+                    }
+                    ensureActive()
+                    if (failure != null && isCurrent() && !viewModel.state.value.closed) onOperationFailure(failure)
+                }
             },
         )?.let { content(it) }
     }
+}
+
+private class RuntimeConfigurationOwnerKey(private val viewModel: RuntimeConfigurationViewModel) {
+    override fun equals(other: Any?): Boolean =
+        other is RuntimeConfigurationOwnerKey && other.viewModel === viewModel
+
+    override fun hashCode(): Int = 0
 }
 
 public actual fun runtimeConfigurationMenu(

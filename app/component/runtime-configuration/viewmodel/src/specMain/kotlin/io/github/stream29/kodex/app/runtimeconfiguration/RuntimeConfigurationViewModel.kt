@@ -9,6 +9,7 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -49,6 +50,16 @@ public sealed interface RuntimeRunnerConfiguration {
     ) : RuntimeRunnerConfiguration
 }
 
+/** Outcome of a configuration command. Transport failures and cancellation still propagate. */
+public sealed interface RuntimeConfigurationResult {
+    public data object Applied : RuntimeConfigurationResult
+    public data class Rejected(
+        public val rejection: ReconfigureAgentExecutionResult.Rejected,
+        public val message: String,
+    ) : RuntimeConfigurationResult
+    public data object Closed : RuntimeConfigurationResult
+}
+
 /**
  * Read-only inputs and writes bound to ONE exact Agent binding or New Session draft.
  *
@@ -80,7 +91,7 @@ public interface RuntimeConfigurationDependencies {
         model: OpenAiModelId,
         effort: ReasoningEffort,
         tier: ServiceTier,
-    ): Unit
+    ): RuntimeConfigurationResult
 
     /**
      * Updates only questions mode on the bound owner's latest settings.
@@ -175,13 +186,13 @@ public interface RuntimeConfigurationViewModel : AutoCloseable {
 
     /**
      * Dispatches any typed leaf [selection] from [controls] once through the bound owner port.
-     * After close, returns without invoking the port.
+     * After close, returns [RuntimeConfigurationResult.Closed] without invoking the port.
      */
-    public suspend fun select(selection: RuntimeMenuSelection): Unit
+    public suspend fun select(selection: RuntimeMenuSelection): RuntimeConfigurationResult
 
     /**
      * Submits the provider/model/effort/tier leaf tuple once; branch navigation does not call this.
-     * After close, returns without invoking the port.
+     * A business rejection is returned as data; after close, no port is invoked.
      * @throws IllegalStateException The bound owner rejects a stale, closed or unavailable target.
      * @throws kotlinx.coroutines.CancellationException An active call's caller or local wait is cancelled.
      * @throws Exception The dependency update fails; propagated unchanged without retry/reporting.
@@ -191,7 +202,7 @@ public interface RuntimeConfigurationViewModel : AutoCloseable {
         model: OpenAiModelId,
         effort: ReasoningEffort,
         tier: ServiceTier,
-    ): Unit
+    ): RuntimeConfigurationResult
 
     /**
      * Submits mode alone once. After close, returns without invoking the port.
