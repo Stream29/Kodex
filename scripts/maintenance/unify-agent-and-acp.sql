@@ -470,10 +470,10 @@ BEGIN
                         'answer', CASE WHEN e->'answer' IS NOT NULL AND jsonb_typeof(e->'answer') = 'object' THEN
                             jsonb_build_object(
                                 'response', COALESCE(e->'answer'->'response', jsonb_build_object('answers', COALESCE(e->'answer'->'answers', '{}'::JSONB))),
-                                'answered_at', COALESCE(e->'answer'->>'answered_at', e->'answer'->>'answeredAt', c.created_at::TEXT)
+                                'answered_at', COALESCE(e->'answer'->>'answered_at', e->'answer'->>'answeredAt', to_char(c.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))
                             )
                         ELSE NULL END,
-                        'created_at', COALESCE(e->>'created_at', e->>'createdAt', c.created_at::TEXT),
+                        'created_at', COALESCE(e->>'created_at', e->>'createdAt', to_char(c.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')),
                         'delivery_mode', CASE WHEN COALESCE(e->>'source', '') = 'kodex_ask' THEN 'synchronous_cli' ELSE 'steer_turn' END
                     ))
                 ), '[]'::JSONB)
