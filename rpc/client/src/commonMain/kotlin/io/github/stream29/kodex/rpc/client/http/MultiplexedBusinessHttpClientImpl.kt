@@ -205,8 +205,14 @@ internal class ClientSubscriptionMultiplexer(
                 val step = mutex.withLock { pollNextLocked(sub) }
                 when (step) {
                     MuxStep.Wait -> {
-                        val waitWindow = if (ready) idle else idle.coerceAtMost(firstBudget - first.elapsedNow())
-                        timed(waitWindow, "waiting for multiplexed ${route.id} frame") { sub.wake.receiveCatching() }
+                        if (ready) {
+                            // Physical G82 stream liveness (45s idle timeout, EOF, error, or update reset) is
+                            // enforced by runSingleStreamSession, which wakes every active sub via notifyAllSubsAndClear.
+                            sub.wake.receiveCatching()
+                        } else {
+                            val waitWindow = idle.coerceAtMost(firstBudget - first.elapsedNow())
+                            timed(waitWindow, "waiting for multiplexed ${route.id} frame") { sub.wake.receiveCatching() }
+                        }
                     }
                     MuxStep.Keepalive -> {
                         if (ready && first.elapsedNow() >= BusinessSseKeepaliveInterval) healthy()
@@ -414,6 +420,7 @@ internal class ClientSubscriptionMultiplexer(
                 }
             }
 
+            var lastLivenessBroadcast = TimeSource.Monotonic.markNow()
             try {
                 while (true) {
                     val rawFrame = checkNotNull(reader.frame(openRoute.budget.responseBytes, idle, allowEof = false))
@@ -421,9 +428,16 @@ internal class ClientSubscriptionMultiplexer(
                         BusinessSse.decodeFrame(rawFrame, BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer())
                     }
                     when (decoded) {
-                        null -> broadcastKeepalive()
+                        null -> {
+                            lastLivenessBroadcast = TimeSource.Monotonic.markNow()
+                            broadcastKeepalive()
+                        }
                         is BusinessSseFrame.Error -> throw reportedError(openRoute, request, reply, decoded.error, committed = true)
-                        is BusinessSseFrame.Value -> dispatchPacket(decoded.value, sentOnStream)
+                        is BusinessSseFrame.Value -> {
+                            val broadcast = lastLivenessBroadcast.elapsedNow() >= BusinessSseKeepaliveInterval
+                            if (broadcast) lastLivenessBroadcast = TimeSource.Monotonic.markNow()
+                            dispatchPacket(decoded.value, sentOnStream, broadcastKeepalive = broadcast)
+                        }
                     }
                 }
             } finally {
@@ -467,48 +481,72 @@ internal class ClientSubscriptionMultiplexer(
         }
     }
 
-    private suspend fun dispatchPacket(packet: SubscriptionStreamFrame, sentOnStream: MutableSet<Long>) {
+    private suspend fun dispatchPacket(
+        packet: SubscriptionStreamFrame,
+        sentOnStream: MutableSet<Long>,
+        broadcastKeepalive: Boolean = false,
+    ) {
         var needWakeUpdater = false
         mutex.withLock {
-            when (packet) {
+            val dispatchedSubId: Long? = when (packet) {
                 is SubscriptionStreamFrame.Opened -> invalidReply("Received duplicate multiplexed Opened frame")
                 is SubscriptionStreamFrame.Snapshot -> {
-                    val sub = subs[packet.subId] ?: return
-                    if (sub.conflatable) {
-                        sub.latestConflated = MuxPayload.Snapshot(packet.value)
-                        sub.wake.trySend(Unit)
-                    } else if (sub.orderedQueue.size >= MaxOrderedSubQueueSize) {
-                        evictOverflowedLocked(sub, sentOnStream)
-                        needWakeUpdater = true
-                    } else {
-                        sub.orderedQueue.addLast(MuxPayload.Snapshot(packet.value))
-                        sub.wake.trySend(Unit)
+                    val sub = subs[packet.subId]
+                    if (sub != null) {
+                        if (sub.conflatable) {
+                            sub.latestConflated = MuxPayload.Snapshot(packet.value)
+                            sub.wake.trySend(Unit)
+                        } else if (sub.orderedQueue.size >= MaxOrderedSubQueueSize) {
+                            evictOverflowedLocked(sub, sentOnStream)
+                            needWakeUpdater = true
+                        } else {
+                            sub.orderedQueue.addLast(MuxPayload.Snapshot(packet.value))
+                            sub.wake.trySend(Unit)
+                        }
                     }
+                    packet.subId
                 }
                 is SubscriptionStreamFrame.Text -> {
-                    val sub = subs[packet.subId] ?: return
-                    if (sub.conflatable) invalidReply("Received text for a multiplexed snapshot subscription")
-                    if (sub.orderedQueue.size >= MaxOrderedSubQueueSize) {
-                        evictOverflowedLocked(sub, sentOnStream)
-                        needWakeUpdater = true
-                    } else {
-                        sub.orderedQueue.addLast(MuxPayload.Text(packet.text))
-                        sub.wake.trySend(Unit)
+                    val sub = subs[packet.subId]
+                    if (sub != null) {
+                        if (sub.conflatable) invalidReply("Received text for a multiplexed snapshot subscription")
+                        if (sub.orderedQueue.size >= MaxOrderedSubQueueSize) {
+                            evictOverflowedLocked(sub, sentOnStream)
+                            needWakeUpdater = true
+                        } else {
+                            sub.orderedQueue.addLast(MuxPayload.Text(packet.text))
+                            sub.wake.trySend(Unit)
+                        }
                     }
+                    packet.subId
                 }
                 is SubscriptionStreamFrame.SubEof -> {
                     sentOnStream.remove(packet.subId)
-                    val sub = subs.remove(packet.subId) ?: return
-                    sub.terminal = MuxTerminal.Eof
-                    sub.wake.trySend(Unit)
-                    sub.closeWake()
+                    val sub = subs.remove(packet.subId)
+                    if (sub != null) {
+                        sub.terminal = MuxTerminal.Eof
+                        sub.wake.trySend(Unit)
+                        sub.closeWake()
+                    }
+                    packet.subId
                 }
                 is SubscriptionStreamFrame.SubError -> {
                     sentOnStream.remove(packet.subId)
-                    val sub = subs.remove(packet.subId) ?: return
-                    sub.terminal = MuxTerminal.SubError(packet.error)
-                    sub.wake.trySend(Unit)
-                    sub.closeWake()
+                    val sub = subs.remove(packet.subId)
+                    if (sub != null) {
+                        sub.terminal = MuxTerminal.SubError(packet.error)
+                        sub.wake.trySend(Unit)
+                        sub.closeWake()
+                    }
+                    packet.subId
+                }
+            }
+            if (broadcastKeepalive) {
+                for ((id, other) in subs) {
+                    if (id != dispatchedSubId) {
+                        other.keepalivePending = true
+                        other.wake.trySend(Unit)
+                    }
                 }
             }
         }

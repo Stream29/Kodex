@@ -62,6 +62,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 private const val SubscriptionMuxRedisRoot: String = "kodex:sse-mux:v1"
 internal const val DefaultStreamRedisTtlMs: Long = 90_000L
@@ -410,16 +411,27 @@ internal class CloudSubscriptionMultiplexer(
                         val firstOpened = pendingOpened
                         pendingOpened = null
                         if (firstOpened != null) firstOpened.use { write(it.bytes) }
-                        val waitInterval = minOf(timing.keepalive, idle)
+                        var lastKeepalive = TimeSource.Monotonic.markNow()
                         while (true) {
+                            if (timing.keepalive < idle && lastKeepalive.elapsedNow() >= timing.keepalive) {
+                                write(muxKeepaliveBytes)
+                                lastKeepalive = TimeSource.Monotonic.markNow()
+                                continue
+                            }
+                            val selectWait = if (timing.keepalive < idle) {
+                                (timing.keepalive - lastKeepalive.elapsedNow()).coerceAtLeast(Duration.ZERO)
+                            } else {
+                                idle
+                            }
                             val next = select {
                                 lease.ended.onAwait { throw BusinessSubscriptionStopped(it) }
                                 outbound.onReceiveCatching { it }
-                                onTimeout(waitInterval.inWholeMilliseconds) { null }
+                                onTimeout(selectWait.inWholeMilliseconds) { null }
                             }
                             if (next == null) {
                                 if (timing.keepalive >= idle) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
                                 write(muxKeepaliveBytes)
+                                lastKeepalive = TimeSource.Monotonic.markNow()
                             } else if (next.isClosed) {
                                 next.exceptionOrNull()?.let { throw it }
                                 observation.finish(BusinessOutcome.Eof, 200)

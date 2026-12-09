@@ -37,8 +37,11 @@ import io.ktor.client.engine.cio.endpoint
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
+import io.ktor.utils.io.readLine
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -522,6 +525,110 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
             } finally {
                 session.closeAll()
                 outbound.close()
+            }
+        }
+    }
+
+    test("emits periodic keepalives even while an active substream continuously emits frames") {
+        coroutineScope {
+            val bgScope = CoroutineScope(coroutineContext + SupervisorJob())
+            val subscriptions = CloudBusinessSubscriptions(
+                bgScope,
+                CloudBackendServerConfig(insecureHttp = true, sseMaxPerCredential = 4),
+            )
+            val multiplexer = CloudSubscriptionMultiplexer()
+            val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
+            val streams = testStreams(stateFlow)
+
+            fun identity(): CloudBusinessIdentity = CloudBusinessIdentity(
+                caller = BusinessCaller.OperatorBearer,
+                credential = BusinessCredential(
+                    key = BusinessCredentialKey.Device("tok_keepalive_mux"),
+                    parentDeviceId = "tok_keepalive_mux",
+                    expiresAt = null,
+                    verify = { true },
+                ),
+            )
+
+            val server = embeddedServer(
+                Jetty,
+                configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } },
+            ) {
+                routing {
+                    post("/api/subscriptions/streams") {
+                        val reqId = call.request.headers[HttpHeaders.XRequestId] ?: UUID.randomUUID().toString()
+                        call.response.header(HttpHeaders.XRequestId, reqId)
+                        call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
+                        val openSpec = GlobalBusinessRoutes.openSubscriptionStream
+                        val obs = BusinessObservation(openSpec, reqId) {}
+                        val id = identity()
+                        val body = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), call.receiveText())
+                        val ctx = CloudBusinessCall(obs, id) { error("Unused legacy services") }
+                        subscriptions.registered(checkNotNull(id.credential), 10.seconds) { lease ->
+                            multiplexer.serveStream(
+                                call = call,
+                                spec = openSpec,
+                                observation = obs,
+                                subscriptions = subscriptions,
+                                lease = lease,
+                                timing = BusinessIoTiming(keepalive = 150.milliseconds),
+                                context = ctx,
+                                initialRequest = body,
+                                lookupStreamById = streams::get,
+                            )
+                        }
+                    }
+                }
+            }
+            server.start(wait = false)
+            val port = server.engine.resolvedConnectors().single().port
+            val client = HttpClient(CIO)
+            try {
+                var snapshotFrames = 0
+                var keepaliveFrames = 0
+                val payload = BusinessJson.encode(
+                    OpenSubscriptionStreamRequest.serializer(),
+                    OpenSubscriptionStreamRequest(
+                        listOf(
+                            BusinessSubscriptionItem(
+                                subId = 1L,
+                                requestId = UUID.randomUUID().toString(),
+                                target = BusinessSubscriptionTarget(GlobalBusinessRoutes.unifiedSessionCatalogNonce.id),
+                            ),
+                        ),
+                    ),
+                )
+                withTimeout(5.seconds) {
+                    client.preparePost("http://127.0.0.1:$port/api/subscriptions/streams") {
+                        contentType(ContentType.Application.Json)
+                        setBody(payload)
+                    }.execute { response ->
+                        assertEquals(HttpStatusCode.OK, response.status)
+                        val channel = response.bodyAsChannel()
+                        val deadline = TimeSource.Monotonic.markNow() + 650.milliseconds
+                        while (deadline.elapsedNow() < 0.milliseconds && (keepaliveFrames < 2 || snapshotFrames < 5)) {
+                            val line = channel.readLine() ?: break
+                            when {
+                                line == ": keepalive" -> keepaliveFrames++
+                                line == "event: snapshot" -> snapshotFrames++
+                            }
+                        }
+                    }
+                }
+                assertTrue(
+                    snapshotFrames >= 5,
+                    "Expected continuous fast substream frames (40ms interval), got $snapshotFrames",
+                )
+                assertTrue(
+                    keepaliveFrames >= 2,
+                    "Expected periodic : keepalive frames (150ms interval) despite busy outbound traffic, got $keepaliveFrames",
+                )
+            } finally {
+                client.close()
+                subscriptions.stop()
+                multiplexer.close()
+                bgScope.cancel()
+                server.stop(100, 1_000)
             }
         }
     }

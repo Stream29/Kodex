@@ -29,6 +29,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
@@ -42,6 +43,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertContains
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 class MultiplexedBusinessHttpClientTest {
     private val streamRef = SubscriptionStreamRef("AAAAAAAAAAAAAAAAAAAAAA")
@@ -374,6 +376,150 @@ class MultiplexedBusinessHttpClientTest {
             } finally {
                 jobs.forEach { it.cancel() }
             }
+        }
+    }
+
+    @Test
+    fun idleSiblingSurvivesActiveSiblingTrafficBeyondStreamIdleTimeoutWithoutKeepalive() = runTest {
+        val sseFrames = Channel<String>(Channel.UNLIMITED)
+        var openCount = 0
+        var updateCount = 0
+        val idleSubId = CompletableDeferred<Long>()
+        val activeSubId = CompletableDeferred<Long>()
+
+        suspend fun emitMux(frame: SubscriptionStreamFrame) {
+            sseFrames.send(frame(frame))
+        }
+
+        suspend fun register(item: BusinessSubscriptionItem) {
+            when (item.target.routeId) {
+                GlobalBusinessRoutes.getProvidersFlow.id -> {
+                    idleSubId.complete(item.subId)
+                    emitMux(
+                        SubscriptionStreamFrame.Snapshot(
+                            item.subId,
+                            BusinessJson.encodeToElement(GlobalBusinessRoutes.getProvidersFlow.responseSerializer, emptyList()),
+                        ),
+                    )
+                }
+                AgentBusinessRoutes.getCacheNonceFlow.id -> {
+                    activeSubId.complete(item.subId)
+                    emitMux(
+                        SubscriptionStreamFrame.Snapshot(
+                            item.subId,
+                            BusinessJson.encodeToElement(AgentBusinessRoutes.getCacheNonceFlow.responseSerializer, 0L),
+                        ),
+                    )
+                }
+                else -> error("Unexpected routeId: ${item.target.routeId}")
+            }
+        }
+
+        val transport = object : BusinessHttpTransport {
+            override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
+                return when (request.target) {
+                    "/api/subscriptions/streams" -> {
+                        openCount++
+                        val openReq = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
+                        emitMux(SubscriptionStreamFrame.Opened(streamRef))
+                        for (item in openReq.subscriptions) register(item)
+                        StreamingReply(200, BusinessSseContentType, request.requestId, sseFrames)
+                    }
+                    "/api/subscriptions/streams/${streamRef.value}/update" -> {
+                        updateCount++
+                        val upd = BusinessJson.decode(UpdateSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
+                        for (item in upd.subscribe) register(item)
+                        StaticReply(204, null, request.requestId, ByteArray(0))
+                    }
+                    else -> error("Unexpected target: ${request.target}")
+                }
+            }
+        }
+
+        withMultiplexedBusinessHttpClient(transport) { http ->
+            val attempts = http as SessionHttpAttempts
+            val idleFirst = CompletableDeferred<Unit>()
+            val idleSecond = CompletableDeferred<Unit>()
+            var idleEmissionCount = 0
+            val idleJob = launch {
+                attempts.observeOnce(GlobalBusinessRoutes.getProvidersFlow, Unit, Unit) {}.collect {
+                    idleEmissionCount++
+                    if (idleEmissionCount == 1) idleFirst.complete(Unit)
+                    if (idleEmissionCount == 2) idleSecond.complete(Unit)
+                }
+            }
+            val activeSeen = CompletableDeferred<Long>()
+            var lastActive = -1L
+            val activeJob = launch {
+                attempts.observeOnce(AgentBusinessRoutes.getCacheNonceFlow, BusinessParameters.Agent(agentId), Unit) {}.collect {
+                    lastActive = it
+                    if (it == 7L) activeSeen.complete(it)
+                }
+            }
+            try {
+                idleFirst.await()
+                val activeId = activeSubId.await()
+                val idleId = idleSubId.await()
+                // Drive the active sibling every 10s for 70s (> 45s streamIdleTimeout) with ZERO keepalives.
+                for (seq in 1L..7L) {
+                    delay(10.seconds)
+                    emitMux(
+                        SubscriptionStreamFrame.Snapshot(
+                            activeId,
+                            BusinessJson.encodeToElement(AgentBusinessRoutes.getCacheNonceFlow.responseSerializer, seq),
+                        ),
+                    )
+                }
+                assertEquals(7L, activeSeen.await())
+                assertTrue(idleJob.isActive, "Idle sibling must not time out while physical G82 stream is active")
+                // Verify the idle sibling still receives frames on the original stream with zero reconnects.
+                emitMux(
+                    SubscriptionStreamFrame.Snapshot(
+                        idleId,
+                        BusinessJson.encodeToElement(GlobalBusinessRoutes.getProvidersFlow.responseSerializer, emptyList()),
+                    ),
+                )
+                idleSecond.await()
+                assertEquals(1, openCount)
+                assertTrue(updateCount <= 1, "Expected at most 1 initial G83 update, got $updateCount")
+            } finally {
+                idleJob.cancelAndJoin()
+                activeJob.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun stalledPhysicalStreamStillTimesOutReadyMultiplexedSubscription() = runTest {
+        val sseFrames = Channel<String>(Channel.UNLIMITED)
+        val transport = object : BusinessHttpTransport {
+            override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
+                val openReq = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
+                val sub = openReq.subscriptions.single()
+                sseFrames.trySend(frame(SubscriptionStreamFrame.Opened(streamRef)))
+                sseFrames.trySend(
+                    frame(
+                        SubscriptionStreamFrame.Snapshot(
+                            sub.subId,
+                            BusinessJson.encodeToElement(GlobalBusinessRoutes.getProvidersFlow.responseSerializer, emptyList()),
+                        ),
+                    ),
+                )
+                return StreamingReply(200, BusinessSseContentType, request.requestId, sseFrames)
+            }
+        }
+
+        withMultiplexedBusinessHttpClient(transport) { http ->
+            val attempts = http as SessionHttpAttempts
+            val received = mutableListOf<Int>()
+            val failure = assertFailsWith<BusinessCallException> {
+                attempts.observeOnce(GlobalBusinessRoutes.getProvidersFlow, Unit, Unit) {}.collect {
+                    received += it.size
+                }
+            }
+            assertEquals(listOf(0), received)
+            assertEquals(BusinessCallFailure.Transient, failure.failure)
+            assertContains(failure.message.orEmpty(), "Timed out after")
         }
     }
 
