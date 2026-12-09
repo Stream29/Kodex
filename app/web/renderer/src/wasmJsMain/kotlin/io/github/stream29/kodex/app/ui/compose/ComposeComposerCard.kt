@@ -59,7 +59,6 @@ internal fun ComposeComposerCard(
     showEditor: Boolean = true,
     editor: @Composable () -> Unit,
     trailingAction: (@Composable () -> Unit)? = null,
-    footer: (@Composable () -> Unit)? = null,
 ) {
     val localFocus = rememberUiEditorFocusHandle()
     val effectiveFocus = focusHandle ?: localFocus
@@ -121,7 +120,6 @@ internal fun ComposeComposerCard(
                     trailingAction()
                 }
             }
-            footer?.invoke()
         }
     }
 }

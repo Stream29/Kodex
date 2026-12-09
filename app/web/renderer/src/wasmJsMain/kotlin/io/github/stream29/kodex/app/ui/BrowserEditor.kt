@@ -43,6 +43,8 @@ import org.w3c.dom.events.KeyboardEvent
 import kotlin.math.roundToInt
 import kotlin.js.js
 
+internal val LocalBrowserEditorSendHint = compositionLocalOf { false }
+
 @OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun BrowserUiEditor(
@@ -65,7 +67,8 @@ internal fun BrowserUiEditor(
     val submit by rememberUpdatedState(onSubmit)
     val obscured = isUiEditorObscured()
     val interactive = enabled && !obscured
-    val policy by rememberUpdatedState(EditorPolicy(interactive, readOnly, multiline, submitKey))
+    val sendHint = LocalBrowserEditorSendHint.current
+    val policy by rememberUpdatedState(EditorPolicy(interactive, readOnly, multiline, submitKey, sendHint))
     val bridge = remember { BrowserEditorBridge() }
     val focus = remember { FocusRequester() }
     BindUiEditorFocus {
@@ -158,8 +161,16 @@ internal fun BrowserUiEditor(
                             bridge.rememberCanvasForRelease(this)
                             if (!bridge.composeFocused) focus.requestFocus()
                         }
-                        oninput = { bridge.publish(this, change); scheduleMeasure() }
-                        onkeyup = { bridge.publish(this, change) }
+                        onblur = { bridge.releaseEnter() }
+                        oninput = {
+                            bridge.releaseEnter()
+                            bridge.publish(this, change)
+                            scheduleMeasure()
+                        }
+                        onkeyup = { event ->
+                            if (event.key == "Enter") bridge.releaseEnter()
+                            bridge.publish(this, change)
+                        }
                         onselect = { bridge.publish(this, change) }
                         addEventListener("selectionchange", { bridge.publish(this, change) })
                         addEventListener("compositionstart", { bridge.composing = true })
@@ -183,26 +194,14 @@ internal fun BrowserUiEditor(
                                     event.preventDefault()
                                     if (nativeFocused()) focusCanvas()
                                 }
-                            } else if (event.key == "Enter" && current.enabled && !current.readOnly &&
-                                !bridge.composing && !event.isComposing && event.keyCode != 229
-                            ) {
-                                val command = !event.altKey && !event.metaKey && !event.shiftKey &&
-                                    event.ctrlKey == (current.submitKey == SubmitKey.CtrlEnter)
-                                val newline = current.multiline && !event.ctrlKey && !event.altKey && !event.metaKey &&
-                                    event.shiftKey == (current.submitKey == SubmitKey.Enter)
-                                if (command) {
-                                    event.preventDefault()
-                                    bridge.publish(this, change)
-                                    submit(value, activeCursor())
-                                } else if (!newline) {
-                                    event.preventDefault()
-                                }
+                            } else {
+                                bridge.routeEnter(event, this, current, change, submit)
                             }
                         }
                     }
                 },
                 update = { input ->
-                    configureBrowserEditorInteraction(input, enabled, obscured)
+                    configureBrowserEditorInteraction(input, enabled, obscured, sendHint)
                     input.readOnly = readOnly
                     input.rows = rows
                     input.wrap = if (multiline) "soft" else "off"
@@ -223,6 +222,7 @@ internal fun BrowserUiEditor(
                     nativeInput = null
                     input.oninput = null
                     input.onfocus = null
+                    input.onblur = null
                     input.onkeyup = null
                     input.onselect = null
                     input.onkeydown = null
@@ -264,7 +264,9 @@ private fun rememberBrowserEditorBackAction(): (() -> Unit)? {
     return remember(input) { input?.let { { it.backCompleted() } } }
 }
 
-internal fun configureBrowserEditorInteraction(input: HTMLTextAreaElement, enabled: Boolean, obscured: Boolean) {
+internal fun configureBrowserEditorInteraction(
+    input: HTMLTextAreaElement, enabled: Boolean, obscured: Boolean, sendHint: Boolean = false,
+) {
     val interactive = enabled && !obscured
     if (!interactive && input.nativeFocused()) input.focusCanvas()
     // The interop placement wrapper is above the canvas as well as its textarea.
@@ -274,11 +276,38 @@ internal fun configureBrowserEditorInteraction(input: HTMLTextAreaElement, enabl
     input.disabled = !interactive
     input.style.visibility = if (obscured) "hidden" else "visible"
     input.setAttribute("aria-hidden", obscured.toString())
+    if (sendHint) input.setAttribute("enterkeyhint", "send") else input.removeAttribute("enterkeyhint")
 }
 
-private data class EditorPolicy(
-    val enabled: Boolean, val readOnly: Boolean, val multiline: Boolean, val submitKey: SubmitKey,
+internal data class EditorPolicy(
+    val enabled: Boolean, val readOnly: Boolean, val multiline: Boolean, val submitKey: SubmitKey, val sendHint: Boolean,
 )
+
+internal enum class EditorEnterAction { Native, Suppress, Submit }
+
+internal fun editorEnterAction(
+    event: KeyboardEvent, policy: EditorPolicy, composing: Boolean, enterSubmitted: Boolean,
+): EditorEnterAction {
+    if (event.key != "Enter" || !policy.enabled || policy.readOnly ||
+        composing || event.isComposing || event.keyCode == 229
+    ) return EditorEnterAction.Native
+    if (policy.sendHint && event.defaultPrevented) return EditorEnterAction.Native
+    if (event.altKey || event.metaKey) return EditorEnterAction.Suppress
+
+    // On Android Chrome + Fcitx5 with enterkeyhint="send", soft Send arrives as an unmodified
+    // keydown(key="Enter", code="", keyCode=13, isComposing=false), whereas scanned physical Enter
+    // carries a non-empty code and Rime candidate confirmation arrives as key="Unidentified", keyCode=229.
+    val softSend = policy.sendHint && event.code.isEmpty() && event.keyCode == 13 &&
+        !event.shiftKey && !event.ctrlKey
+    val submit = softSend || (!event.shiftKey && event.ctrlKey == (policy.submitKey == SubmitKey.CtrlEnter))
+    if (submit) {
+        return if (policy.sendHint && (enterSubmitted || event.repeat)) EditorEnterAction.Suppress
+        else EditorEnterAction.Submit
+    }
+    val newline = policy.multiline && !event.ctrlKey && event.shiftKey == (policy.submitKey == SubmitKey.Enter)
+    return if (newline) EditorEnterAction.Native else EditorEnterAction.Suppress
+}
+
 private class EditorMeasurementFrame {
     // Scheduling is not UI state: observing this token would schedule another measure on every echo.
     var id: Int? = null
@@ -289,6 +318,7 @@ private data class EditorProjection(val text: String, val cursor: Int, val revis
 internal class BrowserEditorBridge {
     var composing = false
     private var alive = true
+    private var enterReleaseTask: Int? = null
     private var external: EditorProjection? = null
     private var acceptedRevision: Long? = null
     private var published: Pair<String, Int>? = null
@@ -326,6 +356,34 @@ internal class BrowserEditorBridge {
         if (current == published) return
         published = current
         change(current.first, current.second)?.let { acceptedRevision = it }
+    }
+
+    fun routeEnter(
+        event: KeyboardEvent, input: HTMLTextAreaElement, policy: EditorPolicy,
+        change: (String, Int) -> Long?, submit: (String, Int) -> Unit,
+    ) {
+        if (!alive) return
+        when (editorEnterAction(event, policy, composing, enterSubmitted = enterReleaseTask != null)) {
+            EditorEnterAction.Native -> Unit
+            EditorEnterAction.Suppress -> event.preventDefault()
+            EditorEnterAction.Submit -> {
+                event.preventDefault()
+                if (policy.sendHint) {
+                    // Some IMEs omit keyup. Suppress duplicates in this turn and allow the next tap.
+                    enterReleaseTask = window.setTimeout({
+                        enterReleaseTask = null
+                        null
+                    }, 0)
+                }
+                publish(input, change)
+                submit(input.value, input.activeCursor())
+            }
+        }
+    }
+
+    fun releaseEnter() {
+        enterReleaseTask?.let(window::clearTimeout)
+        enterReleaseTask = null
     }
 
     fun routeVerticalFocus(
@@ -403,6 +461,7 @@ internal class BrowserEditorBridge {
 
     fun release() {
         alive = false
+        releaseEnter()
         releaseCanvasFocus?.invoke()
         releaseCanvasFocus = null
         focusFrame?.let(window::cancelAnimationFrame)

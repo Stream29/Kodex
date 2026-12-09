@@ -17,10 +17,138 @@ import org.w3c.dom.events.KeyboardEvent
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.cli.settings.SubmitKey
 import kotlinx.browser.document
+import kotlinx.browser.window
 import org.w3c.dom.HTMLTextAreaElement
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import kotlin.test.*
 
 val browserEditorTest by testSuite {
+    test("Enter follows physical shortcut settings and routes soft Send in both modes") {
+        val shiftEnter = EditorPolicy(
+            enabled = true, readOnly = false, multiline = true, submitKey = SubmitKey.Enter, sendHint = true,
+        )
+        val enter = shiftEnter.copy(submitKey = SubmitKey.CtrlEnter)
+        val keys = listOf(enterEditorKey(), enterEditorKey(modifier = "shift"), enterEditorKey(modifier = "ctrl"))
+        assertEquals(
+            listOf(EditorEnterAction.Submit, EditorEnterAction.Native, EditorEnterAction.Suppress),
+            keys.map { editorEnterAction(it, shiftEnter, composing = false, enterSubmitted = false) },
+        )
+        assertEquals(
+            listOf(EditorEnterAction.Native, EditorEnterAction.Suppress, EditorEnterAction.Submit),
+            keys.map { editorEnterAction(it, enter, composing = false, enterSubmitted = false) },
+        )
+        val softSend = enterEditorKey(code = "")
+        assertEquals(EditorEnterAction.Submit, editorEnterAction(softSend, shiftEnter, false, false))
+        assertEquals(EditorEnterAction.Submit, editorEnterAction(softSend, enter, false, false))
+        // Without sendHint (e.g. non-New-Session editors), codeless Enter keeps the configured mapping.
+        assertEquals(EditorEnterAction.Native, editorEnterAction(softSend, enter.copy(sendHint = false), false, false))
+        // Rime candidate confirmation arrives with key="Unidentified", code="", keyCode=229, isComposing=false.
+        val rimeConfirm = unidentifiedImeKey()
+        assertEquals(EditorEnterAction.Native, editorEnterAction(rimeConfirm, shiftEnter, false, false))
+        assertEquals(EditorEnterAction.Native, editorEnterAction(rimeConfirm, enter, false, false))
+    }
+
+    test("Enter leaves IME confirmation and non-editable fields to the browser") {
+        val policy = EditorPolicy(
+            enabled = true, readOnly = false, multiline = true, submitKey = SubmitKey.Enter, sendHint = true,
+        )
+        for (submitKey in SubmitKey.entries) {
+            val current = policy.copy(submitKey = submitKey)
+            val modifier = if (submitKey == SubmitKey.CtrlEnter) "ctrl" else ""
+            val key = enterEditorKey(modifier = modifier)
+            assertEquals(EditorEnterAction.Native, editorEnterAction(key, current.copy(enabled = false), false, false))
+            assertEquals(EditorEnterAction.Native, editorEnterAction(key, current.copy(readOnly = true), false, false))
+            assertEquals(EditorEnterAction.Native, editorEnterAction(key, current, true, false))
+            for (composition in listOf("composing", "229")) {
+                val imeKey = enterEditorKey(modifier = modifier, composition = composition)
+                assertEquals(EditorEnterAction.Native, editorEnterAction(imeKey, current, false, false))
+            }
+        }
+    }
+
+    test("only the scoped textarea hints Send and submits once per Enter key cycle") {
+        softWrapInput { input ->
+            var policy = EditorPolicy(
+                enabled = true, readOnly = false, multiline = true, submitKey = SubmitKey.Enter, sendHint = true,
+            )
+            val bridge = BrowserEditorBridge()
+            val callbacks = mutableListOf<Triple<String, String, Int>>()
+            input.onkeydown = { event ->
+                bridge.routeEnter(event, input, policy, change = { text, cursor ->
+                    callbacks += Triple("change", text, cursor)
+                    null
+                }, submit = { text, cursor -> callbacks += Triple("submit", text, cursor) })
+            }
+            input.onkeyup = { if (it.key == "Enter") bridge.releaseEnter() }
+
+            fun configure(sendHint: Boolean) = configureBrowserEditorInteraction(
+                input, enabled = true, obscured = false, sendHint = sendHint,
+            )
+            configure(false)
+            assertNull(input.getAttribute("enterkeyhint"))
+            configure(true)
+            assertEquals("send", input.getAttribute("enterkeyhint"))
+            input.value = "Latest draft"
+            input.setSelectionRange(6, 6)
+            assertFalse(input.dispatchEvent(enterEditorKey(code = "")))
+            assertFalse(input.dispatchEvent(enterEditorKey(code = "")))
+            assertFalse(input.dispatchEvent(enterEditorKey(code = "", repeat = true)))
+            assertEquals(listOf(Triple("change", "Latest draft", 6), Triple("submit", "Latest draft", 6)), callbacks)
+
+            input.dispatchEvent(enterEditorKey(type = "keyup", code = ""))
+            assertFalse(input.dispatchEvent(enterEditorKey(code = "")))
+            assertEquals(2, callbacks.count { it.first == "submit" })
+            input.dispatchEvent(enterEditorKey(type = "keyup", code = ""))
+            policy = policy.copy(submitKey = SubmitKey.CtrlEnter)
+            assertTrue(input.dispatchEvent(enterEditorKey(code = "Enter")))
+            assertEquals(2, callbacks.count { it.first == "submit" })
+            assertFalse(input.dispatchEvent(enterEditorKey(code = "")))
+            assertEquals(3, callbacks.count { it.first == "submit" })
+            input.dispatchEvent(enterEditorKey(type = "keyup", code = ""))
+            assertFalse(input.dispatchEvent(enterEditorKey(modifier = "ctrl")))
+            assertEquals(4, callbacks.count { it.first == "submit" })
+            configure(false)
+            assertNull(input.getAttribute("enterkeyhint"))
+            bridge.release()
+        }
+    }
+
+    test("Enter can retry in the next browser turn without keyup") {
+        withContext(Dispatchers.Default) {
+            softWrapInput { input ->
+                val policy = EditorPolicy(
+                    enabled = true, readOnly = false, multiline = true, submitKey = SubmitKey.Enter, sendHint = true,
+                )
+                val bridge = BrowserEditorBridge()
+                var submissions = 0
+                input.value = "Retry this draft"
+                input.onkeydown = { event ->
+                    bridge.routeEnter(event, input, policy, change = { _, _ -> null }, submit = { _, _ -> submissions++ })
+                }
+                try {
+                    assertFalse(input.dispatchEvent(enterEditorKey(code = "")))
+                    assertFalse(input.dispatchEvent(enterEditorKey(code = "")))
+                    assertEquals(1, submissions)
+
+                    suspendCoroutine<Unit> { nextTurn ->
+                        window.setTimeout({
+                            nextTurn.resume(Unit)
+                            null
+                        }, 0)
+                    }
+
+                    assertFalse(input.dispatchEvent(enterEditorKey(repeat = true)))
+                    assertEquals(1, submissions)
+                    assertFalse(input.dispatchEvent(enterEditorKey(code = "")))
+                    assertEquals(2, submissions)
+                } finally {
+                    bridge.release()
+                }
+            }
+        }
+    }
+
     test("initial mount focus handle focuses native feedback without autoFocus") {
         withContext(Dispatchers.Default) {
             val ready = CompletableDeferred<Unit>()
@@ -217,7 +345,7 @@ val browserEditorTest by testSuite {
     }
 }
 
-private fun softWrapInput(block: (HTMLTextAreaElement) -> Unit) {
+private inline fun softWrapInput(block: (HTMLTextAreaElement) -> Unit) {
     val input = document.createElement("textarea") as HTMLTextAreaElement
     input.style.cssText = "box-sizing:border-box;width:120px;height:24px;resize:none;" +
         "font:16px/24px monospace;padding:0;border:0"
@@ -242,6 +370,19 @@ private fun verticalEditorKey(key: String, modifier: String = ""): KeyboardEvent
         shiftKey:modifier === "shift", ctrlKey:modifier === "ctrl", altKey:modifier === "alt",
         metaKey:modifier === "meta", isComposing:modifier === "composing", keyCode:modifier === "229" ? 229 : 0}
 )""")
+
+private fun enterEditorKey(
+    modifier: String = "", composition: String = "", code: String = "Enter", type: String = "keydown",
+    repeat: Boolean = false,
+): KeyboardEvent = js("""new KeyboardEvent(type, {
+    key: "Enter", code, bubbles: true, cancelable: true, repeat,
+    shiftKey: modifier === "shift", ctrlKey: modifier === "ctrl",
+    isComposing: composition === "composing", keyCode: composition === "229" ? 229 : 13
+})""")
+
+private fun unidentifiedImeKey(): KeyboardEvent = js("""new KeyboardEvent("keydown", {
+    key: "Unidentified", code: "", bubbles: true, cancelable: true, isComposing: false, keyCode: 229
+})""")
 
 private fun mountEditorFocused(host: HTMLElement): Boolean = js("""(() => {
     function find(root) {

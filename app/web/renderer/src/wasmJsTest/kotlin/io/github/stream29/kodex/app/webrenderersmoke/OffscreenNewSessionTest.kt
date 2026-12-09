@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -16,6 +18,7 @@ import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.BrowserUiRenderer
+import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
 import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
@@ -52,6 +55,7 @@ val offscreenNewSessionTest by testSuite {
             val nativePrompts = mutableListOf<String>()
             val acpSubmissions = mutableListOf<Triple<String, Map<String, String>, String>>()
             val submittedRevisions = mutableListOf<Long>()
+            val finishBuiltInSubmit = CompletableDeferred<Unit>()
             val probe = CompletableDeferred<List<AcpConfigOption>>()
             val acpClients = linkedMapOf(
                 "same-host" to newSessionAcpClient("same-host", "Local client", "desktop-id"),
@@ -101,6 +105,7 @@ val offscreenNewSessionTest by testSuite {
                     val input = composer.state.value
                     if (input.revision != expectedRevision || input.text.isEmpty()) return null
                     nativePrompts += input.text
+                    finishBuiltInSubmit.await()
                     composer.clear(expectedRevision)
                     return open(builtInResult.agentId)
                 }
@@ -155,9 +160,11 @@ val offscreenNewSessionTest by testSuite {
                 }
             }
             val prefs = TestSidebarPreferences(SidebarSettings())
+            val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
+            val editor = DraftRasterEditor()
             val scene = OffscreenScene.create(width = 1100, height = 760) {
-                WithUiRenderer(DraftRasterEditor) {
-                    ComposeApplicationScreen(app, MutableStateFlow(NewLineKey.ShiftEnter), prefs, { throw it }, { false })
+                WithUiRenderer(editor) {
+                    ComposeApplicationScreen(app, newLineKey, prefs, { throw it }, { false })
                 }
             }
             val localTrigger = "Working directory: Desktop: /project"
@@ -172,25 +179,59 @@ val offscreenNewSessionTest by testSuite {
                 scene.settle { scene.hasText("Laptop (Remote client)") && scene.hasText("Desktop (Spare) (offline)") }
             }
             try {
-                scene.settle { scene.hasDescription(localTrigger) && scene.hasText("Start a new session") && hasBuiltInOptions() }
+                scene.settle {
+                    scene.hasDescription(localTrigger) && scene.hasText("Start a new session") &&
+                        hasBuiltInOptions() && editor.current != null
+                }
                 assertTrue(scene.hasDescription("New session configuration"))
-                assertTrue(scene.descriptionNode("Session settings").boundsInWindow.top >= scene.text("Send").boundsInWindow.bottom)
-                assertTrue(scene.descriptionNode(localTrigger).boundsInWindow.top >= scene.text("Send").boundsInWindow.bottom)
-                scene.click("Send")
-                assertTrue(submittedRevisions.isEmpty())
+                val editorBottom = scene.text("Draft: ").boundsInWindow.bottom
+                assertTrue(scene.descriptionNode("Session settings").boundsInWindow.top >= editorBottom)
+                assertTrue(scene.descriptionNode(localTrigger).boundsInWindow.top >= editorBottom)
+                val emptyDraft = assertNotNull(editor.current)
+                assertEquals(SubmitKey.Enter, emptyDraft.submitKey)
+                val emptyRevision = model.composer.state.value.revision
+                emptyDraft.submit()
+                scene.settle { submittedRevisions == listOf(emptyRevision) }
+                assertTrue(nativePrompts.isEmpty())
+                assertTrue(acpSubmissions.isEmpty())
+                assertEquals(ApplicationTabSelection.NewSession, app.navigation.value.selection)
+
                 val builtInRev = model.composer.update("First built-in task", 19)
                 scene.settle { scene.hasText("Draft: First built-in task") }
-                scene.click("Send")
+                val builtInDraft = assertNotNull(editor.current)
+                assertEquals(SubmitKey.Enter, builtInDraft.submitKey)
+                builtInDraft.submit()
+                scene.settle { nativePrompts.size == 1 }
+                builtInDraft.submit()
+                scene.settle { submittedRevisions.size == 3 }
+                assertEquals(listOf("First built-in task"), nativePrompts)
+                finishBuiltInSubmit.complete(Unit)
                 scene.settle { scene.hasText("Created locally") && !scene.hasText("Start a new session") }
                 assertEquals(listOf("First built-in task"), nativePrompts)
-                assertEquals(listOf(builtInRev), submittedRevisions)
+                assertEquals(listOf(emptyRevision, builtInRev, builtInRev), submittedRevisions)
                 scene.clickDescription("New session")
                 scene.settle { scene.hasText("Start a new session") }
                 val input = "Two lines\nof draft"
-                val acpRev = model.composer.update(input, input.length)
+                val acpRev = model.composer.update(input, 4)
                 scene.settle { scene.hasText("Draft: $input") }
+                val beforeToggle = model.composer.state.value
+                newLineKey.value = NewLineKey.Enter
+                scene.settle { editor.current?.submitKey == SubmitKey.CtrlEnter }
+                val afterToggle = assertNotNull(editor.current)
+                assertEquals(input, afterToggle.text)
+                assertEquals(4, afterToggle.cursorOffset)
+                assertEquals(beforeToggle, model.composer.state.value)
                 assertFalse(scene.hasText("New ACP"))
                 assertFalse(scene.hasText("Laptop (Remote client)"))
+
+                val onlineWorkspace = location.value
+                location.value = NewSessionWorkspace(WorkspaceTarget.BuiltIn("offline"), "/offline")
+                afterToggle.submit()
+                scene.settle { editor.current == null && scene.hasText("Select an online workspace to send.") }
+                assertEquals(listOf(emptyRevision, builtInRev, builtInRev), submittedRevisions)
+                assertEquals(beforeToggle, model.composer.state.value)
+                location.value = onlineWorkspace
+                scene.settle { scene.hasDescription(localTrigger) && scene.hasText("Draft: $input") }
 
                 openLocalChoices()
                 scene.click("Desktop (Spare) (offline)")
@@ -227,11 +268,17 @@ val offscreenNewSessionTest by testSuite {
                 scene.clickDescription("Style: Brief")
                 scene.settle { scene.hasDescription("Style: Full") }
                 scene.clickDescription("Style: Full")
-                scene.settle { model.acpConfiguration.value?.configOverrides == mapOf("style" to "full") }
-                scene.click("Send")
-                scene.settle { scene.hasText("Created via ACP") && !scene.hasText("Start a new session") }
+                scene.settle("ACP style override") {
+                    model.acpConfiguration.value?.configOverrides == mapOf("style" to "full")
+                }
+                val acpDraft = assertNotNull(editor.current)
+                assertEquals(SubmitKey.CtrlEnter, acpDraft.submitKey)
+                acpDraft.submit()
+                scene.settle("ACP editor callback") { submittedRevisions.size == 4 }
+                scene.settle("ACP submission") { acpSubmissions.isNotEmpty() }
+                scene.settle("ACP tab opens") { scene.hasText("Created via ACP") && !scene.hasText("Start a new session") }
                 assertEquals(listOf(Triple("remote", mapOf("style" to "full"), input)), acpSubmissions)
-                assertEquals(listOf(builtInRev, acpRev), submittedRevisions)
+                assertEquals(listOf(emptyRevision, builtInRev, builtInRev, acpRev), submittedRevisions)
             } finally {
                 scene.close()
                 settings.root.close()
@@ -242,7 +289,19 @@ val offscreenNewSessionTest by testSuite {
     }
 }
 
-private object DraftRasterEditor : UiRenderer by BrowserUiRenderer {
+private class DraftRasterEditor : UiRenderer by BrowserUiRenderer {
+    data class Draft(
+        val text: String,
+        val cursorOffset: Int,
+        val submitKey: SubmitKey,
+        val onSubmit: (String, Int) -> Unit,
+    ) {
+        fun submit() = onSubmit(text, cursorOffset)
+    }
+
+    var current: Draft? = null
+        private set
+
     @Composable
     override fun UiEditor(
         text: String, cursorOffset: Int, onChange: (String, Int) -> Long?, onSubmit: (String, Int) -> Unit,
@@ -251,6 +310,9 @@ private object DraftRasterEditor : UiRenderer by BrowserUiRenderer {
     ) {
         assertTrue(multiline)
         assertEquals(6, maximumLines)
+        assertTrue(LocalBrowserEditorSendHint.current)
+        SideEffect { current = Draft(text, cursorOffset, submitKey, onSubmit) }
+        DisposableEffect(Unit) { onDispose { current = null } }
         androidx.compose.material3.Text("Draft: $text")
     }
 }
@@ -307,7 +369,7 @@ private fun newSessionWebPicker(owner: CoroutineScope, path: String?, envId: Str
         override suspend fun load(directory: String): DirectoryPickerLoadResult {
             val review = "$home/review"
             return when (directory) {
-                home -> DirectoryPickerLoadResult.Success(
+                "~", home -> DirectoryPickerLoadResult.Success(
                     DirectoryPickerListing(home, listOf(review), "/$envId", mapOf(review to "review")),
                 )
                 review -> DirectoryPickerLoadResult.Success(

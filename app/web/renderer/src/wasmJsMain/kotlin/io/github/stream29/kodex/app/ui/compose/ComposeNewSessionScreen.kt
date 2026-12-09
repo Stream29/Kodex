@@ -17,8 +17,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.session.contract.AcpNewSessionConfiguration
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
-import io.github.stream29.kodex.app.ui.UiAction
-import io.github.stream29.kodex.app.ui.UiActionRole
+import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
@@ -58,13 +57,12 @@ internal fun ComposeNewSessionScreen(
             } else {
                 val workspace = viewModel.workspace?.collectAsState()?.value
                 val selectedId = workspace?.environmentId ?: viewModel.environmentId.collectAsState().value
-                val composerState by viewModel.composer.state.collectAsState()
                 val targets by viewModel.workspaceTargets.collectAsState()
                 val target = workspace?.selectedTarget ?: WorkspaceTarget.BuiltIn(selectedId)
                 val selectedOnline = targets.firstOrNull { it.target == target }?.online ?: (target is WorkspaceTarget.BuiltIn && environments.any {
                     it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId
                 })
-                fun submitRevision(revision: Long) {
+                val submitRevision: (Long) -> Unit = { revision ->
                     if (selectedOnline && (viewModel.workspace?.value?.selectedTarget ?: WorkspaceTarget.BuiltIn(viewModel.environmentId.value)) ==
                         target) onSubmit(revision)
                 }
@@ -78,25 +76,8 @@ internal fun ComposeNewSessionScreen(
                     variant = ComposerCardVariant.Hero,
                     showEditor = selectedOnline,
                     editor = {
-                        NewSessionDraft(viewModel.composer, newLineKey, onSubmit = ::submitRevision)
-                    },
-                    footer = {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                newSessionShortcutHint(newLineKey),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.outline,
-                            )
-                            UiAction(
-                                label = "Send",
-                                enabled = selectedOnline && composerState.text.isNotEmpty(),
-                                role = UiActionRole.Primary,
-                                onClick = { submitRevision(composerState.revision) },
-                            )
+                        CompositionLocalProvider(LocalBrowserEditorSendHint provides true) {
+                            NewSessionDraft(viewModel.composer, newLineKey, onSubmit = submitRevision)
                         }
                     },
                 )
@@ -142,11 +123,6 @@ internal fun ComposeNewSessionScreen(
             }
         }
     }
-}
-
-private fun newSessionShortcutHint(newLineKey: NewLineKey): String = when (newLineKey) {
-    NewLineKey.ShiftEnter -> "Enter to send, Shift+Enter for newline"
-    NewLineKey.Enter -> "Ctrl+Enter to send, Enter for newline"
 }
 
 @Composable
