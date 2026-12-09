@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
@@ -10,6 +11,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ContentItem
@@ -28,11 +31,13 @@ import kotlinx.coroutines.job
 
 internal class BackendSubagentSpawner(
     private val repository: KodexSessionRepository,
-    private val models: () -> List<ModelInfo>,
+    private val models: (providerId: String?) -> List<ModelInfo>,
     private val allocate: suspend (AgentId, KodexAgentSession) -> StoredAgent,
     private val discardUninitialized: suspend (AgentId) -> Boolean,
     private val record: suspend (KodexAgentSession, StableSubagentCreatedEvent) -> Unit,
     private val submit: suspend (KodexAgentSession, List<ContentItem>) -> Unit,
+    private val providerStore: BackendProviderStore? = null,
+    private val acpClientConfigService: AcpClientConfigService? = null,
     private val validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult? = { _, _ -> null },
     private val getEnvironmentDescriptor: suspend (String) -> EnvironmentDescriptor? = { null },
 ) {
@@ -88,9 +93,18 @@ internal class BackendSubagentSpawner(
         var directoryFailure: DirectoryQueryFailure? = null
         val settings = when (val decision = decideSubagentCreation(
             parent = parentSettings,
+            environmentId = sessionEnvId,
             modelOverride = request.model,
             effortOverride = request.reasoningEffort,
             directoryOverride = request.workingDirectory,
+            providerIdOverride = request.providerId?.trim()?.takeIf(String::isNotEmpty),
+            acpClientConfigIdOverride = request.acpClientConfigId?.trim()?.takeIf(String::isNotEmpty),
+            acpConfigOverrides = request.acpConfigOverrides,
+            defaultProviderId = { providerStore?.defaultLlmProviderId() },
+            hasLlmProvider = { id ->
+                providerStore?.getProviderRecord(id)?.let { ProviderCapability.Llm in it.capabilities } ?: true
+            },
+            resolveAcpClientConfig = { id -> acpClientConfigService?.getClientConfig(id) },
             models = models,
             resolveDirectory = { value, _ ->
                 val result = validateEnvironmentDirectory(

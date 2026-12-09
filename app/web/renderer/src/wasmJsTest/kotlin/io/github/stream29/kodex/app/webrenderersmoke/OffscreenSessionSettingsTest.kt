@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.webrenderersmoke
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.*
@@ -10,12 +12,15 @@ import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
 import io.github.stream29.kodex.cli.sessionsettings.*
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.io.files.Path
 import kotlin.test.*
+import kotlin.time.Instant
 
 val offscreenSessionSettingsTest by testSuite {
     test("session panel keeps identity and canonical four field writes bound to displayed target") { sessionSettingsScene { source, child, _ ->
@@ -41,11 +46,12 @@ val offscreenSessionSettingsTest by testSuite {
             scene.settle { scene.hasDescription("Questions: no question") }
             scene.clickDescription("Questions: no question")
             scene.settle { source.writes.size == 4 }
-            val initial = source.snapshot.configuration
+            val initial = source.snapshot.settings
+            val initialRunner = initial.runner as AgentRunnerSettings.Responses
             assertEquals(listOf(
-                0L to initial.copy(model = OpenAiModelId("catalog-b")),
-                0L to initial.copy(reasoningEffort = ReasoningEffort.Max),
-                0L to initial.copy(serviceTier = ServiceTier.Ultrafast),
+                0L to initial.copy(runner = initialRunner.copy(model = OpenAiModelId("catalog-b"))),
+                0L to initial.copy(runner = initialRunner.copy(reasoning = Reasoning(effort = ReasoningEffort.Max))),
+                0L to initial.copy(runner = initialRunner.copy(serviceTier = ServiceTier.Ultrafast)),
                 0L to initial.copy(requestUserInputMode = RequestUserInputMode.NoQuestion),
             ), source.writes)
             assertTrue(scene.hasDescription("Model: orphan"))
@@ -148,9 +154,9 @@ private suspend fun sessionSettingsScene(
     val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
     val child = createSessionSettingsViewModel(
         SessionSettingsDependencies(
-            source,
-            MutableStateFlow(listOf(ModelInfo(OpenAiModelId("catalog-a"), "A"), ModelInfo(OpenAiModelId("catalog-b"), "B"))),
-            createDirectoryPicker = { SettingsDirectoryFixture(it).also(browsers::add) },
+            source = source,
+            providerCatalogs = DefaultsPorts().providerCatalogs,
+            createDirectoryPicker = { _, path -> SettingsDirectoryFixture(path).also(browsers::add) },
             reportUnhandledError = { failure, _ -> throw AssertionError("Unexpected settings failure", failure) },
         ), owner,
     )
@@ -159,18 +165,47 @@ private suspend fun sessionSettingsScene(
 
 internal class SessionSettingsSource : SessionSettingsDataSource {
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Available(
-        SessionSettingsSnapshot(0, "Target", SessionSettingsConfiguration(
-            OpenAiModelId("orphan"), "/fixture", ReasoningEffort.Custom("provider-effort"),
-            ServiceTier.Default, RequestUserInputMode.AskUser,
-        ), editable = true),
+        SessionSettingsSnapshot(
+            revision = 0,
+            sessionName = "Target",
+            settings = KodexAgentSettings(
+                environmentId = "local",
+                cwd = "/fixture",
+                name = "Target",
+                runner = AgentRunnerSettings.Responses(
+                    model = OpenAiModelId("orphan"),
+                    reasoning = Reasoning(effort = ReasoningEffort.Custom("provider-effort")),
+                    serviceTier = ServiceTier.Default,
+                ),
+                requestUserInputMode = RequestUserInputMode.AskUser,
+            ),
+            editable = true,
+        ),
     ))
     val snapshot get() = (state.value as SessionSettingsDataState.Available).snapshot
-    val writes = mutableListOf<Pair<Long, SessionSettingsConfiguration>>()
+    val writes = mutableListOf<Pair<Long, KodexAgentSettings>>()
     var closes = 0
     fun publish(snapshot: SessionSettingsSnapshot) { state.value = SessionSettingsDataState.Available(snapshot) }
-    override suspend fun tryUpdateConfiguration(expectedRevision: Long, configuration: SessionSettingsConfiguration): Boolean {
-        writes += expectedRevision to configuration
+    override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean {
+        writes += expectedRevision to settings
         return true
+    }
+    override suspend fun tryReconfigureExecution(
+        expectedRevision: Long,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult {
+        val current = snapshot.settings
+        val updated = current.copy(
+            environmentId = request.targetEnvironmentId,
+            cwd = request.targetCwd,
+            runner = request.targetRunner,
+        )
+        writes += expectedRevision to updated
+        return ReconfigureAgentExecutionResult.Updated(
+            commitIndex = 1,
+            workspace = AgentWorkspaceSnapshot(updated.environmentId, updated.cwd),
+            runner = updated.runner,
+        )
     }
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean =
         error("Rename should not be submitted in this scene")

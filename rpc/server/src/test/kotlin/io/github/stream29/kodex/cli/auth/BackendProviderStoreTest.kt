@@ -1,0 +1,392 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.cli.auth
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderHealth
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.settings.UnifiedSettings
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.OpenAiAuthState
+import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
+import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
+import io.github.stream29.kodex.openai.OpenAiLoginError
+import io.github.stream29.kodex.openai.OpenAiLoginResult
+import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
+import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
+import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
+import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
+import io.github.stream29.kodex.rpc.server.defaultBackendSettings
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlin.io.encoding.Base64
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Instant
+
+val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("ProviderRepository enforces capability upper bounds, unique labels, and protocol restrictions") {
+        val now = Instant.parse("2026-12-08T00:00:00Z")
+        val repo = InMemoryProviderRepository()
+
+        // CodexApi rejects WebSearch capability (upper bound is {Llm, Image}) and empty capabilities.
+        assertFailsWith<IllegalArgumentException> {
+            UpsertCodexApiProviderRequest(
+                label = "bad-codex-api",
+                baseUrl = "https://api.example.test/v1",
+                apiKey = "sk-secret-key-123456",
+                capabilities = setOf(ProviderCapability.Llm, ProviderCapability.WebSearch),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            UpsertCodexApiProviderRequest(
+                label = "empty-caps",
+                baseUrl = "https://api.example.test/v1",
+                apiKey = "sk-secret-key-123456",
+                capabilities = emptySet(),
+            )
+        }
+
+        // Valid CodexApi with Llm + Image succeeds and masks API key in summary.
+        val created = assertIs<ProviderMutationResult.Success>(
+            repo.upsertCodexApi(
+                UpsertCodexApiProviderRequest(
+                    label = "proxy-api",
+                    baseUrl = "https://api.example.test/v1",
+                    apiKey = "sk-test-secret-abcdef",
+                    capabilities = setOf(ProviderCapability.Llm, ProviderCapability.Image),
+                    compactionStrategy = ProviderCompactionStrategy.LocalSummary(),
+                ),
+                now,
+            ),
+        ).record
+        assertEquals(ProviderProtocol.CodexApi, created.protocol)
+        val summary = created.toSummary()
+        assertFalse("sk-test-secret-abcdef" in summary.toString())
+        assertTrue(summary.apiKeyMasked!!.endsWith("cdef"))
+
+        // Duplicate label rejected on create and update.
+        assertEquals(
+            ProviderMutationResult.LabelConflict,
+            repo.upsertCodexApi(
+                UpsertCodexApiProviderRequest(
+                    label = "proxy-api",
+                    baseUrl = "https://api2.example.test/v1",
+                    apiKey = "sk-other-key-999999",
+                    capabilities = setOf(ProviderCapability.Llm),
+                ),
+                now,
+            ),
+        )
+
+        // Updating CodexApi to include WebSearch is also rejected.
+        assertIs<ProviderMutationResult.Invalid>(
+            repo.updateProvider(
+                UpdateProviderRequest(
+                    id = created.id,
+                    capabilities = setOf(ProviderCapability.Llm, ProviderCapability.WebSearch),
+                ),
+                now,
+            ),
+        )
+
+        // ChatGptOAuth allows all three capabilities, but rejects custom baseUrl/apiKey on update.
+        val oauth = assertIs<ProviderMutationResult.Success>(
+            repo.createOAuth(
+                id = "oauth-1",
+                label = "work-oauth",
+                payload = CredentialWritePayload.fromTokens(
+                    providerTokens("acct-1", "work@example.com", "plus", "acc-1", "ref-1", now + 2.hours),
+                    now,
+                ),
+                now = now,
+            ),
+        ).record
+        assertEquals(
+            setOf(ProviderCapability.Llm, ProviderCapability.WebSearch, ProviderCapability.Image),
+            oauth.capabilities,
+        )
+        assertIs<ProviderMutationResult.Invalid>(
+            repo.updateProvider(UpdateProviderRequest(id = oauth.id, baseUrl = "https://custom.invalid"), now),
+        )
+        assertIs<ProviderMutationResult.Invalid>(
+            repo.updateProvider(UpdateProviderRequest(id = oauth.id, apiKey = "sk-invalid"), now),
+        )
+    }
+
+    test("reference closure clears toolRouting on delete/disable and deterministically falls back newSession and sessionTitle") {
+        coroutineScope {
+            val clock = MutableClock(Instant.parse("2026-12-08T00:00:00Z"))
+            val repo = InMemoryProviderRepository()
+            val unified = UnifiedSettingsStore.open(InMemoryUnifiedSettingsPersistence(), defaultBackendSettings())
+            val store = BackendProviderStore(
+                owner = this,
+                repository = repo,
+                settingsStore = unified.backendStore,
+                loginClient = ControlledRefreshLoginClient(),
+                openAiClient = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } },
+                clock = clock,
+                waitMaintenance = { awaitCancellation() },
+            )
+            try {
+                store.start()
+
+                // First OAuth provider binds empty defaults (webSearch, image, newSession, sessionTitle).
+                val p1 = store.commitOAuthLogin(
+                    OpenAiOAuthTarget.CreateNew("p1-oauth"),
+                    providerTokens("acct-1", "p1@example.com", "plus", "acc-1", "ref-1", clock.now() + 2.hours),
+                )
+                // Second provider (CodexApi with Llm + Image) created afterwards.
+                clock.current += 1.hours
+                val p2 = store.upsertCodexApiProvider(
+                    UpsertCodexApiProviderRequest(
+                        label = "p2-api",
+                        baseUrl = "https://api.example.test/v1",
+                        apiKey = "sk-p2-secret-123456",
+                        capabilities = setOf(ProviderCapability.Llm, ProviderCapability.Image),
+                    ),
+                )
+
+                // Explicit settings pointing toolRouting and session defaults at p1.
+                unified.backendStore.update { current ->
+                    current.copy(
+                        toolRouting = ToolRoutingSettings(webSearchProviderId = p1.id, imageProviderId = p1.id),
+                        newSession = current.newSession.copy(providerId = p1.id),
+                        sessionTitle = current.sessionTitle.copy(providerId = p1.id),
+                    )
+                }
+
+                // 1. Disabling WebSearch + Image on p1 clears toolRouting to null without touching LLM defaults.
+                store.updateProvider(
+                    UpdateProviderRequest(
+                        id = p1.id,
+                        capabilities = setOf(ProviderCapability.Llm),
+                    ),
+                )
+                val afterToolDisable = unified.backendStore.settings.value
+                assertNull(afterToolDisable.toolRouting.webSearchProviderId)
+                assertNull(afterToolDisable.toolRouting.imageProviderId)
+                assertEquals(p1.id, afterToolDisable.newSession.providerId)
+                assertEquals(p1.id, afterToolDisable.sessionTitle.providerId)
+
+                // Point image routing to p2 and verify p1 delete falls back newSession & sessionTitle to p2.
+                unified.backendStore.update { current ->
+                    current.copy(toolRouting = current.toolRouting.copy(imageProviderId = p2.id))
+                }
+                assertTrue(store.deleteProvider(p1.id))
+                val afterDeleteP1 = unified.backendStore.settings.value
+                assertNull(afterDeleteP1.toolRouting.webSearchProviderId)
+                assertEquals(p2.id, afterDeleteP1.toolRouting.imageProviderId)
+                assertEquals(p2.id, afterDeleteP1.newSession.providerId)
+                assertEquals(p2.id, afterDeleteP1.sessionTitle.providerId)
+
+                // Explicit deleted providerId must NEVER silently drift when resolving execution target.
+                assertNull(store.resolveLlmExecutionTarget(p1.id))
+
+                // 2. Disabling Llm on p2 (leaving Image only) clears newSession & sessionTitle to null while keeping image routing.
+                store.updateProvider(
+                    UpdateProviderRequest(
+                        id = p2.id,
+                        capabilities = setOf(ProviderCapability.Image),
+                    ),
+                )
+                val afterLlmDisable = unified.backendStore.settings.value
+                assertEquals(p2.id, afterLlmDisable.toolRouting.imageProviderId)
+                assertNull(afterLlmDisable.newSession.providerId)
+                assertNull(afterLlmDisable.sessionTitle.providerId)
+                assertNull(store.resolveLlmExecutionTarget(p2.id))
+
+                // 3. Deleting p2 clears imageProviderId to null as well.
+                assertTrue(store.deleteProvider(p2.id))
+                val afterDeleteAll = unified.backendStore.settings.value
+                assertNull(afterDeleteAll.toolRouting.webSearchProviderId)
+                assertNull(afterDeleteAll.toolRouting.imageProviderId)
+                assertNull(afterDeleteAll.newSession.providerId)
+                assertNull(afterDeleteAll.sessionTitle.providerId)
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    test("OAuth provider lifecycle validates labels, masks tokens, handles concurrent relogin CAS, and recovers from refresh failure") {
+        coroutineScope {
+            val clock = MutableClock(Instant.parse("2026-12-04T00:00:00Z"))
+            val repo = InMemoryProviderRepository()
+            val unified = UnifiedSettingsStore.open(InMemoryUnifiedSettingsPersistence(), defaultBackendSettings())
+            val login = ControlledRefreshLoginClient()
+            val store = BackendProviderStore(
+                owner = this,
+                repository = repo,
+                settingsStore = unified.backendStore,
+                loginClient = login,
+                openAiClient = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } },
+                clock = clock,
+                waitMaintenance = { awaitCancellation() },
+            )
+            try {
+                store.start()
+                assertEquals(OpenAiAuthState.Unavailable.NotSelected, store.defaultAuthState.value)
+
+                val first = store.commitOAuthLogin(
+                    OpenAiOAuthTarget.CreateNew("work"),
+                    providerTokens("acct-1", "work@example.com", "plus", "acc-1", "ref-1", clock.now()),
+                )
+                assertEquals(1, store.providers.value.size)
+                val auth = assertIs<OpenAiAuthState.Authenticated>(store.defaultAuthState.value)
+                assertEquals(first.id, auth.credentials.credentialId)
+                assertEquals("acct-1", auth.credentials.accountId)
+                assertEquals(OpenAiSubscriptionPlan.Plus, auth.credentials.planType)
+
+                // Duplicate label rejected on login validation
+                val dupError = assertFailsWith<IllegalArgumentException> {
+                    store.validateLoginTarget(OpenAiOAuthTarget.CreateNew("work"))
+                }
+                assertEquals(
+                    BusinessErrorCode.CREDENTIAL_LABEL_CONFLICT,
+                    assertIs<GlobalOperationRejected>(dupError.cause).code,
+                )
+
+                // Summaries contain no raw tokens
+                val summaryText = store.providers.value.single().toString()
+                assertFalse("acc-1" in summaryText)
+                assertFalse("ref-1" in summaryText)
+
+                // Concurrent relogin bumps generation and discards in-flight refresh CAS.
+                val entered = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                login.onRefresh = {
+                    entered.complete(Unit)
+                    release.await()
+                    OpenAiResult.Success(
+                        OpenAiSubscriptionTokenRefresh(
+                            accessToken = "stale-refresh-access",
+                            refreshToken = "stale-refresh-token",
+                        ),
+                    )
+                }
+                val refreshJob = async { store.refreshAllDueOAuth() }
+                entered.await()
+                store.commitOAuthLogin(
+                    OpenAiOAuthTarget.Relogin(first.id),
+                    providerTokens("acct-1", "work@example.com", "pro", "relogin-access", "relogin-refresh", clock.now()),
+                )
+                release.complete(Unit)
+                refreshJob.await()
+
+                val afterRace = repo.findById(first.id)!!
+                assertTrue(afterRace.tokens!!.accessToken.endsWith(".relogin-access"))
+                assertEquals("relogin-refresh", afterRace.tokens.refreshToken)
+                assertEquals(1L, afterRace.generation)
+
+                // Refresh failure marks RefreshFailed while preserving tokens, then next refresh recovers.
+                login.onRefresh = { OpenAiResult.Failure(OpenAiLoginError(503, "upstream busy")) }
+                store.refreshAllDueOAuth()
+                val failedRow = repo.findById(first.id)!!
+                assertEquals(ProviderHealth.RefreshFailed, failedRow.health)
+                assertTrue(failedRow.tokens!!.accessToken.endsWith(".relogin-access"))
+                assertEquals(OpenAiAuthState.Unavailable.RefreshFailed, store.defaultAuthState.value)
+
+                login.onRefresh = {
+                    OpenAiResult.Success(
+                        OpenAiSubscriptionTokenRefresh(
+                            accessToken = "recovered-access",
+                            refreshToken = "recovered-refresh",
+                        ),
+                    )
+                }
+                store.refreshAllDueOAuth()
+                val recoveredRow = repo.findById(first.id)!!
+                assertEquals(ProviderHealth.Active, recoveredRow.health)
+                assertNull(recoveredRow.lastError)
+                assertEquals("recovered-access", recoveredRow.tokens!!.accessToken)
+                assertEquals(
+                    "recovered-access",
+                    assertIs<OpenAiAuthState.Authenticated>(store.defaultAuthState.value).credentials.accessToken,
+                )
+            } finally {
+                store.close()
+            }
+        }
+    }
+}
+
+private class InMemoryUnifiedSettingsPersistence : UnifiedSettingsPersistence {
+    private var stored: UnifiedSettings? = null
+    override suspend fun load(defaults: UnifiedSettings): UnifiedSettings = stored ?: defaults
+    override suspend fun save(value: UnifiedSettings) {
+        stored = value
+    }
+}
+
+private class MutableClock(var current: Instant) : Clock {
+    override fun now(): Instant = current
+}
+
+private class ControlledRefreshLoginClient : OpenAiLoginClient {
+    var onRefresh: suspend (String) -> OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = {
+        OpenAiResult.Failure(OpenAiLoginError(500, "unexpected refresh"))
+    }
+
+    override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused")
+    override suspend fun exchangeAuthorizationCode(
+        request: OpenAiAuthorizationCodeExchange,
+    ): OpenAiLoginResult<OpenAiSubscriptionTokens> = error("Unused")
+
+    override suspend fun refreshSubscriptionTokens(
+        refreshToken: String,
+    ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = onRefresh(refreshToken)
+}
+
+private fun providerTokens(
+    accountId: String,
+    email: String,
+    plan: String,
+    accessTokenSecret: String,
+    refreshToken: String,
+    expiresAt: Instant,
+): OpenAiSubscriptionTokens {
+    val idPayload = buildJsonObject {
+        put("email", email)
+        put("https://api.openai.com/auth", buildJsonObject {
+            put("chatgpt_account_id", accountId)
+            put("chatgpt_plan_type", plan)
+        })
+    }
+    val accessPayload = buildJsonObject {
+        put("exp", expiresAt.epochSeconds)
+    }
+    fun jwt(header: String, payload: String): String =
+        Base64.UrlSafe.encode(header.encodeToByteArray()).trimEnd('=') + "." +
+            Base64.UrlSafe.encode(payload.encodeToByteArray()).trimEnd('=') + ".sig"
+    return OpenAiSubscriptionTokens(
+        idToken = jwt("{}", idPayload.toString()),
+        accessToken = jwt("""{"kid":"$accessTokenSecret"}""", accessPayload.toString()) + ".$accessTokenSecret",
+        refreshToken = refreshToken,
+        accountId = accountId,
+    )
+}

@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import kotlinx.coroutines.*
@@ -29,7 +28,10 @@ val unifiedCatalogViewModelTest by testSuite {
                 val key = SessionGroupKey("env", "/default")
                 if (!vm.state.value.isDirectoryExpanded(key, null)) vm.toggleGroup(key, null)
                 runCurrent()
-                assertEquals(listOf(BuiltIn, Acp), vm.state.value.visibleEntries(key).map { it.ref })
+                val visible = vm.state.value.visibleEntries(key)
+                assertEquals(listOf(BuiltIn, Acp), visible.map { it.rootAgentId })
+                assertEquals(listOf(SessionRunnerKind.Responses, SessionRunnerKind.Acp), visible.map { it.runnerKind })
+                assertEquals(listOf(null, "client-1"), visible.map { it.clientConfigId })
                 vm.toggleLimit(key)
                 runCurrent()
                 assertNull(reads.groupQueries.last { it.cwd == key.cwd }.limit)
@@ -39,7 +41,7 @@ val unifiedCatalogViewModelTest by testSuite {
                 vm.setArchived(BuiltIn, true)
                 vm.requestDelete(Acp)
                 assertFalse(actions.calls.any { it.first == "delete" })
-                reads.entries = reads.entries.map { if (it.ref == Acp) it.copy(running = false) else it }
+                reads.entries = reads.entries.map { if (it.rootAgentId == Acp) it.copy(running = false) else it }
                 reads.signal.value++
                 runCurrent()
                 vm.requestDelete(Acp)
@@ -66,7 +68,9 @@ val unifiedCatalogViewModelTest by testSuite {
                     val groups = assertNotNull(vm.state.value.groups)
                     assertEquals(listOf("Awaiting reply", "Running", "Awaiting event", "Idle"), groups.map { it.title })
                     val awaiting = groups.first().rows.single()
-                    assertEquals(Acp, awaiting.ref)
+                    assertEquals(Acp, awaiting.rootAgentId)
+                    assertEquals(SessionRunnerKind.Acp, awaiting.runnerKind)
+                    assertEquals("client-1", awaiting.clientConfigId)
                     assertTrue(awaiting.running && awaiting.offline && awaiting.hasPendingAsk)
                     assertEquals(reads.entries.count { (!it.archived || archive) && (!it.hasSchedule || scheduled) },
                         groups.sumOf { it.rows.size })
@@ -123,8 +127,8 @@ val unifiedCatalogViewModelTest by testSuite {
     test("Sessions mounts one signal, retains local choices and keeps equal paths on different daemons distinct") {
         runTest {
             val reads = CatalogReads()
-            val otherRef = SessionRef.BuiltIn(AgentId(9))
-            reads.entries = reads.entries.take(1) + entry(otherRef, "/default", TaskSessionStatus.Idle)
+            val otherId = AgentId(9)
+            reads.entries = reads.entries.take(1) + entry(otherId, "/default", TaskSessionStatus.Idle)
                 .copy(environmentId = "other")
             val first = SessionGroupKey("env", "/default")
             val second = SessionGroupKey("other", "/default")
@@ -133,27 +137,81 @@ val unifiedCatalogViewModelTest by testSuite {
                 val observer = backgroundScope.launch { vm.observeGroups(focus) { throw it } }
                 runCurrent()
                 assertEquals(1, reads.signal.subscriptionCount.value)
-                assertEquals(BuiltIn, vm.state.value.visibleEntries(first).single().ref)
-                assertEquals(otherRef, vm.state.value.visibleEntries(second).single().ref)
+                assertEquals(BuiltIn, vm.state.value.visibleEntries(first).single().rootAgentId)
+                assertEquals(otherId, vm.state.value.visibleEntries(second).single().rootAgentId)
                 vm.toggleGroup(first, null)
                 runCurrent()
                 assertTrue(vm.state.value.visibleEntries(first).isEmpty())
                 observer.cancelAndJoin()
                 assertEquals(0, reads.signal.subscriptionCount.value)
-                assertEquals(otherRef, vm.state.value.visibleEntries(second).single().ref)
+                assertEquals(otherId, vm.state.value.visibleEntries(second).single().rootAgentId)
                 focus.value = SessionGroupFocus(first, BuiltIn)
                 backgroundScope.launch { vm.observeGroups(focus) { throw it } }
                 runCurrent()
                 assertEquals(1, reads.signal.subscriptionCount.value)
                 assertFalse(vm.state.value.isDirectoryExpanded(first, focus.value))
-                assertEquals(otherRef, vm.state.value.visibleEntries(second).single().ref)
+                assertEquals(otherId, vm.state.value.visibleEntries(second).single().rootAgentId)
+            }
+        }
+    }
+
+    test("Tasks toggles environment expansion per (status, environmentId) and preserves it across filters and reloads") {
+        runTest {
+            val reads = CatalogReads()
+            val idleMac = AgentId(21)
+            val runningLinux = AgentId(22)
+            reads.entries = listOf(
+                entry(BuiltIn, "/work/BuildKodex", TaskSessionStatus.Running).copy(environmentId = "macbook"),
+                entry(idleMac, "/work/BuildKodex", TaskSessionStatus.Idle).copy(environmentId = "macbook"),
+                entry(runningLinux, "/work/BuildKodex", TaskSessionStatus.Running).copy(environmentId = "thinkpad"),
+                entry(AgentId(23), "/work/BuildKodex", TaskSessionStatus.Idle, archived = true)
+                    .copy(environmentId = "macbook"),
+                entry(AgentId(24), "/work/BuildKodex", TaskSessionStatus.AwaitingEvent, scheduled = true)
+                    .copy(environmentId = "macbook"),
+            )
+            val runningMacKey = TaskEnvironmentKey(TaskSessionStatus.Running, "macbook")
+            val idleMacKey = TaskEnvironmentKey(TaskSessionStatus.Idle, "macbook")
+            val runningLinuxKey = TaskEnvironmentKey(TaskSessionStatus.Running, "thinkpad")
+            createTasksCatalogViewModel(backgroundScope, reads, RecordingActions()).use { vm ->
+                backgroundScope.launch { vm.observeTasks { throw it } }
+                runCurrent()
+                val initialQueries = reads.taskQueries.size
+                assertTrue(vm.state.value.isEnvironmentExpanded(runningMacKey))
+                assertTrue(vm.state.value.isEnvironmentExpanded(idleMacKey))
+                assertTrue(vm.state.value.isEnvironmentExpanded(runningLinuxKey))
+
+                vm.toggleEnvironment(runningMacKey)
+                runCurrent()
+                assertEquals(initialQueries, reads.taskQueries.size, "Toggling local expansion must not re-query tasks")
+                assertFalse(vm.state.value.isEnvironmentExpanded(runningMacKey))
+                assertTrue(vm.state.value.isEnvironmentExpanded(idleMacKey))
+                assertTrue(vm.state.value.isEnvironmentExpanded(runningLinuxKey))
+
+                vm.setShowArchived(true)
+                runCurrent()
+                assertFalse(vm.state.value.isEnvironmentExpanded(runningMacKey))
+                assertTrue(vm.state.value.isEnvironmentExpanded(idleMacKey))
+
+                vm.setShowScheduled(true)
+                runCurrent()
+                assertFalse(vm.state.value.isEnvironmentExpanded(runningMacKey))
+                assertTrue(vm.state.value.isEnvironmentExpanded(idleMacKey))
+
+                reads.signal.value++
+                runCurrent()
+                assertFalse(vm.state.value.isEnvironmentExpanded(runningMacKey))
+                assertTrue(vm.state.value.isEnvironmentExpanded(idleMacKey))
+
+                vm.toggleEnvironment(runningMacKey)
+                runCurrent()
+                assertTrue(vm.state.value.isEnvironmentExpanded(runningMacKey))
             }
         }
     }
 }
 
-private val BuiltIn = SessionRef.BuiltIn(AgentId(1))
-private val Acp = SessionRef.Acp(AcpSessionId(1))
+private val BuiltIn = AgentId(1)
+private val Acp = AgentId(101)
 private val combinations = listOf(Triple(false, false, 1), Triple(true, false, 2),
     Triple(false, true, 2), Triple(true, true, 4))
 
@@ -166,10 +224,10 @@ private class CatalogReads : SessionGroupReads {
     val taskQueries = mutableListOf<UnifiedTasksQuery>()
     var entries = listOf(
         entry(BuiltIn, "/default", TaskSessionStatus.Running),
-        entry(Acp, "/default", TaskSessionStatus.AwaitingReply),
-        entry(SessionRef.BuiltIn(AgentId(2)), "/archived", TaskSessionStatus.Idle, archived = true),
-        entry(SessionRef.BuiltIn(AgentId(3)), "/scheduled", TaskSessionStatus.AwaitingEvent, scheduled = true),
-        entry(SessionRef.BuiltIn(AgentId(4)), "/both", TaskSessionStatus.Idle, archived = true, scheduled = true),
+        entry(Acp, "/default", TaskSessionStatus.AwaitingReply, runnerKind = SessionRunnerKind.Acp, clientConfigId = "client-1"),
+        entry(AgentId(2), "/archived", TaskSessionStatus.Idle, archived = true),
+        entry(AgentId(3), "/scheduled", TaskSessionStatus.AwaitingEvent, scheduled = true),
+        entry(AgentId(4), "/both", TaskSessionStatus.Idle, archived = true, scheduled = true),
     )
 
     override fun unifiedSessionCatalogNonce() = nonces
@@ -195,17 +253,38 @@ private class CatalogReads : SessionGroupReads {
         entries.filter { (archive || !it.archived) && (scheduled || !it.hasSchedule) }
 }
 
-private fun entry(ref: SessionRef, cwd: String, status: TaskSessionStatus, archived: Boolean = false, scheduled: Boolean = false) =
-    UnifiedSessionEntry(ref, null, cwd, "env", archived, scheduled,
-        status == TaskSessionStatus.Running || status == TaskSessionStatus.AwaitingReply,
-        status == TaskSessionStatus.AwaitingReply, status == TaskSessionStatus.AwaitingEvent, status, ref != Acp, null, null)
+private fun entry(
+    rootAgentId: AgentId,
+    cwd: String,
+    status: TaskSessionStatus,
+    archived: Boolean = false,
+    scheduled: Boolean = false,
+    runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
+    clientConfigId: String? = null,
+) = UnifiedSessionEntry(
+    rootAgentId = rootAgentId,
+    runnerKind = runnerKind,
+    name = null,
+    cwd = cwd,
+    environmentId = "env",
+    archived = archived,
+    hasSchedule = scheduled,
+    running = status == TaskSessionStatus.Running || status == TaskSessionStatus.AwaitingReply,
+    hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
+    awaitingEvent = status == TaskSessionStatus.AwaitingEvent,
+    taskStatus = status,
+    environmentOnline = rootAgentId != Acp,
+    createdAt = null,
+    updatedAt = null,
+    clientConfigId = clientConfigId,
+)
 
 private class RecordingActions : SessionGroupActions {
-    val calls = mutableListOf<Pair<String, SessionRef>>()
+    val calls = mutableListOf<Pair<String, AgentId>>()
     var creation: Pair<String?, String?>? = null
-    override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.ref }
-    override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.ref }
-    override suspend fun setArchived(ref: SessionRef, archived: Boolean) { calls += "archive:$archived" to ref }
-    override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.ref }
+    override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.rootAgentId }
+    override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { calls += "archive:$archived" to rootAgentId }
+    override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) { creation = environmentId to cwd }
 }

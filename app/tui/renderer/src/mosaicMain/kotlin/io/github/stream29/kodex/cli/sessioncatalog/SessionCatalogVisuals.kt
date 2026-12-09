@@ -6,6 +6,7 @@ import com.jakewharton.mosaic.text.buildAnnotatedString
 import com.jakewharton.mosaic.text.withStyle
 import com.jakewharton.mosaic.ui.TextStyle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
@@ -20,10 +21,11 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
 ): AnnotatedString {
     val label = title
     val title = if (running) runningFrame + label.visiblePathText() else label.visiblePathText()
+    val acpPart = if (runnerKind == SessionRunnerKind.Acp) " [ACP]" else ""
     val envPart = environmentId.takeIf { showEnvironmentTag && it.isNotBlank() }?.let { " [$it]" }.orEmpty()
     val timePart = updatedAt?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
     val offlinePart = if (offline) " (Offline)" else ""
-    val metadata = envPart + timePart
+    val metadata = acpPart + envPart + timePart
     // Reserve room for the offline marker before optional metadata, never at the expense of the title.
     val visibleOffline = offlinePart.takeIf { maximumColumns - it.terminalCellWidth() >= 3 }.orEmpty()
     val visibleMetadata = metadata.takeIf {

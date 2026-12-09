@@ -45,7 +45,7 @@ val settingsPopupInputTest by testSuite {
                 fixture.create("other target")
                 val view = fixture.views.open(target.rootAgentId)
                 val editor = RpcGlobalEditor(global, rpc, fixture, fixture.root.toString())
-                val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, fixture), fixture.models), fixture)
+                val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, fixture), global.providerCatalogs), fixture)
                 val defaults = RpcNewSessionSettings(global, fixture)
                 val vm = createSettingsViewModel(SettingsPage.General, editor, session, defaults)
                 var visible by mutableStateOf(true)
@@ -65,9 +65,9 @@ val settingsPopupInputTest by testSuite {
                     assertTrue("Left sidebar width" in snapshot, snapshot)
                     assertEquals(0, refreshes.value)
                     for (page in listOf(
-                        SettingsPage.ContextSources, SettingsPage.OpenAi, SettingsPage.Access, SettingsPage.Mcp,
+                        SettingsPage.ContextSources, SettingsPage.Providers, SettingsPage.Access, SettingsPage.Mcp,
                         SettingsPage.Hooks, SettingsPage.CurrentSession, SettingsPage.NewSession,
-                        SettingsPage.General, SettingsPage.OpenAi,
+                        SettingsPage.General, SettingsPage.Providers,
                     )) {
                         clickPopupText(snapshot, "[${page.settingsLabel()}]")
                         snapshot = popupSnapshot()
@@ -76,24 +76,21 @@ val settingsPopupInputTest by testSuite {
                         assertSame(session, vm.session)
                         assertSame(defaults, vm.newSession)
                         assertFalse(editor.applicationPreferences.state.value.closed)
-                        assertFalse(editor.authenticationSettings.state.value.closed)
+                        assertFalse(editor.providersSettings.state.value.closed)
                         assertTrue(defaults.state.value.active)
                         if (page == SettingsPage.CurrentSession) {
                             assertTrue("captured Settings target" in snapshot, snapshot)
                             assertFalse("other target" in snapshot, snapshot)
                         }
                     }
-                    withTimeout(2_000) { refreshes.first { it == 2 } }
-                    clickPopupText(snapshot, "[OpenAI]") // Same-page click is a real UI no-op.
+                    clickPopupText(snapshot, "[Providers]") // Same-page click is a real UI no-op.
                     snapshot = popupSnapshot()
-                    assertEquals(2, refreshes.value)
-                    assertFalse(editor.accountUsage.state.value.closed)
+                    assertFalse(editor.providersSettings.state.value.closed)
                     clickPopupText(snapshot, "[Close]")
                     snapshot = popupSnapshot()
                     assertTrue("Settings owner closed" in snapshot, snapshot)
                     assertEquals(1, dismissals)
-                    assertTrue(editor.accountUsage.state.value.closed)
-                    assertTrue(editor.authenticationSettings.state.value.closed)
+                    assertTrue(editor.providersSettings.state.value.closed)
                     assertFalse(defaults.state.value.active)
                     assertNotNull(fixture.services.global.getSettings())
                 } finally { vm.close(); global.close() }

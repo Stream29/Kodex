@@ -4,18 +4,24 @@ package io.github.stream29.kodex.cli.history
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -140,7 +146,8 @@ val indexHistoryReadTest by testSuite {
             HistoryItemKind.ContextCompaction,
             assertIs<HistoryProjectionItem.Stable>(page.items[2]).descriptor.kind,
         )
-        assertEquals(1, counted.workTimeline.valuesReturned)
+        assertEquals(0, counted.workTimeline.valuesReturned)
+        assertEquals(2, counted.summarizeWorkIntervalsCalls)
     }
 
     test("one sealed work interval is one top-level item without payload reads") {
@@ -166,7 +173,8 @@ val indexHistoryReadTest by testSuite {
         assertEquals(workCount, group.itemCount)
         assertIs<HistoryProjectionItem.Stable>(page.items[2])
         assertEquals(0, counted.workTimeline.exactReads)
-        assertEquals(2, counted.workTimeline.valuesReturned)
+        assertEquals(0, counted.workTimeline.valuesReturned)
+        assertEquals(2, counted.summarizeWorkIntervalsCalls)
         assertTrue(
             elapsed < 5.seconds,
             "Index-only projection of $workCount work items took $elapsed.",
@@ -242,12 +250,54 @@ val indexHistoryReadTest by testSuite {
             assertIs<HistoryProjectionItem.WorkGroup>(chunk.items[1]).indexRange,
         )
         assertEquals(0, counted.workTimeline.exactReads)
-        assertEquals(2, counted.workTimeline.valuesReturned)
+        assertEquals(0, counted.workTimeline.valuesReturned)
+        assertEquals(1, counted.summarizeWorkIntervalsCalls)
         assertTrue(
             elapsed < 5.seconds,
             "Forward index projection of $workCount sealed work items took $elapsed.",
         )
         println("newer index History chunk: $workCount sealed work indexes in $elapsed")
+    }
+
+    test("readHistoryPage and readNewerHistoryPage batch all sealed intervals into a single summarizeWorkIntervals call") {
+        val mutable = historyStorage()
+        for (turn in 1..20) {
+            mutable.commit(historyUser("prompt $turn"))
+            mutable.commit(historyWork(turn * 10 + 1))
+            mutable.commit(historyWork(turn * 10 + 2))
+            mutable.commit(historyAssistant("answer $turn"))
+        }
+        val latest = mutable.latestIndex()
+
+        val backwardCounted = CountingHistoryStorage(mutable)
+        val backwardPage = backwardCounted.readHistoryPage(fromInclusive = latest, snapshotIndex = latest, size = 192)
+        assertEquals(60, backwardPage.items.size)
+        assertEquals(1, backwardCounted.summarizeWorkIntervalsCalls)
+        assertEquals(0, backwardCounted.workTimeline.valueReads)
+
+        val forwardCounted = CountingHistoryStorage(mutable)
+        val forwardPage = assertNotNull(forwardCounted.readNewerHistoryPage(afterExclusive = 0, snapshotIndex = latest))
+        assertEquals(60, forwardPage.items.size)
+        assertEquals(1, forwardCounted.summarizeWorkIntervalsCalls)
+        assertEquals(0, forwardCounted.workTimeline.valueReads)
+    }
+
+    test("turn duration lookback stops at StableTurnAborted") {
+        val mutable = historyStorage()
+        val t0 = Instant.fromEpochSeconds(1_000)
+        mutable.commit(historyUser("aborted turn user"), t0 + 10.seconds)
+        mutable.commit(StableTurnAborted(TurnAbortReason.Cancelled), t0 + 20.seconds)
+        mutable.commit(historyUser("completed turn user"), t0 + 50.seconds)
+        mutable.commit(historyAssistant("done"), t0 + 65.seconds)
+
+        val page = mutable.readHistoryPage(fromInclusive = 4, snapshotIndex = 4)
+        val finalItem = assertIs<HistoryProjectionItem.Stable>(page.items.first())
+        assertEquals(15.seconds, finalItem.descriptor.turnDuration)
+
+        val resolver = HistoryTurnDurationResolver(mutable)
+        assertEquals(15.seconds, resolver.finalDuration(finalIndex = 4, finalCreatedAt = t0 + 65.seconds))
+        assertEquals(t0 + 50.seconds, resolver.activeTurnStartTimestamp(atIndex = 3))
+        assertEquals(null, resolver.activeTurnStartTimestamp(atIndex = 2))
     }
 }
 
@@ -275,6 +325,14 @@ private class CountingHistoryStorage(
 ) : KodexAgentStorage by delegate {
     val indexTimeline = CountingHistoryTimeline()
     val workTimeline = CountingHistoryTimeline()
+    var summarizeWorkIntervalsCalls: Int = 0
+
+    override suspend fun summarizeWorkIntervals(
+        ranges: List<WorkIntervalRange>,
+    ): List<WorkIntervalSummary> {
+        summarizeWorkIntervalsCalls += 1
+        return delegate.summarizeWorkIntervals(ranges)
+    }
 
     override suspend fun getFirstCommitsIn(
         range: IntRange,
@@ -311,7 +369,10 @@ private class CountingHistoryStorage(
 
 private fun historyStorage(): InMemoryKodexAgentStorage =
     InMemoryKodexAgentStorage(
-        KodexAgentSettings(model = OpenAiModelId("test-model")),
+        KodexAgentSettings(
+            environmentId = "env-test",
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+        ),
     )
 
 private fun historyUser(text: String): StableUserMessage =
@@ -320,11 +381,11 @@ private fun historyUser(text: String): StableUserMessage =
 private fun historyAssistant(text: String): StableAssistantMessage =
     StableAssistantMessage(listOf(ContentItem.OutputText(text)))
 
-private fun historyWork(index: Int): StableTextTool =
-    StableTextTool(
+private fun historyWork(index: Int): StableFallbackJsonTool =
+    StableFallbackJsonTool(
         callId = "call-$index",
         name = "tool-$index",
         arguments = JsonObject(emptyMap()),
-        result = "done",
+        result = JsonPrimitive("done"),
         success = true,
     )

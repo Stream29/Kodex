@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -27,7 +28,7 @@ private abstract class CatalogOwner(
     private val dispatcher = scope.coroutineContext.minusKey(Job)
     private val mounted = Mutex()
     private val refresh = MutableStateFlow(0L)
-    protected abstract fun row(ref: SessionRef): SessionCatalogRow?
+    protected abstract fun row(rootAgentId: AgentId): SessionCatalogRow?
 
     protected fun invalidate() = refresh.update { it + 1 }
 
@@ -71,13 +72,13 @@ private abstract class CatalogOwner(
         }
     }
 
-    override suspend fun open(ref: SessionRef) = owned { row(ref)?.let { actions.open(it) }; Unit }
-    override suspend fun rename(ref: SessionRef) = owned { row(ref)?.let { actions.rename(it) }; Unit }
-    override suspend fun setArchived(ref: SessionRef, archived: Boolean) = owned {
-        if (row(ref) != null) actions.setArchived(ref, archived)
+    override suspend fun open(rootAgentId: AgentId) = owned { row(rootAgentId)?.let { actions.open(it) }; Unit }
+    override suspend fun rename(rootAgentId: AgentId) = owned { row(rootAgentId)?.let { actions.rename(it) }; Unit }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = owned {
+        if (row(rootAgentId) != null) actions.setArchived(rootAgentId, archived)
     }
-    override suspend fun requestDelete(ref: SessionRef) = owned {
-        row(ref)?.takeUnless { it.running }?.let { actions.requestDelete(it) }; Unit
+    override suspend fun requestDelete(rootAgentId: AgentId) = owned {
+        row(rootAgentId)?.takeUnless { it.running }?.let { actions.requestDelete(it) }; Unit
     }
     override fun close() = owner.cancel()
 }
@@ -109,9 +110,9 @@ private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, ac
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = owned {
         actions.requestNewSession(environmentId, cwd)
     }
-    override fun row(ref: SessionRef): SessionCatalogRow? {
+    override fun row(rootAgentId: AgentId): SessionCatalogRow? {
         val snapshot = state.value
-        return snapshot.pages.keys.asSequence().flatMap { snapshot.visibleEntries(it) }.find { it.ref == ref }
+        return snapshot.pages.keys.asSequence().flatMap { snapshot.visibleEntries(it) }.find { it.rootAgentId == rootAgentId }
     }
 
     override suspend fun observeGroups(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit) =
@@ -172,7 +173,10 @@ private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, acti
     override fun setShowScheduled(enabled: Boolean) = model.update {
         if (it.showScheduled == enabled) it else it.copy(showScheduled = enabled, groups = null)
     }
-    override fun row(ref: SessionRef) = state.value.groups.orEmpty().asSequence().flatMap { it.rows }.find { it.ref == ref }
+    override fun toggleEnvironment(key: TaskEnvironmentKey) = model.update {
+        it.copy(manualEnvironmentExpansion = it.manualEnvironmentExpansion + (key to !it.isEnvironmentExpanded(key)))
+    }
+    override fun row(rootAgentId: AgentId) = state.value.groups.orEmpty().asSequence().flatMap { it.rows }.find { it.rootAgentId == rootAgentId }
     override suspend fun observeTasks(onFailure: (Throwable) -> Unit) =
         observe(state.map { it.query() }, onFailure) { query ->
             val entries = reads.listTaskSessions(query).entries.groupBy { it.taskStatus }
@@ -187,8 +191,21 @@ private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, acti
 private fun TasksCatalogState.query() = UnifiedTasksQuery(showArchived, showScheduled)
 
 private fun UnifiedSessionEntry.toCatalogRow() =
-    SessionCatalogRow(ref, name, cwd, environmentId, archived, hasSchedule, running, hasPendingAsk,
-        !environmentOnline, updatedAt, createdAt)
+    SessionCatalogRow(
+        rootAgentId = rootAgentId,
+        name = name,
+        cwd = cwd,
+        environmentId = environmentId,
+        archived = archived,
+        hasSchedule = hasSchedule,
+        running = running,
+        hasPendingAsk = hasPendingAsk,
+        offline = !environmentOnline,
+        updatedAt = updatedAt,
+        createdAt = createdAt,
+        runnerKind = runnerKind,
+        clientConfigId = clientConfigId,
+    )
 
 private suspend inline fun report(onFailure: (Throwable) -> Unit, work: () -> Unit) {
     try {

@@ -16,6 +16,7 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
@@ -49,6 +50,11 @@ val sessionCatalogVisualTest by testSuite {
             "Deploy",
             catalogRow(AgentId(0), "Deploy", environmentId = "macbook")
                 .sessionBrowserLabel(80, now, showEnvironmentTag = false).text,
+        )
+        assertEquals(
+            "Review [ACP]",
+            catalogRow(AgentId(1), "Review", runnerKind = SessionRunnerKind.Acp)
+                .sessionBrowserLabel(80, now).text,
         )
     }
 

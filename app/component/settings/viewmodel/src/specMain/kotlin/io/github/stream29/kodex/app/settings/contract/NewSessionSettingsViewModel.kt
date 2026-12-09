@@ -7,9 +7,10 @@ import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Canonical persisted defaults, not a current draft or existing Session's configuration.
- * Render the four fields in model/reasoning/tier/questions order. Choices preserve catalog order
- * plus the missing current model; reasoning uses None/Minimal/Low/Medium/High/XHigh/Max, tier and
- * questions use enum entries (not runtime capabilities). Stored custom effort remains displayable.
+ * Render the five fields in provider/model/reasoning/tier/questions order. Model choices
+ * dynamically reflect the selected provider's [ProviderCatalogEntry.models] plus the missing
+ * current model; reasoning uses None/Minimal/Low/Medium/High/XHigh/Max, tier and questions
+ * use enum entries. Stored custom effort remains displayable.
  * [revision] advances only when [settings] changes, never for catalog-only changes.
  * [active] false disables all fields/menus, retaining the last projection for passive display.
  *
@@ -18,7 +19,9 @@ import kotlinx.coroutines.flow.StateFlow
 public data class NewSessionSettingsState(
     public val revision: Long,
     public val settings: KodexNewSessionSettings,
+    public val providerOptions: List<ProviderSummary> = emptyList(),
     public val modelOptions: List<OpenAiModelId>,
+    public val selectedProviderUnavailable: Boolean = false,
     public val active: Boolean = true,
 ) {
     init {
@@ -35,20 +38,22 @@ public data class NewSessionSettingsState(
  * Each admission freezes its `expected` field baseline and requested value before returning (true when
  * admitted, false when rejected for expired ownership/queue/field baseline); accepted work survives
  * component close. Adapter CAS merges only that field with latest backend settings and preserves
- * title/auth/context/MCP and other fields. No optimistic persisted projection.
- * Commands and observation are confined to the owner's interaction dispatcher.
- *
- * Later stale CAS rejection is not an exception. Later ordinary failures/success are reported/cleared
- * by the adapter in the existing shared failure authority; cancellation is propagated, not reported as failure.
- * The component never injects/stores full BackendSettings, RPC or a global settings store.
+ * title/toolRouting/context/MCP and other fields. No optimistic persisted projection.
  */
 public interface NewSessionDefaultsDependencies {
     /** Borrowed complete canonical defaults; no locally copied model defaults. */
     public val defaults: StateFlow<KodexNewSessionSettings>
-    /** Borrowed read-only catalog; preserves ordering. */
-    public val models: StateFlow<List<ModelInfo>>
+    /** Borrowed per-provider isolated model catalogs; preserves ordering. */
+    public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>
     /** Existing application-level failure authority, not a component-local error store. */
     public val operationFailure: StateFlow<Boolean>
+
+    /**
+     * Freezes the provider field baseline and admits into the host queue.
+     * @throws CancellationException if synchronous admission is cancelled.
+     * @throws Exception if synchronous admission fails.
+     */
+    public fun admitProvider(expected: String?, requested: String?): Boolean
 
     /**
      * Freezes the model field baseline and admits into the host queue.
@@ -56,18 +61,21 @@ public interface NewSessionDefaultsDependencies {
      * @throws Exception if synchronous admission fails.
      */
     public fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean
+
     /**
      * Freezes the effort field baseline; fixed UI choices do not constrain programmatic stored values.
      * @throws CancellationException if synchronous admission is cancelled.
      * @throws Exception if synchronous admission fails.
      */
     public fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort): Boolean
+
     /**
      * Freezes the tier field baseline.
      * @throws CancellationException if synchronous admission is cancelled.
      * @throws Exception if synchronous admission fails.
      */
     public fun admitServiceTier(expected: ServiceTier, requested: ServiceTier): Boolean
+
     /**
      * Freezes the questions field baseline.
      * @throws CancellationException if synchronous admission is cancelled.
@@ -77,21 +85,17 @@ public interface NewSessionDefaultsDependencies {
         expected: RequestUserInputMode,
         requested: RequestUserInputMode,
     ): Boolean
+
     /** Records synchronous non-cancellation failure in shared authority; must not throw. */
     public fun reportFailure(failure: Throwable): Unit
+
     /** Acknowledges the existing shared failure; must not throw. */
     public fun dismissFailure(): Unit
 }
 
 /**
- * Defaults state owner. All four legacy Unit commands check active/current revision before invoking
+ * Defaults state owner. All field commands check active/current revision before invoking
  * their typed field port with a frozen field baseline; stale/closed commands are no-ops.
- * Accepted/rejected admission does not mutate projection or revision. Ordinary synchronous failures
- * are reported once through dependencies; asynchronous outcomes belong to the host queue.
- * Hiding only disposes renderer menus; it does not stop observations or edit persisted defaults.
- * Title is an independent sibling component, not a fifth defaults field.
- * Creation synchronously projects borrowed sources, then observes them in a supervised child
- * of the supplied owner scope. Owner cancellation releases observations, not accepted writes.
  */
 public interface NewSessionSettingsViewModel : AutoCloseable {
     public val state: StateFlow<NewSessionSettingsState>
@@ -99,32 +103,38 @@ public interface NewSessionSettingsViewModel : AutoCloseable {
     public val operationFailure: StateFlow<Boolean>
 
     /**
+     * Admits a provider change against the current field baseline. When switching to a provider
+     * with a non-empty catalog that omits the current model, also admits the first catalog model.
+     * @throws CancellationException if synchronous admission is cancelled.
+     */
+    public fun updateProvider(expectedRevision: Long, providerId: String?): Unit
+
+    /**
      * Admits a model change against the current field baseline.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateModel(expectedRevision: Long, model: OpenAiModelId): Unit
+
     /**
      * Admits an effort change against the current field baseline.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort): Unit
+
     /**
      * Admits a tier change against the current field baseline.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier): Unit
+
     /**
      * Admits a questions change against the current field baseline.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode): Unit
+
     /** Acknowledges shared failure while active; closed child does nothing. */
     public fun dismissOperationFailure(): Unit
 
-    /**
-     * Idempotently rejects new edits and releases child observations; does not close borrowed sources,
-     * cancel/close the host queue or retract accepted commands. The host closes/drains the original
-     * defaults queue after child close. Latest state remains passively displayable with active=false.
-     */
     override fun close(): Unit
 }

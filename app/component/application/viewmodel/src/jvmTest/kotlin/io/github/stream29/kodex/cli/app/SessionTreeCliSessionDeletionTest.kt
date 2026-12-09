@@ -17,7 +17,7 @@ val sessionTreeCliSessionDeletionTest by testSuite {
                 val cwd = session.settings.value.cwd
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
-                catalog.requestDelete(row.ref)
+                catalog.requestDelete(row.rootAgentId)
                 val delete = assertIs<ApplicationPopupState.DeleteSession>(vm.popup.value)
                 assertTrue(delete.viewModel.delete())
                 assertFalse(delete.viewModel.isActive)

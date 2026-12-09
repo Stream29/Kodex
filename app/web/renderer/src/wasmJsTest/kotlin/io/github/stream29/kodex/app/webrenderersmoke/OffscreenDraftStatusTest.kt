@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.Column
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.ui.compose.ComposeDaemonOnboarding
 import io.github.stream29.kodex.app.ui.compose.rememberComposeAgentStatusRenderer
@@ -20,7 +21,11 @@ import kotlin.test.*
 
 val offscreenDraftStatusTest by testSuite {
     test("draft status borrows the runtime child and preserves exact directory and settings intents") { runtimeScene { _, child, _ ->
-        val settings = KodexAgentSettings(OpenAiModelId("not-the-runtime-child"), cwd = "/exact/root-draft")
+        val settings = KodexAgentSettings(
+            environmentId = "local",
+            cwd = "/exact/root-draft",
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("not-the-runtime-child")),
+        )
         var directories = 0
         var openedSettings = 0
         val scene = OffscreenScene.create {
@@ -55,7 +60,9 @@ val offscreenDraftStatusTest by testSuite {
         val scene = OffscreenScene.create(width = 960, height = 360) {
             ApplicationDraftStatusContent(
                 settings = KodexAgentSettings(
-                    OpenAiModelId("test-model"), cwd = if (selectedEnvId.isEmpty()) "" else "/Users/stream/proj",
+                    environmentId = selectedEnvId,
+                    cwd = if (selectedEnvId.isEmpty()) "" else "/Users/stream/proj",
+                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
                 ),
                 runtimeConfiguration = child,
                 renderer = rememberComposeAgentStatusRenderer(),

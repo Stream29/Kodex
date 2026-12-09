@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.openai.CodexResponsesClientMetadata
 import io.github.stream29.kodex.openai.CodexResponsesMetadata
@@ -13,20 +14,23 @@ internal fun KodexAgentSettings.toResponsesApiRequest(
     clientMetadata: CodexResponsesClientMetadata,
     tools: List<ToolSpec>,
 ): ResponsesApiRequest {
+    val responses = requireNotNull(runner as? AgentRunnerSettings.Responses) {
+        "Cannot build a ResponsesApiRequest for non-Responses runner: ${runner::class.simpleName}."
+    }
     return ResponsesApiRequest(
-        model = model,
+        model = responses.model,
         input = input,
         instructions = instructions,
         store = false,
-        previousResponseId = previousResponseId,
+        previousResponseId = responses.previousResponseId,
         tools = tools,
-        toolChoice = toolChoice,
-        parallelToolCalls = parallelToolCalls,
-        reasoning = reasoning,
-        include = include,
-        serviceTier = serviceTier,
-        promptCacheKey = promptCacheKey ?: clientMetadata.threadId,
-        text = text,
+        toolChoice = responses.toolChoice,
+        parallelToolCalls = responses.parallelToolCalls,
+        reasoning = responses.reasoning,
+        include = responses.include,
+        serviceTier = responses.serviceTier,
+        promptCacheKey = responses.promptCacheKey ?: clientMetadata.threadId,
+        text = responses.text,
         clientMetadata = clientMetadata,
     )
 }

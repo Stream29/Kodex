@@ -1,8 +1,12 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.openai.PlanItemArg
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
@@ -16,13 +20,10 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
-import kotlin.test.assertTrue
 
 private val pendingEventJson = Json
 
@@ -34,20 +35,10 @@ val pendingToolEventSerializationTest by testSuite {
             *** End Patch
         """.trimIndent()
         val events: List<PendingToolCall> = listOf(
-            PendingFunctionToolCall(
-                callId = "call_function",
-                itemId = ResponseItemId("item_function"),
-                name = "search",
-                namespace = "google_drive",
-                arguments = buildJsonObject {
-                    put("query", "design context")
-                },
-            ),
-            PendingCustomToolCall(
-                callId = "call_custom",
-                itemId = ResponseItemId("item_custom"),
-                name = "custom_tool",
-                input = "freeform input",
+            PendingSetCwd(
+                callId = "call_set_cwd",
+                itemId = ResponseItemId("item_set_cwd"),
+                rawCwd = "mac:/repo",
             ),
             PendingPatch(
                 callId = "call_apply_patch",
@@ -64,98 +55,27 @@ val pendingToolEventSerializationTest by testSuite {
         events.forEach { event ->
             val encoded = pendingEventJson.encodeToString(event)
             val element = pendingEventJson.parseToJsonElement(encoded).jsonObject
-            val projected = event.toResponseHistoryItems().single() as ResponseItem.ToolCall
-
-            assertEquals(event.callId, projected.callId)
-            assertEquals(event.itemId, projected.itemId())
             assertEquals(true, "type" in element)
             assertEquals(event, pendingEventJson.decodeFromString<PendingToolCall>(encoded))
         }
-
-        assertEquals(
-            listOf(
-                ResponseItem.FunctionCall(
-                    id = ResponseItemId("item_function"),
-                    callId = "call_function",
-                    name = "search",
-                    namespace = "google_drive",
-                    arguments = """{"query":"design context"}""",
-                ),
-                ResponseItem.CustomToolCall(
-                    id = ResponseItemId("item_custom"),
-                    callId = "call_custom",
-                    name = "custom_tool",
-                    input = "freeform input",
-                ),
-                ResponseItem.CustomToolCall(
-                    id = ResponseItemId("item_apply_patch"),
-                    callId = "call_apply_patch",
-                    name = "apply_patch",
-                    input = patchText,
-                ),
-                ResponseItem.FunctionCall(
-                    id = ResponseItemId("item_read_media"),
-                    callId = "call_read_media",
-                    name = "read_media",
-                    arguments = """{"path":"diagram.png"}""",
-                ),
-            ),
-            events.flatMap(PendingToolCall::toResponseHistoryItems),
-        )
     }
 
-    test("pending invalid calls preserve each protocol call kind") {
-        val calls = listOf(
-            PendingInvalidToolCall(
-                callId = "call_function",
-                itemId = ResponseItemId("item_function"),
-                invocation = PendingInvalidToolInvocation.Function(
-                    name = "search",
-                    namespace = "google_drive",
-                    arguments = """{"query":42}""",
-                ),
-                message = "failed to parse function arguments",
-            ),
-            PendingInvalidToolCall(
-                callId = "call_custom",
-                itemId = ResponseItemId("item_custom"),
-                invocation = PendingInvalidToolInvocation.Custom(
-                    name = "apply_patch",
-                    input = "not a patch",
-                ),
-                message = "invalid patch",
-            ),
+    test("failed pending plan_update and set_cwd produce typed stable tool commits") {
+        val plan = PendingPlanUpdate(
+            callId = "call_plan",
+            arguments = UpdatePlanArgs("exp", listOf(PlanItemArg("s1", StepStatus.Pending))),
         )
+        val failedPlan = assertIs<StablePlanUpdate>(plan.toFailedToolEvent("interrupted"))
+        assertEquals(StablePlanUpdateResult.Failure("interrupted"), failedPlan.result)
 
-        calls.forEach { call ->
-            val encoded = pendingEventJson.encodeToString<PendingToolCall>(call)
-            val projected = call.toResponseHistoryItems().single()
-
-            assertEquals(call, pendingEventJson.decodeFromString<PendingToolCall>(encoded))
-            assertEquals(call.callId, (projected as ResponseItem.ToolCall).callId)
-        }
-        assertEquals(
-            listOf(
-                ResponseItem.FunctionCall(
-                    id = ResponseItemId("item_function"),
-                    callId = "call_function",
-                    name = "search",
-                    namespace = "google_drive",
-                    arguments = """{"query":42}""",
-                ),
-                ResponseItem.CustomToolCall(
-                    id = ResponseItemId("item_custom"),
-                    callId = "call_custom",
-                    name = "apply_patch",
-                    input = "not a patch",
-                ),
-            ),
-            calls.flatMap(PendingToolCall::toResponseHistoryItems),
-        )
+        val setCwd = PendingSetCwd(callId = "call_cwd", rawCwd = "mac:/repo")
+        val failedSetCwd = assertIs<StableSetCwd>(setCwd.toFailedToolEvent("interrupted"))
+        assertEquals(StableSetCwdResult.Failure(message = "interrupted"), failedSetCwd.result)
     }
 
-    test("projects every specialized function identity") {
+    test("preserves specialized tool identity and rejects malformed command payloads") {
         val cases: List<Pair<PendingToolCall, Pair<String, String?>>> = listOf(
+            PendingSetCwd(callId = "call_cwd", rawCwd = "mac:/repo") to ("set_cwd" to null),
             PendingReadMedia(
                 callId = "call_read_media",
                 arguments = ReadMediaToolArguments("image.png"),
@@ -186,23 +106,9 @@ val pendingToolEventSerializationTest by testSuite {
         )
 
         cases.forEach { (event, identity) ->
-            val call = assertIs<ResponseItem.FunctionCall>(
-                event.toResponseHistoryItems().single(),
-            )
-
-            assertEquals(identity.first, call.name)
-            assertEquals(identity.second, call.namespace)
-            assertEquals(event.callId, call.callId)
+            assertEquals(identity.first, event.toolName)
+            assertEquals(identity.second, event.toolNamespace)
         }
-
-        val execCall = assertIs<ResponseItem.FunctionCall>(
-            cases[2].first.toResponseHistoryItems().single(),
-        )
-        val writeCall = assertIs<ResponseItem.FunctionCall>(
-            cases[3].first.toResponseHistoryItems().single(),
-        )
-        assertTrue(""""yield_time_ms":10000""" in execCall.arguments)
-        assertTrue(""""yield_time_ms":250""" in writeCall.arguments)
 
         assertFailsWith<SerializationException> {
             pendingEventJson.decodeFromString<PendingToolCall>(
@@ -216,10 +122,3 @@ val pendingToolEventSerializationTest by testSuite {
         }
     }
 }
-
-private fun ResponseItem.ToolCall.itemId(): ResponseItemId? =
-    when (this) {
-        is ResponseItem.FunctionCall -> id
-        is ResponseItem.CustomToolCall -> id
-        is ResponseItem.ClientToolSearchCall -> id
-    }

@@ -2,8 +2,8 @@ package io.github.stream29.kodex.app.schedules
 
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRowActions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -20,7 +20,7 @@ public data class ScheduleItem(
 }
 
 public data class ScheduleSessionGroup(
-    public val ref: SessionRef,
+    public val rootAgentId: AgentId,
     public val title: String,
     public val expanded: Boolean,
     public val running: Boolean,
@@ -54,12 +54,12 @@ public interface SchedulesCatalogPort {
     public suspend fun deleteSchedule(scheduleId: Long)
 }
 
-/** Session commands use the parent ref; schedule mutations use only the child ID. */
+/** Session commands use the parent rootAgentId; schedule mutations use only the child ID. */
 public interface SchedulesCatalogViewModel : SessionRowActions, AutoCloseable {
     public val state: StateFlow<SchedulesCatalogState>
     public fun refresh()
     public fun setShowArchived(enabled: Boolean)
-    public fun toggleSession(ref: SessionRef)
+    public fun toggleSession(rootAgentId: AgentId)
     public fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?)
     public fun deleteSchedule(scheduleId: Long)
 }

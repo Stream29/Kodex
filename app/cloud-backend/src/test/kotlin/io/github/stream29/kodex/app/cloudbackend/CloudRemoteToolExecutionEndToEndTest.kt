@@ -10,7 +10,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
@@ -834,13 +836,12 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                                     val cmdCommits = commits.filterIsInstance<StableCommandExecution>()
                                         .associateBy { it.callId }
-                                    val recovered = commits.filterIsInstance<StableJsonTool>().single { it.callId == "call-recover" }
-                                    assertEquals(true, recovered.success)
-                                    val updatedWorkspace = recovered.result.jsonObject.getValue("workspace").jsonObject
-                                    assertEquals(recoveryEnvId.value, updatedWorkspace.getValue("environment_id").jsonPrimitive.content)
-                                    assertEquals(recoveryWorkspace.canonicalPath, updatedWorkspace.getValue("path").jsonPrimitive.content)
-                                    assertFalse("environment_name" in recovered.result.jsonObject)
-                                    assertFalse("previous_environment_name" in recovered.result.jsonObject)
+                                    val recovered = commits.filterIsInstance<StableSetCwd>().single { it.callId == "call-recover" }
+                                    val recoveredSuccess = assertIs<StableSetCwdResult.Success>(recovered.result)
+                                    assertEquals(
+                                        SetCwdWorkspace(recoveryEnvId.value, recoveryWorkspace.canonicalPath),
+                                        recoveredSuccess.updated,
+                                    )
                                     val recoveryOutput = assertIs<StableCommandExecutionResult.Output>(
                                         cmdCommits.getValue("call-recovery-exec").result,
                                     ).value.output

@@ -63,11 +63,32 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(A.getLastCommitsIn) { p, b ->
         legacy.agent.getLastCommitsIn(p.agentId, b.cacheNonce, b.fromInclusive, b.toInclusive, b.types, b.limit)
     }
+    agentUnary(A.summarizeWorkIntervals) { p, b ->
+        legacy.agent.summarizeWorkIntervals(p.agentId, b.cacheNonce, b.ranges)
+    }
+    agentUnary(A.reconfigureAgentExecution) { p, b ->
+        legacy.agent.reconfigureAgentExecution(p.agentId, b)
+    }
+    agentUnary(A.renameSession) { p, b ->
+        legacy.agent.renameSession(p.agentId, b.name)
+    }
+    agentUnary(A.getAcpConfigOptions) { p, _ ->
+        legacy.agent.getAcpConfigOptions(p.agentId)
+    }
+    agentStream(A.getAcpConfigOptionsFlow) { p, _ ->
+        legacy.agent.getAcpConfigOptionsFlow(p.agentId)
+    }
+    agentUnary(A.setAcpConfigOption) { p, b ->
+        legacy.agent.setAcpConfigOption(p.agentId, b.configId, b.value)
+    }
     agentUnary(A.compareAndSetSettings) { p, b -> legacy.agent.compareAndSetSettings(p.agentId, b.expect, b.update) }
     agentUnary(A.revertHistory) { p, b -> legacy.agent.revertHistory(p.agentId, b.untilExclusive, b.expectedCacheNonce) }
 
     agentUnary(A.submitAskUserAnswer) { p, b -> legacy.agent.submitAskUserAnswer(p.agentId, p.askId, b.response) }
-    agentUnary(A.createAskUser) { p, b -> legacy.agent.createAskUser(p.agentId, b.arguments) }
+    agentUnary(A.createAskUser) { p, b -> legacy.agent.createAskUser(p.agentId, b.arguments, b.deliveryMode) }
+    agentStream(A.awaitAskUserAnswer) { p, _ ->
+        kotlinx.coroutines.flow.flow { emit(legacy.agent.awaitAskUserAnswer(p.agentId, p.askId)) }
+    }
     agentUnary(A.getPendingSteer) { p, _ -> legacy.agent.getPendingSteer(p.agentId) }
     agentStream(A.getPendingSteerFlow) { p, _ -> legacy.agent.getPendingSteerFlow(p.agentId) }
     agentUnary(A.runWebSearch) { p, b -> legacy.agent.runWebSearch(p.agentId, b.commands) }

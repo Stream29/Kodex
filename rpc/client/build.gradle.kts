@@ -17,6 +17,7 @@ kotlin {
             api(project(":env-control-protocol"))
             api(project(":rpc-models"))
             api(project(":agent-schedule-contract"))
+            api(project(":agent-state-contract"))
             api(project(":mcp-contract"))
             api(project(":agent-storage-clean-models"))
             api(project(":agent-storage-core"))

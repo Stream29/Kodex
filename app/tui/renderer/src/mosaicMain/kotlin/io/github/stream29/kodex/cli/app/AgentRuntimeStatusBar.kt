@@ -9,10 +9,12 @@ import com.jakewharton.mosaic.ui.TextStyle
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfiguration
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationStatusItemsWithoutSpacing
 import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationButtonWidths
+import io.github.stream29.kodex.cli.runtimeconfiguration.withExecutionUnavailable
 import io.github.stream29.kodex.cli.agent.runtimeControl
 import io.github.stream29.kodex.cli.agent.label
 import io.github.stream29.kodex.cli.components.SessionButtonBackground
@@ -42,6 +44,7 @@ internal class MosaicAgentStatusRenderer(
     private val workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     private val onRetryWorkspaceSync: () -> Unit = {},
     private val workspaceNameOverride: String? = null,
+    private val executionUnavailable: ExecutionUnavailableReason? = null,
 ) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
@@ -72,7 +75,11 @@ internal class MosaicAgentStatusRenderer(
 
     @Composable
     override fun Configuration(viewModel: io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel) {
-        RuntimeConfigurationStatusItemsWithoutSpacing(viewModel, dropdowns)
+        RuntimeConfigurationStatusItemsWithoutSpacing(
+            viewModel = viewModel,
+            dropdowns = dropdowns,
+            executionUnavailable = executionUnavailable,
+        )
     }
 
     @Composable
@@ -212,17 +219,18 @@ internal fun agentRuntimeStatusBarRows(
     environment: EnvironmentDescriptor? = null,
     workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
+    runtimeState: RuntimeConfigurationState? = null,
+    executionUnavailable: ExecutionUnavailableReason? = null,
 ): Int {
     val resolvedEnvironmentId = environmentId.trim()
     val width = statusBarWidth(columns)
     val settingsWidth = buttonWidth(SettingsLabel)
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
-    val configuration = RuntimeConfiguration(
-        model = settings.model,
-        reasoning = settings.reasoning.effort,
-        tier = settings.serviceTier,
-        requestUserInputMode = settings.requestUserInputMode,
-    )
+    val configurationWidths = if (runtimeState != null) {
+        runtimeConfigurationButtonWidths(runtimeState.withExecutionUnavailable(executionUnavailable))
+    } else {
+        runtimeConfigurationButtonWidths(settings)
+    }
     val widths = buildList {
         val reconnecting = agentCoreSyncStatusLabel(coreSync)
         if (reconnecting != null) add(reconnecting.ellipsizeToTerminalWidth(width).terminalCellWidth())
@@ -234,7 +242,7 @@ internal fun agentRuntimeStatusBarRows(
             }
             addAll(actionWidths)
         }
-        addAll(runtimeConfigurationButtonWidths(configuration))
+        addAll(configurationWidths)
         add(buttonWidth(workspaceButtonLabel(descriptor?.displayName, settings.cwd, columns)))
         workspaceSyncStatusLabel(workspaceSyncState, columns)?.let { label ->
             add(label.terminalCellWidth())

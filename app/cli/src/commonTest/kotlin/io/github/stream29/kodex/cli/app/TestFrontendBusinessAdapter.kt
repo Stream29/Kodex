@@ -1,9 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
-
-import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -11,15 +10,23 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -33,8 +40,6 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
-import io.github.stream29.kodex.openai.ModelCatalogStatus
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -73,7 +78,7 @@ internal fun RpcServices.asFrontendBusiness(): FrontendBusiness {
 private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
     val rpc = this
     return object : GlobalBusiness {
-        override suspend fun runGlobalWebSearch(commands: SearchCommands, model: String?): SearchResponse =
+        override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse =
             error("Unexpected global search in legacy test adapter")
         override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload =
             error("Unexpected global image generation in legacy test adapter")
@@ -95,16 +100,43 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
         override fun getSettingsFlow(): Flow<BackendSettings> = rpc.getSettingsFlow().mapLegacyFlow()
         override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
             mapLegacy { rpc.compareAndSetSettings(expect, update) }
-        override suspend fun getModels(): List<ModelInfo> = mapLegacy { rpc.getModels() }
-        override fun getModelsFlow(): Flow<List<ModelInfo>> = rpc.getModelsFlow().mapLegacyFlow()
-        override suspend fun getModelCatalogStatus(): ModelCatalogStatus = mapLegacy { rpc.getModelCatalogStatus() }
-        override suspend fun refreshModelCatalog(): ModelCatalogRefreshResult = mapLegacy { rpc.refreshModelCatalog() }
-        override suspend fun getAuthentication(): SettingsAuthenticationState = mapLegacy { rpc.getAuthentication() }
-        override fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> = rpc.getAuthenticationFlow().mapLegacyFlow()
-        override suspend fun getAccountUsage(): SettingsAccountUsageState = mapLegacy { rpc.getAccountUsage() }
-        override fun getAccountUsageFlow(): Flow<SettingsAccountUsageState> = rpc.getAccountUsageFlow().mapLegacyFlow()
-        override suspend fun refreshAccountUsage(): Unit = mapLegacy { rpc.refreshAccountUsage() }
-        override suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome = mapLegacy { rpc.consumeUsageReset(creditId) }
+
+        override suspend fun listProviders(): List<ProviderSummary> = mapLegacy { rpc.listProviders() }
+        override fun getProvidersFlow(): Flow<List<ProviderSummary>> = rpc.getProvidersFlow().mapLegacyFlow()
+        override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+            mapLegacy { rpc.upsertCodexApiProvider(request) }
+        override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
+            mapLegacy { rpc.updateProvider(request) }
+        override suspend fun deleteProvider(providerId: String): Boolean = mapLegacy { rpc.deleteProvider(providerId) }
+        override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
+            mapLegacy { rpc.testProviderConnection(providerId) }
+        override suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> = mapLegacy { rpc.getProviderCatalogs() }
+        override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> = rpc.getProviderCatalogsFlow().mapLegacyFlow()
+        override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
+            mapLegacy { rpc.refreshProviderModelCatalog(providerId) }
+        override suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
+            mapLegacy { rpc.getProviderAccountUsage(providerId) }
+        override fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
+            rpc.getProviderAccountUsageFlow(providerId).mapLegacyFlow()
+        override suspend fun refreshProviderAccountUsage(providerId: String): Unit =
+            mapLegacy { rpc.refreshProviderAccountUsage(providerId) }
+        override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
+            mapLegacy { rpc.consumeProviderUsageReset(providerId, creditId) }
+
+        override suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary> = mapLegacy { rpc.listAcpEnvironments() }
+        override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = mapLegacy { rpc.listAcpClientConfigs() }
+        override suspend fun upsertAcpClientConfig(
+            id: String?,
+            name: String,
+            environmentId: String,
+            command: String,
+            args: List<String>,
+            defaults: Map<String, String>,
+        ): AcpClientConfig = mapLegacy { rpc.upsertAcpClientConfig(id, name, environmentId, command, args, defaults) }
+        override suspend fun deleteAcpClientConfig(id: String): Boolean = mapLegacy { rpc.deleteAcpClientConfig(id) }
+        override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig =
+            mapLegacy { rpc.probeAcpClientConfigOptions(id, cwd) }
+
         override suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted =
             error("OAuth attempts are not supported by legacy RpcServices test adapter.")
         override suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState =
@@ -116,11 +148,6 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
         override suspend fun cancelOAuthAttempt(ref: AttemptRef): Unit =
             error("OAuth attempts are not supported by legacy RpcServices test adapter.")
         override suspend fun reportFrontendError(message: String?): FrontendErrorAdmission = mapLegacy { rpc.reportFrontendError(message) }
-        override suspend fun removeAuthentication(credentialId: String): Unit = mapLegacy { rpc.removeAuthentication(credentialId) }
-        override suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary> = mapLegacy { rpc.listOpenAiCredentials() }
-        override fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> = rpc.getOpenAiCredentialsFlow().mapLegacyFlow()
-        override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
-            mapLegacy { rpc.renameOpenAiCredential(id, label) }
         override suspend fun getMcpServers(): List<McpManagedServerState> = mapLegacy { rpc.getMcpServers() }
         override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = rpc.getMcpServersFlow().mapLegacyFlow()
         override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState =
@@ -148,20 +175,19 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
         override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String): SessionGroupPage =
             mapLegacy { rpc.listSessionsInGroup(cwd, includeArchived, limit, environmentId) }
         override suspend fun isRootAgent(agentId: AgentId): Boolean = mapLegacy { rpc.isRootAgent(agentId) }
-        override suspend fun createSession(cwd: String, environmentId: String): AgentId = mapLegacy { rpc.createSession(cwd, environmentId) }
+        override suspend fun createSession(
+            cwd: String,
+            environmentId: String,
+            providerId: String?,
+            acpClientConfigId: String?,
+            acpConfigOverrides: Map<String, String>,
+        ): AgentId = mapLegacy { rpc.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides) }
         override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = mapLegacy { rpc.spawnSession(request) }
         override suspend fun queryAgentSql(sql: String): AgentSqlQueryResult = mapLegacy { rpc.queryAgentSql(sql) }
         override suspend fun getAgentSqlSchema(): AgentSqlSchemaResult = mapLegacy { rpc.getAgentSqlSchema() }
         override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord =
             mapLegacy { rpc.createSchedule(agentId, trigger, description) }
         override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = mapLegacy { rpc.listSchedules(agentId) }
-        override suspend fun createAcpSessionSchedule(
-            acpSessionId: AcpSessionId,
-            trigger: ScheduleTriggerSpec,
-            description: String,
-        ): ScheduleRecord = error("ACP schedules require the HTTP business service")
-        override suspend fun listAcpSessionSchedules(acpSessionId: AcpSessionId): List<ScheduleRecord> =
-            error("ACP schedules require the HTTP business service")
         override suspend fun deleteSchedule(scheduleId: Long): Boolean = mapLegacy { rpc.deleteSchedule(scheduleId) }
         override suspend fun listAllSchedules() = mapLegacy { rpc.listAllSchedules() }
         override fun getSchedulesFlow() = rpc.getSchedulesFlow().mapLegacyFlow()
@@ -231,8 +257,25 @@ private fun AgentRuntimeRpc.asAgentBusiness(): AgentBusiness {
             types: Set<AgentCommitType>,
             limit: Int,
         ): List<IndexedAgentCommit> = mapLegacy { rpc.getLastCommitsIn(agentId, cacheNonce, fromInclusive, toInclusive, types, limit) }
+        override suspend fun summarizeWorkIntervals(
+            agentId: AgentId,
+            cacheNonce: Long,
+            ranges: List<WorkIntervalRange>,
+        ): List<WorkIntervalSummary> = mapLegacy { rpc.summarizeWorkIntervals(agentId, cacheNonce, ranges) }
         override suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean =
             mapLegacy { rpc.compareAndSetSettings(agentId, expect, update) }
+        override suspend fun reconfigureAgentExecution(
+            agentId: AgentId,
+            request: ReconfigureAgentExecutionRequest,
+        ): ReconfigureAgentExecutionResult = mapLegacy { rpc.reconfigureAgentExecution(agentId, request) }
+        override suspend fun renameSession(agentId: AgentId, name: String): Unit =
+            mapLegacy { rpc.renameSession(agentId, name) }
+        override suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> =
+            mapLegacy { rpc.getAcpConfigOptions(agentId) }
+        override fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>> =
+            rpc.getAcpConfigOptionsFlow(agentId).mapLegacyFlow()
+        override suspend fun setAcpConfigOption(agentId: AgentId, configId: String, value: String): List<AcpConfigOption> =
+            mapLegacy { rpc.setAcpConfigOption(agentId, configId, value) }
         override suspend fun getState(agentId: AgentId): AgentStateSnapshot =
             error("AgentStateSnapshot is not supported by legacy RpcServices test adapter.")
         override fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot> =
@@ -245,8 +288,13 @@ private fun AgentRuntimeRpc.asAgentBusiness(): AgentBusiness {
             mapLegacy { rpc.submitAskUserAnswer(agentId, askId, response) }
         override suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable> = mapLegacy { rpc.getPendingSteer(agentId) }
         override fun getPendingSteerFlow(agentId: AgentId): Flow<List<AgentCommit.Steerable>> = rpc.getPendingSteerFlow(agentId).mapLegacyFlow()
-        override suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs): AskUserEntry =
-            mapLegacy { rpc.createAskUser(agentId, arguments) }
+        override suspend fun createAskUser(
+            agentId: AgentId,
+            arguments: RequestUserInputArgs,
+            deliveryMode: AskUserDeliveryMode,
+        ): AskUserEntry = mapLegacy { rpc.createAskUser(agentId, arguments, deliveryMode) }
+        override suspend fun awaitAskUserAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse =
+            mapLegacy { rpc.awaitAskUserAnswer(agentId, askId) }
         override suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands): SearchResponse =
             mapLegacy { rpc.runWebSearch(agentId, commands) }
         override suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments): GeneratedImagePayload =

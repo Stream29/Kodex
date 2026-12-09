@@ -14,9 +14,10 @@ import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.cli.history.HistoryMessageContent
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
 import io.github.stream29.kodex.cli.history.HistoryStreamingTextContent
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -27,7 +28,7 @@ import kotlin.time.TimeSource
 
 val offscreenComponentsTest by testSuite {
     test("long streaming prose preserves every Unicode delta without one semantics node per line") { offscreenTest {
-        val events = MutableSharedFlow<ResponsesStreamEvent>(replay = 256)
+        val events = MutableSharedFlow<AgentStreamEvent>(replay = 256)
         val chunk = "你好 — https://example.invalid/reference\n".repeat(12)
         val expected = chunk.repeat(128)
         var visualUpdates = 0
@@ -38,7 +39,7 @@ val offscreenComponentsTest by testSuite {
         try {
             output.settle { output.hasText("Assistant responding") }
             withTimeout(5_000) { events.subscriptionCount.first { it == 1 } }
-            repeat(128) { events.emit(ResponsesStreamEvent.OutputTextDelta("long-output", 0, 0, chunk)) }
+            repeat(128) { events.emit(AgentStreamEvent.TextDelta("0", chunk)) }
             output.settle("all long-output deltas") { output.hasText(expected) }
             assertTrue(visualUpdates > 0)
             assertTrue(output.nodes().size < 30, "Text lines must not become thousands of separate semantics nodes.")
@@ -101,14 +102,12 @@ val offscreenComponentsTest by testSuite {
         } finally { output.close() }
     } }
     test("shared Delete content cancels without writing and deletes only its captured target") { offscreenTest {
-        val ref = io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef.BuiltIn(
-            io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(41),
-        )
-        val targets = mutableListOf<io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef>()
+        val rootAgentId = AgentId(41)
+        val targets = mutableListOf<AgentId>()
         var cancels = 0
         var result: Boolean? = null
         val child = createSessionDeleteViewModel(
-            ref,
+            rootAgentId,
             "captured",
             SessionDeleteDependencies { targets += it; true },
         )
@@ -122,7 +121,7 @@ val offscreenComponentsTest by testSuite {
             assertEquals(emptyList(), targets)
             output.click("Delete")
             output.settle { result != null }
-            assertEquals(listOf<io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef>(ref), targets)
+            assertEquals(listOf(rootAgentId), targets)
             assertEquals(true, result)
         } finally { output.close() }
         assertFalse(child.isActive)

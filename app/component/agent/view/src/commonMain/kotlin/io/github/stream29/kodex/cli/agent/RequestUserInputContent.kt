@@ -22,18 +22,23 @@ public actual fun RequestUserInputContent(
                 RequestUserInputQuestionContent(
                     question, state.answers[question.id], controls.question(index, question.id), !submitting, index == 0,
                     onSelectOption = { label ->
-                        viewModel.selectOption(state.askId, question.id, label).also { if (it) controls.requestFocus(next) }
+                        viewModel.selectOption(state.askId, question.id, label).also {
+                            if (it && !question.isMultiSelect) controls.requestFocus(next)
+                        }
                     },
                     onSelectOther = {
                         viewModel.selectOther(state.askId, question.id).also {
-                            if (it) controls.requestFocus(UserInputFocusTarget.FreeForm(index))
+                            if (it) {
+                                val updated = (viewModel.state.value as? RequestUserInputState.Pending)?.answers?.get(question.id)
+                                if (updated.isOtherSelected) controls.requestFocus(UserInputFocusTarget.FreeForm(index))
+                            }
                         }
                     },
                     onFreeFormChanged = { viewModel.updateFreeForm(state.askId, question.id, it) },
                     onFreeFormSubmitted = {
                         val current = viewModel.state.value as? RequestUserInputState.Pending
                         if (current?.askId == state.askId &&
-                            (current.answers[question.id] as? RequestUserInputDraftAnswer.FreeForm)?.text?.isNotBlank() == true
+                            current.answers[question.id].freeFormText.isNotBlank()
                         ) controls.requestFocus(next)
                     },
                 )
@@ -59,17 +64,24 @@ public actual fun RequestUserInputQuestionContent(
     renderer.Header("${question.header}: ${question.question}")
     options.forEachIndexed { index, option ->
         renderer.Option(
-            option.label, option.description, (draft as? RequestUserInputDraftAnswer.Option)?.label == option.label,
-            enabled, autoFocus && index == 0 && draft !is RequestUserInputDraftAnswer.FreeForm, index == 0,
+            option.label,
+            option.description,
+            draft.isOptionSelected(option.label),
+            enabled,
+            autoFocus && index == 0 && !draft.isOtherSelected,
+            index == 0,
         ) { onSelectOption(option.label) }
     }
     if (options.isNotEmpty() && question.allowsOtherAnswer) {
-        renderer.Other(draft is RequestUserInputDraftAnswer.FreeForm, enabled) { onSelectOther() }
+        renderer.Other(draft.isOtherSelected, enabled) { onSelectOther() }
     }
-    if (options.isEmpty() || draft is RequestUserInputDraftAnswer.FreeForm) {
+    if (options.isEmpty() || draft.isOtherSelected) {
         renderer.FreeForm(
-            (draft as? RequestUserInputDraftAnswer.FreeForm)?.text.orEmpty(), enabled, autoFocus,
-            onFreeFormChanged, onFreeFormSubmitted,
+            draft.freeFormText,
+            enabled,
+            autoFocus,
+            onFreeFormChanged,
+            onFreeFormSubmitted,
         )
     }
 }

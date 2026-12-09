@@ -33,7 +33,10 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals("postgresql", schema.dialect)
             assertEquals("postgresql", schema.engine)
             assertEquals(PostgresAgentSqlQueryModelVersion, schema.queryModelVersion)
-            assertEquals(setOf("agents", "agent_commits", "session_catalog_view"), schema.relations.map { it.name }.toSet())
+            assertEquals(
+                setOf("agents", "agent_commits", "session_catalog_view", "acp_client_configs"),
+                schema.relations.map { it.name }.toSet(),
+            )
             assertTrue(schema.examples.isNotEmpty())
             for (example in schema.examples) {
                 val res = engine.query(example.sql)
@@ -50,9 +53,9 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                     it[rootAgentId] = 12
                 }
                 SessionsTable.insert {
-                    it[kind] = BuiltInKind
                     it[rootAgentId] = 12
                     it[environmentId] = StorageTestDaemonId
+                    it[runnerKind] = SessionsTable.ResponsesKind
                     it[name] = "demo"
                     it[cwd] = "/work"
                 }
@@ -61,12 +64,10 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                     it[commitIndex] = 0
                     it[type] = "settings_snapshot"
                     it[createdAt] = Instant.parse("2026-11-27T00:00:00Z")
-                    it[payloadJson] = """{"model":"gpt-5","name":"demo","cwd":"/work"}"""
+                    it[payloadJson] = """{"environmentId":"$StorageTestDaemonId","runner":{"type":"responses","model":"gpt-5"},"name":"demo","cwd":"/work"}"""
                 }
-                val session = SessionsTable.select(SessionsTable.sessionId)
-                    .where { SessionsTable.rootAgentId eq 12 }.single()[SessionsTable.sessionId]
                 SchedulesTable.insert {
-                    it[sessionId] = session
+                    it[rootAgentId] = 12
                     it[triggerAt] = Instant.parse("2026-11-28T00:00:00Z")
                     it[description] = "private-schedule"
                     it[createdAt] = Instant.parse("2026-11-27T00:00:00Z")

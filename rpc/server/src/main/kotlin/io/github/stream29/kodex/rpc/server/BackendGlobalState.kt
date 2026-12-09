@@ -21,10 +21,7 @@ import io.github.stream29.kodex.mcp.impl.validateMcpConfigurationUpdate
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -51,8 +48,7 @@ internal suspend fun <R> withBackendGlobalState(
     agentsHome: Path,
     kodexHome: Path,
     codexHome: Path,
-    client: OpenAiClient,
-    authStore: OpenAiAuthStore,
+    modelCatalog: OpenAiModelCatalogStore,
     tokenRefresher: McpOAuthTokenRefresher,
     loginPreparer: McpOAuthLoginPreparer,
     mcpRuntime: BackendMcpRuntime? = null,
@@ -62,8 +58,7 @@ internal suspend fun <R> withBackendGlobalState(
     agentsHome = agentsHome,
     kodexHome = kodexHome,
     codexHome = codexHome,
-    client = client,
-    authStore = authStore,
+    modelCatalog = modelCatalog,
     loginPreparer = loginPreparer,
     serviceFactory = { settings, configurations ->
         if (mcpRuntime != null) {
@@ -81,8 +76,7 @@ internal suspend fun <R> withBackendGlobalState(
     agentsHome: Path,
     kodexHome: Path,
     codexHome: Path,
-    client: OpenAiClient,
-    authStore: OpenAiAuthStore,
+    modelCatalog: OpenAiModelCatalogStore,
     loginPreparer: McpOAuthLoginPreparer,
     serviceFactory: CoroutineScope.(StateFlow<McpSettings>, McpConfigurationStore) -> McpService,
     isStdioEnvironmentAvailable: (suspend (String) -> Boolean)? = null,
@@ -92,7 +86,6 @@ internal suspend fun <R> withBackendGlobalState(
     val owner = supervisorChildScope()
     var service: McpService? = null
     var manager: McpManagerImpl? = null
-    var models: OpenAiModelCatalogStore? = null
     var failure: Throwable? = null
     try {
         val configurations = BackendMcpConfigurationStore(store, owner)
@@ -106,9 +99,8 @@ internal suspend fun <R> withBackendGlobalState(
             service = service,
             loginPreparer = loginPreparer,
         )
-        models = owner.ownedOpenAiModelCatalog(client, authStore)
         val global = BackendGlobalState(
-            unified, configurations, context, service, manager, models, isStdioEnvironmentAvailable,
+            unified, configurations, context, service, manager, modelCatalog, isStdioEnvironmentAvailable,
         )
         coroutineScope {
             block(global)
@@ -121,7 +113,6 @@ internal suspend fun <R> withBackendGlobalState(
             failure,
             { manager?.close() },
             { service?.close() },
-            { models?.close() },
             { owner.cancelAndJoin() },
         )
     }

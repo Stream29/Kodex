@@ -67,18 +67,6 @@ public sealed interface AwaitEventInput {
     }
 
     @Serializable
-    @SerialName("acp_session_stopped")
-    public data class AcpSessionStopped(
-        @SerialName("acp_session_id") public val acpSessionId: Int,
-        @SerialName("expected_turn_id") public val expectedTurnId: String? = null,
-    ) : AwaitEventInput {
-        init {
-            require(acpSessionId >= 1) { "await_event acp_session_id must be a positive Int." }
-            require(expectedTurnId == null || expectedTurnId.isNotBlank()) { "expected_turn_id must not be blank." }
-        }
-    }
-
-    @Serializable
     @SerialName("agent_stopped")
     public data class AgentStopped(
         @SerialName("agent_id") public val agentId: Int,
@@ -150,12 +138,5 @@ public sealed interface AwaitEventTrigger {
     public data class AgentStopped(
         @SerialName("agent_id") public val agentId: Int,
         @SerialName("cache_nonce") public val cacheNonce: Long,
-    ) : AwaitEventTrigger
-
-    @Serializable
-    @SerialName("acp_session_stopped")
-    public data class AcpSessionStopped(
-        @SerialName("acp_session_id") public val acpSessionId: Int,
-        @SerialName("turn_id") public val turnId: String?,
     ) : AwaitEventTrigger
 }

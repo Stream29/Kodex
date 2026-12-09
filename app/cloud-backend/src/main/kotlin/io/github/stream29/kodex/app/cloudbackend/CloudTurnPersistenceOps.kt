@@ -26,29 +26,6 @@ import org.jetbrains.exposed.v1.jdbc.select
 
 private val turnPersistenceLogger = KotlinLogging.logger {}
 
-private val InspectStateCommitTypes: Set<AgentCommitType> = setOf(
-    AgentCommitType.UserMessage,
-    AgentCommitType.AgentMessage,
-    AgentCommitType.EventAskUser,
-    AgentCommitType.EventSchedule,
-    AgentCommitType.EventSubagentCompleted,
-    AgentCommitType.EventTerminalExited,
-    AgentCommitType.AssistantMessageCommentary,
-    AgentCommitType.AssistantMessageFinal,
-    AgentCommitType.ToolAwaitEvent,
-    AgentCommitType.PlanUpdate,
-    AgentCommitType.ToolCommandExecution,
-    AgentCommitType.ToolPatch,
-    AgentCommitType.ToolReadMedia,
-    AgentCommitType.ToolInvalidCall,
-    AgentCommitType.ToolServerSearch,
-    AgentCommitType.ToolHostedWebSearch,
-    AgentCommitType.ToolHostedImageGeneration,
-    AgentCommitType.ToolJson,
-    AgentCommitType.ToolText,
-    AgentCommitType.ToolCustom,
-)
-
 internal suspend fun readCloudAgentFrontier(
     database: PostgresDatabase,
     dispatcher: CoroutineDispatcher,
@@ -91,21 +68,20 @@ public suspend fun inspectPostgresAgentSnapshot(
             pendingCalls = emptyList(),
         )
     }
-    val pendingCalls = storage.getUnstableAtOrNull(frontier.latestIndex)
-        .orEmpty()
-        .filterIsInstance<PendingToolCall>()
-    val hasNonAwaitPending = pendingCalls.any { it !is PendingAwait }
-    val hasOnlyAwaitPending = pendingCalls.isNotEmpty() && !hasNonAwaitPending
+    val pendingRecords = storage.getUnstableAtOrNull(frontier.latestIndex).orEmpty()
+    val pendingCalls = pendingRecords.filterIsInstance<PendingToolCall>()
+    val hasNonAwaitPending = pendingRecords.any { it !is PendingAwait }
+    val hasOnlyAwaitPending = pendingRecords.isNotEmpty() && !hasNonAwaitPending
     val isLegallyParked = when {
         hasNonAwaitPending -> false
         hasOnlyAwaitPending -> true
         else -> {
-            val lastType = storage.getLastCommitsIn(0..frontier.latestIndex, InspectStateCommitTypes, limit = 1)
+            val lastType = storage.getLastCommitsIn(0..frontier.latestIndex, AgentCommitType.StatePhaseCommitTypes, limit = 1)
                 .lastOrNull()
                 ?.commit
                 ?.commitType
-            // Commentary is committed mid-stream; it is not proof that the model finished.
-            lastType == null || lastType == AgentCommitType.AssistantMessageFinal
+            // Commentary is committed mid-stream; only TurnTerminalTypes (Final / TurnAborted) prove the turn finished.
+            lastType == null || lastType in AgentCommitType.TurnTerminalTypes
         }
     }
     return TurnAgentSnapshot(

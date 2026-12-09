@@ -93,11 +93,12 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         .limit(1)
         .single()[AgentCommitsTable.payloadJson]
 
+    val checkpointTypes = AgentCommitType.CompactionCheckpointTypes.map { it.wireName }
     val checkpoint = AgentCommitsTable
         .select(maxIdxExpr)
         .where {
             (AgentCommitsTable.agentId eq source) and
-                (AgentCommitsTable.type eq AgentCommitType.CompactionReplay.wireName) and
+                (AgentCommitsTable.type inList checkpointTypes) and
                 (AgentCommitsTable.commitIndex lessEq last)
         }
         .singleOrNull()
@@ -118,11 +119,12 @@ internal fun JdbcTransaction.createCopyInTransaction(
     sourceAgent: AgentId?,
     window: IntRange?,
     environmentIdOverride: String? = null,
+    clientConfigIdOverride: String? = null,
 ): Pair<AgentId, Set<SessionCatalogGroup>> {
     val resolvedEnvironmentId = environmentIdOverride?.trim()?.takeIf(String::isNotEmpty)
         ?: sourceAgent?.let { queryAgentEnvironmentId(it) }
         ?: error("An explicit execution environment is required for a new session.")
-    val targetAgent = createRoot(resolvedEnvironmentId)
+    val targetAgent = createRoot(resolvedEnvironmentId, clientConfigId = clientConfigIdOverride)
     if (sourceAgent != null) {
         val copyWindow = requireNotNull(window) { "Fork copy requires an explicit commit window." }
         val source = sourceAgent.value
@@ -194,11 +196,12 @@ private fun JdbcTransaction.copyForkRangeLocked(target: Int, rangeCondition: Op<
 }
 
 private fun JdbcTransaction.carryForkSnapshotsLocked(source: Int, target: Int, checkpoint: Int) {
+    val checkpointTypes = AgentCommitType.CompactionCheckpointTypes.map { it.wireName }
     val checkpointCreatedAt = AgentCommitsTable
         .select(AgentCommitsTable.createdAt)
         .where {
             (AgentCommitsTable.agentId eq source) and
-                (AgentCommitsTable.type eq AgentCommitType.CompactionReplay.wireName) and
+                (AgentCommitsTable.type inList checkpointTypes) and
                 (AgentCommitsTable.commitIndex eq checkpoint)
         }
         .singleOrNull()

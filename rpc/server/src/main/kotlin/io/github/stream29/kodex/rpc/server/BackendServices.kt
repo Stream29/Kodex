@@ -8,16 +8,14 @@ import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.contract.IndexedAgentStopEvent
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.cli.auth.BackendOpenAiCredentialStore
-import io.github.stream29.kodex.cli.auth.InMemoryOpenAiCredentialRepository
-import io.github.stream29.kodex.cli.auth.OpenAiCredentialRepository
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
+import io.github.stream29.kodex.cli.auth.BackendProviderStore
+import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
+import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -31,6 +29,7 @@ import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
 import io.github.stream29.kodex.mcp.impl.McpOAuthLoginPreparer
 import io.github.stream29.kodex.mcp.impl.PreparedMcpOAuthLogin
+import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginResult
 import io.github.stream29.kodex.openai.OpenAiResult
@@ -42,8 +41,6 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient as Client
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
-import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
-import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
@@ -62,12 +59,10 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
@@ -88,15 +83,6 @@ public class BackendMcpRuntime(
 /**
  * Owns a complete backend graph backed by a caller-supplied [BackendPersistence] implementation
  * and optional OAuth callback seam.
- *
- * Works on both JVM and Native targets without coupling the backend graph to any specific database.
- * Callers must supply [openOAuthListener] to handle OAuth callbacks.
- * When [oauthCandidates] is null, default loopback / configured MCP redirect URIs are used.
- *
- * @throws CancellationException if the calling coroutine is cancelled; acquired resources are
- * cleaned before cancellation escapes.
- * @throws Throwable if resource creation, graph initialization or [block] fails, or cleanup fails
- * after normal return.
  */
 public suspend fun <R> withBackendServicesWithPersistence(
     home: Path = Path("/.kodex"),
@@ -112,7 +98,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     mcpRuntime: BackendMcpRuntime? = null,
     oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
-    credentialRepository: OpenAiCredentialRepository? = null,
+    providerRepository: ProviderRepository? = null,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
     settingsPersistence: UnifiedSettingsPersistence? = null,
     createPersistence: suspend (
@@ -128,7 +114,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     defaults = defaults,
     createLoginClient = createLoginClient,
     createClient = createClient,
-    createTitleGenerator = { OpenAiSessionTitleGenerator(it) },
+    createTitleGenerator = null,
     checkAdmission = checkAdmission,
     clock = clock,
     turnStore = turnStore,
@@ -136,7 +122,7 @@ public suspend fun <R> withBackendServicesWithPersistence(
     oauthCandidates = oauthCandidates,
     mcpRuntime = mcpRuntime,
     oauthTiming = oauthTiming,
-    credentialRepository = credentialRepository,
+    providerRepository = providerRepository,
     executeFrontendErrorHook = executeFrontendErrorHook,
     settingsPersistence = settingsPersistence,
     createPersistence = createPersistence,
@@ -150,7 +136,7 @@ internal suspend fun <R> withBackendServicesCore(
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
-    createTitleGenerator: (Client) -> SessionTitleGenerator = { OpenAiSessionTitleGenerator(it) },
+    createTitleGenerator: ((Client, BackendProviderStore) -> SessionTitleGenerator)? = null,
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
@@ -158,7 +144,7 @@ internal suspend fun <R> withBackendServicesCore(
     oauthCandidates: ((OAuthTarget) -> List<String>)? = null,
     mcpRuntime: BackendMcpRuntime? = null,
     oauthTiming: OAuthAttemptTiming = OAuthAttemptTiming(),
-    credentialRepository: OpenAiCredentialRepository? = null,
+    providerRepository: ProviderRepository? = null,
     executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
     settingsPersistence: UnifiedSettingsPersistence? = null,
     createPersistence: suspend (
@@ -170,7 +156,7 @@ internal suspend fun <R> withBackendServicesCore(
 ): R = coroutineScope {
     val owner = supervisorChildScope()
     var login: LoginClient? = null
-    var credentials: BackendOpenAiCredentialStore? = null
+    var providers: BackendProviderStore? = null
     var client: Client? = null
     var failure: Throwable? = null
     try {
@@ -180,9 +166,6 @@ internal suspend fun <R> withBackendServicesCore(
             UnifiedSettingsStore.open(home, defaults)
         }
         val store = unified.backendStore
-        val selectedCredentialId = store.settings
-            .map { it.activeCredentialId }
-            .stateIn(owner, SharingStarted.Eagerly, store.settings.value.activeCredentialId)
         val persistenceTracker = OAuthPersistenceTracker()
         val rawLoginClient = createLoginClient().also { login = it }
         val loginClient = object : LoginClient by rawLoginClient {
@@ -196,18 +179,24 @@ internal suspend fun <R> withBackendServicesCore(
                 return result
             }
         }
-        val activeRepository = credentialRepository ?: InMemoryOpenAiCredentialRepository()
-        val auth = BackendOpenAiCredentialStore(
+        val fallbackAuthState = MutableStateFlow<OpenAiAuthState>(OpenAiAuthState.Unavailable.NotSelected)
+        val fallbackAuthStore = object : OpenAiAuthStore {
+            override val state: StateFlow<OpenAiAuthState> = fallbackAuthState.asStateFlow()
+        }
+        val api = createClient(fallbackAuthStore).also { client = it }
+        val activeRepository = providerRepository ?: InMemoryProviderRepository()
+        val providerStore = BackendProviderStore(
             owner = owner,
             repository = activeRepository,
-            selectedCredentialId = selectedCredentialId,
+            settingsStore = store,
             loginClient = loginClient,
+            openAiClient = api,
             clock = clock,
+            fallbackAuthStateSink = fallbackAuthState,
         ).also {
-            credentials = it
+            providers = it
             it.start()
         }
-        val api = createClient(auth).also { client = it }
         val mcpOAuth = owner.DefaultMcpOAuthClient()
         val trackingMcpPreparer = McpOAuthLoginPreparer { config ->
             val prepared = mcpOAuth.prepare(config)
@@ -222,20 +211,19 @@ internal suspend fun <R> withBackendServicesCore(
             }
         }
         withBackendGlobalState(
-            unified,
-            agentsHome,
-            home,
-            codexHome,
-            api,
-            auth,
-            mcpOAuth,
-            trackingMcpPreparer,
-            mcpRuntime,
+            unified = unified,
+            agentsHome = agentsHome,
+            kodexHome = home,
+            codexHome = codexHome,
+            modelCatalog = providerStore.asDefaultModelCatalogStore(),
+            tokenRefresher = mcpOAuth,
+            loginPreparer = trackingMcpPreparer,
+            mcpRuntime = mcpRuntime,
         ) { global ->
-            val account = BackendAccountState(owner, auth, api)
+            val account = BackendAccountState(owner, providerStore)
             val oauth = BackendOAuth(
                 owner,
-                auth,
+                providerStore,
                 loginClient,
                 global.mcpManager,
                 allowCustomRedirect = true,
@@ -307,12 +295,14 @@ internal suspend fun <R> withBackendServicesCore(
             }
             val effects = BackendFrontendEffectsImpl(owned, oauth, errors)
             val dependencies = KodexAgentDependencies(
-                api,
-                global.modelCatalog,
-                global.contextSettings,
-                global.contextSettings,
-                clock,
+                client = api,
+                modelCatalog = global.modelCatalog,
+                contextSettings = global.contextSettings,
+                shellSettings = global.contextSettings,
+                clock = clock,
                 turnStore = turnStore,
+                providerResolver = { providerId -> providerStore.resolveLlmExecutionTarget(providerId) },
+                modelResolver = { providerId, model -> providerStore.resolveModelInfo(providerId, model) },
             )
             var persistence: BackendPersistence? = null
             var operationFailure: Throwable? = null
@@ -336,11 +326,15 @@ internal suspend fun <R> withBackendServicesCore(
                 )
                 activePersistence.startScheduleRunner(eventBus)
                 activePersistence.startAwaitDeadlineRunner(eventBus)
+                val titleGenerator = createTitleGenerator?.invoke(api, providerStore)
+                    ?: OpenAiSessionTitleGenerator(api) { providerStore.resolveSessionTitleTarget() }
                 val management = BackendSessionManagement(
                     repository = activePersistence.sessionRepository,
                     newSessionDefaults = { store.settings.value.newSession },
                     titleSettings = { store.settings.value.sessionTitle },
-                    titleGenerator = createTitleGenerator(api),
+                    titleGenerator = titleGenerator,
+                    providerStore = providerStore,
+                    acpClientConfigService = activePersistence.acpClientConfigService,
                     checkAdmission = activePersistence::ensureAdmission,
                     validateEnvironmentDirectory = activePersistence::validateEnvironmentDirectory,
                 )
@@ -348,15 +342,18 @@ internal suspend fun <R> withBackendServicesCore(
                     repository = activePersistence.sessionRepository,
                     eventBus = eventBus,
                     client = api,
+                    providerStore = providerStore,
                     home = home,
                     checkAdmission = activePersistence::ensureAdmission,
                     subagentSpawner = BackendSubagentSpawner(
                         repository = activePersistence.sessionRepository,
-                        models = { global.models.value },
+                        models = { providerId -> providerStore.modelsForProvider(providerId) },
                         allocate = activePersistence::createChild,
                         discardUninitialized = activePersistence::discardUninitializedChild,
                         record = eventBus::recordSubagentCreation,
                         submit = eventBus::submitUserMessage,
+                        providerStore = providerStore,
+                        acpClientConfigService = activePersistence.acpClientConfigService,
                         validateEnvironmentDirectory = activePersistence::validateEnvironmentDirectory,
                         getEnvironmentDescriptor = { envId ->
                             activePersistence.getEnvironments().firstOrNull { it.environmentId.value == envId }
@@ -382,6 +379,7 @@ internal suspend fun <R> withBackendServicesCore(
                 val services = BackendServices(
                     backendGlobal = service,
                     providerTools = service,
+                    providerStore = providerStore,
                     runtime = runtime,
                     eventBus = eventBus,
                     schedules = activePersistence.scheduleRepository,
@@ -391,8 +389,6 @@ internal suspend fun <R> withBackendServicesCore(
                     oauthAttempts = owned,
                 )
                 coroutineScope {
-                    // Throw in the graph's scope rather than the independent persistence scope.
-                    // The host closes admission before waiting for persistence cleanup.
                     val runnerMonitor = launch(start = CoroutineStart.UNDISPATCHED) {
                         throw activePersistence.runnerFailure.await()
                     }
@@ -421,7 +417,7 @@ internal suspend fun <R> withBackendServicesCore(
     } finally {
         closeBackendResources(
             failure,
-            { credentials?.close() },
+            { providers?.close() },
             { owner.cancelAndJoin() },
             { client?.close() },
             { login?.close() },
@@ -432,14 +428,11 @@ internal suspend fun <R> withBackendServicesCore(
 /**
  * Registered exactly once per shared connection; the graph remains owned by
  * [withBackendServicesWithPersistence].
- *
- * This non-owning view of the complete backend service graph must not outlive its
- * [withBackendServicesWithPersistence] callback. [register] installs the Global and AgentRuntime
- * RPC services; call it once per shared RPC connection.
  */
 public class BackendServices internal constructor(
     private val backendGlobal: BackendGlobalRpc,
     public val providerTools: GlobalProviderTools,
+    public val providerStore: BackendProviderStore,
     public val runtime: AgentRuntimeRpc,
     internal val eventBus: AgentEventBus,
     internal val schedules: ScheduleRepository,
@@ -449,21 +442,6 @@ public class BackendServices internal constructor(
     public val oauthAttempts: OAuthAttemptOwner,
 ) {
     public val global: GlobalRpc get() = backendGlobal
-
-    /** The host supplies the ACP session guard, which must preserve existence through creation. */
-    public suspend fun createAcpSessionSchedule(
-        target: ScheduleTarget.AcpSession,
-        trigger: ScheduleTriggerSpec,
-        description: String,
-        withExistingSession: suspend (suspend () -> ScheduleRecord) -> ScheduleRecord?,
-    ): ScheduleRecord = backendGlobal.createAcpSessionSchedule(target, trigger, description, withExistingSession)
-
-    public suspend fun listAcpSessionSchedules(target: ScheduleTarget.AcpSession): List<ScheduleRecord> =
-        schedules.list(target)
-
-    public suspend fun deleteAcpSessionSchedules(target: ScheduleTarget.AcpSession) {
-        schedules.deleteForAcpSession(target.acpSessionId)
-    }
 
     public suspend fun getSchedule(scheduleId: Long): ScheduleRecord? = schedules.get(scheduleId)
 
@@ -486,7 +464,6 @@ public class BackendServices internal constructor(
     public suspend fun shutdownSessions(): Unit = persistence.shutdownSessions()
 
     public fun register(server: RpcServer) {
-        // This in-memory RPC registration does not authenticate a Bearer credential.
         val localGlobal = object : GlobalRpc by global {
             override suspend fun queryAgentSql(sql: String): Nothing = throw BackendLocalCredentialRequired()
             override suspend fun getAgentSqlSchema(): Nothing = throw BackendLocalCredentialRequired()
@@ -510,7 +487,7 @@ internal fun Flow<IndexedAgentStopEvent>.toNotifications(): Flow<Notification> =
 
 /** Same baseline values as the original settings, without its frontend or control-Hook fields. */
 public fun defaultBackendSettings(): BackendSettings = BackendSettings(
-    activeCredentialId = null,
+    toolRouting = ToolRoutingSettings(),
     shell = Shell.default,
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),

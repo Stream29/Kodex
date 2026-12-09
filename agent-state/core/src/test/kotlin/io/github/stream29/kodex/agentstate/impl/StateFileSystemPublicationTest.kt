@@ -47,7 +47,7 @@ val stateFileSystemPublicationTest by testSuite {
             test("checkpoint waits for admitted filesystem CAS with cancelled=$cancelled") {
                 val backing = InMemoryKodexAgentStorage.empty()
                 val storage = StatePublicationStorage(backing)
-                storage.initialize(KodexAgentSettings(OpenAiModelId("initial")))
+                storage.initialize(testResponsesSettings(model = OpenAiModelId("initial")))
                 val networkEntered = CompletableDeferred<Unit>()
                 val networkRelease = CompletableDeferred<Unit>()
                 val commitEntered = CompletableDeferred<Unit>()
@@ -68,7 +68,7 @@ val stateFileSystemPublicationTest by testSuite {
                 try {
                     networkEntered.await()
                     storage.postCommitGate = commitEntered to commitRelease
-                    val latest = before.copy(name = "title", model = OpenAiModelId("selected"))
+                    val latest = before.copy(name = "title", instructions = "selected")
                     val cas = async(start = CoroutineStart.UNDISPATCHED) {
                         agent.compareAndSetSettings(before, latest)
                     }

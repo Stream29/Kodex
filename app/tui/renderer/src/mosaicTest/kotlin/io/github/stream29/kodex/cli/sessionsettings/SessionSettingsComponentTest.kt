@@ -14,6 +14,8 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.*
@@ -21,9 +23,13 @@ import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.sessionrename.SessionRenamePopup
 import io.github.stream29.kodex.cli.sessionrename.SessionRenamePresentation
-import io.github.stream29.kodex.cli.settings.rememberFourChoiceDropdowns
+import io.github.stream29.kodex.cli.settings.rememberChoiceDropdowns
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryPopup
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -97,12 +103,13 @@ val sessionSettingsComponentTest by testSuite {
                 clickText(snapshot, "[no question")
                 snapshotWith("Questions [no question]")
                 assertEquals(4, ports.writes.size)
-                val settings = assertIs<SessionSettingsDataState.Available>(ports.state.value).snapshot.configuration
-                assertEquals(OpenAiModelId("catalog-a"), settings.model)
-                assertEquals(ReasoningEffort.Max, settings.reasoningEffort)
-                assertEquals(ServiceTier.Ultrafast, settings.serviceTier)
+                val settings = assertIs<SessionSettingsDataState.Available>(ports.state.value).snapshot.settings
+                val runner = assertIs<AgentRunnerSettings.Responses>(settings.runner)
+                assertEquals(OpenAiModelId("catalog-a"), runner.model)
+                assertEquals(ReasoningEffort.Max, runner.reasoning.effort)
+                assertEquals(ServiceTier.Ultrafast, runner.serviceTier)
                 assertEquals(RequestUserInputMode.NoQuestion, settings.requestUserInputMode)
-                assertEquals("/original", settings.workingDirectory)
+                assertEquals("/original", settings.cwd)
             }
         }
     }
@@ -267,12 +274,7 @@ val sessionSettingsComponentTest by testSuite {
 
 @Composable
 private fun BoxScope.RenderSessionSettings(vm: SessionSettingsViewModel) {
-    val menus = rememberFourChoiceDropdowns(
-        SessionChoiceField.Model.name,
-        SessionChoiceField.Reasoning.name,
-        SessionChoiceField.ServiceTier.name,
-        SessionChoiceField.Questions.name,
-    )
+    val menus = rememberChoiceDropdowns(SessionChoiceField.entries.map { it.name })
     Column { SessionSettingsContent(vm, menus.renderer) }
     with(menus.renderer) { Menus() }
     SessionSettingsChildren(
@@ -292,11 +294,31 @@ private suspend fun withRenderer(
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
     val browsers = mutableListOf<RenderBrowser>()
-    val models = MutableStateFlow(
-        listOf(ModelInfo(OpenAiModelId("catalog-a"), "a"), ModelInfo(OpenAiModelId("catalog-b"), "b")),
+    val providerCatalogs = MutableStateFlow(
+        listOf(
+            ProviderCatalogEntry(
+                provider = ProviderSummary(
+                    id = "provider-1",
+                    label = "Default",
+                    protocol = ProviderProtocol.ChatGptOAuth,
+                    capabilities = setOf(ProviderCapability.Llm),
+                    compactionStrategy = io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy.RemoteV2,
+                    updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
+                ),
+                models = listOf(ModelInfo(OpenAiModelId("catalog-a"), "a"), ModelInfo(OpenAiModelId("catalog-b"), "b")),
+                catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
+                    source = io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn,
+                    modelCount = 2,
+                ),
+            ),
+        ),
     )
     val vm = createSessionSettingsViewModel(
-        SessionSettingsDependencies(ports, models, { RenderBrowser(it).also(browsers::add) }),
+        SessionSettingsDependencies(
+            source = ports,
+            providerCatalogs = providerCatalogs,
+            createDirectoryPicker = { _, path -> RenderBrowser(path).also(browsers::add) },
+        ),
         scope,
     )
     try { action(vm, browsers) } finally { vm.close(); scope.cancel() }
@@ -327,15 +349,23 @@ private suspend fun TestMosaic<String>.clickText(snapshot: String, text: String,
 
 private class SessionRenderSource : SessionSettingsDataSource {
     private val initial = SessionSettingsSnapshot(
-        0, "Target",
-        SessionSettingsConfiguration(
-            OpenAiModelId("orphan"), "/original", ReasoningEffort.Medium, ServiceTier.Default,
-            RequestUserInputMode.AskUser,
+        revision = 0,
+        sessionName = "Target",
+        settings = KodexAgentSettings(
+            environmentId = "local",
+            cwd = "/original",
+            runner = AgentRunnerSettings.Responses(
+                providerId = "provider-1",
+                model = OpenAiModelId("orphan"),
+                reasoning = Reasoning(effort = ReasoningEffort.Medium),
+                serviceTier = ServiceTier.Default,
+            ),
+            requestUserInputMode = RequestUserInputMode.AskUser,
         ),
-        true,
+        editable = true,
     )
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Available(initial))
-    val writes = mutableListOf<Pair<Long, SessionSettingsConfiguration>>()
+    val writes = mutableListOf<Pair<Long, KodexAgentSettings>>()
     val renames = mutableListOf<Pair<Long, String>>()
     var closes = 0
     fun publish(editable: Boolean = true, name: String = "Target") {
@@ -345,14 +375,38 @@ private class SessionRenderSource : SessionSettingsDataSource {
             if (candidate == previous) candidate else candidate.copy(revision = previous.revision + 1),
         )
     }
-    override suspend fun tryUpdateConfiguration(expectedRevision: Long, configuration: SessionSettingsConfiguration): Boolean {
+    override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean {
         val current = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false
         if (current.revision != expectedRevision || !current.editable) return false
-        writes += expectedRevision to configuration
+        writes += expectedRevision to settings
         state.value = SessionSettingsDataState.Available(
-            current.copy(revision = current.revision + 1, configuration = configuration),
+            current.copy(revision = current.revision + 1, settings = settings),
         )
         return true
+    }
+    override suspend fun tryReconfigureExecution(
+        expectedRevision: Long,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult {
+        val current = (state.value as? SessionSettingsDataState.Available)?.snapshot
+            ?: return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch)
+        if (current.revision != expectedRevision || !current.editable) {
+            return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch)
+        }
+        val updated = current.settings.copy(
+            environmentId = request.targetEnvironmentId,
+            cwd = request.targetCwd,
+            runner = request.targetRunner,
+        )
+        writes += expectedRevision to updated
+        state.value = SessionSettingsDataState.Available(
+            current.copy(revision = current.revision + 1, settings = updated),
+        )
+        return ReconfigureAgentExecutionResult.Updated(
+            commitIndex = 1,
+            workspace = AgentWorkspaceSnapshot(request.targetEnvironmentId, request.targetCwd),
+            runner = request.targetRunner,
+        )
     }
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean {
         val current = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false

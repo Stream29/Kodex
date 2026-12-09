@@ -38,9 +38,7 @@ val hostedWebSearchTest by testSuite {
         )
         val requests = mutableListOf<ResponsesApiRequest>()
         val storage = InMemoryKodexAgentStorage(
-            KodexAgentSettings(
-                model = OpenAiModelId("test-model"),
-            ),
+            testResponsesSettings(model = OpenAiModelId("test-model")),
         )
         val agent = KodexAgentState(
             client = mockOpenAiClient {

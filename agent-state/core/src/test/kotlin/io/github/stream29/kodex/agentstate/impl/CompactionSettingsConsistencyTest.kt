@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.codexRequestWindowId
@@ -50,7 +51,13 @@ val compactionSettingsConsistencyTest by testSuite {
         for (forced in listOf(false, true)) {
             test("latest full settings survive multiple writes with forced=$forced and request stays fixed") {
                 val storage = InMemoryKodexAgentStorage(
-                    KodexAgentSettings(OpenAiModelId("initial"), name = "before", serviceTier = ServiceTier.Ultrafast),
+                    testResponsesSettings(
+                        name = "before",
+                        runner = AgentRunnerSettings.Responses(
+                            model = OpenAiModelId("initial"),
+                            serviceTier = ServiceTier.Ultrafast,
+                        ),
+                    ),
                 )
                 val entered = CompletableDeferred<Unit>()
                 val release = CompletableDeferred<Unit>()
@@ -85,17 +92,19 @@ val compactionSettingsConsistencyTest by testSuite {
                     assertTrue(agent.compareAndSetSettings(initial.copy(), renamed))
                     assertEquals(snapshotIndex + 1, agent.latestIndex.value)
                     val selected = renamed.copy(
-                        model = OpenAiModelId("selected"),
-                        serviceTier = ServiceTier.Fast,
-                        reasoning = Reasoning(effort = ReasoningEffort.High),
                         requestUserInputMode = RequestUserInputMode.NoQuestion,
                         cwd = "different-cwd",
                         instructions = "next request only",
                         autoCompactionTokenLimit = 321L,
-                        turnState = "latest-routing",
+                        runner = renamed.responsesRunner.copy(
+                            model = OpenAiModelId("selected"),
+                            serviceTier = ServiceTier.Fast,
+                            reasoning = Reasoning(effort = ReasoningEffort.High),
+                            turnState = "latest-routing",
+                        ),
                     )
                     assertEquals(snapshotIndex + 2, agent.updateSettings(selected))
-                    val latest = selected.copy(name = "manual title", serviceTier = ServiceTier.Flex)
+                    val latest = selected.copy(name = "manual title", instructions = "manual instructions")
                     assertTrue(agent.compareAndSetSettings(selected, latest))
                     val acceptedIndex = agent.latestIndex.value
                     assertTrue(agent.compareAndSetSettings(latest.copy(), latest.copy()))
@@ -111,7 +120,9 @@ val compactionSettingsConsistencyTest by testSuite {
                     assertEquals(storage.latestIndex(), agent.latestIndex.value)
                     val committed = storage.getSettingsAt(checkpoint)
                     assertNotEquals(initial.windowId, committed.windowId)
-                    assertEquals(latest.copy(
+                    assertEquals(latest.withResponses {
+                        copy(turnState = null, previousResponseId = null)
+                    }.copy(
                         windowNumber = latest.windowNumber + 1,
                         previousWindowId = latest.windowId,
                         windowId = committed.windowId,
@@ -122,9 +133,9 @@ val compactionSettingsConsistencyTest by testSuite {
                     assertEquals(0L, storage.getLlmRequestMetaAt(checkpoint).totalTokens)
                     assertEquals(KodexAgentStateValue.UserMessage, agent.state.value)
                     val request = requests.single()
-                    assertEquals(initial.model, request.model)
-                    assertEquals(initial.reasoning, request.reasoning)
-                    assertEquals(initial.serviceTier, request.serviceTier)
+                    assertEquals(initial.responsesRunner.model, request.model)
+                    assertEquals(initial.responsesRunner.reasoning, request.reasoning)
+                    assertEquals(initial.responsesRunner.serviceTier, request.serviceTier)
                     assertEquals(initial.instructions, request.instructions)
                     assertEquals(visibleToolSpecs(), request.tools)
                     val threadId = requireNotNull(request.clientMetadata?.threadId)
@@ -150,7 +161,7 @@ val compactionSettingsConsistencyTest by testSuite {
 
         for (cancelled in listOf(false, true)) {
             test("remote ${if (cancelled) "cancellation" else "failure"} preserves accepted settings without checkpoint") {
-                val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("initial")))
+                val storage = InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("initial")))
                 val entered = CompletableDeferred<Unit>()
                 val release = CompletableDeferred<Unit>()
                 val failure = IllegalStateException("remote failure")
@@ -169,7 +180,7 @@ val compactionSettingsConsistencyTest by testSuite {
                 }
                 try {
                     entered.await()
-                    val latest = before.copy(name = "accepted", model = OpenAiModelId("latest"))
+                    val latest = before.copy(name = "accepted", instructions = "latest")
                     assertTrue(agent.compareAndSetSettings(before, latest))
                     val acceptedIndex = agent.latestIndex.value
                     if (cancelled) {

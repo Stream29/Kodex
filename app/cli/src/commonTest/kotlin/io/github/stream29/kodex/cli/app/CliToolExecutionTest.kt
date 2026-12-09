@@ -191,6 +191,17 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertEquals("id-win-secret", requests.last().environmentId)
                 assertEquals(null, requests.last().workingDirectory)
 
+                // --provider and --acp-client / --acp-config are forwarded onto SessionSpawnRequest.
+                assertTrue(spawn("--provider", "prov-codex-1").ok)
+                assertEquals("prov-codex-1", requests.last().providerId)
+                assertEquals(null, requests.last().acpClientConfigId)
+                assertEquals(emptyMap(), requests.last().acpConfigOverrides)
+
+                assertTrue(spawn("--acp-client", "acp-claude", "--acp-config", "mode=review", "--acp-config", "model=v2").ok)
+                assertEquals(null, requests.last().providerId)
+                assertEquals("acp-claude", requests.last().acpClientConfigId)
+                assertEquals(mapOf("mode" to "review", "model" to "v2"), requests.last().acpConfigOverrides)
+
                 val readsBeforeCaller = inventoryReads
                 val caller = mapOf(KodexAgentIdEnvironmentVariable to "21", KodexInvocationIdEnvironmentVariable to "calling-owner")
                 assertTrue(spawn(env = caller).ok)
@@ -230,8 +241,10 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     SessionSpawnRequest("", workingDirectory = root.toString(), environmentId = FakeDaemonId),
                 )
                 val created = assertIs<SessionSpawnResult.Created>(response, response.toString())
+                val recordedSubagentRequests = mutableListOf<SubagentSpawnRequest>()
                 val runtime = object : AgentRuntimeRpc by backend.runtime {
                     override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
+                        recordedSubagentRequests += request
                         assertEquals("CLI child", request.name)
                         val answer = backend.runtime.spawnSubagent(request)
                         // Simulate a known partial reply at the transport boundary, on a real allocated ID.
@@ -241,9 +254,17 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 }
                 withInMemoryRpc(registerServices = { registerService(AgentRuntimeRpc::class) { runtime } }) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
-                    suspend fun spawn(text: String, invocation: String?, expectedExit: Int): CliOperationEnvelope {
+                    suspend fun spawn(
+                        text: String,
+                        invocation: String?,
+                        expectedExit: Int,
+                        extraArgs: List<String> = emptyList(),
+                    ): CliOperationEnvelope {
                         val lines = mutableListOf<String>()
-                        val exit = dispatchCli(listOf("agent", "spawn", "--name", "CLI child", "--stdin"), { diagnostic, _ -> error(diagnostic) }) {
+                        val exit = dispatchCli(
+                            listOf("agent", "spawn", "--name", "CLI child") + extraArgs + "--stdin",
+                            { diagnostic, _ -> error(diagnostic) },
+                        ) {
                             executeCliToolCommand(assertIs<KodexToolLeafCommand>(it), services, env = { name ->
                                 when (name) {
                                     KodexAgentIdEnvironmentVariable -> created.rootAgentId.toString()
@@ -263,6 +284,22 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     val id = AgentId(receipt.getValue("agent_id").jsonPrimitive.int)
                     assertTrue(id != created.rootAgentId)
                     withTimeout(10_000) { backend.runtime.getRunningTurnFlow(id).first { it } }
+                    assertTrue(
+                        spawn("provider override", created.invocationId, 0, listOf("--provider", "prov-codex-1")).ok,
+                    )
+                    assertEquals("prov-codex-1", recordedSubagentRequests.last().providerId)
+                    assertNull(recordedSubagentRequests.last().acpClientConfigId)
+                    assertTrue(
+                        spawn(
+                            "acp override",
+                            created.invocationId,
+                            0,
+                            listOf("--acp-client", "acp-worker", "--acp-config", "mode=fast"),
+                        ).ok,
+                    )
+                    assertNull(recordedSubagentRequests.last().providerId)
+                    assertEquals("acp-worker", recordedSubagentRequests.last().acpClientConfigId)
+                    assertEquals(mapOf("mode" to "fast"), recordedSubagentRequests.last().acpConfigOverrides)
                     val partial = checkNotNull(spawn("partial fixture", created.invocationId, 1).error)
                     assertEquals("subagent_partial", partial.code)
                     assertEquals("submit", partial.phase)
@@ -338,29 +375,17 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         val root = Path(SystemTemporaryDirectory, "kodex-cli-spawn-${Random.nextLong().toULong()}")
         var loseSubmitReply = false
         var submits = 0
-        var concurrentTitle: String? = null
-        var concurrentSettingsUpdate = false
         val fs = SystemCoroutineFileSystem
-        val unrelatedDirectory = Path(root, "unrelated-directory")
         try {
             withFakeBackendServices(
                 home = root,
                 response = { awaitCancellation() },
             ) { backend ->
-                fs.createDirectories(unrelatedDirectory)
                 val runtime = object : AgentRuntimeRpc by backend.runtime {
                     override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?) {
                         submits++
                         backend.runtime.submit(agentId, content, expectedInvocationId)
                         if (loseSubmitReply) error("Fixture reply lost")
-                    }
-                    override suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean {
-                        if (concurrentSettingsUpdate) {
-                            concurrentSettingsUpdate = false
-                            assertTrue(backend.runtime.compareAndSetSettings(agentId, expect,
-                                expect.copy(cwd = unrelatedDirectory.toString(), name = concurrentTitle ?: expect.name)))
-                        }
-                        return backend.runtime.compareAndSetSettings(agentId, expect, update)
                     }
                 }
                 suspend fun cli(args: List<String>, stdin: String, expectedExit: Int): CliOperationEnvelope {
@@ -416,7 +441,6 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertEquals("ask_not_found", cli(listOf("ask", "answer", "--agent", "$id", "999", "--stdin"), answer, 1).error?.code)
 
                 val target = checkNotNull(error.agentId)
-                concurrentSettingsUpdate = true
                 val rename = cli(listOf("session", "rename", "--agent", "$target", "--name", " first title "), "", 0)
                 assertTrue(rename.ok)
                 val renameResult = checkNotNull(rename.result).jsonObject
@@ -424,16 +448,13 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertFalse("thread_name" in renameResult)
                 assertFalse("threadName" in renameResult)
                 val renamed = cli(listOf("agent", "status", "--agent", "$target"), "", 0).result?.jsonObject
-                assertEquals(unrelatedDirectory.toString(), renamed?.get("cwd")?.jsonPrimitive?.content)
-                concurrentTitle = "frontend title"
-                concurrentSettingsUpdate = true
-                assertEquals("rename_conflict",
-                    cli(listOf("session", "rename", "--agent", "$target", "--name", "CLI overwrite"), "", 1).error?.code)
+                assertEquals("first title", renamed?.get("name")?.jsonPrimitive?.content)
+                assertEquals(root.toString(), renamed?.get("cwd")?.jsonPrimitive?.content)
                 fun CliOperationEnvelope.result(key: String): String? = result?.jsonObject?.get(key)?.jsonPrimitive?.content
                 assertTrue(cli(listOf("session", "archive", "--agent", "$target"), "", 0).ok)
                 val archived = backend.global.getSessionCatalog(true).single { it.rootAgentId == target }
                 assertTrue(archived.archived)
-                assertEquals("frontend title", archived.name)
+                assertEquals("first title", archived.name)
                 assertTrue(cli(listOf("session", "unarchive", "--agent", "$target"), "", 0).ok)
                 assertFalse(backend.global.getSessionCatalog(true).single { it.rootAgentId == target }.archived)
                 assertTrue(cli(listOf("agent", "stop", "--agent", "$target"), "", 0).ok)
@@ -911,8 +932,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     val calls = mutableListOf<String>()
                     val services = object : FrontendBusiness by base {
                         override val global = object : GlobalBusiness by base.global {
-                            override suspend fun runGlobalWebSearch(commands: SearchCommands, model: String?): SearchResponse {
-                                assertEquals(null, model)
+                            override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse {
                                 calls += "global search"
                                 return SearchResponse(output = "result for ${commands.searchQuery?.single()?.q}")
                             }
@@ -1006,7 +1026,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
             ) { backend ->
                 withInMemoryRpc(backend::register) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
-                    services.global.getModelsFlow().first { it.isNotEmpty() }
+                    services.global.getProviderCatalogsFlow().first { catalogs -> catalogs.any { it.models.isNotEmpty() } }
                     val rootId = services.global.createSession(root.toString(), FakeDaemonId)
                     val envMap = mapOf(
                         KodexAgentIdEnvironmentVariable to rootId.toString(),
@@ -1270,7 +1290,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         )
                     }
 
-                    // 5. CACHE_NONCE_MISMATCH retries in withConsistentStorageSnapshot and rejects renameSessionTitle
+                    // 5. CACHE_NONCE_MISMATCH retries in withConsistentStorageSnapshot; renameSession error reports result_unknown
                     var statusReads = 0
                     val cacheMismatchSvc = business(overrideAgent = { delegate ->
                         object : AgentBusiness by delegate {
@@ -1291,15 +1311,25 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                                 }
                                 return delegate.getLastCommitsIn(agentId, cacheNonce, fromInclusive, toInclusive, types, limit)
                             }
+
+                            override suspend fun renameSession(agentId: AgentId, name: String) {
+                                throw BusinessCallException(
+                                    BusinessCallFailure.Reported(
+                                        BusinessError(BusinessErrorCode.UNAVAILABLE, "req-rename", BusinessEffect.Unknown),
+                                    ),
+                                )
+                            }
                         }
                     })
                     val (stExit, stBody) = runTool(listOf("agent", "status", "--agent", "$rootId"), cacheMismatchSvc)
                     assertEquals(0, stExit)
                     assertTrue(CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), stBody).ok)
-                    statusReads = 0
                     val (rnExit, rnBody) = runTool(listOf("session", "rename", "--agent", "$rootId", "--name", "Renamed"), cacheMismatchSvc)
                     assertEquals(1, rnExit)
-                    assertEquals("rename_conflict", CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), rnBody).error?.code)
+                    val rnError = checkNotNull(CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), rnBody).error)
+                    assertEquals("result_unknown", rnError.code)
+                    assertEquals("rename", rnError.phase)
+                    assertEquals(CliOperationOutcome.Unknown, rnError.outcome)
 
                     // 6. SHELL_NOT_REGISTERED -> withTerminalRegistration error
                     val shellMissingSvc = business(overrideGlobal = { delegate ->

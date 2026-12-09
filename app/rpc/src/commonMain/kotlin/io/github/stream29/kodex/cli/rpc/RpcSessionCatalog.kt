@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
@@ -45,11 +43,6 @@ internal class RpcApplicationSessionCatalog(
         check(isCurrentRoot(id)) { "The original Session no longer exists." }
         val runtime = services.runtime
         runtime.keepAgentAlive(id)
-        val settings = runtime.getLastCommitsIn(
-            id, runtime.getCacheNonce(id), 0, Int.MAX_VALUE, setOf(AgentCommitType.SettingsSnapshot), 1,
-        ).single().commit as KodexAgentSettings
-        check(runtime.compareAndSetSettings(id, settings, settings.copy(name = name))) {
-            "Session settings changed while renaming. Try again."
-        }
+        runtime.renameSession(id, name)
     }
 }

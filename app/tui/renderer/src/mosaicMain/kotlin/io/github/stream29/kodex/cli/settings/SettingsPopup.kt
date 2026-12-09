@@ -5,7 +5,6 @@ import com.jakewharton.mosaic.LocalTerminalState
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.*
-import io.github.stream29.kodex.app.acp.AcpConfigViewModel
 import io.github.stream29.kodex.app.hooksettings.HookEditorDraft
 import io.github.stream29.kodex.app.hooksettings.HookSettingsDialog
 import io.github.stream29.kodex.app.mcpsettings.McpEditorDraft
@@ -29,66 +28,48 @@ import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 internal fun BoxScope.SettingsPopup(
     viewModel: SettingsViewModel, onDismissRequest: () -> Unit, onOpenLogin: (OpenAiOAuthTarget) -> Unit,
 ) {
-    val session = rememberFourChoiceDropdowns(
-        SessionChoiceField.Model.name,
-        SessionChoiceField.Reasoning.name,
-        SessionChoiceField.ServiceTier.name,
-        SessionChoiceField.Questions.name,
-    )
-    val defaults = rememberFourChoiceDropdowns(
-        DefaultsChoiceField.Model.name,
-        DefaultsChoiceField.Reasoning.name,
-        DefaultsChoiceField.ServiceTier.name,
-        DefaultsChoiceField.Questions.name,
-    )
+    val session = rememberChoiceDropdowns(SessionChoiceField.entries.map { it.name })
+    val defaults = rememberChoiceDropdowns(DefaultsChoiceField.entries.map { it.name })
     val preferences = rememberTwoChoiceDropdowns(
         PreferencesChoiceField.NewLineKey.name,
         PreferencesChoiceField.SubmitKey.name,
     )
-    val title = rememberTwoChoiceDropdowns(
-        TitleChoiceField.Model.name,
-        TitleChoiceField.Reasoning.name,
-    )
-    val authentication = rememberTuiDropdownState()
+    val title = rememberChoiceDropdowns(TitleChoiceField.entries.map { it.name })
+    val providers = rememberChoiceDropdowns(ProvidersChoiceField.entries.map { it.name })
     val tokenRole = rememberTuiDropdownState()
-    val acp = viewModel.acp
-    val renderer = remember(this, session, defaults, preferences, title, authentication, tokenRole, acp) {
-        MosaicSettingsRoot(this, session, defaults, preferences, title, authentication, tokenRole, acp)
+    val renderer = remember(this, session, defaults, preferences, title, providers, tokenRole) {
+        MosaicSettingsRoot(this, session, defaults, preferences, title, providers, tokenRole)
     }
     SettingsContent(viewModel, renderer, onDismissRequest, onOpenLogin)
 }
 
 internal class SettingsDropdownGroup(val dropdowns: List<TuiDropdownState>, val renderer: MosaicSettingsRenderer) {
-    fun dismissAll() = dropdowns.forEach(TuiDropdownState::dismiss)
+    fun dismissAll() {
+        dropdowns.forEach(TuiDropdownState::dismiss)
+        renderer.dismissAll()
+    }
 }
 
 @Composable
-internal fun rememberTwoChoiceDropdowns(firstKey: String, secondKey: String): SettingsDropdownGroup {
-    val first = rememberTuiDropdownState()
-    val second = rememberTuiDropdownState()
-    return remember(firstKey, secondKey, first, second) {
-        SettingsDropdownGroup(
-            listOf(first, second),
-            MosaicSettingsRenderer(mapOf(firstKey to first, secondKey to second)),
-        )
+internal fun rememberChoiceDropdowns(keys: List<String>): SettingsDropdownGroup {
+    val mapped = LinkedHashMap<String, TuiDropdownState>(keys.size)
+    for (fieldKey in keys) {
+        mapped[fieldKey] = key(fieldKey) { rememberTuiDropdownState() }
+    }
+    val dropdowns = mapped.values.toList()
+    return remember(keys, dropdowns) {
+        SettingsDropdownGroup(dropdowns, MosaicSettingsRenderer(mapped))
     }
 }
+
+@Composable
+internal fun rememberTwoChoiceDropdowns(firstKey: String, secondKey: String): SettingsDropdownGroup =
+    rememberChoiceDropdowns(listOf(firstKey, secondKey))
 
 @Composable
 internal fun rememberFourChoiceDropdowns(
     firstKey: String, secondKey: String, thirdKey: String, fourthKey: String,
-): SettingsDropdownGroup {
-    val first = rememberTuiDropdownState()
-    val second = rememberTuiDropdownState()
-    val third = rememberTuiDropdownState()
-    val fourth = rememberTuiDropdownState()
-    return remember(firstKey, secondKey, thirdKey, fourthKey, first, second, third, fourth) {
-        SettingsDropdownGroup(
-            listOf(first, second, third, fourth),
-            MosaicSettingsRenderer(mapOf(firstKey to first, secondKey to second, thirdKey to third, fourthKey to fourth)),
-        )
-    }
-}
+): SettingsDropdownGroup = rememberChoiceDropdowns(listOf(firstKey, secondKey, thirdKey, fourthKey))
 
 private class MosaicSettingsRoot(
     private val box: BoxScope,
@@ -96,15 +77,15 @@ private class MosaicSettingsRoot(
     private val defaults: SettingsDropdownGroup,
     private val preferences: SettingsDropdownGroup,
     private val title: SettingsDropdownGroup,
-    private val authentication: TuiDropdownState,
+    private val providers: SettingsDropdownGroup,
     private val tokenRole: TuiDropdownState,
-    private val acp: AcpConfigViewModel?,
 ) : SettingsRootRenderer {
-    private val authFields = MosaicSettingsRenderer(
-        mapOf("ActiveOpenAiCredential" to authentication), inlineTriggerKeys = setOf("ActiveOpenAiCredential"),
-    )
     override val fields = SettingsPageFields(
-        preferences.renderer, title.renderer, defaults.renderer, session.renderer, authFields,
+        preferences = preferences.renderer,
+        title = title.renderer,
+        defaults = defaults.renderer,
+        session = session.renderer,
+        providers = providers.renderer,
     )
     override val hooks: HookDialogRenderer = MosaicHookDialogs(box)
     override val mcp: McpDialogRenderer = MosaicMcpDialogs(box)
@@ -120,7 +101,8 @@ private class MosaicSettingsRoot(
             defaults.dismissAll()
             preferences.dismissAll()
             title.dismissAll()
-            authentication.dismiss()
+            providers.dismissAll()
+            accessFields.dismissAll()
             tokenRole.dismiss()
         }
     }
@@ -131,7 +113,6 @@ private class MosaicSettingsRoot(
         onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit,
         banner: @Composable () -> Unit, content: @Composable () -> Unit,
     ) = with(box) {
-        val acpState = if (selectedPage == SettingsPage.Acp) acp?.state?.collectAsState()?.value else null
         val terminalSize = LocalTerminalState.current.size
         val width = (terminalSize.columns - 4).coerceIn(1, SettingsMaximumWidth)
         val height = (terminalSize.rows - 4).coerceAtLeast(1)
@@ -158,8 +139,7 @@ private class MosaicSettingsRoot(
                         }
                     }
                     SettingsPageViewport(contentWidth, scroll) {
-                        if (acpState != null && acp != null) MosaicAcpSettings(acpState, acp, fields.defaults)
-                        else content()
+                        content()
                     }
                 }
                 TuiDialogActionRow(Modifier.fillMaxWidth().background(SettingsActionBackground)) {
@@ -167,7 +147,6 @@ private class MosaicSettingsRoot(
                 }
             }
         }
-        if (acpState != null && acp != null) MosaicAcpClientDialog(acpState, acp)
     }
 
     @Composable
@@ -177,7 +156,7 @@ private class MosaicSettingsRoot(
             SettingsFieldGroup.Title -> title.renderer
             SettingsFieldGroup.Defaults -> defaults.renderer
             SettingsFieldGroup.Session -> session.renderer
-            SettingsFieldGroup.Authentication -> authFields
+            SettingsFieldGroup.Providers -> providers.renderer
             SettingsFieldGroup.Access -> accessFields
         }
         with(renderer) { Menus() }
@@ -190,7 +169,7 @@ private class MosaicSettingsRoot(
     override fun Modal(kind: SettingsModalFrame, title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) = with(box) {
         when (kind) {
             SettingsModalFrame.ContextSource -> SettingsModalDialogFrame(title, 96, onDismiss, content)
-            SettingsModalFrame.Logout -> AuthenticationLogoutFrame(title, onDismiss, content)
+            SettingsModalFrame.Providers -> SettingsModalDialogFrame(title, 72, onDismiss, content, scrollContent = true)
             SettingsModalFrame.UsageReset -> SettingsModalDialogFrame(title, 72, onDismiss, content)
             SettingsModalFrame.Access -> SettingsModalDialogFrame(title, 72, onDismiss, content, scrollContent = true)
         }
@@ -408,22 +387,6 @@ internal fun BoxScope.SettingsModalDialogFrame(
                 Column(Modifier.fillMaxWidth().heightIn(max = (size.rows - 5).coerceAtLeast(1))
                     .verticalScroll(remember { ScrollState() }), content = { content() })
             } else content()
-        }
-    }
-}
-
-@Composable
-internal fun BoxScope.AuthenticationLogoutFrame(
-    title: String, onDismiss: () -> Unit, content: @Composable () -> Unit,
-) {
-    val width = (LocalTerminalState.current.size.columns - 4).coerceIn(1, 72)
-    TuiDialog(
-        onDismissRequest = onDismiss,
-        modifier = Modifier.width(width).background(TuiTheme.colorScheme.surfaceContainer),
-    ) {
-        Column {
-            Text(title, textStyle = TuiTheme.typography.headline)
-            content()
         }
     }
 }

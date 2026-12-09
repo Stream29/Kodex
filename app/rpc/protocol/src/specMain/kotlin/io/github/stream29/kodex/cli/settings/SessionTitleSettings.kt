@@ -15,6 +15,13 @@ import kotlinx.serialization.Serializable
 @Serializable
 public data class SessionTitleSettings(
     public val enabled: Boolean = true,
+    public val providerId: String? = null,
     public val model: OpenAiModelId? = null,
     public val reasoningEffort: ReasoningEffort = ReasoningEffort.Low,
-)
+) {
+    init {
+        require(providerId == null || providerId.isNotBlank()) {
+            "Session title providerId must be null or non-blank."
+        }
+    }
+}

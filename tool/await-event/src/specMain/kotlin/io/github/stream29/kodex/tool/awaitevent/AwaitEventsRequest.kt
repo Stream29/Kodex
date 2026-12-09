@@ -41,18 +41,6 @@ public sealed interface CliAwaitEventInput {
     ) : CliAwaitEventInput
 
     @Serializable
-    @SerialName("acp_session_stopped")
-    public data class AcpSessionStopped(
-        @SerialName("acp_session_id") public val acpSessionId: Int,
-        @SerialName("expected_turn_id") public val expectedTurnId: String? = null,
-    ) : CliAwaitEventInput {
-        init {
-            require(acpSessionId > 0) { "`acp_session_id` must be positive." }
-            require(expectedTurnId == null || expectedTurnId.isNotBlank()) { "`expected_turn_id` must not be blank." }
-        }
-    }
-
-    @Serializable
     @SerialName("agent_stopped")
     public data class AgentStopped(
         @SerialName("agent_id") public val agentId: Int,
@@ -117,10 +105,6 @@ internal fun validateAwaitEvents(fields: JsonObject, cli: Boolean) {
             "terminal_exited" -> {
                 require("session_id" !in items) { "Use `terminal_id`, not the retired `session_id`." }
                 items.requireString("terminal_id")
-            }
-            "acp_session_stopped" -> {
-                items.requireInteger("acp_session_id", 1, Int.MAX_VALUE.toLong())
-                if ("expected_turn_id" in items) items.requireString("expected_turn_id")
             }
             "agent_stopped" -> {
                 items.requireInteger("agent_id", 0, Int.MAX_VALUE.toLong())

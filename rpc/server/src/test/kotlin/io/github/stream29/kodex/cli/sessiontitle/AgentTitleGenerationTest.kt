@@ -4,7 +4,9 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
+import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -272,7 +274,13 @@ private suspend fun CoroutineScope.initializedTitleSession(
     val index = repository.create()
     val session = repository.open(index)
     session.runtime.modify { storage ->
-        storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"), name = name(index.value)))
+        storage.initialize(
+            KodexAgentSettings(
+                environmentId = TestDaemonId,
+                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                name = name(index.value),
+            ),
+        )
     }
     return session
 }

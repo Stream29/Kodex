@@ -118,7 +118,7 @@ internal suspend fun executeCliConfigCommand(
     verifyConnection: suspend (backendUrl: String, token: String) -> Unit = { backendUrl, token ->
         preflightCloudBackendSession(backendUrl, token)
         withCloudNativeGlobalBusiness(backendUrl, token, ::httpOAuthAttemptBusiness) { global ->
-            global.getAuthentication()
+            global.listProviders()
         }
     },
     writeStdout: (String) -> Unit = ::println,

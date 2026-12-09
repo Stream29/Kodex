@@ -1,9 +1,13 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
@@ -12,12 +16,14 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 
 public actual fun httpAgentBusiness(client: BusinessHttpClient, preview: HttpAgentPreview): AgentBusiness =
     HttpAgentBusinessAdapter(client, preview)
@@ -41,10 +47,14 @@ private class HttpAgentBusinessAdapter(
             override fun getStateFlow(agentId: AgentId) = observe(A.getStateFlow, agentId)
             override fun getPendingSteerFlow(agentId: AgentId) = observe(A.getPendingSteerFlow, agentId)
             override fun getRunningTurnFlow(agentId: AgentId) = observe(A.getRunningTurnFlow, agentId)
+            override fun getAcpConfigOptionsFlow(agentId: AgentId) = observe(A.getAcpConfigOptionsFlow, agentId)
             override suspend fun getLastCommitsIn(
                 agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
                 types: Set<AgentCommitType>, limit: Int,
             ) = attempts.unaryOnce(A.getLastCommitsIn, P.Agent(agentId), B.HistoryPage(cacheNonce, fromInclusive, toInclusive, types, limit))
+            override suspend fun summarizeWorkIntervals(
+                agentId: AgentId, cacheNonce: Long, ranges: List<WorkIntervalRange>,
+            ) = attempts.unaryOnce(A.summarizeWorkIntervals, P.Agent(agentId), B.WorkIntervals(cacheNonce, ranges))
         }
     }
 
@@ -72,12 +82,26 @@ private class HttpAgentBusinessAdapter(
     override suspend fun getLastCommitsIn(
         agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int, types: Set<AgentCommitType>, limit: Int,
     ) = client.unary(A.getLastCommitsIn, P.Agent(agentId), B.HistoryPage(cacheNonce, fromInclusive, toInclusive, types, limit))
+    override suspend fun summarizeWorkIntervals(
+        agentId: AgentId, cacheNonce: Long, ranges: List<WorkIntervalRange>,
+    ): List<WorkIntervalSummary> =
+        client.unary(A.summarizeWorkIntervals, P.Agent(agentId), B.WorkIntervals(cacheNonce, ranges))
     override suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings) =
         client.unary(A.compareAndSetSettings, P.Agent(agentId), B.CompareAndSet(expect, update))
     override suspend fun getWorkspace(agentId: AgentId) =
         client.unary(A.getWorkspace, P.Agent(agentId), Unit)
     override suspend fun compareAndSetWorkspace(agentId: AgentId, expect: AgentWorkspaceSnapshot, update: AgentWorkspaceSnapshot) =
         client.unary(A.compareAndSetWorkspace, P.Agent(agentId), B.CompareAndSet(expect, update))
+    override suspend fun reconfigureAgentExecution(agentId: AgentId, request: ReconfigureAgentExecutionRequest) =
+        client.unary(A.reconfigureAgentExecution, P.Agent(agentId), request)
+    override suspend fun renameSession(agentId: AgentId, name: String) =
+        client.unary(A.renameSession, P.Agent(agentId), B.RenameSession(name))
+    override suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> =
+        client.unary(A.getAcpConfigOptions, P.Agent(agentId), Unit)
+    override fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>> =
+        client.snapshots(A.getAcpConfigOptionsFlow, P.Agent(agentId), Unit)
+    override suspend fun setAcpConfigOption(agentId: AgentId, configId: String, value: String): List<AcpConfigOption> =
+        client.unary(A.setAcpConfigOption, P.Agent(agentId), B.SetAcpConfigOption(configId, value))
     override suspend fun revertHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long) =
         client.unary(A.revertHistory, P.Agent(agentId), B.HistoryBoundary(untilExclusive, expectedCacheNonce))
 
@@ -90,8 +114,10 @@ private class HttpAgentBusinessAdapter(
         client.unary(A.submitAskUserAnswer, P.Ask(agentId, askId), B.SubmitAnswer(response))
     override suspend fun getPendingSteer(agentId: AgentId) = client.unary(A.getPendingSteer, P.Agent(agentId), Unit)
     override fun getPendingSteerFlow(agentId: AgentId) = client.snapshots(A.getPendingSteerFlow, P.Agent(agentId), Unit)
-    override suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs) =
-        client.unary(A.createAskUser, P.Agent(agentId), B.CreateAsk(arguments))
+    override suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
+        client.unary(A.createAskUser, P.Agent(agentId), B.CreateAsk(arguments, deliveryMode))
+    override suspend fun awaitAskUserAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse =
+        client.snapshots(A.awaitAskUserAnswer, P.Ask(agentId, askId), Unit).first()
     override suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands) =
         client.unary(A.runWebSearch, P.Agent(agentId), B.WebSearch(commands))
     override suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments) =

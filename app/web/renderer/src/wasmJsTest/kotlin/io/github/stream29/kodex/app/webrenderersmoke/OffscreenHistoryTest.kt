@@ -17,7 +17,8 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.*
@@ -176,9 +177,9 @@ val offscreenHistoryTest by testSuite {
         val model = createAgentHistoryViewModel(
             AgentHistorySource(stored, latest, MutableStateFlow(KodexAgentStateValue.UserMessage)), owner, MutableStateFlow(false),
         )
-        val pending = MutableStateFlow(listOf(
-            PendingFunctionToolCall("first", name = "first", arguments = JsonObject(emptyMap())),
-            PendingFunctionToolCall("second", name = "second", arguments = JsonObject(emptyMap())),
+        val pending = MutableStateFlow<List<PendingRecord>>(listOf(
+            PendingAcpToolCall("first", title = "Running first", kind = "first"),
+            PendingAcpToolCall("second", title = "Running second", kind = "second"),
         ))
         val streaming = MutableStateFlow<HistoryStreamingItem?>(HistoryStreamingItem.Started)
         val displayed = object : AgentHistoryViewModel by model {

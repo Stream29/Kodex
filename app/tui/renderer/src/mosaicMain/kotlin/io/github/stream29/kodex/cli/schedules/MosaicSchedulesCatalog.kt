@@ -20,6 +20,7 @@ import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.ScheduleItem
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
@@ -28,7 +29,6 @@ import io.github.stream29.kodex.app.schedules.scheduleTriggerTimeLabel
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.cli.components.EllipsizedText
 import io.github.stream29.kodex.cli.components.LazyColumn
 import io.github.stream29.kodex.cli.components.TuiButton
@@ -120,7 +120,7 @@ private class SchedulesRenderer(
                             }
                             if (!directoryExpanded) continue
                             for (session in directory.sessions) {
-                                val sessionTarget = ScheduleRowTarget.Session(session.ref)
+                                val sessionTarget = ScheduleRowTarget.Session(session.rootAgentId)
                                 item(key = sessionTarget) {
                                     val disclosure = if (session.expanded) "▾" else "▸ (${session.scheduleCount})"
                                     val frame by rememberRunningIndicatorFrame(session.running)
@@ -128,8 +128,8 @@ private class SchedulesRenderer(
                                         columns, depth = 2,
                                         title = runningIndicatorLabel(session.title.visiblePathText(), session.running, frame),
                                         disclosure = disclosure,
-                                        onToggle = { actions.toggleSession(session.ref) },
-                                        onOpen = { actions.openSession(session.ref) },
+                                        onToggle = { actions.toggleSession(session.rootAgentId) },
+                                        onOpen = { actions.openSession(session.rootAgentId) },
                                         onMenu = { anchor, click -> openMenu(sessionTarget, anchor, click) },
                                     ) {
                                         if (session.hasPendingAsk) ScheduleMetadata("Awaiting reply")
@@ -137,11 +137,11 @@ private class SchedulesRenderer(
                                     }
                                 }
                                 if (session.expanded) for (item in session.items) {
-                                    val target = ScheduleRowTarget.Item(session.ref, item.scheduleId)
+                                    val target = ScheduleRowTarget.Item(session.rootAgentId, item.scheduleId)
                                     item(key = target) {
                                         ScheduleSidebarRow(
                                             columns, depth = 3, title = item.title().visiblePathText(),
-                                            onOpen = { actions.openSession(session.ref) },
+                                            onOpen = { actions.openSession(session.rootAgentId) },
                                             onMenu = { anchor, click -> openMenu(target, anchor, click) },
                                         ) { ScheduleItemMetadata(item, (columns - 3).coerceAtLeast(0)) }
                                     }
@@ -162,7 +162,7 @@ private class SchedulesRenderer(
     private fun BoxScope.MenusAndDialogs(state: SchedulesCatalogState, actions: SchedulesCatalogActions) {
         menu?.let { opening ->
             val target = opening.target
-            val session = state.session(target.ref)
+            val session = state.session(target.rootAgentId)
             val item = if (target is ScheduleRowTarget.Item) session?.visibleItem(target.id) else null
             val valid = opening.origin.isPlaced && session != null &&
                 (target is ScheduleRowTarget.Session || item != null)
@@ -171,7 +171,7 @@ private class SchedulesRenderer(
             if (valid) key(opening) {
                 fun consume(command: (ScheduleSessionGroup) -> Unit) {
                     if (menu !== opening || !opening.origin.isPlaced) return
-                    val live = model.state.value.session(target.ref) ?: return
+                    val live = model.state.value.session(target.rootAgentId) ?: return
                     if (target is ScheduleRowTarget.Item && live.visibleItem(target.id) == null) return
                     dismiss()
                     command(live)
@@ -185,11 +185,11 @@ private class SchedulesRenderer(
                     }
                     when (target) {
                         is ScheduleRowTarget.Session -> {
-                            action("Rename") { actions.renameSession(it.ref) }
+                            action("Rename") { actions.renameSession(it.rootAgentId) }
                             action(if (session.archived) "Unarchive" else "Archive") {
-                                actions.archiveSession(it.ref, !it.archived)
+                                actions.archiveSession(it.rootAgentId, !it.archived)
                             }
-                            if (!session.running) action("Delete") { if (!it.running) actions.deleteSession(it.ref) }
+                            if (!session.running) action("Delete") { if (!it.running) actions.deleteSession(it.rootAgentId) }
                         }
                         is ScheduleRowTarget.Item -> {
                             action("Edit…") { dialog = ScheduleDialog(target, checkNotNull(it.visibleItem(target.id)), false) }
@@ -200,12 +200,12 @@ private class SchedulesRenderer(
             }
         }
         dialog?.let { opening ->
-            val session = state.session(opening.target.ref)
+            val session = state.session(opening.target.rootAgentId)
             val live = session?.items?.any { it.scheduleId == opening.target.id } == true
             fun dismiss() { if (dialog === opening) dialog = null }
             fun consume(command: (Long) -> Unit) {
                 if (dialog !== opening) return
-                val current = model.state.value.session(opening.target.ref)
+                val current = model.state.value.session(opening.target.rootAgentId)
                 if (current?.items?.any { it.scheduleId == opening.target.id } == true) command(opening.target.id)
                 dismiss()
             }
@@ -292,16 +292,16 @@ private fun ScheduleItemMetadata(item: ScheduleItem, width: Int) {
 
 private data class EnvironmentRowKey(val id: String)
 private sealed interface ScheduleRowTarget {
-    val ref: SessionRef
-    data class Session(override val ref: SessionRef) : ScheduleRowTarget
-    data class Item(override val ref: SessionRef, val id: Long) : ScheduleRowTarget
+    val rootAgentId: AgentId
+    data class Session(override val rootAgentId: AgentId) : ScheduleRowTarget
+    data class Item(override val rootAgentId: AgentId, val id: Long) : ScheduleRowTarget
 }
 
 private class ScheduleMenu(val target: ScheduleRowTarget, val origin: MosaicCatalogOrigin)
 private class ScheduleDialog(val target: ScheduleRowTarget.Item, val item: ScheduleItem, val deleting: Boolean)
 
-private fun SchedulesCatalogState.session(ref: SessionRef) = groups.asSequence()
-    .flatMap { it.directories.asSequence() }.flatMap { it.sessions.asSequence() }.find { it.ref == ref }
+private fun SchedulesCatalogState.session(rootAgentId: AgentId) = groups.asSequence()
+    .flatMap { it.directories.asSequence() }.flatMap { it.sessions.asSequence() }.find { it.rootAgentId == rootAgentId }
 
 private fun ScheduleSessionGroup.visibleItem(id: Long) = if (expanded) items.find { it.scheduleId == id } else null
 

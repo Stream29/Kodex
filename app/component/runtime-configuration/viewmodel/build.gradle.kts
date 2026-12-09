@@ -9,6 +9,8 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
+            api(project(":acp-contract"))
+            api(project(":app-rpc-protocol"))
             api(project(":openai-models"))
             api(libs.kotlinx.coroutines.core)
         }

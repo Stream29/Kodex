@@ -4,23 +4,35 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdFailure
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.isBuiltinSetCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.readLegacySetCwdTarget
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.readSetCwdRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
 import io.github.stream29.kodex.env.workspace.qualifiedCwdOrNull
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.FunctionCallOutputPayload
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** Rebuild only built-in set_cwd items from an immutable registration snapshot. */
-internal class ModelHistoryProjection(private val environmentNames: Map<String, String>) {
+/**
+ * Projects clean persisted commits into OpenAI Responses API history items.
+ *
+ * - Rebuilds `StableSetCwd` labels from the immutable [environmentNames] registration snapshot.
+ * - Filters `StableReasoning` items that lack valid encrypted content (e.g., ACP thought blocks).
+ * - Projects `StableAcpToolCall` as readable title + summary text only (no raw protocol payloads).
+ */
+internal class ModelHistoryProjection(
+    private val environmentNames: Map<String, String>,
+    private val includeEncryptedReasoning: Boolean = true,
+) {
     fun project(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> = buildList {
         for (commit in commits) appendCommit(commit)
     }
@@ -31,16 +43,25 @@ internal class ModelHistoryProjection(private val environmentNames: Map<String, 
                 for (retained: AgentCommit in commit.retainedItems) appendCommit(retained)
                 add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
             }
-            is StableJsonTool -> addAll(projectJsonTool(commit))
-            is StableTextTool -> {
-                if (isBuiltinSetCwd(commit.name, commit.namespace)) {
-                    val target = readLegacySetCwdTarget(commit.arguments).label()
-                    add(summary(
-                        "Outcome not confirmed; read the current workspace rather than replaying this call.",
-                        target?.let { "Requested cwd: $it." },
-                    ))
-                } else addAll(commit.toResponseHistoryItems())
+            is StableSummaryCompaction -> {
+                for (retained: AgentCommit in commit.retainedItems) appendCommit(retained)
+                if (commit.summary.isNotBlank()) {
+                    add(
+                        ResponseItem.Message(
+                            role = MessageRole.User,
+                            content = listOf(ContentItem.InputText("[Context Summary]\n${commit.summary}")),
+                        ),
+                    )
+                }
             }
+            is StableReasoning -> {
+                // Filter out reasoning items without encrypted content (e.g., ACP thoughts or cross-provider reasoning).
+                if (includeEncryptedReasoning && !commit.item.encryptedContent.isNullOrBlank()) {
+                    add(commit.item)
+                }
+            }
+            is StableSetCwd -> addAll(projectSetCwd(commit))
+            is StableAcpToolCall -> addAll(commit.toResponseHistoryItems())
             is StableInvalidToolCall -> {
                 val builtin = when (val invocation = commit.invocation) {
                     is InvalidToolInvocation.Function -> isBuiltinSetCwd(invocation.name, invocation.namespace)
@@ -53,44 +74,62 @@ internal class ModelHistoryProjection(private val environmentNames: Map<String, 
         }
     }
 
-    private fun projectJsonTool(tool: StableJsonTool): List<ResponseItem.HistoryItem> {
-        val record = tool.readSetCwdRecord() ?: return tool.toResponseHistoryItems()
-        val requested = record.target.label()
-        val cwd = record.updated.label()
-        val previous = record.previous.label()
-        if (record.legacy || requested == null) {
-            // Legacy calls cannot be reconstituted as valid invocations of today's tool.
-            // Missing labels also must not be filled with an ID, raw path, or current binding.
-            return listOf(summary(
-                when (tool.success) {
-                    true -> cwd?.let { "Changed working directory to $it." }
-                        ?: "Changed working directory; its qualified cwd is unavailable."
-                    false -> record.failure?.description ?: "Working directory change failed."
-                    null -> "Workspace change outcome unavailable."
-                },
-                previous?.let { "Previous cwd: $it." },
-                requested?.let { "Requested cwd: $it." },
-                if (tool.success == true && previous == null) "Previous cwd is unavailable." else null,
-            ))
+    private fun projectSetCwd(tool: StableSetCwd): List<ResponseItem.HistoryItem> {
+        val requested = tool.target.label()
+        val outcome = tool.result
+        val cwd = (outcome as? StableSetCwdResult.Success)?.updated.label()
+        val previous = (outcome as? StableSetCwdResult.Success)?.previous.label()
+        if (tool.legacy || requested == null) {
+            return listOf(
+                summary(
+                    when (outcome) {
+                        is StableSetCwdResult.Success ->
+                            cwd?.let { "Changed working directory to $it." }
+                                ?: "Changed working directory; its qualified cwd is unavailable."
+                        is StableSetCwdResult.Failure ->
+                            outcome.failure?.description ?: outcome.message ?: "Working directory change failed."
+                    },
+                    previous?.let { "Previous cwd: $it." },
+                    requested?.let { "Requested cwd: $it." },
+                    if (outcome is StableSetCwdResult.Success && previous == null) "Previous cwd is unavailable." else null,
+                ),
+            )
         }
 
         val output = buildJsonObject {
-            if (tool.success == true) {
-                cwd?.let { put("cwd", it) }
-                previous?.let { put("previous_cwd", it) }
-                val unavailable = listOfNotNull(
-                    if (cwd == null) "Committed cwd is unavailable." else null,
-                    if (previous == null) "Previous cwd is unavailable." else null,
-                )
-                if (unavailable.isNotEmpty()) put("notice", unavailable.joinToString(" "))
-            } else {
-                put("error", record.failure?.description ?: "Workspace change outcome unavailable.")
+            when (outcome) {
+                is StableSetCwdResult.Success -> {
+                    cwd?.let { put("cwd", it) }
+                    previous?.let { put("previous_cwd", it) }
+                    val unavailable = listOfNotNull(
+                        if (cwd == null) "Committed cwd is unavailable." else null,
+                        if (previous == null) "Previous cwd is unavailable." else null,
+                    )
+                    if (unavailable.isNotEmpty()) put("notice", unavailable.joinToString(" "))
+                }
+                is StableSetCwdResult.Failure -> {
+                    put("error", outcome.failure?.description ?: outcome.message ?: "Workspace change outcome unavailable.")
+                }
             }
         }
-        return tool.copy(
-            arguments = buildJsonObject { put("cwd", requested) },
-            result = output,
-        ).toResponseHistoryItems()
+        val argsJson = Json.encodeToString(
+            kotlinx.serialization.json.JsonObject.serializer(),
+            buildJsonObject { put("cwd", requested) },
+        )
+        val outJson = Json.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), output)
+        return listOf(
+            ResponseItem.FunctionCall(
+                id = tool.itemId,
+                callId = tool.callId,
+                name = "set_cwd",
+                arguments = argsJson,
+            ),
+            ResponseItem.FunctionCallOutput(
+                callId = tool.callId,
+                output = FunctionCallOutputPayload.fromText(outJson)
+                    .copy(success = outcome is StableSetCwdResult.Success),
+            ),
+        )
     }
 
     private fun SetCwdWorkspace?.label(): String? =

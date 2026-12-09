@@ -68,7 +68,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
         cancelAndJoin()
     } asContextForEach {
         test("runtime delegates the complete AgentState contract") {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val state = KodexAgentState(
                 client = mockOpenAiClient {},
                 storage = storage,
@@ -88,7 +88,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
         }
 
         test("runtime decorator delegates the same AgentState") {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val state = KodexAgentState(
                 client = mockOpenAiClient {},
                 storage = storage,
@@ -109,7 +109,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
         }
 
         test("loop completes without an external event collector") {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val productionCompleted = CompletableDeferred<Unit>()
             val delta = ResponsesStreamEvent.OutputTextDelta(
                 itemId = "message_1",
@@ -142,7 +142,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
         }
 
         test("loop continues sampling when end turn is false") {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val requests = mutableListOf<ResponsesApiRequest>()
             val state = KodexAgentState(
                 client = mockOpenAiClient {
@@ -206,7 +206,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
         }
 
         test("loop limits consecutive retryable responses to twenty retries") {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val requests = mutableListOf<ResponsesApiRequest>()
             val state = KodexAgentState(
                 client = mockOpenAiClient {
@@ -235,7 +235,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
         }
 
         test("retry exhaustion logs the final structured provider diagnostic") {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             var attempts = 0
             val logger = FailureRecordingLogger()
             val state = KodexAgentState(
@@ -279,7 +279,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
                     IllegalArgumentException("encrypted-turn-state"),
                 )
                 failure.addSuppressed(IllegalStateException("suppressed private context"))
-                val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+                val storage = InMemoryKodexAgentStorage(testResponsesSettings())
                 val state = KodexAgentState(
                     client = mockOpenAiClient {
                         createResponse { flow { throw failure } }
@@ -314,7 +314,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
         }
 
         test("successful continuation resets the response retry count") {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val requests = mutableListOf<ResponsesApiRequest>()
             val state = KodexAgentState(
                 client = mockOpenAiClient {
@@ -354,7 +354,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
 
         test("loop runs pre turn compaction before sampling") {
             val storage = InMemoryKodexAgentStorage(
-                KodexAgentSettings(
+                testResponsesSettings(
                     model = OpenAiModelId("test-model"),
                     autoCompactionTokenLimit = 90,
                 ),
@@ -416,7 +416,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
 
         test("manual compaction directly commits once and preserves metadata and turn identity") {
             val compactRequests = mutableListOf<RecordedRemoteCompactionV2Request>()
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val state = KodexAgentState(
                 client = mockOpenAiClient {
                     createRemoteCompactionV2Response { request ->
@@ -464,7 +464,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
                 var compactAttempts = 0
                 var responseAttempts = 0
                 val storage = InMemoryKodexAgentStorage(
-                    KodexAgentSettings(OpenAiModelId("test-model"), autoCompactionTokenLimit = 90),
+                    testResponsesSettings(model = OpenAiModelId("test-model"), autoCompactionTokenLimit = 90),
                 )
                 val state = KodexAgentState(
                     client = mockOpenAiClient {
@@ -501,7 +501,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
 
         test("resume does not compact again after manual compaction resets the token count") {
             val storage = InMemoryKodexAgentStorage(
-                KodexAgentSettings(
+                testResponsesSettings(
                     model = OpenAiModelId("test-model"),
                     autoCompactionTokenLimit = 90,
                 ),
@@ -551,7 +551,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
 
         test("loop runs mid turn compaction before follow up sampling") {
             val storage = InMemoryKodexAgentStorage(
-                KodexAgentSettings(
+                testResponsesSettings(
                     model = OpenAiModelId("test-model"),
                     autoCompactionTokenLimit = 20,
                 ),
@@ -617,7 +617,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
         }
 
         test("loop stops at pending tool call without issuing another request") {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val requests = mutableListOf<ResponsesApiRequest>()
             val toolCall = ResponseItem.FunctionCall(
                 name = "exec_command",

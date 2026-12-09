@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,7 +24,7 @@ public interface SessionGroupReads {
 
 /** Common row data; runtime identity is used for commands, not for presentation. */
 public data class SessionCatalogRow(
-    public val ref: SessionRef,
+    public val rootAgentId: AgentId,
     public val name: String?,
     public val cwd: String?,
     public val environmentId: String,
@@ -34,16 +35,15 @@ public data class SessionCatalogRow(
     public val offline: Boolean,
     public val updatedAt: Instant?,
     public val createdAt: Instant?,
+    public val runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
+    public val clientConfigId: String? = null,
 ) {
-    /** For display only. Actions and keys must use [ref]. */
-    public val displayId: Int get() = when (val id = ref) {
-        is SessionRef.BuiltIn -> id.rootAgentId.value
-        is SessionRef.Acp -> id.sessionId.value
-    }
+    /** For display only. Actions and keys must use [rootAgentId]. */
+    public val displayId: Int get() = rootAgentId.value
     public val title: String get() = name?.takeIf { it.isNotBlank() } ?: "Session $displayId"
 }
 
-public data class SessionGroupFocus(public val key: SessionGroupKey?, public val ref: SessionRef)
+public data class SessionGroupFocus(public val key: SessionGroupKey?, public val rootAgentId: AgentId)
 
 public data class SessionGroupRows(public val entries: List<SessionCatalogRow>, public val hiddenCount: Int)
 
@@ -76,16 +76,24 @@ public data class SessionGroupsState(
     }
 }
 
-public data class TaskSessionGroup(
+public data class TaskEnvironmentKey(
     public val status: TaskSessionStatus,
-    public val rows: List<SessionCatalogRow>,
-) {
-    public val title: String get() = when (status) {
+    public val environmentId: String,
+)
+
+public val TaskSessionStatus.displayTitle: String
+    get() = when (this) {
         TaskSessionStatus.AwaitingReply -> "Awaiting reply"
         TaskSessionStatus.Running -> "Running"
         TaskSessionStatus.AwaitingEvent -> "Awaiting event"
         TaskSessionStatus.Idle -> "Idle"
     }
+
+public data class TaskSessionGroup(
+    public val status: TaskSessionStatus,
+    public val rows: List<SessionCatalogRow>,
+) {
+    public val title: String get() = status.displayTitle
 }
 
 /** Null groups means loading; otherwise all four groups are present in priority order. */
@@ -93,4 +101,8 @@ public data class TasksCatalogState(
     public val groups: List<TaskSessionGroup>? = null,
     public val showArchived: Boolean = false,
     public val showScheduled: Boolean = false,
-)
+    public val manualEnvironmentExpansion: Map<TaskEnvironmentKey, Boolean> = emptyMap(),
+) {
+    public fun isEnvironmentExpanded(key: TaskEnvironmentKey): Boolean =
+        manualEnvironmentExpansion[key] ?: true
+}

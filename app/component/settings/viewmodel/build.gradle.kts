@@ -11,7 +11,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":agent-context-settings"))
-            api(project(":app-component-acp-viewmodel"))
+            api(project(":acp-contract"))
             api(project(":app-component-path-picker-viewmodel"))
             api(project(":app-component-session-contract"))
             api(project(":app-rpc-protocol"))
@@ -31,8 +31,6 @@ kotlin {
             implementation(libs.kotlinx.serialization.json)
         }
         jvmTest.dependencies {
-            implementation(project(":app-backend-settings"))
-            implementation(project(":app-rpc-test-support"))
             implementation(libs.kotlinx.coroutines.test)
         }
     }

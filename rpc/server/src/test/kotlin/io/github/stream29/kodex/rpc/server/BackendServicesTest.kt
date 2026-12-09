@@ -5,14 +5,14 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -62,7 +62,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             services.global.getFrontendSettingsFlow().first { it == nextFrontend }
 
             val disk = UnifiedSettingsStore.open(home, old)
-            val reloaded = disk.backendStore.update { it.copy(activeCredentialId = "cred-reloaded") }
+            val reloaded = disk.backendStore.update { it.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-reloaded")) }
             assertTrue(disk.compareAndSetFrontend(nextFrontend, frontend))
             services.settings.reloadSettings()
             services.global.getSettingsFlow().first { it == reloaded }
@@ -96,7 +96,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     rootAgentId = id,
                     parentAgentId = null,
                     initialSettings = KodexAgentSettings(
-                        model = OpenAiModelId("test-model"),
+                        environmentId = FixtureDaemonId,
+                        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
                         name = title,
                         requestUserInputMode = RequestUserInputMode.AskUser,
                     ),
@@ -107,7 +108,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 rootAgentId = AgentId(90),
                 parentAgentId = AgentId(90),
                 initialSettings = KodexAgentSettings(
-                    model = OpenAiModelId("test-model"),
+                    environmentId = FixtureDaemonId,
+                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
                     name = "The child",
                     requestUserInputMode = RequestUserInputMode.AskUser,
                 ),
@@ -169,27 +171,6 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertFailsWith<AgentNotFound> { runtime.getLatestIndex(AgentId(91)) }
                 assertEquals(listOf(AgentId(12)), global.getSessionCatalog(true).map { it.rootAgentId })
             }
-        }
-    }
-    test("ACP schedule creation persists only inside the session guard and stays separate from Agent schedules") {
-        withServices { services, _ ->
-            val target = ScheduleTarget.AcpSession(AcpSessionId(7))
-            val trigger = ScheduleTriggerSpec.DelaySeconds(60)
-            assertFailsWith<SessionNotFound> {
-                services.createAcpSessionSchedule(target, trigger, "missing") { null }
-            }
-            assertTrue(services.listAcpSessionSchedules(target).isEmpty())
-
-            val schedule = services.createAcpSessionSchedule(target, trigger, "wake") { create ->
-                assertTrue(services.listAcpSessionSchedules(target).isEmpty())
-                val created = create()
-                assertEquals(created, services.getSchedule(created.scheduleId))
-                created
-            }
-            assertEquals(target, schedule.target)
-            assertEquals(60.seconds, schedule.triggerAt - schedule.createdAt)
-            assertEquals(listOf(schedule), services.listAcpSessionSchedules(target))
-            assertTrue(services.global.listSchedules(AgentId(target.acpSessionId.value)).isEmpty())
         }
     }
     test("real JSON path RPCs require a daemon and keep config paths lexical without acquiring a Session") {
@@ -273,9 +254,11 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val cwd = "/daemon/workspace/新目录 with spaces"
                 val second = global.createSession(cwd, FixtureDaemonId)
                 val current = runtime.getLastCommitsIn(second, runtime.getCacheNonce(second), 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings
-                assertEquals(defaults.model, current.model)
-                assertEquals(defaults.reasoningEffort, current.reasoning.effort)
-                assertEquals(defaults.serviceTier, current.serviceTier)
+                val currentRunner = assertIs<AgentRunnerSettings.Responses>(current.runner)
+                val originalRunner = assertIs<AgentRunnerSettings.Responses>(original.runner)
+                assertEquals(defaults.model, currentRunner.model)
+                assertEquals(defaults.reasoningEffort, currentRunner.reasoning.effort)
+                assertEquals(defaults.serviceTier, currentRunner.serviceTier)
                 assertEquals(defaults.requestUserInputMode, current.requestUserInputMode)
                 assertEquals(cwd, current.cwd)
                 assertEquals("Session $second", current.name)
@@ -284,7 +267,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertEquals(0, services.runtime.getLatestIndex(second))
                 assertFalse(services.runtime.getRunningTurn(second))
                 assertEquals(firstCwd, original.cwd)
-                assertEquals(staleFrontend.newSession.model, original.model)
+                assertEquals(staleFrontend.newSession.model, originalRunner.model)
                 assertEquals(original, runtime.getLastCommitsIn(first, firstNonce, 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings)
             }
         }
@@ -368,7 +351,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
                 val before = global.getSettings()
-                val updatedSettings = before.copy(activeCredentialId = "cred-updated")
+                val updatedSettings = before.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-updated"))
                 assertTrue(global.compareAndSetSettings(before, updatedSettings))
                 val settingsFile = Path(home, "settings.yml")
                 assertTrue(fs.readString(settingsFile).contains("cred-updated"))
@@ -387,7 +370,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.deleteSession(agentId))
                 assertTrue(global.getSessionCatalog(true).isEmpty())
                 assertNull(fs.metadataOrNull(Path(home, "sessions")))
-                assertEquals("cred-updated", global.getSettings().activeCredentialId)
+                assertEquals("cred-updated", global.getSettings().toolRouting.webSearchProviderId)
                 assertTrue(fs.readString(settingsFile).contains("cred-updated"))
             }
         }
@@ -587,6 +570,7 @@ internal suspend fun withServices(
         error("OAuth listener not configured in test.")
     },
     store: InMemorySessionStore = InMemorySessionStore(),
+    seedDefaultProvider: Boolean = true,
     onPersistenceCreated: suspend (InMemoryBackendPersistence) -> Unit = {},
     block: suspend CoroutineScope.(BackendServices, ServicesTestLogin) -> Unit,
 ) = withTimeout(30.seconds) {
@@ -621,6 +605,19 @@ internal suspend fun withServices(
     val client = object : io.github.stream29.kodex.openai.client.contract.OpenAiClient by mock {
         override fun close() { clientClosed = true; mock.close() }
     }
+    val providerRepo = io.github.stream29.kodex.cli.auth.InMemoryProviderRepository().apply {
+        if (seedDefaultProvider) {
+            upsertCodexApi(
+                io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest(
+                    label = "Test Fixture Provider",
+                    baseUrl = "https://fixture.invalid/v1",
+                    apiKey = "sk-fixture-0000",
+                    capabilities = setOf(io.github.stream29.kodex.app.settings.contract.ProviderCapability.Llm),
+                ),
+                now = kotlin.time.Clock.System.now(),
+            )
+        }
+    }
     try {
         withInMemoryBackendServices(
             home = root, codexHome = Path(root, "codex"), agentsHome = Path(root, "agents"),
@@ -631,6 +628,7 @@ internal suspend fun withServices(
             createLoginClient = { login }, createClient = { client },
             createTitleGenerator = { titleGenerator ?: OpenAiSessionTitleGenerator(it) },
             checkAdmission = checkAdmission,
+            providerRepository = providerRepo,
             openOAuthListener = openOAuthListener,
             store = store,
             onPersistenceCreated = onPersistenceCreated,

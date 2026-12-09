@@ -5,9 +5,8 @@ package io.github.stream29.kodex.app.test
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryUnifiedSessionCatalog
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
-
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryAcpScheduleSession
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import com.sun.net.httpserver.HttpServer
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -29,6 +28,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
+import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
+import io.github.stream29.kodex.cli.auth.ProviderMutationResult
+import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -55,8 +57,12 @@ import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
 import io.github.stream29.kodex.rpc.server.OAuthLoopbackListener
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.cli.notification.notifyUnhandledErrorHooks
+import io.github.stream29.kodex.cli.settings.UnifiedSettings
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -96,12 +102,10 @@ public fun createInMemoryBackendPersistence(
     owner: CoroutineScope,
     dependencies: KodexAgentDependencies,
     checkAdmission: () -> Unit = {},
-    acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession> = emptyMap(),
 ): BackendPersistence = TestInMemoryBackendPersistence(
     owner = owner,
     dependencies = dependencies,
     checkAdmission = checkAdmission,
-    acpSessions = acpSessions,
 )
 
 /** Runs [withBackendServicesWithPersistence] backed by an in-memory [BackendPersistence]. */
@@ -117,39 +121,72 @@ public suspend fun <R> withInMemoryBackendServices(
     openOAuthListener: suspend (CoroutineScope, OAuthTarget, List<String>) -> OAuthLoopbackListener =
         { _, _, candidates -> openTestLoopbackOAuthListener(candidates) },
     additionalDaemons: List<String> = emptyList(),
+    providerRepository: ProviderRepository? = null,
+    seedDefaultProvider: Boolean = true,
     seed: suspend CoroutineScope.(KodexSessionRepository) -> Unit = {},
     block: suspend CoroutineScope.(BackendServices) -> R,
-): R = withBackendServicesWithPersistence(
-    home = home,
-    codexHome = codexHome,
-    agentsHome = agentsHome,
-    defaults = defaults,
-    createLoginClient = createLoginClient,
-    createClient = createClient,
-    checkAdmission = checkAdmission,
-    clock = clock,
-    openOAuthListener = openOAuthListener,
-    executeFrontendErrorHook = { hook, payloadJson ->
-        val message = runCatching {
-            kotlinx.serialization.json.Json.parseToJsonElement(payloadJson)
-                .let { it as? kotlinx.serialization.json.JsonObject }
-                ?.get("message")
-                ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content }
-        }.getOrNull()
-        notifyUnhandledErrorHooks(message, listOf(hook), home)
-    },
-    createPersistence = { owner, dependencies, admission ->
-        TestInMemoryBackendPersistence(
-            owner = owner,
-            dependencies = dependencies,
-            checkAdmission = admission,
-            additionalDaemons = additionalDaemons,
-        ).also { persistence ->
-            owner.seed(persistence.sessionRepository)
+): R {
+    var seededProviderId: String? = null
+    val activeProviderRepository = providerRepository ?: InMemoryProviderRepository().also { repo ->
+        if (seedDefaultProvider) {
+            val result = repo.upsertCodexApi(
+                UpsertCodexApiProviderRequest(
+                    label = "Fixture Provider",
+                    baseUrl = "https://fixture.invalid/v1",
+                    apiKey = "sk-fixture-000000",
+                    capabilities = setOf(ProviderCapability.Llm),
+                ),
+                clock.now(),
+            )
+            seededProviderId = (result as? ProviderMutationResult.Success)?.record?.id
         }
-    },
-    block = block,
-)
+    }
+    val effectiveDefaults = if (seededProviderId != null) {
+        defaults.copy(
+            newSession = if (defaults.newSession.providerId == null) {
+                defaults.newSession.copy(providerId = seededProviderId)
+            } else defaults.newSession,
+            sessionTitle = if (defaults.sessionTitle.providerId == null) {
+                defaults.sessionTitle.copy(providerId = seededProviderId)
+            } else defaults.sessionTitle,
+        )
+    } else {
+        defaults
+    }
+    return withBackendServicesWithPersistence(
+        home = home,
+        codexHome = codexHome,
+        agentsHome = agentsHome,
+        defaults = effectiveDefaults,
+        createLoginClient = createLoginClient,
+        createClient = createClient,
+        checkAdmission = checkAdmission,
+        clock = clock,
+        openOAuthListener = openOAuthListener,
+        providerRepository = activeProviderRepository,
+        settingsPersistence = ChangeOnlyFileSettingsPersistence(home),
+        executeFrontendErrorHook = { hook, payloadJson ->
+            val message = runCatching {
+                kotlinx.serialization.json.Json.parseToJsonElement(payloadJson)
+                    .let { it as? kotlinx.serialization.json.JsonObject }
+                    ?.get("message")
+                    ?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+            }.getOrNull()
+            notifyUnhandledErrorHooks(message, listOf(hook), home)
+        },
+        createPersistence = { owner, dependencies, admission ->
+            TestInMemoryBackendPersistence(
+                owner = owner,
+                dependencies = dependencies,
+                checkAdmission = admission,
+                additionalDaemons = additionalDaemons,
+            ).also { persistence ->
+                owner.seed(persistence.sessionRepository)
+            }
+        },
+        block = block,
+    )
+}
 
 private fun openTestLoopbackOAuthListener(candidates: List<String>): OAuthLoopbackListener {
     val parsedCandidates = candidates.mapNotNull { raw ->
@@ -229,7 +266,6 @@ private class TestInMemoryBackendPersistence(
     private val dependencies: KodexAgentDependencies,
     private val checkAdmission: () -> Unit,
     additionalDaemons: List<String> = emptyList(),
-    private val acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession> = emptyMap(),
 ) : BackendPersistence {
     private val daemons = (listOf(TestDaemonId) + additionalDaemons).map { id ->
         EnvironmentDescriptor(
@@ -274,7 +310,7 @@ private class TestInMemoryBackendPersistence(
     override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
         ensureAdmission()
         return sessions.listManagedSchedules(
-            scheduleRepository, acpSessions,
+            scheduleRepository,
             getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet(),
         )
     }
@@ -300,7 +336,7 @@ private class TestInMemoryBackendPersistence(
         sessions.markChildCompleted(agentId)
 
     override val sessionGroupsNonce: Flow<Long> = groupsNonceFlow.asStateFlow()
-    private val unifiedCatalog = InMemoryUnifiedSessionCatalog(sessions, scheduleRepository, acpSessions, ::getEnvironments)
+    private val unifiedCatalog = InMemoryUnifiedSessionCatalog(sessions, scheduleRepository, ::getEnvironments)
     override val unifiedSessionCatalogNonce: Flow<Long> get() = unifiedCatalog.changes(sessionGroupsNonce, getEnvironmentsFlow())
     override suspend fun listSessionGroupHeads() = unifiedCatalog.heads()
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
@@ -545,5 +581,27 @@ private class TestInMemoryBackendPersistence(
             }.also { drainResult = it }
             result.getOrThrow()
         }
+    }
+}
+
+private class ChangeOnlyFileSettingsPersistence(
+    private val home: Path,
+    private val fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
+) : UnifiedSettingsPersistence {
+    private val path = Path(home, "settings.yml")
+    private var lastKnown: UnifiedSettings? = null
+
+    override suspend fun load(defaults: UnifiedSettings): UnifiedSettings {
+        val loaded = UnifiedSettingsStore.open(home, defaults.backend, fileSystem).current
+        lastKnown = loaded
+        return loaded
+    }
+
+    override suspend fun save(value: UnifiedSettings) {
+        if (lastKnown == value && !fileSystem.exists(path)) return
+        val store = UnifiedSettingsStore.open(home, value.backend, fileSystem)
+        store.backendStore.update { value.backend }
+        store.compareAndSetFrontend(store.current.frontend, value.frontend)
+        lastKnown = value
     }
 }

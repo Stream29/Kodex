@@ -303,7 +303,9 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                         val toasts by authenticatedApp.toasts.collectAsState()
                         FrontendToastOverlay(
                             toasts, authenticatedApp.dismissToast,
-                            Modifier.align(Alignment.TopEnd).padding(12.dp).heightIn(max = viewportHeight / 2),
+                            Modifier.align(Alignment.TopEnd)
+                                .padding(top = 52.dp, end = 52.dp, start = 12.dp, bottom = 12.dp)
+                                .heightIn(max = viewportHeight / 2),
                         )
                     }
                 }

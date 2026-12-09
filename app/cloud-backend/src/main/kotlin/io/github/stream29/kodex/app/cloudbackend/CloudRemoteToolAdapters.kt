@@ -7,9 +7,11 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.acp.backend.AcpBridgeTurnDriver
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
+import io.github.stream29.kodex.agentruntime.contract.AcpTurnDriver
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -18,8 +20,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
@@ -126,6 +126,12 @@ public class CloudEnvironmentRuntimeBridge(
     @Volatile
     internal var agentEventBus: io.github.stream29.kodex.agenteventbus.AgentEventBus? = null
 
+    @Volatile
+    internal var isSessionManuallyRenamed: suspend (AgentId) -> Boolean = { false }
+
+    @Volatile
+    internal var injectKodexSystemPromptForAcp: Boolean = true
+
     internal val terminalRedis: SharedRedisClient? = sharedRedis
     @Volatile
     private var attachedTerminalStore: EnvironmentTerminalStore? = null
@@ -229,6 +235,9 @@ public class CloudEnvironmentRuntimeBridge(
             base.toolSetFactory?.invoke(state, dependencies, invocationId, boundEnvironmentId)
                 ?: createRemoteToolSet(state, invocationId, boundEnvironmentId, dependencies.clock)
         },
+        acpDriverFactory = { state, dependencies ->
+            base.acpDriverFactory?.invoke(state, dependencies) ?: createAcpTurnDriver(state, dependencies.clock)
+        },
         remoteContextProvider = { agentId, boundEnvironmentId, cwd, sources ->
             base.remoteContextProvider?.invoke(agentId, boundEnvironmentId, cwd, sources)
                 ?: provideRemoteContext(agentId, boundEnvironmentId, cwd, sources)
@@ -236,7 +245,37 @@ public class CloudEnvironmentRuntimeBridge(
         registeredEnvironmentNames = {
             currentHub()?.listEnvironments().orEmpty().associate { it.environmentId.value to it.displayName }
         },
+        providerResolver = base.providerResolver,
+        modelResolver = base.modelResolver,
     )
+
+    internal fun createAcpTurnDriver(
+        state: KodexAgentState,
+        clock: Clock,
+    ): AcpTurnDriver? {
+        val hub = currentHub() ?: return null
+        val configService = hub.acpClientConfigService ?: return null
+        val envProvider = hub.acpEnvironmentProvider ?: return null
+        val agentId = state.agentId
+        return AcpBridgeTurnDriver(
+            scope = state,
+            agentId = agentId,
+            configService = configService,
+            envProvider = envProvider,
+            injectKodexSystemPrompt = injectKodexSystemPromptForAcp,
+            onAutoTitleUpdate = { title ->
+                val id = agentId ?: return@AcpBridgeTurnDriver
+                if (isSessionManuallyRenamed(id)) return@AcpBridgeTurnDriver
+                val latest = state.storage.latestIndex()
+                if (latest < 0) return@AcpBridgeTurnDriver
+                val current = state.storage.getSettingsAt(latest)
+                if (current.name != title) {
+                    state.compareAndSetSettings(current, current.copy(name = title))
+                }
+            },
+            clock = clock,
+        )
+    }
 
     internal fun createRemoteToolSet(
         state: KodexAgentState,
@@ -781,15 +820,6 @@ internal class RemoteApplyPatchTool(
     override suspend fun handle(pending: PendingToolCall): AgentCommit.CompletedTool {
         currentCoroutineContext().ensureActive()
         return when (pending) {
-            is PendingFunctionToolCall -> StableTextTool(
-                callId = pending.callId,
-                itemId = pending.itemId,
-                name = pending.name,
-                namespace = pending.namespace,
-                arguments = pending.arguments,
-                result = "apply_patch received function-call JSON payload",
-                success = false,
-            )
             is PendingPatch -> handlePatch(pending)
             else -> error("apply_patch requires a parsed pending patch event.")
         }.also { currentCoroutineContext().ensureActive() }

@@ -5,6 +5,7 @@ package io.github.stream29.kodex.cli.history
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -93,7 +94,12 @@ private suspend fun withPagingModel(block: suspend (AgentHistoryViewModel) -> Un
     val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
     val runtime = repository.open(repository.create()).runtime
     runtime.modify { storage ->
-        storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model")))
+        storage.initialize(
+            KodexAgentSettings(
+                environmentId = "env-test",
+                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+            ),
+        )
         for (index in 1..1_000) {
             storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), Instant.DISTANT_PAST)
             storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), Instant.DISTANT_PAST)

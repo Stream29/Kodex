@@ -42,7 +42,7 @@ import kotlin.time.Instant
 val offscreenAuthenticationTest by testSuite {
     test("delete Modal is strictly shorter than the original frame without changing its body") { offscreenTest {
         val compact = OffscreenScene.create(width = 1024, height = 900) {
-            rememberComposeSettingsRootRenderer().Modal(SettingsModalFrame.Logout, "Delete OpenAI credential", {}) {
+            rememberComposeSettingsRootRenderer().Modal(SettingsModalFrame.Providers, "Delete OpenAI credential", {}) {
                 AuthenticationLogoutContent("Primary", {}, {})
             }
         }
@@ -82,7 +82,7 @@ val offscreenAuthenticationTest by testSuite {
                     CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
                         val renderer = rememberComposeSettingsRootRenderer()
                         AuthenticationLogoutHost(child) { title, dismiss, content ->
-                            renderer.Modal(SettingsModalFrame.Logout, title, dismiss, content)
+                            renderer.Modal(SettingsModalFrame.Providers, title, dismiss, content)
                         }
                     }
                 }
@@ -247,7 +247,7 @@ val offscreenAuthenticationTest by testSuite {
             val renderer = rememberComposeSettingsRootRenderer()
             AuthenticationLogoutHost(child) { title, dismiss, content ->
                 staleDismiss = dismiss
-                renderer.Modal(SettingsModalFrame.Logout, title, dismiss, content)
+                renderer.Modal(SettingsModalFrame.Providers, title, dismiss, content)
             }
         }
         try {

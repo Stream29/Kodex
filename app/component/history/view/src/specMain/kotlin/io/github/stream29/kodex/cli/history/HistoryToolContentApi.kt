@@ -1,11 +1,11 @@
 package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
@@ -92,7 +92,7 @@ public expect fun HistoryStreamingContent(
 )
 
 @Composable
-public expect fun HistoryPlanContent(event: StablePlanUpdate, renderer: HistoryContentRenderer)
+public expect fun HistoryPlanContent(event: PlanCommit, renderer: HistoryContentRenderer)
 @Composable
 public expect fun HistoryPlanContent(event: PendingPlanUpdate, renderer: HistoryContentRenderer)
 

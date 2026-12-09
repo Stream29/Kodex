@@ -1,20 +1,20 @@
 package io.github.stream29.kodex.app.schedules.view
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 
-/** Shared command wiring; Session actions never use Schedule IDs or numeric session IDs. */
+/** Shared command wiring; Session actions never use Schedule IDs or raw numeric session IDs. */
 public interface SchedulesCatalogActions {
     public fun refresh()
     public fun showArchived(enabled: Boolean)
-    public fun toggleSession(ref: SessionRef)
-    public fun openSession(ref: SessionRef)
-    public fun renameSession(ref: SessionRef)
-    public fun archiveSession(ref: SessionRef, archived: Boolean)
-    public fun deleteSession(ref: SessionRef)
+    public fun toggleSession(rootAgentId: AgentId)
+    public fun openSession(rootAgentId: AgentId)
+    public fun renameSession(rootAgentId: AgentId)
+    public fun archiveSession(rootAgentId: AgentId, archived: Boolean)
+    public fun deleteSession(rootAgentId: AgentId)
     public fun updateSchedule(id: Long, trigger: ScheduleTriggerSpec?, description: String?)
     public fun deleteSchedule(id: Long)
 }

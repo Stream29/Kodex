@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -75,8 +74,6 @@ private val clock = object : Clock {
 private val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
 private val examples = linkedMapOf<CliAwaitEventInput, AwaitTriggeredEvent>(
     CliAwaitEventInput.TerminalExited(terminal) to AwaitTriggeredEvent.TerminalExited(terminal, EnvironmentTerminalStatus.Exited, 7),
-    CliAwaitEventInput.AcpSessionStopped(12, "t1") to
-        AwaitTriggeredEvent.AcpSessionStopped(12, AcpSessionStateValue.Stopped, "t1", "user_stop", 31),
     CliAwaitEventInput.AgentStopped(42, 9) to AwaitTriggeredEvent.AgentStopped(42, AwaitAgentPhase.AssistantMessage, 9),
     CliAwaitEventInput.AskUserAnswered(42, 1) to AwaitTriggeredEvent.AskUserAnswered(
         42, 1, RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("yes")))),
@@ -95,7 +92,6 @@ private class TestAwaitSources(ready: Boolean = false) {
     suspend fun observe(input: CliAwaitEventInput): AwaitEventObservation {
         val target = targets[input] ?: rejectBusiness(when (input) {
             is CliAwaitEventInput.TerminalExited -> BusinessErrorCode.SHELL_NOT_REGISTERED
-            is CliAwaitEventInput.AcpSessionStopped -> BusinessErrorCode.SESSION_NOT_FOUND
             is CliAwaitEventInput.AgentStopped -> BusinessErrorCode.AGENT_NOT_FOUND
             is CliAwaitEventInput.AskUserAnswered -> BusinessErrorCode.ASK_NOT_FOUND
             is CliAwaitEventInput.Timeout -> error("Unexpected timeout source")
@@ -172,7 +168,6 @@ val awaitEventsCoordinatorTest by testSuite(compartment = { TestCompartment.Real
         val sources = TestAwaitSources(ready = true)
         for ((input, code) in listOf(
             CliAwaitEventInput.TerminalExited(EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAQ")) to BusinessErrorCode.SHELL_NOT_REGISTERED,
-            CliAwaitEventInput.AcpSessionStopped(999) to BusinessErrorCode.SESSION_NOT_FOUND,
             CliAwaitEventInput.AgentStopped(999) to BusinessErrorCode.AGENT_NOT_FOUND,
             CliAwaitEventInput.AskUserAnswered(42, 999) to BusinessErrorCode.ASK_NOT_FOUND,
         )) {

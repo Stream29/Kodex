@@ -2,12 +2,16 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
+import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceSyncState
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -73,7 +77,13 @@ internal interface SessionViewsBackend {
     suspend fun getSessionEnvironmentId(agentId: AgentId): String
     fun getSessionGroupsNonceFlow(): Flow<Long>
     suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
-    suspend fun createSession(cwd: String, environmentId: String): AgentId
+    suspend fun createSession(
+        cwd: String,
+        environmentId: String,
+        providerId: String? = null,
+        acpClientConfigId: String? = null,
+        acpConfigOverrides: Map<String, String> = emptyMap(),
+    ): AgentId
     suspend fun openBinding(
         agentId: AgentId,
         scope: CoroutineScope,
@@ -83,6 +93,8 @@ internal interface SessionViewsBackend {
     ): RpcSessionBinding
 }
 
+private val defaultUnloadedAcpClients: StateFlow<List<AcpClientConfig>?> = MutableStateFlow<List<AcpClientConfig>?>(null).asStateFlow()
+
 internal fun openHttpSessionViews(
     scope: CoroutineScope,
     global: GlobalBusiness,
@@ -90,8 +102,12 @@ internal fun openHttpSessionViews(
     models: StateFlow<List<ModelInfo>>,
     reportUnhandledError: (Throwable) -> Unit,
     environments: StateFlow<List<EnvironmentDescriptor>>,
+    providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
+    acpClients: StateFlow<List<AcpClientConfig>?> = defaultUnloadedAcpClients,
     reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
-): RpcSessionViews = RpcSessionViews.createHttp(scope, global, agent, models, reportUnhandledError, environments, reconnectNotifications)
+): RpcSessionViews = RpcSessionViews.createHttp(
+    scope, global, agent, models, reportUnhandledError, environments, providerCatalogs, acpClients, reconnectNotifications,
+)
 
 public actual class RpcSessionViews private constructor(
     scope: CoroutineScope,
@@ -101,6 +117,8 @@ public actual class RpcSessionViews private constructor(
     private val reportUnhandledError: (Throwable) -> Unit,
     private val connectionAvailable: () -> Boolean,
     public actual val environments: StateFlow<List<EnvironmentDescriptor>>,
+    private val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
+    private val acpClients: StateFlow<List<AcpClientConfig>?>,
 ) : PersistedSessionViewModelRegistry, AutoCloseable {
     public actual constructor(
         scope: CoroutineScope,
@@ -109,6 +127,8 @@ public actual class RpcSessionViews private constructor(
         reportUnhandledError: (Throwable) -> Unit,
         connectionAvailable: () -> Boolean,
         environments: StateFlow<List<EnvironmentDescriptor>>,
+        providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
+        acpClients: StateFlow<List<AcpClientConfig>>?,
     ) : this(
         scope = scope,
         backend = legacySessionViewsBackend(services),
@@ -117,6 +137,8 @@ public actual class RpcSessionViews private constructor(
         reportUnhandledError = reportUnhandledError,
         connectionAvailable = connectionAvailable,
         environments = environments,
+        providerCatalogs = providerCatalogs,
+        acpClients = acpClients?.projectState { it } ?: defaultUnloadedAcpClients,
     )
 
     public actual val services: RpcServices
@@ -125,8 +147,13 @@ public actual class RpcSessionViews private constructor(
     internal suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
         backend.validateDirectory(query)
 
-    internal suspend fun createSession(cwd: String, environmentId: String): AgentId =
-        backend.createSession(cwd, environmentId)
+    internal suspend fun createSession(
+        cwd: String,
+        environmentId: String,
+        providerId: String? = null,
+        acpClientConfigId: String? = null,
+        acpConfigOverrides: Map<String, String> = emptyMap(),
+    ): AgentId = backend.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides)
 
     internal companion object {
         fun createHttp(
@@ -136,6 +163,8 @@ public actual class RpcSessionViews private constructor(
             models: StateFlow<List<ModelInfo>>,
             reportUnhandledError: (Throwable) -> Unit,
             environments: StateFlow<List<EnvironmentDescriptor>>,
+            providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
+            acpClients: StateFlow<List<AcpClientConfig>?>,
             reconnectNotifications: RpcReconnectNotifications,
         ): RpcSessionViews = RpcSessionViews(
             scope = scope,
@@ -149,8 +178,13 @@ public actual class RpcSessionViews private constructor(
                 override fun getSessionGroupsNonceFlow(): Flow<Long> = global.getSessionGroupsNonceFlow()
                 override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
                     global.validateDirectory(query)
-                override suspend fun createSession(cwd: String, environmentId: String): AgentId =
-                    global.createSession(cwd, environmentId)
+                override suspend fun createSession(
+                    cwd: String,
+                    environmentId: String,
+                    providerId: String?,
+                    acpClientConfigId: String?,
+                    acpConfigOverrides: Map<String, String>,
+                ): AgentId = global.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides)
                 override suspend fun openBinding(
                     agentId: AgentId,
                     scope: CoroutineScope,
@@ -172,6 +206,8 @@ public actual class RpcSessionViews private constructor(
             reportUnhandledError = reportUnhandledError,
             connectionAvailable = { true },
             environments = environments,
+            providerCatalogs = providerCatalogs,
+            acpClients = acpClients,
         )
     }
     private val owner = SupervisorJob(scope.coroutineContext[Job])
@@ -206,6 +242,7 @@ public actual class RpcSessionViews private constructor(
                 RpcSessionView(
                     rootAgentId,
                     models,
+                    providerCatalogs,
                     newTab(
                         isRoot = true,
                         agentId = rootAgentId,
@@ -229,7 +266,7 @@ public actual class RpcSessionViews private constructor(
             check(!closed)
             owner.ensureActive()
             val current = views.getOrPut(rootAgentId) {
-                RpcSessionView(rootAgentId, models, newTab(isRoot = true, agentId = rootAgentId, unarchive = unarchive))
+                RpcSessionView(rootAgentId, models, providerCatalogs, newTab(isRoot = true, agentId = rootAgentId, unarchive = unarchive))
             }
             current to current.isInitiallyReady
         }
@@ -296,6 +333,8 @@ public actual class RpcSessionViews private constructor(
         scope = localScope,
         models = models,
         environments = environments,
+        providerCatalogs = providerCatalogs,
+        acpClients = acpClients,
         reportUnhandledError = reportUnhandledError,
         connectionAvailable = connectionAvailable,
         initialName = initialName,
@@ -385,6 +424,8 @@ internal class RpcAgentTab(
     scope: CoroutineScope,
     private val models: StateFlow<List<ModelInfo>>,
     private val environments: StateFlow<List<EnvironmentDescriptor>>,
+    private val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
+    private val acpClients: StateFlow<List<AcpClientConfig>?>,
     private val reportUnhandledError: (Throwable) -> Unit,
     private val connectionAvailable: () -> Boolean,
     initialName: String? = null,
@@ -405,7 +446,12 @@ internal class RpcAgentTab(
     // Last-known read cache: recovery can withdraw the Agent/binding before publishing
     // the replacement. It must not blank the tab name or become a writable second truth.
     private val mutableSettings = MutableStateFlow(
-        KodexAgentSettings(model = OpenAiModelId("placeholder"), name = initialName.orEmpty()),
+        KodexAgentSettings(
+            environmentId = initialEnvironmentId?.trim().orEmpty(),
+            cwd = ".",
+            name = initialName.orEmpty(),
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("placeholder")),
+        ),
     )
     val settings: StateFlow<KodexAgentSettings> = mutableSettings.asStateFlow()
     override val name: StateFlow<String> = settings.projectState {
@@ -510,6 +556,8 @@ internal class RpcAgentTab(
                     reportUnhandledError,
                     mutableEnvironmentId,
                     environments,
+                    providerCatalog = providerCatalogs,
+                    acpClients = acpClients,
                     initialWorkspace = initialWorkspace,
                     onWorkspaceUpdated = { updated ->
                         if (isOpenBinding(next)) {
@@ -626,6 +674,7 @@ internal class RpcAgentTab(
 public actual class RpcSessionView internal constructor(
     actual override val agentId: AgentId,
     actual override val models: StateFlow<List<ModelInfo>>,
+    actual override val providerCatalog: StateFlow<List<ProviderCatalogEntry>>,
     internal val tab: RpcAgentTab,
 ) : PersistedSessionViewModel, AgentTabViewModel by tab {
     public actual val binding: StateFlow<RpcSessionBinding?> = tab.binding
@@ -664,6 +713,12 @@ public actual class RpcSessionView internal constructor(
         reasoningEffort: ReasoningEffort,
         serviceTier: ServiceTier,
     ): Unit = currentAgent().updateModelConfiguration(model, reasoningEffort, serviceTier)
+    actual override suspend fun updateModelConfiguration(
+        providerId: String?,
+        model: OpenAiModelId,
+        reasoningEffort: ReasoningEffort,
+        serviceTier: ServiceTier,
+    ): Unit = currentAgent().updateModelConfiguration(providerId, model, reasoningEffort, serviceTier)
 
     actual override suspend fun shutdown() {
         close()
@@ -1047,8 +1102,13 @@ private fun legacySessionViewsBackend(services: RpcServices): SessionViewsBacken
     override fun getSessionGroupsNonceFlow(): Flow<Long> = services.global.getSessionGroupsNonceFlow()
     override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
         services.global.validateDirectory(query)
-    override suspend fun createSession(cwd: String, environmentId: String): AgentId =
-        services.global.createSession(cwd, environmentId)
+    override suspend fun createSession(
+        cwd: String,
+        environmentId: String,
+        providerId: String?,
+        acpClientConfigId: String?,
+        acpConfigOverrides: Map<String, String>,
+    ): AgentId = services.global.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides)
     override suspend fun openBinding(
         agentId: AgentId,
         scope: CoroutineScope,

@@ -52,7 +52,7 @@ private class ComposeApplicationPopups(
 ) : ApplicationPopupRenderer {
     @Composable
     override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (OpenAiOAuthTarget) -> Unit) {
-        SettingsContent(viewModel, withAcpSettings(settings, viewModel.acp), onClose, onLogin, LocalGraphicalHostCapabilities.current)
+        SettingsContent(viewModel, settings, onClose, onLogin, LocalGraphicalHostCapabilities.current)
     }
     @Composable
     override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit, onFailure: (Throwable) -> Unit) {

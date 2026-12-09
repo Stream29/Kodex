@@ -62,26 +62,27 @@ public object AgentCommitsTable : Table("agent_commits") {
     override val primaryKey: PrimaryKey = PrimaryKey(agentId, commitIndex, type)
 }
 
-/** Read-only compatibility projection for built-in sessions. */
+/** Read-only catalog projection for all top-level sessions (Responses and ACP). */
 public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val rootAgentId: Column<Int> = integer("root_agent_id")
     public val environmentId: Column<String> = text("environment_id")
+    public val runnerKind: Column<String> = text("runner_kind")
+    public val clientConfigId: Column<String?> = text("client_config_id").nullable()
     public val name: Column<String?> = text("name").nullable()
     public val cwd: Column<String?> = text("cwd").nullable()
+    public val archived: Column<Boolean> = bool("archived")
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
 }
 
-/** Canonical mapping for both kinds of top-level sessions. */
+/** Pure derived catalog table for all top-level root sessions (`responses` and `acp`). */
 public object SessionsTable : Table("sessions") {
-    public const val BuiltInKind: String = "built_in"
+    public const val ResponsesKind: String = "responses"
     public const val AcpKind: String = "acp"
 
-    public val sessionId: Column<Long> = long("session_id").autoIncrement()
-    public val kind: Column<String> = text("kind")
-    public val rootAgentId: Column<Int?> = integer("root_agent_id").nullable()
-    public val acpSessionId: Column<Int?> = integer("acp_session_id").nullable()
-    public val environmentId: Column<String?> = text("environment_id").nullable()
+    public val rootAgentId: Column<Int> = integer("root_agent_id")
+    public val environmentId: Column<String> = text("environment_id")
+    public val runnerKind: Column<String> = text("runner_kind")
     public val clientConfigId: Column<String?> = text("client_config_id").nullable()
     public val name: Column<String?> = text("name").nullable()
     public val cwd: Column<String?> = text("cwd").nullable()
@@ -90,13 +91,19 @@ public object SessionsTable : Table("sessions") {
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
     public val manuallyRenamed: Column<Boolean> = bool("manually_renamed").default(false)
 
-    override val primaryKey: PrimaryKey = PrimaryKey(sessionId)
+    override val primaryKey: PrimaryKey = PrimaryKey(rootAgentId)
 }
 
-/** Client identity and its immutable environment binding. */
+/** Operator-managed ACP client configurations. */
 public object AcpClientConfigsTable : Table("acp_client_configs") {
     public val configId: Column<String> = text("config_id")
+    public val name: Column<String> = text("name")
     public val environmentId: Column<String> = text("environment_id")
+    public val command: Column<String> = text("command")
+    public val argsJson: Column<String> = text("args_json")
+    public val defaultsJson: Column<String> = text("defaults_json")
+    public val cachedConfigOptionsJson: Column<String> = text("cached_config_options_json")
+    public val updatedAt: Column<Instant> = instantWithTimeZone("updated_at")
 
     override val primaryKey: PrimaryKey = PrimaryKey(configId)
 }
@@ -104,7 +111,7 @@ public object AcpClientConfigsTable : Table("acp_client_configs") {
 /** Canonical Exposed table mapping for `schedules`. */
 public object SchedulesTable : Table("schedules") {
     public val scheduleId: Column<Long> = long("schedule_id").autoIncrement()
-    public val sessionId: Column<Long> = long("session_id").references(SessionsTable.sessionId, onDelete = ReferenceOption.CASCADE)
+    public val rootAgentId: Column<Int> = integer("root_agent_id").references(SessionsTable.rootAgentId, onDelete = ReferenceOption.CASCADE)
     public val triggerAt: Column<Instant?> = instantWithTimeZone("trigger_at").nullable()
     public val cron: Column<String?> = text("cron").nullable()
     public val description: Column<String> = text("description")

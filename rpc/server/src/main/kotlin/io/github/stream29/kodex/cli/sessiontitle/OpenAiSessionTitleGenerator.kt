@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.sessiontitle
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.Response
@@ -20,6 +21,7 @@ import kotlinx.serialization.json.jsonObject
 
 internal class OpenAiSessionTitleGenerator(
     private val client: OpenAiClient,
+    private val targetResolver: suspend () -> ProviderTarget? = { null },
 ) : SessionTitleGenerator {
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun generateTitle(
@@ -33,6 +35,7 @@ internal class OpenAiSessionTitleGenerator(
         val threadId = Uuid.generateV7().toString()
         val turnId = Uuid.generateV7().toString()
         val windowId = "$threadId:0"
+        val target = targetResolver()
         client.createResponse(
             model = model,
             threadId = threadId,
@@ -60,6 +63,7 @@ internal class OpenAiSessionTitleGenerator(
                     schema = OpenAiJsonCodec.encodeToJsonElement(SessionTitleOutputSchema).jsonObject,
                 ),
             ),
+            target = target,
         ).collect { event ->
             when (event) {
                 is ResponsesStreamEvent.OutputTextDelta -> streamedText.append(event.delta)

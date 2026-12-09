@@ -2,6 +2,8 @@ package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.openai.*
@@ -31,22 +33,27 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 binding.state.first { it == AgentStateValue.AssistantMessage }
                 binding.running.first { !it }
                 assertEquals(ServiceTier.Ultrafast, requests.single().serviceTier)
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.serviceTier)
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
                 // Updating defaults changes the reusable draft, not this persisted Session.
                 assertTrue(services.global.compareAndSetSettings(defaults, old))
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.serviceTier)
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
                 val agent = requireNotNull(view.rootAgent.value)
                 agent.updateModel(OpenAiModelId("changed-model"))
-                binding.settings.first { it.model == OpenAiModelId("changed-model") }
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.serviceTier)
+                binding.settings.first { it.responses().model == OpenAiModelId("changed-model") }
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
                 val current = binding.settings.value
-                assertFalse(binding.settings.compareAndSet(current.copy(serviceTier = ServiceTier.Default), current))
+                assertFalse(
+                    binding.settings.compareAndSet(
+                        current.copy(runner = current.responses().copy(serviceTier = ServiceTier.Default)),
+                        current,
+                    ),
+                )
                 val forked = services.global.forkAgent(view.agentId)
                 val fork = views.open(forked)
-                assertEquals(ServiceTier.Ultrafast, fork.current().settings.value.serviceTier)
+                assertEquals(ServiceTier.Ultrafast, fork.current().settings.value.responses().serviceTier)
                 views.release(view)
                 val reopened = views.open(view.rootAgentId)
-                assertEquals(ServiceTier.Ultrafast, reopened.current().settings.value.serviceTier)
+                assertEquals(ServiceTier.Ultrafast, reopened.current().settings.value.responses().serviceTier)
             } finally {
                 draft.close()
             }
@@ -70,11 +77,11 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             try {
                 agent.submit(listOf(ContentItem.InputText("test response")))
                 started.await()
-                agent.updateServiceTier(ServiceTier.Default)
-                binding.settings.first { it.serviceTier == ServiceTier.Default }
                 finish.complete(Unit)
                 binding.state.first { it == AgentStateValue.AssistantMessage }
                 binding.running.first { !it }
+                agent.updateServiceTier(ServiceTier.Default)
+                binding.settings.first { it.responses().serviceTier == ServiceTier.Default }
                 val snapshot = binding.tokenCount.first { it is LlmRequestMeta.Response } as LlmRequestMeta.Response
                 assertEquals(5_000_000L, snapshot.elapsedNanoseconds)
                 assertEquals(3L, snapshot.outputTokens)
@@ -84,7 +91,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 assertEquals("default", snapshot.diagnostics?.serviceTier)
                 assertEquals("captured", snapshot.diagnostics?.requestedModel)
                 assertEquals("different", snapshot.diagnostics?.responseId)
-                assertEquals(ServiceTier.Default, binding.settings.value.serviceTier)
+                assertEquals(ServiceTier.Default, binding.settings.value.responses().serviceTier)
                 assertTrue(failures.value.isEmpty())
                 views.release(view)
                 val reopened = views.open(view.rootAgentId)
@@ -130,7 +137,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 yield(); yield()
                 assertEquals(1, failures.value.size)
                 assertEquals("priority", (binding.tokenCount.value as? LlmRequestMeta.Response)?.diagnostics?.serviceTier)
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.serviceTier)
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
             } finally {
                 finish.complete(Unit)
             }
@@ -152,7 +159,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 binding.running.first { !it }
                 val snapshot = binding.tokenCount.first { it is LlmRequestMeta.Response } as LlmRequestMeta.Response
                 assertEquals(ServiceTier.Ultrafast, requests.single().serviceTier)
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.serviceTier)
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
                 assertEquals("ultrafast", snapshot.diagnostics?.requestedServiceTier)
                 assertEquals(actual, snapshot.diagnostics?.serviceTier)
                 assertTrue(failures.value.isEmpty())
@@ -160,6 +167,9 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 }
+
+private fun KodexAgentSettings.responses(): AgentRunnerSettings.Responses =
+    runner as AgentRunnerSettings.Responses
 
 private suspend fun FlowCollector<ResponsesStreamEvent>.tierAnswer(id: String, actual: String?) {
     emit(ResponsesStreamEvent.Created(Response(id = id)))

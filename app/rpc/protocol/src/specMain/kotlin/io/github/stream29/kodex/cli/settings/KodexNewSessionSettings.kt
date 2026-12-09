@@ -16,8 +16,15 @@ import kotlinx.serialization.Serializable
  */
 @Serializable
 public data class KodexNewSessionSettings(
+    public val providerId: String? = null,
     public val model: OpenAiModelId = OpenAiModelId("gpt-5.6-sol"),
     public val reasoningEffort: ReasoningEffort = ReasoningEffort.Medium,
     public val serviceTier: ServiceTier = ServiceTier.Default,
     public val requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
-)
+) {
+    init {
+        require(providerId == null || providerId.isNotBlank()) {
+            "New session providerId must be null or non-blank."
+        }
+    }
+}

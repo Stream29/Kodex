@@ -1,16 +1,20 @@
 package io.github.stream29.kodex.rpc.client
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
@@ -18,6 +22,8 @@ import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -43,7 +49,7 @@ internal abstract class StubAgentRuntimeRpc : AgentRuntimeRpc {
         error("Unexpected completion in timeline probe")
     override suspend fun getState(agentId: AgentId): AgentStateValue = throw UnsupportedOperationException()
     override fun getStateFlow(agentId: AgentId): Flow<AgentStateValue> = throw UnsupportedOperationException()
-    override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> =
+    override fun currentFlow(agentId: AgentId, nonce: Long): Flow<AgentStreamEvent> =
         throw UnsupportedOperationException()
     override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?) =
         throw UnsupportedOperationException()
@@ -59,7 +65,32 @@ internal abstract class StubAgentRuntimeRpc : AgentRuntimeRpc {
     override suspend fun createAskUser(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
     ): AskUserEntry = throw UnsupportedOperationException()
+    override suspend fun awaitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+    ): RequestUserInputResponse = throw UnsupportedOperationException()
+    override suspend fun summarizeWorkIntervals(
+        agentId: AgentId,
+        cacheNonce: Long,
+        ranges: List<WorkIntervalRange>,
+    ): List<WorkIntervalSummary> = throw UnsupportedOperationException()
+    override suspend fun reconfigureAgentExecution(
+        agentId: AgentId,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult = throw UnsupportedOperationException()
+    override suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> =
+        throw UnsupportedOperationException()
+    override fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>> =
+        throw UnsupportedOperationException()
+    override suspend fun setAcpConfigOption(
+        agentId: AgentId,
+        configId: String,
+        value: String,
+    ): List<AcpConfigOption> = throw UnsupportedOperationException()
+    override suspend fun renameSession(agentId: AgentId, name: String): Unit =
+        throw UnsupportedOperationException()
     override suspend fun runWebSearch(
         agentId: AgentId,
         commands: SearchCommands,

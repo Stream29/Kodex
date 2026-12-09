@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
@@ -60,6 +61,13 @@ public interface BackendPersistence {
     public val scheduleRepository: ScheduleRepository
     public val runnerFailure: Deferred<Throwable>
     public val agentSql: BackendAgentSqlService?
+    public val acpClientConfigService: AcpClientConfigService? get() = null
+
+    public suspend fun onAgentEnvironmentChanged(
+        agentId: AgentId,
+        previousEnvironmentId: String,
+        nextEnvironmentId: String,
+    ) {}
 
     public fun ensureAdmission(): Unit
     public fun startScheduleRunner(eventBus: AgentEventBus): Unit

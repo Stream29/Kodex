@@ -3,6 +3,10 @@ package io.github.stream29.kodex.cli.history
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.item.*
 
@@ -68,7 +72,39 @@ private fun StoredContent(
                 }
             }
         }
-        is ContextCompactionHistoryItemViewModel -> renderer.ItemHeading("Context compacted", item.elapsed, HistoryTextStyle.Dim)
+        is ContextCompactionHistoryItemViewModel -> {
+            val summary = item.summary?.takeIf(String::isNotBlank)
+            if (summary == null) {
+                renderer.ItemHeading("Context compacted", item.elapsed, HistoryTextStyle.Dim)
+            } else {
+                var expanded by remember(item) { mutableStateOf(false) }
+                renderer.Frame {
+                    renderer.Collapsed(
+                        summary = if (expanded) "Context compacted (collapse)" else "Context compacted",
+                        status = "",
+                        elapsed = item.elapsed,
+                        onClick = { expanded = !expanded },
+                    )
+                    if (expanded) renderer.Text(summary, HistoryTextStyle.Dim)
+                }
+            }
+        }
+        is TurnStatusHistoryItemViewModel -> {
+            val title = item.event.historyTitle()
+            val detail = item.event.message?.takeIf(String::isNotBlank)
+            if (detail == null) {
+                renderer.ItemHeading(title, item.elapsed, HistoryTextStyle.Dim)
+            } else {
+                renderer.Frame {
+                    renderer.ItemHeading(title, item.elapsed, HistoryTextStyle.Dim)
+                    if (item.event.reason == TurnAbortReason.Failed) {
+                        renderer.RecordedError(detail, HistoryTextStyle.Dim)
+                    } else {
+                        renderer.Text(detail, HistoryTextStyle.Dim)
+                    }
+                }
+            }
+        }
         is MessageHistoryItemViewModel -> HistoryMessageRow(
             item,
             heading = { text, elapsed -> renderer.ItemHeading(text, elapsed, HistoryTextStyle.Bold) },
@@ -163,5 +199,6 @@ private fun HistoryItemViewModel.storageIndex(): Int = when (this) {
     is PatchHistoryItemViewModel -> index
     is PlanUpdateHistoryItemViewModel -> index
     is ContextCompactionHistoryItemViewModel -> index
+    is TurnStatusHistoryItemViewModel -> index
     is WorkGroupHistoryItemViewModel -> error("A virtual history item has no context-menu storage index")
 }

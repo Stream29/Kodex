@@ -1,9 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.isBuiltinSetCwd
-import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.isOrdinaryHistoryToolEvent
@@ -19,15 +17,15 @@ internal class ToolHistoryItemViewModelImpl(
     private val descriptor: HistoryItemDescriptor,
     private val context: HistoryItemLoadContext,
 ) : ToolHistoryItemViewModel, ReleasableHistoryItem {
-    private val tool: AgentCommit.CompletedTool?
+    private val tool: ExpandableToolCommit?
     private val mutableState: MutableStateFlow<ToolHistoryItemState>
     private var observationJob: Job? = null
 
     init {
-        var resolvedTool: AgentCommit.CompletedTool? = null
+        var resolvedTool: ExpandableToolCommit? = null
         val initialState = try {
-            val completed = descriptor.event as? AgentCommit.CompletedTool
-                ?: error("History item $index is not a completed tool.")
+            val completed = descriptor.event as? ExpandableToolCommit
+                ?: error("History item $index is not an expandable tool.")
             check(completed.isOrdinaryHistoryTool()) {
                 "History item $index is not an ordinary tool."
             }
@@ -40,7 +38,7 @@ internal class ToolHistoryItemViewModelImpl(
         }
         tool = resolvedTool
         mutableState = MutableStateFlow(initialState)
-        if (resolvedTool is StableJsonTool && isBuiltinSetCwd(resolvedTool.name, resolvedTool.namespace)) {
+        if (resolvedTool is StableSetCwd) {
             observationJob = context.launch {
                 context.environmentNames.collectLatest { names ->
                     if (!context.isCurrent()) return@collectLatest
@@ -82,4 +80,4 @@ internal class ToolHistoryItemViewModelImpl(
     }
 }
 
-internal fun AgentCommit.CompletedTool.isOrdinaryHistoryTool(): Boolean = isOrdinaryHistoryToolEvent
+internal fun ExpandableToolCommit.isOrdinaryHistoryTool(): Boolean = isOrdinaryHistoryToolEvent

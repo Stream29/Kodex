@@ -6,6 +6,8 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
@@ -90,14 +92,21 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
     test("no selected Session has a stateless unavailable source instead of a draft editor") {
         frontend {
             val source = UnavailableSessionSettingsDataSource
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, global.models), this)
+            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, global.providerCatalogs), this)
             try {
                 assertEquals(SessionSettingsDataState.Unavailable, source.state.value)
                 assertEquals(SessionSettingsState.Unavailable, vm.state.value)
                 assertFalse(source.tryRenameSession(0, "not a draft name"))
-                assertFalse(source.tryUpdateConfiguration(0, SessionSettingsConfiguration(
-                    OpenAiModelId("unused"), home.toString(), ReasoningEffort.Medium, ServiceTier.Default, RequestUserInputMode.AskUser,
-                )))
+                assertFalse(
+                    source.tryUpdateSettings(
+                        0,
+                        KodexAgentSettings(
+                            environmentId = "test-daemon",
+                            cwd = home.toString(),
+                            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("unused")),
+                        ),
+                    ),
+                )
                 vm.close()
                 assertEquals(SessionSettingsDataState.Unavailable, source.state.value)
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
@@ -217,21 +226,25 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 ))
                 assertTrue(services.global.compareAndSetSettings(old, actual))
                 assertEquals(OpenAiModelId("test-model"), observed.settings.value.newSession.model)
-                assertEquals(OpenAiModelId("test-model"), draft.settings.value.model)
+                assertEquals(OpenAiModelId("test-model"), (draft.settings.value.runner as AgentRunnerSettings.Responses).model)
                 val cwd = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateWorkingDirectory(cwd)
                 val view = assertNotNull(withTimeout(5.seconds) {
                     draft.submit(draft.composer.update("no defaults barrier"), views::open)
                 })
                 val created = view.current().settings.value
-                assertEquals(OpenAiModelId("backend-current"), created.model)
-                assertEquals(ReasoningEffort.Max, created.reasoning.effort)
-                assertEquals(ServiceTier.Fast, created.serviceTier)
+                val createdRunner = assertIs<AgentRunnerSettings.Responses>(created.runner)
+                assertEquals(OpenAiModelId("backend-current"), createdRunner.model)
+                assertEquals(ReasoningEffort.Max, createdRunner.reasoning.effort)
+                assertEquals(ServiceTier.Fast, createdRunner.serviceTier)
                 assertEquals(RequestUserInputMode.NoQuestion, created.requestUserInputMode)
                 assertEquals(cwd, created.cwd)
                 assertFalse(release.isCompleted)
                 release.complete(Unit)
-                draft.settings.first { it.model == OpenAiModelId("backend-current") && it.cwd == home.toString() }
+                draft.settings.first {
+                    (it.runner as AgentRunnerSettings.Responses).model == OpenAiModelId("backend-current") &&
+                        it.cwd == home.toString()
+                }
             } finally { release.complete(Unit); draft.close(); observed.close(); observed.join() }
         }
     }
@@ -466,8 +479,14 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                         else -> services.global.validateDirectory(query)
                     }
                 }
-                override suspend fun createSession(cwd: String, environmentId: String): AgentId =
-                    services.global.createSession(home.toString(), "test-daemon").also { id ->
+                override suspend fun createSession(
+                    cwd: String,
+                    environmentId: String,
+                    providerId: String?,
+                    acpClientConfigId: String?,
+                    acpConfigOverrides: Map<String, String>,
+                ): AgentId =
+                    services.global.createSession(home.toString(), "test-daemon", providerId, acpClientConfigId, acpConfigOverrides).also { id ->
                         createdEnvs[id] = cwd to environmentId
                     }
                 override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
@@ -517,7 +536,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals("/Users/alice", workspace.value.directory)
                     assertEquals(listOf(DirectoryQuery("~", "", "remote-mac")), validateQueries)
 
-                    val session = assertIs<io.github.stream29.kodex.app.session.contract.CreatedSession.BuiltIn>(vm.submit(rev)).session
+                    val session = assertNotNull(vm.submit(rev))
                     assertEquals("/Users/alice" to "remote-mac", createdEnvs[session.rootAgentId])
                     assertEquals("remote-mac", session.environmentId.value)
                     val agent = assertNotNull(session.rootAgent.value)

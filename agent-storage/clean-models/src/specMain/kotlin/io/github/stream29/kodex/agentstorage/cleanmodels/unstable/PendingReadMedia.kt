@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlinx.serialization.SerialName
@@ -18,15 +17,4 @@ public data class PendingReadMedia(
 ) : PendingToolCall {
     override val toolName: String = "read_media"
     override val toolNamespace: String? = null
-
-    override fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
-        listOf(
-            pendingFunctionCall(
-                callId = callId,
-                itemId = itemId,
-                name = "read_media",
-                serializer = ReadMediaToolArguments.serializer(),
-                arguments = arguments,
-            ),
-        )
 }

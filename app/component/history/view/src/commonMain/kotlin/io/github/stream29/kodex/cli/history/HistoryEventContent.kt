@@ -5,52 +5,52 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCustomTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
-import io.github.stream29.kodex.openai.FunctionCallOutputBody
-import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
-import io.github.stream29.kodex.openai.FunctionCallOutputPayload
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
@@ -81,7 +81,6 @@ public actual fun HistoryEventContent(
             is StableAgentMessage,
             is StableScheduleEvent,
             is StableSubagentCompletedEvent,
-            is StableAcpSessionStoppedEvent,
                 ->
                 HistoryMessageContent(
                     this,
@@ -110,15 +109,17 @@ public actual fun HistoryEventContent(
             is StableServerToolSearch -> renderServerToolSearch()
             is StableWebSearchCall -> renderHostedWebSearch()
             is StableImageGenerationCall -> renderHostedImageGeneration()
-            is StableContextCompaction -> ContextCompactionEvent()
+            is StableContextCompaction -> ContextCompactionEvent(summary = null)
+            is StableSummaryCompaction -> ContextCompactionEvent(summary = summary)
+            is StableTurnAborted -> renderTurnAborted()
             is StablePatch -> renderer.StablePatch(this)
             is StableAwait -> renderAwaitEvent()
             is StableCommandExecution -> HistoryCommandContent(this, renderer)
-            is StableJsonTool -> renderJsonTool()
-            is StableTextTool -> renderTextTool()
-            is StableCustomTool -> renderCustomTool()
+            is StableSetCwd -> renderSetCwd()
+            is StableFallbackJsonTool -> renderFallbackJsonTool()
+            is StableAcpToolCall -> renderAcpToolCall()
             is StableReadMedia -> renderReadMedia()
-            is StablePlanUpdate -> HistoryPlanContent(this, renderer)
+            is PlanCommit -> HistoryPlanContent(this, renderer)
             else -> throw IllegalArgumentException("Commit ${commitType.wireName} is not a conversation record.")
         } }
     }
@@ -138,29 +139,25 @@ public actual fun HistoryEventContent(
     event: PendingRecord, renderer: HistoryContentRenderer, shellSessions: AgentShellSessionRegistry?,
 ) {
     CompositionLocalProvider(LocalHistoryRenderer provides renderer) { with(event) { when (this) {
-        is PendingFunctionToolCall -> if (name == "set_cwd" && namespace.isNullOrBlank()) {
-            BuiltInToolEvent("Changing working directory", name, "running", callId) {
-                val args = arguments as? JsonObject
-                val path = (args?.get("cwd") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-                    ?: (args?.get("path") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-                path?.let { RecordedField("Requested path", it) }
-            }
-        } else ToolEvent(
-            summary = functionToolOngoingSummary(name, namespace),
-            rawName = qualifiedName(name, namespace),
-            status = "running",
-            expansionKey = callId,
-        ) {
-            section("Arguments") { JsonDetail("Arguments", arguments) }
+        is PendingSetCwd -> BuiltInToolEvent("Changing working directory", toolName, "running", callId) {
+            rawCwd.takeIf(String::isNotBlank)?.let { RecordedField("Requested path", it) }
         }
 
-        is PendingCustomToolCall -> ToolEvent(
-            summary = customToolOngoingSummary(name, namespace, input),
-            rawName = qualifiedName(name, namespace),
-            status = "running",
-            expansionKey = callId,
+        is PendingAcpToolCall -> ToolEvent(
+            summary = title.ifBlank { kind?.takeIf(String::isNotBlank) ?: "Running external tool" },
+            rawName = kind?.takeIf(String::isNotBlank),
+            status = status.ifBlank { "in_progress" },
+            expansionKey = toolCallId,
         ) {
-            section("Input") { Detail("Input", input) }
+            summary?.takeIf(String::isNotBlank)?.let {
+                section("Summary") { DetailText(it) }
+            }
+            rawInput?.let {
+                section("Input") { JsonDetail("Input", it) }
+            }
+            rawOutput?.let {
+                section("Output") { JsonDetail("Output", it) }
+            }
         }
 
         is PendingPatch -> renderer.PendingPatch(diff)
@@ -274,8 +271,30 @@ private fun StableReasoning.renderReasoning() {
 }
 
 @Composable
-private fun ContextCompactionEvent() {
+private fun ContextCompactionEvent(summary: String?) {
     Header("Context compacted", TextStyle.Dim)
+    summary?.takeIf(String::isNotBlank)?.let { DetailText(it, TextStyle.Dim) }
+}
+
+@Composable
+private fun StableTurnAborted.renderTurnAborted() {
+    Header(historyTitle(), TextStyle.Dim)
+    message?.takeIf(String::isNotBlank)?.let { detail ->
+        if (reason == TurnAbortReason.Failed) {
+            LocalHistoryRenderer.current.RecordedError(detail, TextStyle.Dim)
+        } else {
+            DetailText(detail, TextStyle.Dim)
+        }
+    }
+}
+
+internal fun StableTurnAborted.historyTitle(): String = when (reason) {
+    TurnAbortReason.Cancelled -> "Turn cancelled"
+    TurnAbortReason.Interrupted -> "Turn interrupted"
+    TurnAbortReason.Failed -> "Turn failed"
+    TurnAbortReason.NonMessageStop -> rawStopReason?.takeIf(String::isNotBlank)
+        ?.let { "Turn stopped ($it)" }
+        ?: "Turn stopped"
 }
 
 @Composable
@@ -300,17 +319,22 @@ private fun PendingCommandExecution.renderCommandExecution(
 }
 
 @Composable
-private fun StableJsonTool.renderJsonTool() {
-    val toolName = qualifiedName(name, namespace)
+private fun StableSetCwd.renderSetCwd() {
     val cwd = setCwdHistoryPresentation(LocalHistoryEnvironmentNames.current)
-    if (cwd != null) {
-        BuiltInToolEvent(cwd.summary, toolName, success.completedStatus(), callId) {
-            cwd.from?.let { RecordedField("From", it) }
-            cwd.to?.let { RecordedField("To", it) }
-            cwd.failureReason?.let { LocalHistoryRenderer.current.RecordedError(it, TextStyle.Normal) }
-        }
-        return
+    val status = when (result) {
+        is StableSetCwdResult.Success -> "succeeded"
+        is StableSetCwdResult.Failure -> "failed"
     }
+    BuiltInToolEvent(cwd.summary, "set_cwd", status, callId) {
+        cwd.from?.let { RecordedField("From", it) }
+        cwd.to?.let { RecordedField("To", it) }
+        cwd.failureReason?.let { LocalHistoryRenderer.current.RecordedError(it, TextStyle.Normal) }
+    }
+}
+
+@Composable
+private fun StableFallbackJsonTool.renderFallbackJsonTool() {
+    val toolName = qualifiedName(name, namespace)
     if (isReadOnlyUtility(toolName)) {
         BuiltInToolEvent(functionToolSummary(name, namespace, failed = success == false), toolName, success.completedStatus(), callId) {
             val text = (result as? JsonPrimitive)?.contentOrNull ?: result.toString()
@@ -330,35 +354,22 @@ private fun StableJsonTool.renderJsonTool() {
 }
 
 @Composable
-private fun StableTextTool.renderTextTool() {
-    val toolName = qualifiedName(name, namespace)
-    if (isReadOnlyUtility(toolName)) {
-        BuiltInToolEvent(functionToolSummary(name, namespace, failed = success == false), toolName, success.completedStatus(), callId) {
-            WrappedHistoryText(result)
+private fun StableAcpToolCall.renderAcpToolCall() {
+    ToolEvent(
+        summary = title.ifBlank { kind?.takeIf(String::isNotBlank) ?: "External tool" },
+        rawName = kind?.takeIf(String::isNotBlank),
+        status = status.ifBlank { "completed" },
+        expansionKey = toolCallId,
+    ) {
+        summary?.takeIf(String::isNotBlank)?.let {
+            section("Summary") { DetailText(it) }
         }
-        return
-    }
-    ToolEvent(
-        summary = functionToolSummary(name, namespace, failed = success == false),
-        rawName = toolName,
-        status = success.completedStatus(),
-        expansionKey = callId,
-    ) {
-        section("Arguments") { JsonDetail("Arguments", arguments) }
-        section("Result") { Detail("Result", result) }
-    }
-}
-
-@Composable
-private fun StableCustomTool.renderCustomTool() {
-    ToolEvent(
-        summary = customToolSummary(name, namespace, input, failed = success == false),
-        rawName = qualifiedName(name, namespace),
-        status = success.completedStatus(),
-        expansionKey = callId,
-    ) {
-        section("Input") { Detail("Input", input) }
-        section("Result") { result.renderDetails() }
+        rawInput?.let {
+            section("Input") { JsonDetail("Input", it) }
+        }
+        rawOutput?.let {
+            section("Output") { JsonDetail("Output", it) }
+        }
     }
 }
 
@@ -570,25 +581,6 @@ private fun WriteStdinArguments.renderDetails(
 }
 
 @Composable
-private fun FunctionCallOutputPayload.renderDetails() {
-    success?.let { Detail("Success", it.toString()) }
-    when (val body = body) {
-        is FunctionCallOutputBody.Text -> Detail("Result", body.text)
-        is FunctionCallOutputBody.ContentItems -> body.items.forEach { item ->
-            when (item) {
-                is FunctionCallOutputContentItem.InputText -> Detail("Result", item.text)
-                is FunctionCallOutputContentItem.InputImage -> Detail(
-                    "Image",
-                    "${item.imageUrl.safeMediaReference()} ${item.detail?.name?.lowercase() ?: "auto"}",
-                )
-
-                is FunctionCallOutputContentItem.EncryptedContent -> Detail("Result", "[encrypted content]")
-            }
-        }
-    }
-}
-
-@Composable
 private fun ReadMediaToolArguments.renderDetails(
     textStyle: TextStyle = TextStyle.Normal,
 ) {
@@ -606,8 +598,6 @@ internal fun AwaitEventInput.description(): String = when (this) {
     AwaitEventInput.AskUserAnswered -> "Ask user answered"
     AwaitEventInput.ScheduleTriggered -> "Schedule triggered"
     is AwaitEventInput.TerminalExited -> "Terminal ${terminalId?.value ?: "#$sessionId"} exits"
-    is AwaitEventInput.AcpSessionStopped ->
-        expectedTurnId?.let { "ACP session #$acpSessionId stops turn $it" } ?: "ACP session #$acpSessionId stops"
     is AwaitEventInput.AgentStopped -> "Agent #$agentId stops"
     is AwaitEventInput.Timeout -> "Timeout after $durationMillis ms"
 }

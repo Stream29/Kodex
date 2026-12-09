@@ -71,22 +71,19 @@ private fun GraphicalApplication(
     val observedWidths = sidebarSettings.requestedWidths.collectAsState()
     val actions = rememberApplicationRootActions(viewModel, onOperationFailure)
     val leftExpanded = configuration.activeLeft != null
-    val rightContent = when (configuration.activeRight) {
+    val rightTool = configuration.activeRight
+    val rightContent = when (rightTool) {
         ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
         ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
         else -> SidebarContent.None
     }
-    val rightExpanded = rightContent != SidebarContent.None
+    val rightExpanded = rightTool != null
     val overlays = rememberApplicationOverlays(frame.selectedAgent, SidebarContent.None, rightContent, frame.popup)
     val applicationMenuRenderer = rememberComposeApplicationMenuRenderer()
     val historyStates = remember { mutableListOf<Pair<AgentHistoryViewModel, ComposeHistoryViewState>>() }
     retainApplicationHistoryWidgetStates(
         historyStates, frame.tabs.tabs.mapNotNull { it.agent?.history },
     )
-    val acpWidgetStates = remember { mutableMapOf<ApplicationTab.AcpSession, ComposeAcpSessionState>() }
-    acpWidgetStates.keys.retainAll(frame.navigation.tabs.filterIsInstance<ApplicationTab.AcpSession>().toSet())
-    val selectedAcp = frame.navigation.selectedApplicationTab as? ApplicationTab.AcpSession
-    val acpWidget = selectedAcp?.let { acpWidgetStates.getOrPut(it) { ComposeAcpSessionState() } }
     val composerFocus = key(GraphicalRootOwnerKey(frame.selectedAgent)) { rememberUiEditorFocusHandle() }
     val report by rememberUpdatedState(onOperationFailure)
     val scope = rememberCoroutineScope()
@@ -95,6 +92,7 @@ private fun GraphicalApplication(
     var rightMounted by remember { mutableStateOf(false) }
     val leftRailFocus = remember { FocusRequester() }
     val rightRailFocus = remember { FocusRequester() }
+    val toolRailRequesters = remember { ToolWindowId.entries.associateWith { FocusRequester() } }
     val density = LocalDensity.current
     val measurer = rememberTextMeasurer()
     val measuredColumn = measurer.measure(AnnotatedString("0"), style = MaterialTheme.typography.bodyMedium)
@@ -118,19 +116,22 @@ private fun GraphicalApplication(
             afterOpen(popup)
         }
     }
-    fun focusRail(side: ToolWindowSide) {
+    fun focusRail(side: ToolWindowSide, target: ToolWindowId? = null) {
         try {
-            (if (side == ToolWindowSide.Left) leftRailFocus else rightRailFocus).requestFocus()
+            val requester = target?.let(toolRailRequesters::get)
+                ?: if (side == ToolWindowSide.Left) leftRailFocus else rightRailFocus
+            requester.requestFocus()
         } catch (_: IllegalStateException) { }
     }
     fun clearToolWindowOverlay(side: ToolWindowSide) {
         if (side == ToolWindowSide.Right) overlays.clearSide(SessionSidebarSide.Right)
     }
     fun collapse(side: ToolWindowSide) {
+        val active = if (side == ToolWindowSide.Left) sidebarSettings.state.value.activeLeft else sidebarSettings.state.value.activeRight
         clearToolWindowOverlay(side)
         command {
             sidebarSettings.collapse(side)
-            focusRail(side)
+            focusRail(side, active)
         }
     }
     val rightSide = SessionSidebarSide.Right
@@ -163,12 +164,7 @@ private fun GraphicalApplication(
                 ComposeApplicationTabBar(
                     viewModel, frame.tabs,
                     command = { command(it) },
-                    onOpenBuiltInMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
-                    onOpenAcpMenu = {
-                        if (viewModel.popup.value == ApplicationPopupState.Closed) {
-                            overlays.openMenu(ApplicationOverlayMenu.AcpTab(it))
-                        }
-                    },
+                    onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
                     onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.General) } },
                 )
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
@@ -254,7 +250,7 @@ private fun GraphicalApplication(
                             if (configuration.activeLeft == ToolWindowId.Tasks) {
                                 val catalog = viewModel.tasksCatalog
                                 if (catalog != null) {
-                                    ComposeTasksCatalog(catalog, frame.navigation.selectedSessionRef,
+                                    ComposeTasksCatalog(catalog, frame.navigation.selectedRootAgentId,
                                         leftControlInset, onOperationFailure)
                                 } else {
                                     Text("Tasks unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
@@ -269,7 +265,7 @@ private fun GraphicalApplication(
                                         environments.associate { it.environmentId.value to it.displayName }
                                     }
                                     ComposeSchedulesCatalog(
-                                        catalog, leftControlInset, onOperationFailure, frame.navigation.selectedSessionRef, labels,
+                                        catalog, leftControlInset, onOperationFailure, frame.navigation.selectedRootAgentId, labels,
                                     )
                                 } else {
                                     Text("Schedules unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
@@ -297,16 +293,40 @@ private fun GraphicalApplication(
                         DisposableEffect(Unit) { rightMounted = true; onDispose { rightMounted = false } }
                         Box(modifier.semantics { contentDescription = "Right sidebar" }) {
                             val onCollapse = { collapsePanel(ToolWindowSide.Right) }
-                            if (selectedAcp != null && acpWidget != null) {
-                                val label = if (rightContent == SidebarContent.HistoryIndex) "History Index" else "Terminal sessions"
-                                rightRenderer.Frame(rightSide, { rightRenderer.Header(rightSide, rightContent, label, onCollapse) }) {
-                                    if (rightContent == SidebarContent.HistoryIndex) {
-                                        ComposeAcpHistoryIndex(selectedAcp.tab.historyIndex, acpWidget,
-                                            allowHover = overlays.menu == null && frame.popup == ApplicationPopupState.Closed)
-                                    } else Text(
-                                        "ACP sessions do not have built-in terminal sessions.", Modifier.padding(12.dp),
-                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                            if (rightTool == ToolWindowId.SessionConfig) {
+                                rightRenderer.Frame(
+                                    rightSide,
+                                    { rightRenderer.Header(rightSide, SidebarContent.None, "Session Config", onCollapse) },
+                                ) {
+                                    val selectedBuiltIn = frame.navigation.selectedTab
+                                    val selectedAgent = frame.selectedAgent
+                                    when {
+                                        selectedBuiltIn != null && selectedAgent != null -> {
+                                            key(GraphicalRootOwnerKey(selectedBuiltIn), GraphicalRootOwnerKey(selectedAgent)) {
+                                                val pageTarget = rememberAgentPageActionTarget(selectedBuiltIn, selectedAgent)
+                                                val retryWorkspaceSync = remember(GraphicalRootOwnerKey(selectedAgent)) {
+                                                    { selectedAgent.retryWorkspaceSync() }
+                                                }
+                                                ComposeBuiltInSessionConfigBody(
+                                                    agent = selectedAgent,
+                                                    onBrowseWorkingDirectory = {
+                                                        if (selectedAgent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                                                            actions.browseAgentWorkingDirectory(pageTarget)
+                                                        }
+                                                    },
+                                                    onOpenSettings = {
+                                                        openSettings { viewModel.openAgentSettingsPopup(pageTarget) }
+                                                    },
+                                                    onRetryWorkspaceSync = retryWorkspaceSync,
+                                                )
+                                            }
+                                        }
+                                        else -> {
+                                            ComposeSessionConfigPlaceholder(
+                                                isNewSession = frame.navigation.selection == ApplicationTabSelection.NewSession,
+                                            )
+                                        }
+                                    }
                                 }
                             } else if (frame.selectedAgent == null) {
                                 val label = if (rightContent == SidebarContent.HistoryIndex) "History Index" else "Terminal sessions"
@@ -332,6 +352,7 @@ private fun GraphicalApplication(
                         ComposeToolWindowRail(
                             ToolWindowSide.Left, configuration.activeLeft.takeIf { leftShown || !canShowPanel }, ::toggle,
                             Modifier.width(railWidth).focusRequester(leftRailFocus),
+                            itemFocusRequester = toolRailRequesters::get,
                         )
                         if (leftDocked) {
                             leftPanel(Modifier.width(with(density) { leftPixels.toDp() }).fillMaxHeight())
@@ -348,10 +369,6 @@ private fun GraphicalApplication(
                         Box(Modifier.weight(1f).fillMaxHeight().semantics { contentDescription = "Session surface" }) {
                             ApplicationPageContent(
                                 viewModel, frame.navigation, onOperationFailure,
-                                acpTab = { tab ->
-                                    if (acpWidget != null) ComposeAcpSession(tab, acpWidget, currentNewLineKey,
-                                        onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.Acp) } })
-                                },
                                 newSession = { draft, submit ->
                                     ComposeNewSessionScreen(
                                         viewModel = draft,
@@ -362,10 +379,16 @@ private fun GraphicalApplication(
                                     )
                                 },
                                 agentTab = { selected ->
+                                    val selectedTitle = selected.name.collectAsState().value
                                     ApplicationPersistedSurfaceContent(frame, agent = { agent ->
                                         val workspaceSyncState = agent.workspaceSyncState.collectAsState().value
+                                        val acpConfigOptions = agent.acpConfigOptions.collectAsState().value
+                                        val executionUnavailable = agent.executionUnavailable.collectAsState().value
                                         val retryWorkspaceSync = remember(GraphicalRootOwnerKey(agent)) {
                                             { agent.retryWorkspaceSync() }
+                                        }
+                                        val cancelAgent = remember(GraphicalRootOwnerKey(agent)) {
+                                            { agent.cancel() }
                                         }
                                         val retained = applicationHistoryWidgetStateFor(historyStates, agent.history, ::ComposeHistoryViewState)
                                         val renderer = rememberComposeAgentPageRenderer(
@@ -401,6 +424,12 @@ private fun GraphicalApplication(
                                             },
                                             workspaceSyncState = workspaceSyncState,
                                             onRetryWorkspaceSync = retryWorkspaceSync,
+                                            sessionTitle = selectedTitle,
+                                            sessionConfigOpen = rightShown && rightTool == ToolWindowId.SessionConfig,
+                                            onToggleSessionConfig = { toggle(ToolWindowId.SessionConfig) },
+                                            onCancel = cancelAgent,
+                                            acpConfigOptions = acpConfigOptions,
+                                            executionUnavailable = executionUnavailable,
                                         )
                                         val pageTarget = rememberAgentPageActionTarget(selected, agent)
                                         AgentPageContent(
@@ -453,6 +482,7 @@ private fun GraphicalApplication(
                         ComposeToolWindowRail(
                             ToolWindowSide.Right, configuration.activeRight.takeIf { rightShown || !canShowPanel }, ::toggle,
                             Modifier.width(railWidth).focusRequester(rightRailFocus),
+                            itemFocusRequester = toolRailRequesters::get,
                         )
                     }
                     // Only these two strips are in front of the Row. They don't participate in
@@ -475,7 +505,7 @@ private fun GraphicalApplication(
             }
             ApplicationSidebarOverlaysContent(
                 overlays, frame.selectedAgent, rightRenderer, rememberComposeHistoryIndexRenderer(),
-                isSideVisible = { side -> side == rightSide && rightExpanded && rightMounted },
+                isSideVisible = { side -> side == rightSide && rightContent != SidebarContent.None && rightMounted },
                 onShellOutputFallback = { focusRail(ToolWindowSide.Right) },
                 application = viewModel,
                 focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },
@@ -492,11 +522,6 @@ private fun GraphicalApplication(
                 },
                 admitHistory = { expected ->
                     val current = overlays.menu as? ApplicationOverlayMenu.History
-                    if (current?.opening === expected) overlays.dismissMenu(current) else false
-                },
-                acpTabOpening = (overlays.menu as? ApplicationOverlayMenu.AcpTab)?.opening,
-                admitAcpTab = { expected ->
-                    val current = overlays.menu as? ApplicationOverlayMenu.AcpTab
                     if (current?.opening === expected) overlays.dismissMenu(current) else false
                 },
                 focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },

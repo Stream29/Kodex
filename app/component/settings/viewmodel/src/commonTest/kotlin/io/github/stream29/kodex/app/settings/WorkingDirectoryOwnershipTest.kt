@@ -3,14 +3,18 @@
 package io.github.stream29.kodex.app.settings
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.io.files.Path
 import kotlin.test.*
 
 val workingDirectoryOwnershipTest by testSuite {
@@ -18,9 +22,14 @@ val workingDirectoryOwnershipTest by testSuite {
         runTest {
             val source = DirectorySettingsSource()
             val browsers = mutableListOf<OwnershipSettingsBrowser>()
-            val editor = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), {
-                OwnershipSettingsBrowser(it).also(browsers::add)
-            }), this)
+            val editor = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    MutableStateFlow(emptyList()),
+                    createDirectoryPicker = { _, path -> OwnershipSettingsBrowser(path).also(browsers::add) },
+                ),
+                this,
+            )
             try {
                 editor.requestWorkingDirectory(7)
                 val old = assertNotNull(editor.directoryPicker.value)
@@ -35,15 +44,25 @@ val workingDirectoryOwnershipTest by testSuite {
                 assertFalse(editor.dismissWorkingDirectoryPicker(old))
                 assertSame(current, editor.directoryPicker.value)
                 assertTrue(current.selection.isActive)
-                assertTrue(source.writes.isEmpty())
-            } finally { editor.close() }
+                assertTrue(source.reconfigures.isEmpty())
+            } finally {
+                editor.close()
+            }
         }
     }
-    test("selection consumes its exact handle and browser before queued configuration write") {
+
+    test("selection consumes its exact handle and browser before queued reconfigure write") {
         runTest {
             val source = DirectorySettingsSource()
             val browser = OwnershipSettingsBrowser("/initial")
-            val editor = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), { browser }), this)
+            val editor = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    MutableStateFlow(emptyList()),
+                    createDirectoryPicker = { _, _ -> browser },
+                ),
+                this,
+            )
             try {
                 editor.requestWorkingDirectory(7)
                 val handle = assertNotNull(editor.directoryPicker.value)
@@ -56,14 +75,27 @@ val workingDirectoryOwnershipTest by testSuite {
                 assertNull(editor.directoryPicker.value)
                 assertEquals(1, browser.closes)
                 runCurrent()
-                assertEquals(listOf(7L to source.configuration.copy(workingDirectory = "/selected")), source.writes)
-            } finally { editor.close() }
+                assertEquals(
+                    listOf(7L to "/selected"),
+                    source.reconfigures.map { it.first to it.second.targetCwd },
+                )
+            } finally {
+                editor.close()
+            }
         }
     }
-    test("a revision changed after opening is consumed without a stale configuration write") {
+
+    test("a revision changed after opening is consumed without a stale reconfigure write") {
         runTest {
             val source = DirectorySettingsSource()
-            val editor = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), { OwnershipSettingsBrowser(it) }), this)
+            val editor = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    MutableStateFlow(emptyList()),
+                    createDirectoryPicker = { _, path -> OwnershipSettingsBrowser(path) },
+                ),
+                this,
+            )
             try {
                 editor.requestWorkingDirectory(7)
                 val handle = assertNotNull(editor.directoryPicker.value)
@@ -73,14 +105,24 @@ val workingDirectoryOwnershipTest by testSuite {
                 runCurrent()
                 assertNull(editor.directoryPicker.value)
                 assertFalse(handle.selection.isActive)
-                assertTrue(source.writes.isEmpty())
-            } finally { editor.close() }
+                assertTrue(source.reconfigures.isEmpty())
+            } finally {
+                editor.close()
+            }
         }
     }
+
     test("target loss after opening closes the selected child without retargeting") {
         runTest {
             val source = DirectorySettingsSource()
-            val editor = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), { OwnershipSettingsBrowser(it) }), this)
+            val editor = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    MutableStateFlow(emptyList()),
+                    createDirectoryPicker = { _, path -> OwnershipSettingsBrowser(path) },
+                ),
+                this,
+            )
             try {
                 editor.requestWorkingDirectory(7)
                 val handle = assertNotNull(editor.directoryPicker.value)
@@ -90,18 +132,25 @@ val workingDirectoryOwnershipTest by testSuite {
                 runCurrent()
                 assertNull(editor.directoryPicker.value)
                 assertFalse(handle.selection.isActive)
-                assertTrue(source.writes.isEmpty())
-            } finally { editor.close() }
+                assertTrue(source.reconfigures.isEmpty())
+            } finally {
+                editor.close()
+            }
         }
     }
+
     test("stale noneditable and unavailable requests never construct a child") {
         runTest {
             val source = DirectorySettingsSource()
             var creations = 0
-            val editor = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), {
-                creations++
-                OwnershipSettingsBrowser(it)
-            }), this)
+            val editor = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    MutableStateFlow(emptyList()),
+                    createDirectoryPicker = { _, path -> creations++; OwnershipSettingsBrowser(path) },
+                ),
+                this,
+            )
             try {
                 editor.requestWorkingDirectory(6)
                 source.publish(editable = false)
@@ -112,16 +161,24 @@ val workingDirectoryOwnershipTest by testSuite {
                 editor.requestWorkingDirectory(7)
                 assertNull(editor.directoryPicker.value)
                 assertEquals(0, creations)
-            } finally { editor.close() }
+            } finally {
+                editor.close()
+            }
         }
     }
-    test("dismiss and owner close release children without configuration writes") {
+
+    test("dismiss and owner close release children without reconfigure writes") {
         runTest {
             val source = DirectorySettingsSource()
             val browsers = mutableListOf<OwnershipSettingsBrowser>()
-            val editor = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), {
-                OwnershipSettingsBrowser(it).also(browsers::add)
-            }), this)
+            val editor = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    MutableStateFlow(emptyList()),
+                    createDirectoryPicker = { _, path -> OwnershipSettingsBrowser(path).also(browsers::add) },
+                ),
+                this,
+            )
             editor.requestWorkingDirectory(7)
             val first = assertNotNull(editor.directoryPicker.value)
             assertTrue(editor.dismissWorkingDirectoryPicker(first))
@@ -133,31 +190,57 @@ val workingDirectoryOwnershipTest by testSuite {
             runCurrent()
             assertFalse(last.selection.isActive)
             assertEquals(listOf(1, 1), browsers.map { it.closes })
-            assertTrue(source.writes.isEmpty())
+            assertTrue(source.reconfigures.isEmpty())
             assertTrue(source.closed)
         }
     }
 }
 
 private class DirectorySettingsSource : SessionSettingsDataSource {
-    val configuration = SessionSettingsConfiguration(
-        OpenAiModelId("test"), "/initial", ReasoningEffort.High, ServiceTier.Default, RequestUserInputMode.AskUser,
+    val settings = KodexAgentSettings(
+        environmentId = "env-1",
+        cwd = "/initial",
+        name = "captured",
+        runner = AgentRunnerSettings.Responses(
+            model = OpenAiModelId("test"),
+            reasoning = Reasoning(effort = ReasoningEffort.High),
+            serviceTier = ServiceTier.Default,
+        ),
+        requestUserInputMode = RequestUserInputMode.AskUser,
     )
     override val state = MutableStateFlow<SessionSettingsDataState>(snapshot())
-    val writes = mutableListOf<Pair<Long, SessionSettingsConfiguration>>()
+    val reconfigures = mutableListOf<Pair<Long, ReconfigureAgentExecutionRequest>>()
     var onWrite: () -> Unit = {}
     var closed = false
-    fun publish(revision: Long = 7, editable: Boolean = true) { state.value = snapshot(revision, editable) }
-    private fun snapshot(revision: Long = 7, editable: Boolean = true) = SessionSettingsDataState.Available(
-        SessionSettingsSnapshot(revision, "captured", configuration, editable),
-    )
-    override suspend fun tryUpdateConfiguration(expectedRevision: Long, configuration: SessionSettingsConfiguration): Boolean {
-        onWrite()
-        writes += expectedRevision to configuration
-        return false
+
+    fun publish(revision: Long = 7, editable: Boolean = true) {
+        state.value = snapshot(revision, editable)
     }
+
+    private fun snapshot(revision: Long = 7, editable: Boolean = true) = SessionSettingsDataState.Available(
+        SessionSettingsSnapshot(revision, "captured", settings, editable),
+    )
+
+    override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean = false
+
+    override suspend fun tryReconfigureExecution(
+        expectedRevision: Long,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult {
+        onWrite()
+        reconfigures += expectedRevision to request
+        return ReconfigureAgentExecutionResult.Updated(
+            commitIndex = 1,
+            workspace = AgentWorkspaceSnapshot(request.targetEnvironmentId, request.targetCwd),
+            runner = request.targetRunner,
+        )
+    }
+
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String) = false
-    override fun close() { closed = true }
+
+    override fun close() {
+        closed = true
+    }
 }
 
 private class OwnershipSettingsBrowser(directory: String) : DirectoryPickerViewModel {
@@ -170,5 +253,7 @@ private class OwnershipSettingsBrowser(directory: String) : DirectoryPickerViewM
     override fun clearFilter() = Unit
     override fun retry() = Unit
     override fun confirm() = Unit
-    override fun close() { closes++ }
+    override fun close() {
+        closes++
+    }
 }

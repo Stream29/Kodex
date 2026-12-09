@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -12,9 +14,12 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQ
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -22,8 +27,6 @@ import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
-import io.github.stream29.kodex.openai.ModelCatalogStatus
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
@@ -89,36 +92,76 @@ public object GlobalBusinessRoutes {
         g("G16", GlobalBusiness::compareAndSetSettings, "/settings/backend/compare-and-set",
         Settings, errors = arrayOf(INVALID_SETTINGS))
         .post(BusinessRequests.CompareAndSet.serializer(BackendSettings.serializer()), Boolean.serializer(), WX)
-    public val getModels: BusinessHttpRoute<Unit, Unit, List<ModelInfo>> =
-        g("G17", GlobalBusiness::getModels, "/models", Global)
-        .get(ListSerializer(ModelInfo.serializer()), QX)
-    public val getModelsFlow: BusinessHttpRoute<Unit, Unit, List<ModelInfo>> =
-        g("G18", GlobalBusiness::getModelsFlow, "/models/changes", Global)
-        .watch(noUrl, ListSerializer(ModelInfo.serializer()))
-    public val getModelCatalogStatus: BusinessHttpRoute<Unit, Unit, ModelCatalogStatus> =
-        g("G80", GlobalBusiness::getModelCatalogStatus, "/models/status", Account)
-        .get(ModelCatalogStatus.serializer(), Q)
-    public val refreshModelCatalog: BusinessHttpRoute<Unit, Unit, ModelCatalogRefreshResult> =
-        g("G81", GlobalBusiness::refreshModelCatalog, "/models/refresh", Account)
-        .post(noUrl, ModelCatalogRefreshResult.serializer(), W)
-    public val getAuthentication: BusinessHttpRoute<Unit, Unit, SettingsAuthenticationState> =
-        g("G19", GlobalBusiness::getAuthentication, "/accounts/authentication", Account)
-        .get(SettingsAuthenticationState.serializer(), Q)
-    public val getAuthenticationFlow: BusinessHttpRoute<Unit, Unit, SettingsAuthenticationState> =
-        g("G20", GlobalBusiness::getAuthenticationFlow, "/accounts/authentication/changes", Account)
-        .watch(noUrl, SettingsAuthenticationState.serializer())
-    public val getAccountUsage: BusinessHttpRoute<Unit, Unit, SettingsAccountUsageState> =
-        g("G21", GlobalBusiness::getAccountUsage, "/accounts/usage", Account)
-        .get(SettingsAccountUsageState.serializer(), Q)
-    public val getAccountUsageFlow: BusinessHttpRoute<Unit, Unit, SettingsAccountUsageState> =
-        g("G22", GlobalBusiness::getAccountUsageFlow, "/accounts/usage/changes", Account)
-        .watch(noUrl, SettingsAccountUsageState.serializer())
-    public val refreshAccountUsage: BusinessHttpRoute<Unit, Unit, Unit> =
-        g("G23", GlobalBusiness::refreshAccountUsage, "/accounts/usage/refresh", Account)
-        .command(noUrl, W)
-    public val consumeUsageReset: BusinessHttpRoute<Unit, BusinessRequests.ConsumeReset, CodexRateLimitResetOutcome> =
-        g("G24", GlobalBusiness::consumeUsageReset, "/accounts/usage/consume-reset", Account)
-        .post(BusinessRequests.ConsumeReset.serializer(), CodexRateLimitResetOutcome.serializer(), W)
+
+    // --- Providers Registry, Catalogs & Usage ---
+    public val listProviders: BusinessHttpRoute<Unit, Unit, List<ProviderSummary>> =
+        g("G88", GlobalBusiness::listProviders, "/providers", Provider, legacy = null)
+        .get(ListSerializer(ProviderSummary.serializer()), Q)
+    public val getProvidersFlow: BusinessHttpRoute<Unit, Unit, List<ProviderSummary>> =
+        g("G89", GlobalBusiness::getProvidersFlow, "/providers/changes", Provider, legacy = null)
+        .watch(noUrl, ListSerializer(ProviderSummary.serializer()))
+    public val upsertCodexApiProvider: BusinessHttpRoute<Unit, UpsertCodexApiProviderRequest, ProviderSummary> =
+        g("G90", GlobalBusiness::upsertCodexApiProvider, "/providers/codex-api", Provider, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
+        .post(UpsertCodexApiProviderRequest.serializer(), ProviderSummary.serializer(), W)
+    public val updateProvider: BusinessHttpRoute<Unit, UpdateProviderRequest, ProviderSummary> =
+        g("G91", GlobalBusiness::updateProvider, "/providers/update", Provider, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
+        .post(UpdateProviderRequest.serializer(), ProviderSummary.serializer(), W)
+    public val deleteProvider: BusinessHttpRoute<Unit, BusinessRequests.ProviderId, Boolean> =
+        g("G92", GlobalBusiness::deleteProvider, "/providers/delete", Provider, legacy = null)
+        .post(BusinessRequests.ProviderId.serializer(), Boolean.serializer(), W)
+    public val testProviderConnection: BusinessHttpRoute<Unit, BusinessRequests.ProviderId, TestProviderConnectionResult> =
+        g("G93", GlobalBusiness::testProviderConnection, "/providers/test", Provider, legacy = null,
+        errors = arrayOf(CREDENTIAL_NOT_FOUND))
+        .post(BusinessRequests.ProviderId.serializer(), TestProviderConnectionResult.serializer(), W)
+    public val getProviderCatalogs: BusinessHttpRoute<Unit, Unit, List<ProviderCatalogEntry>> =
+        g("G94", GlobalBusiness::getProviderCatalogs, "/providers/catalogs", Global, legacy = null)
+        .get(ListSerializer(ProviderCatalogEntry.serializer()), QX)
+    public val getProviderCatalogsFlow: BusinessHttpRoute<Unit, Unit, List<ProviderCatalogEntry>> =
+        g("G95", GlobalBusiness::getProviderCatalogsFlow, "/providers/catalogs/changes", Global, legacy = null)
+        .watch(noUrl, ListSerializer(ProviderCatalogEntry.serializer()))
+    public val refreshProviderModelCatalog: BusinessHttpRoute<Unit, BusinessRequests.ProviderId, ModelCatalogRefreshResult> =
+        g("G96", GlobalBusiness::refreshProviderModelCatalog, "/providers/models/refresh", Provider, legacy = null,
+        errors = arrayOf(CREDENTIAL_NOT_FOUND))
+        .post(BusinessRequests.ProviderId.serializer(), ModelCatalogRefreshResult.serializer(), W)
+    public val getProviderAccountUsage: BusinessHttpRoute<BusinessParameters.Provider, Unit, SettingsAccountUsageState> =
+        g("G97", GlobalBusiness::getProviderAccountUsage, "/providers/{providerId}/usage", Provider, legacy = null,
+        errors = arrayOf(CREDENTIAL_NOT_FOUND))
+        .get(providerUrl, SettingsAccountUsageState.serializer(), Q)
+    public val getProviderAccountUsageFlow: BusinessHttpRoute<BusinessParameters.Provider, Unit, SettingsAccountUsageState> =
+        g("G98", GlobalBusiness::getProviderAccountUsageFlow, "/providers/{providerId}/usage/changes", Provider, legacy = null,
+        errors = arrayOf(CREDENTIAL_NOT_FOUND))
+        .watch(providerUrl, SettingsAccountUsageState.serializer())
+    public val refreshProviderAccountUsage: BusinessHttpRoute<BusinessParameters.Provider, Unit, Unit> =
+        g("G99", GlobalBusiness::refreshProviderAccountUsage, "/providers/{providerId}/usage/refresh", Provider, legacy = null,
+        errors = arrayOf(CREDENTIAL_NOT_FOUND))
+        .command(providerUrl, W)
+    public val consumeProviderUsageReset: BusinessHttpRoute<BusinessParameters.Provider, BusinessRequests.ConsumeReset, CodexRateLimitResetOutcome> =
+        g("G100", GlobalBusiness::consumeProviderUsageReset, "/providers/{providerId}/usage/consume-reset", Provider, legacy = null,
+        errors = arrayOf(CREDENTIAL_NOT_FOUND))
+        .post(providerUrl, BusinessRequests.ConsumeReset.serializer(), CodexRateLimitResetOutcome.serializer(), W)
+
+    // --- ACP Client Profiles ---
+    public val listAcpEnvironments: BusinessHttpRoute<Unit, Unit, List<AcpEnvironmentSummary>> =
+        g("G101", GlobalBusiness::listAcpEnvironments, "/acp/environments", Environment, legacy = null)
+        .get(ListSerializer(AcpEnvironmentSummary.serializer()), Q)
+    public val listAcpClientConfigs: BusinessHttpRoute<Unit, Unit, List<AcpClientConfig>> =
+        g("G102", GlobalBusiness::listAcpClientConfigs, "/acp/clients", AcpConfig, legacy = null)
+        .get(ListSerializer(AcpClientConfig.serializer()), QX)
+    public val upsertAcpClientConfig: BusinessHttpRoute<Unit, BusinessRequests.UpsertAcpClientConfig, AcpClientConfig> =
+        g("G103", GlobalBusiness::upsertAcpClientConfig, "/acp/clients", AcpConfig, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, ACP_CLIENT_CONFIG_CONFLICT))
+        .post(BusinessRequests.UpsertAcpClientConfig.serializer(), AcpClientConfig.serializer(), W)
+    public val deleteAcpClientConfig: BusinessHttpRoute<Unit, BusinessRequests.DeleteAcpClientConfig, Boolean> =
+        g("G104", GlobalBusiness::deleteAcpClientConfig, "/acp/clients/delete", AcpConfig, legacy = null,
+        errors = arrayOf(ACP_CLIENT_CONFIG_CONFLICT))
+        .post(BusinessRequests.DeleteAcpClientConfig.serializer(), Boolean.serializer(), W)
+    public val probeAcpClientConfigOptions: BusinessHttpRoute<Unit, BusinessRequests.ProbeAcpClientConfig, AcpClientConfig> =
+        g("G105", GlobalBusiness::probeAcpClientConfigOptions, "/acp/clients/probe", AcpConfig, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, UNAVAILABLE))
+        .post(BusinessRequests.ProbeAcpClientConfig.serializer(), AcpClientConfig.serializer(), W)
+
     public val startOAuthAttempt: BusinessHttpRoute<Unit, BusinessRequests.StartOAuth, OAuthAttemptStarted> =
         g("G25", GlobalBusiness::startOAuthAttempt, "/oauth/attempts", BusinessScope.OAuthTarget,
         legacy = "startOAuthLogin", errors = arrayOf(OAUTH_BUSY, INVALID_OAUTH_TARGET, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
@@ -130,9 +173,6 @@ public object GlobalBusinessRoutes {
         g("G27", GlobalBusiness::cancelOAuthAttempt, "/oauth/attempts/{ref}/cancel",
         OAuthAttempt, legacy = "cancelOAuthLogin")
         .command(attemptUrl, W)
-    public val removeAuthentication: BusinessHttpRoute<Unit, BusinessRequests.RemoveAuthentication, Unit> =
-        g("G28", GlobalBusiness::removeAuthentication, "/accounts/authentication/remove", Account)
-        .command(noUrl, BusinessRequests.RemoveAuthentication.serializer(), W)
     public val getMcpServers: BusinessHttpRoute<Unit, Unit, List<McpManagedServerState>> =
         g("G29", GlobalBusiness::getMcpServers, "/mcp/servers", Global)
         .get(ListSerializer(McpManagedServerState.serializer()), QX)
@@ -233,22 +273,12 @@ public object GlobalBusinessRoutes {
         .post(agentUrl, AgentId.serializer(), W)
     public val forkAgentHistory: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.HistoryBoundary, AgentId> =
         g("G56", GlobalBusiness::forkAgentHistory, "/agents/{agentId}/history/fork", HistoryWindow,
-        errors = arrayOf(AGENT_NOT_FOUND, AGENT_NOT_ACTIVE, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY, TURN_BUSY))
+        errors = arrayOf(AGENT_NOT_FOUND, AGENT_NOT_ACTIVE, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY, TURN_BUSY, FORK_NOT_ALLOWED))
         .post(agentUrl, BusinessRequests.HistoryBoundary.serializer(), AgentId.serializer(), W)
     public val deleteSession: BusinessHttpRoute<BusinessParameters.Root, Unit, Boolean> =
         g("G57", GlobalBusiness::deleteSession, "/sessions/{rootAgentId}/delete", SessionRoot,
         errors = arrayOf(SESSION_NOT_FOUND, SESSION_HAS_RUNNING_SUBAGENTS))
         .post(rootUrl, Boolean.serializer(), W)
-    public val listOpenAiCredentials: BusinessHttpRoute<Unit, Unit, List<CloudOpenAiCredentialSummary>> =
-        g("G58", GlobalBusiness::listOpenAiCredentials, "/accounts/openai/credentials", Account)
-        .get(ListSerializer(CloudOpenAiCredentialSummary.serializer()), Q)
-    public val getOpenAiCredentialsFlow: BusinessHttpRoute<Unit, Unit, List<CloudOpenAiCredentialSummary>> =
-        g("G59", GlobalBusiness::getOpenAiCredentialsFlow, "/accounts/openai/credentials/changes", Account)
-        .watch(noUrl, ListSerializer(CloudOpenAiCredentialSummary.serializer()))
-    public val renameOpenAiCredential: BusinessHttpRoute<Unit, BusinessRequests.RenameOpenAiCredential, CloudOpenAiCredentialSummary> =
-        g("G60", GlobalBusiness::renameOpenAiCredential, "/accounts/openai/credentials/rename", Account,
-        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
-        .post(BusinessRequests.RenameOpenAiCredential.serializer(), CloudOpenAiCredentialSummary.serializer(), W)
 
     public val spawnEnvironmentTerminal: BusinessHttpRoute<Unit, EnvironmentTerminalSpawnRequest, EnvironmentTerminalOutputResult> =
         g("G63", GlobalBusiness::spawnEnvironmentTerminal, "/environments/terminals/spawn", EnvironmentTerminal,
@@ -313,16 +343,6 @@ public object GlobalBusinessRoutes {
             legacy = null,
             errors = arrayOf(PROVIDER_UNAVAILABLE, PROVIDER_FAILED, UNSUPPORTED_IMAGE_INPUT))
         .post(BusinessRequests.GenerateImage.serializer(), GeneratedImagePayload.serializer(), WP)
-    public val createAcpSessionSchedule: BusinessHttpRoute<BusinessParameters.AcpSession, BusinessRequests.CreateSchedule, ScheduleRecord> =
-        g("G77", GlobalBusiness::createAcpSessionSchedule, "/acp/sessions/{acpSessionId}/schedules", AcpSession,
-        legacy = null,
-        errors = arrayOf(SESSION_NOT_FOUND, INVALID_SCHEDULE))
-        .post(acpSessionUrl, BusinessRequests.CreateSchedule.serializer(), ScheduleRecord.serializer(), W)
-    public val listAcpSessionSchedules: BusinessHttpRoute<BusinessParameters.AcpSession, Unit, List<ScheduleRecord>> =
-        g("G78", GlobalBusiness::listAcpSessionSchedules, "/acp/sessions/{acpSessionId}/schedules", AcpSession,
-        legacy = null,
-        errors = arrayOf(SESSION_NOT_FOUND))
-        .get(acpSessionUrl, ListSerializer(ScheduleRecord.serializer()), Q)
 
     public val awaitEvents: BusinessHttpRoute<Unit, AwaitEventsRequest, AwaitEventsResult> =
         g("G79", GlobalBusiness::awaitEvents, "/events/await", Global, legacy = null,
@@ -368,20 +388,22 @@ public object GlobalBusinessRoutes {
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
         logoutAllBrowserSessions, validateDirectory, listDirectories, evaluateContextPaths, getFrontendSettings,
         getFrontendSettingsFlow, compareAndSetFrontendSettings, getSettings, getSettingsFlow, compareAndSetSettings,
-        getModels, getModelsFlow, getModelCatalogStatus, refreshModelCatalog, getAuthentication, getAuthenticationFlow, getAccountUsage, getAccountUsageFlow,
-        refreshAccountUsage, consumeUsageReset, startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
-        removeAuthentication, getMcpServers, getMcpServersFlow, setMcpServerEnabled, reconnectMcpServer, logoutMcpServer,
+        listProviders, getProvidersFlow, upsertCodexApiProvider, updateProvider, deleteProvider, testProviderConnection,
+        getProviderCatalogs, getProviderCatalogsFlow, refreshProviderModelCatalog,
+        getProviderAccountUsage, getProviderAccountUsageFlow, refreshProviderAccountUsage, consumeProviderUsageReset,
+        listAcpEnvironments, listAcpClientConfigs, upsertAcpClientConfig, deleteAcpClientConfig, probeAcpClientConfigOptions,
+        startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
+        getMcpServers, getMcpServersFlow, setMcpServerEnabled, reconnectMcpServer, logoutMcpServer,
         getSessionCatalog, getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment,
         createEnvironmentConnectCommand, getSessionEnvironmentId,
         getSessionGroupsNonceFlow, listSessionGroups, getSessionGroupNonceFlow, listSessionsInGroup, isRootAgent,
         createSession, spawnSession, queryAgentSql, getAgentSqlSchema, createSchedule, listSchedules, deleteSchedule,
         listMcpTools, callMcpTool, archiveSession, unarchiveSession, forkAgent, forkAgentHistory, deleteSession,
-        listOpenAiCredentials, getOpenAiCredentialsFlow, renameOpenAiCredential,
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails,
         readEnvironmentTerminalOutput, followEnvironmentTerminalOutput, writeEnvironmentTerminal,
         killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         listAllSchedules, getSchedule, updateSchedule,
-        runGlobalWebSearch, generateGlobalImage, createAcpSessionSchedule, listAcpSessionSchedules, awaitEvents,
+        runGlobalWebSearch, generateGlobalImage, awaitEvents,
         openSubscriptionStream, updateSubscriptionStream,
         listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,

@@ -6,35 +6,35 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
-import io.github.stream29.kodex.cli.auth.BackendOpenAiCredentialStore
+import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.cli.auth.CredentialWritePayload
-import io.github.stream29.kodex.cli.auth.InMemoryOpenAiCredentialRepository
+import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
+import io.github.stream29.kodex.cli.settings.UnifiedSettings
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
+import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
 import kotlin.test.*
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("only the exact nonblank credit reaches the provider and refresh failure retains its outcome") {
         coroutineScope {
-            val auth = createAccountTestStore(this)
             val requests = mutableListOf<CodexRateLimitResetConsumeRequest>()
             var failReload = false
             val client = mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse()) }
                 getCodexAccountUsage {
                     if (failReload) error("Synthetic usage refresh failure.")
                     OpenAiResult.Success(CodexAccountUsageResponse())
@@ -50,7 +50,8 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
                     OpenAiResult.Success(CodexRateLimitResetConsumeResponse(CodexRateLimitResetConsumeCode.Reset))
                 }
             }
-            val state = BackendAccountState(this, auth.store, client)
+            val auth = createAccountTestStore(this, client)
+            val state = BackendAccountState(this, auth.store)
             try {
                 state.accountUsage.first { it is SettingsAccountUsageState.Available }
                 assertFailsWith<IllegalArgumentException> { state.consumeUsageReset(" ") }
@@ -65,12 +66,13 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
             }
         }
     }
+
     test("all definitive outcomes remain values without retries or automatic replacement credits") {
         coroutineScope {
-            val auth = createAccountTestStore(this)
             val seen = mutableListOf<String?>()
             var result = CodexRateLimitResetConsumeCode.NoCredit
             val client = mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse()) }
                 getCodexAccountUsage { OpenAiResult.Success(CodexAccountUsageResponse()) }
                 listCodexRateLimitResetCredits { OpenAiResult.Success(CodexRateLimitResetCreditsResponse(availableCount = 1)) }
                 getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }
@@ -79,7 +81,8 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
                     OpenAiResult.Success(CodexRateLimitResetConsumeResponse(result))
                 }
             }
-            val state = BackendAccountState(this, auth.store, client)
+            val auth = createAccountTestStore(this, client)
+            val state = BackendAccountState(this, auth.store)
             try {
                 state.accountUsage.first { it is SettingsAccountUsageState.Available }
                 for ((code, outcome) in listOf(
@@ -97,56 +100,43 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
             }
         }
     }
-    test("account switch clears fallback and cannot erase an already received consume result") {
+
+    test("per-provider account usage stays isolated across OAuth providers") {
         coroutineScope {
-            val auth = createAccountTestStore(this)
-            val secondFetch = CompletableDeferred<Unit>()
             val client = mockOpenAiClient {
-                getCodexAccountUsage {
-                    if ((auth.store.state.value as? OpenAiAuthState.Authenticated)?.credentials?.accountId == "account-two") {
-                        secondFetch.complete(Unit)
-                        awaitCancellation()
-                    }
-                    OpenAiResult.Success(CodexAccountUsageResponse())
-                }
+                listModels { OpenAiResult.Success(ModelsResponse()) }
+                getCodexAccountUsage { OpenAiResult.Success(CodexAccountUsageResponse()) }
                 listCodexRateLimitResetCredits { OpenAiResult.Success(CodexRateLimitResetCreditsResponse(availableCount = 1)) }
                 getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }
                 consumeCodexRateLimitResetCredit { _, _ ->
-                    auth.activeId.value = "cred-2"
-                    // The selected ID changes before the store publishes the new account. Return
-                    // the response only after the switch, otherwise the reset's own refresh can
-                    // enter the deliberately stalled account-two fetch under its operation lock.
-                    withTimeout(5.seconds) {
-                        auth.store.state.first {
-                            (it as? OpenAiAuthState.Authenticated)?.credentials?.accountId == "account-two"
-                        }
-                    }
                     OpenAiResult.Success(CodexRateLimitResetConsumeResponse(CodexRateLimitResetConsumeCode.Reset))
                 }
             }
-            val state = BackendAccountState(this, auth.store, client)
+            val auth = createAccountTestStore(this, client)
+            val state = BackendAccountState(this, auth.store)
             try {
-                state.accountUsage.first { it is SettingsAccountUsageState.Available }
-                assertEquals(CodexRateLimitResetOutcome.Reset, state.consumeUsageReset("chosen"))
-                withTimeout(5.seconds) { secondFetch.await() }
-                val loading = state.accountUsage.first { it is SettingsAccountUsageState.Loading }
-                assertNull(assertIs<SettingsAccountUsageState.Loading>(loading).previous)
+                state.getProviderAccountUsageFlow("cred-1").first { it is SettingsAccountUsageState.Available }
+                state.getProviderAccountUsageFlow("cred-2").first { it is SettingsAccountUsageState.Available }
+                assertEquals(CodexRateLimitResetOutcome.Reset, state.consumeProviderUsageReset("cred-1", "chosen"))
+                assertIs<SettingsAccountUsageState.Available>(state.getProviderAccountUsage("cred-2"))
             } finally {
                 state.close()
                 auth.close()
             }
         }
     }
+
     test("authentication projection excludes credentials and observer cancellation leaves the shared store alive") {
         coroutineScope {
-            val auth = createAccountTestStore(this)
             var requests = 0
             val client = mockOpenAiClient {
+                listModels { OpenAiResult.Success(ModelsResponse()) }
                 getCodexAccountUsage { requests++; OpenAiResult.Success(CodexAccountUsageResponse()) }
                 listCodexRateLimitResetCredits { OpenAiResult.Success(CodexRateLimitResetCreditsResponse(availableCount = 0)) }
                 getCodexTokenUsageProfile { OpenAiResult.Success(CodexTokenUsageProfile()) }
             }
-            val state = BackendAccountState(this, auth.store, client)
+            val auth = createAccountTestStore(this, client)
+            val state = BackendAccountState(this, auth.store)
             try {
                 val summary = assertIs<SettingsAuthenticationState.Authenticated>(state.authentication.value)
                 assertEquals("account-one", summary.accountId)
@@ -166,16 +156,19 @@ val backendAccountStateTest by testSuite(compartment = { TestCompartment.RealTim
 }
 
 private class AccountTestAuthStore(
-    val activeId: MutableStateFlow<String?>,
-    val store: BackendOpenAiCredentialStore,
+    val unified: UnifiedSettingsStore,
+    val store: BackendProviderStore,
 ) : AutoCloseable {
     override fun close() = store.close()
 }
 
-private suspend fun createAccountTestStore(scope: CoroutineScope): AccountTestAuthStore {
+private suspend fun createAccountTestStore(
+    scope: CoroutineScope,
+    client: OpenAiClient,
+): AccountTestAuthStore {
     val now = Instant.fromEpochSeconds(1_700_000_000)
-    val repo = InMemoryOpenAiCredentialRepository()
-    repo.createNew(
+    val repo = InMemoryProviderRepository()
+    repo.createOAuth(
         id = "cred-1",
         label = "Primary",
         payload = CredentialWritePayload(
@@ -189,7 +182,7 @@ private suspend fun createAccountTestStore(scope: CoroutineScope): AccountTestAu
         ),
         now = now,
     )
-    repo.createNew(
+    repo.createOAuth(
         id = "cred-2",
         label = "Secondary",
         payload = CredentialWritePayload(
@@ -203,7 +196,18 @@ private suspend fun createAccountTestStore(scope: CoroutineScope): AccountTestAu
         ),
         now = now,
     )
-    val activeId = MutableStateFlow<String?>("cred-1")
+    val unified = UnifiedSettingsStore.open(
+        object : UnifiedSettingsPersistence {
+            private var value: UnifiedSettings? = null
+            override suspend fun load(defaults: UnifiedSettings): UnifiedSettings = value ?: defaults
+            override suspend fun save(value: UnifiedSettings) {
+                this.value = value
+            }
+        },
+        defaultBackendSettings().copy(
+            newSession = defaultBackendSettings().newSession.copy(providerId = "cred-1"),
+        ),
+    )
     val loginClient = object : OpenAiLoginClient {
         override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("unused")
         override suspend fun exchangeAuthorizationCode(request: OpenAiAuthorizationCodeExchange) = error("unused")
@@ -212,14 +216,15 @@ private suspend fun createAccountTestStore(scope: CoroutineScope): AccountTestAu
     val clock = object : Clock {
         override fun now(): Instant = now
     }
-    val store = BackendOpenAiCredentialStore(
+    val store = BackendProviderStore(
         owner = scope,
         repository = repo,
-        selectedCredentialId = activeId,
+        settingsStore = unified.backendStore,
         loginClient = loginClient,
+        openAiClient = client,
         clock = clock,
         waitMaintenance = { awaitCancellation() },
     )
     store.start()
-    return AccountTestAuthStore(activeId, store)
+    return AccountTestAuthStore(unified, store)
 }

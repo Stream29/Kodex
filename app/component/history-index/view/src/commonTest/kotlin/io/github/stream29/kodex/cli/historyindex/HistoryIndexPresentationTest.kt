@@ -80,4 +80,19 @@ val historyIndexPresentationTest by testSuite {
         assertEquals(listOf("Password: Enter password", "[hidden]"), assertNotNull(presentation.questionRows).map { it.value })
         assertFalse(presentation.questionRows.orEmpty().any { "SECRET" in it.value })
     }
+
+    test("ACP plan commit and TurnAborted entries present cleanly") {
+        val acpPlan = StableAcpPlanUpdate(UpdatePlanArgs("ACP note", listOf(PlanItemArg("step", StepStatus.InProgress))))
+        val planPresentation = historyIndexDetailPresentation(
+            HistoryIndexEntryDetail(HistoryIndexEntryKind.PlanUpdate, "fallback", plan = acpPlan),
+        )
+        assertEquals("Plan update", planPresentation.title)
+        assertEquals("ACP note", assertNotNull(planPresentation.plan).explanation)
+        assertEquals(listOf("step"), assertNotNull(planPresentation.plan).steps.map { it.step })
+
+        val aborted = historyIndexDetailPresentation(
+            HistoryIndexEntryDetail(HistoryIndexEntryKind.TurnAborted, "Turn failed\n\nNetwork error"),
+        )
+        assertEquals(HistoryIndexDetailPresentation("Turn aborted", "Turn failed\n\nNetwork error", null), aborted)
+    }
 }

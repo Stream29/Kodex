@@ -1,24 +1,18 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.acp.contract.AcpCommitDirection
-import io.github.stream29.kodex.acp.contract.AcpCommitType
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
-import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
-import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
-import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.rpc.models.AgentSqlError
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.rpc.client.http.isConflatableStream
+import io.github.stream29.kodex.rpc.client.http.isMultiplexableStream
 import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
+import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -29,8 +23,6 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.SerializationException
-import io.github.stream29.kodex.rpc.client.http.isMultiplexableStream
-import io.github.stream29.kodex.rpc.client.http.isConflatableStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -44,19 +36,20 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        assertEquals(146, routes.size)
-        val expectedIds = ((1..68) + (70..87)).map { "G" + it.toString().padStart(2, '0') } +
-            ((1..26) + (32..36)).map { "A" + it.toString().padStart(2, '0') } +
-            (listOf(1) + (4..8) + (10..29)).map { "P" + it.toString().padStart(2, '0') } +
-            listOf("OA-GET", "OA-SSE", "OA-REL")
+        val expectedIds = ((1..16) + (25..27) + (29..57) + (61..68) + (70..76) + listOf(79) + (82..105)).map {
+            "G" + it.toString().padStart(2, '0')
+        } + ((1..26) + (32..43)).map {
+            "A" + it.toString().padStart(2, '0')
+        } + listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
-        assertEquals(96, routes.mapNotNull { row -> row.legacyMethod?.let { row.family to it } }.toSet().size)
-        assertEquals(146, routes.map { it.family to it.businessMethod }.toSet().size)
-        assertEquals(292, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
-        assertEquals(146, routes.map { it.method to it.pathTemplate }.toSet().size)
-        assertEquals(27, routes.count { it.response.event != null })
+        assertEquals(routes.size, routes.map { it.family to it.businessMethod }.toSet().size)
+        assertEquals(routes.size * 2, routes.flatMap { listOf(it.positiveTestId, it.negativeTestId) }.toSet().size)
+        assertEquals(routes.size, routes.map { it.method to it.pathTemplate }.toSet().size)
         assertEquals(setOf("A14"), routes.filter { it.response == BusinessHttpResponse.Text }.map { it.id }.toSet())
-        assertEquals(setOf("G41", "G71", "G79", "G82"), routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet())
+        assertEquals(
+            setOf("G41", "G71", "G79", "G82"),
+            routes.filter { it.response.event != null && it.method == BusinessHttpMethod.POST }.map { it.id }.toSet(),
+        )
         val await = GlobalBusinessRoutes.awaitEvents
         assertEquals("/api/events/await", await.pathTemplate)
         assertEquals(BusinessHttpResponse.Snapshot, await.response)
@@ -68,7 +61,7 @@ class BusinessRoutesGoldenTest {
         assertTrue(GlobalBusinessRoutes.unifiedSessionCatalogNonce.isConflatableStream())
         for (row in routes) {
             assertTrue(row.pathTemplate.startsWith("/api/"), row.id)
-            assertEquals("0.12.0", row.businessProtocol, row.id)
+            assertEquals("0.13.0", row.businessProtocol, row.id)
             val holes = Regex("\\{([a-zA-Z]+)}").findAll(row.pathTemplate).map { it.groupValues[1] }.toList()
             assertEquals(holes, row.url.path.map { it.name }, row.id)
             if (row.method == BusinessHttpMethod.GET) assertNull(row.requestSerializer, row.id)
@@ -78,6 +71,7 @@ class BusinessRoutesGoldenTest {
         for (unregistered in listOf(
             "/api/invoke", "/api/events", "/rpc/v1", "/api/business/v1/models", "/agent/v1/connect",
             "/api/acp/configs", "/api/acp/sessions/{acpSessionId}/prompts",
+            "/api/auth/openai", "/api/models",
         )) {
             assertFalse(routes.any { it.pathTemplate == unregistered })
         }
@@ -101,9 +95,12 @@ class BusinessRoutesGoldenTest {
     fun awaitEventBodyPreservesStrictNumericJsonAcrossBusinessTransport() {
         val serializer = assertNotNull(GlobalBusinessRoutes.awaitEvents.requestSerializer)
         val body = """{"events":[{"type":"agent_stopped","agent_id":0,"expected_cache_nonce":9007199254740997},{"type":"timeout","duration_ms":1000}]}"""
-        val request = AwaitEventsRequest(listOf(
-            CliAwaitEventInput.AgentStopped(0, 9_007_199_254_740_997L), CliAwaitEventInput.Timeout(1000),
-        ))
+        val request = AwaitEventsRequest(
+            listOf(
+                CliAwaitEventInput.AgentStopped(0, 9_007_199_254_740_997L),
+                CliAwaitEventInput.Timeout(1000),
+            ),
+        )
         assertEquals(request, BusinessJson.decode(serializer, body))
         assertEquals(body, BusinessJson.encode(serializer, request))
         for (invalid in listOf(
@@ -117,154 +114,77 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
-    fun acpClientProfilesAreRequiredForSpawnAndDeclareWriteConflicts() = with(AcpBusinessRoutes) {
-        val routes = listOf(listClientConfigs, upsertClientConfig, deleteClientConfig, probeClientConfigOptions)
-        assertEquals(listOf("P17", "P18", "P19", "P20"), routes.map { it.id })
+    fun acpClientProfilesDeclareWriteConflictsOnGlobalRoutes() = with(GlobalBusinessRoutes) {
+        val routes = listOf(listAcpEnvironments, listAcpClientConfigs, upsertAcpClientConfig, deleteAcpClientConfig, probeAcpClientConfigOptions)
+        assertEquals(listOf("G101", "G102", "G103", "G104", "G105"), routes.map { it.id })
         assertEquals(
-            listOf("GET" to "/acp/clients", "POST" to "/acp/clients", "POST" to "/acp/clients/delete", "POST" to "/acp/clients/probe"),
-            routes.map { it.method.name to it.pathTemplate.substring(it.pathTemplate.indexOf("/acp/")) },
+            listOf(
+                "GET" to "/acp/environments",
+                "GET" to "/acp/clients",
+                "POST" to "/acp/clients",
+                "POST" to "/acp/clients/delete",
+                "POST" to "/acp/clients/probe",
+            ),
+            routes.map { it.method.name to it.relativePath },
         )
-        val upsert = assertNotNull(upsertClientConfig.requestSerializer)
+        val upsert = assertNotNull(upsertAcpClientConfig.requestSerializer)
         val minimal = """{"name":"Custom","environmentId":"env","command":"acp-cli"}"""
-        assertEquals(BusinessRequests.UpsertAcpClientConfig(name = "Custom", environmentId = "env", command = "acp-cli"),
-            BusinessJson.decode(upsert, minimal))
-        for (route in listOf(upsertClientConfig, deleteClientConfig)) {
+        assertEquals(
+            BusinessRequests.UpsertAcpClientConfig(name = "Custom", environmentId = "env", command = "acp-cli"),
+            BusinessJson.decode(upsert, minimal),
+        )
+        for (route in listOf(upsertAcpClientConfig, deleteAcpClientConfig)) {
             assertTrue(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT in route.domainErrors)
         }
+    }
 
-        val spawn = assertNotNull(spawnSession.requestSerializer)
-        val withClient = BusinessRequests.SpawnAcpSession(clientConfigId = "custom", cwd = "/work")
-        assertEquals(withClient, BusinessJson.decode(spawn, """{"clientConfigId":"custom","cwd":"/work"}"""))
+    @Test
+    fun onlyAgentSqlRoutesRetainBearerTransportRequirement() {
+        assertEquals(setOf("G46", "G47"), BusinessRoutes.all.filter { it.requiresBearer }.map { it.id }.toSet())
+    }
+
+    @Test
+    fun unifiedAgentAskAwaitAndReconfigureRoutesAreRegistered() = with(AgentBusinessRoutes) {
+        assertEquals("A39", awaitAskUserAnswer.id)
+        assertEquals(BusinessRecovery.FiniteStream, awaitAskUserAnswer.recovery)
         assertEquals(
-            """{"clientConfigId":"custom","cwd":"/work","configOverrides":{},"initialParts":null}""",
-            BusinessJson.encode(spawn, withClient),
+            BusinessParameters.Ask(AgentId(4), AskId(0)),
+            awaitAskUserAnswer.url.decode(mapOf("agentId" to listOf("4"), "askId" to listOf("0")), emptyMap()),
         )
-        for (invalid in listOf(
-            """{"cwd":"/work"}""",
-            """{"clientConfigId":null,"cwd":"/work"}""",
-            """{"clientConfigId":"custom","cwd":"/work","environmentName":"dev"}""",
-            """{"clientConfigId":"custom","cwd":"/work","provider":"agy"}""",
-        )) {
-            assertFailsWith<SerializationException> { BusinessJson.decode(spawn, invalid) }
-        }
+        assertEquals("A38", reconfigureAgentExecution.id)
+        assertEquals("/agents/{agentId}/execution/reconfigure", reconfigureAgentExecution.relativePath)
+        assertEquals("A43", renameSession.id)
+        assertEquals("/agents/{agentId}/rename", renameSession.relativePath)
     }
 
     @Test
-    fun acpSessionStreamTakesNoHistoryCursor() {
-        val url = AcpBusinessRoutes.streamSession.url
-        val session = BusinessParameters.AcpSession(AcpSessionId(4))
-        val path = mapOf("acpSessionId" to listOf("4"))
-        assertEquals(session, url.decode(path, emptyMap()))
-        assertEquals(BusinessUrlValues(mapOf("acpSessionId" to "4"), emptyMap()), url.encode(session))
-        assertFailsWith<SerializationException> { url.decode(path, mapOf("afterSeq" to listOf("-1"))) }
-    }
-
-    @Test
-    fun onlySqlRoutesRetainBearerTransportRequirement() {
-        assertEquals(setOf("G46", "G47", "P15", "P16"), BusinessRoutes.all.filter { it.requiresBearer }.map { it.id }.toSet())
-    }
-
-    @Test
-    fun acpAsksAndCommitRangesHaveIndependentRoutes() {
-        val routes = with(AcpBusinessRoutes) {
-            listOf(createAcpAskUser, submitAcpAskUserAnswer, awaitAcpAskUserAnswer, countCommitsIn, queryCommits)
-        }
-        assertEquals(listOf("P24", "P25", "P26", "P27", "P28"), routes.map { it.id })
-        assertEquals(listOf(
-            "createAcpAskUser", "submitAcpAskUserAnswer", "awaitAcpAskUserAnswer", "countCommitsIn", "queryCommits",
-        ), routes.map { it.businessMethod })
-        for (route in routes) {
-            assertEquals(BusinessFamily.Acp, route.family)
-            assertTrue(route.relativePath.startsWith("/acp/sessions/{acpSessionId}/"))
-        }
-        val await = AcpBusinessRoutes.awaitAcpAskUserAnswer
-        assertEquals(BusinessRecovery.FiniteStream, await.recovery)
-        assertEquals(BusinessParameters.AcpAsk(AcpSessionId(4), 0),
-            await.url.decode(mapOf("acpSessionId" to listOf("4"), "askId" to listOf("0")), emptyMap()))
-        assertFailsWith<SerializationException> {
-            await.url.decode(mapOf("acpSessionId" to listOf("4"), "askId" to listOf("-1")), emptyMap())
-        }
-        val query = assertNotNull(AcpBusinessRoutes.queryCommits.requestSerializer)
-        assertEquals(
-            BusinessRequests.QueryAcpCommits(0, 12, setOf(AcpCommitType.Reasoning), AcpCommitDirection.Desc, 2),
-            BusinessJson.decode(query, """{"fromInclusive":0,"toInclusive":12,"types":["reasoning"],"direction":"Desc","limit":2}"""),
-        )
-    }
-
-    @Test
-    fun acpSubmitCommandReturnsOnlyAdmissionAndHasNoLookupRoute() = with(AcpBusinessRoutes) {
-        assertEquals("P29", submitPromptCommand.id)
-        assertEquals(BusinessRecovery.NeverReplay, submitPromptCommand.recovery)
-        assertEquals(BusinessScope.AcpSession, submitPromptCommand.scope)
-        assertEquals(listOf("P29"), all.filter { "/prompt-commands" in it.relativePath }.map { it.id })
-        assertEquals(
-            """{"sessionId":4,"commandId":"retry-1","accepted":true}""",
-            BusinessJson.encode(submitPromptCommand.responseSerializer,
-                AcpSubmitReceipt(AcpSessionId(4), "retry-1", accepted = true)),
-        )
-    }
-
-    @Test
-    fun acpStateFrameCarriesRecoveryAndClearsItOnStop() {
-        val serializer = AcpBusinessRoutes.streamSession.responseSerializer
-        val recovering = AcpSessionStreamEvent.StateChanged(
-            AcpSessionStateValue.Detached(), false, 4, 0, awaitingRecovery = true,
-        )
-        val stopped = recovering.copy(state = AcpSessionStateValue.Stopped, latestSeq = 5, awaitingRecovery = false)
-        for (event in listOf(recovering, stopped)) {
-            assertEquals(event, BusinessJson.decode(serializer, BusinessJson.encode(serializer, event)))
-        }
-    }
-
-    @Test
-    fun scheduleRoutesRetainLegacyWireAndBindAcpTargetsSeparately() {
+    fun scheduleRoutesUseUnifiedAgentIdWireFormat() {
         val createdAt = Instant.parse("2026-12-06T00:00:00Z")
         val triggerAt = Instant.parse("2026-12-06T00:01:00Z")
-        val legacy = ScheduleRecord(9_007_199_254_740_997L, AgentId(7), triggerAt, null, "wake", createdAt)
-        val legacyWire = """{"schedule_id":"9007199254740997","agent_id":7,"trigger_at":"2026-12-06T00:01:00Z","cron":null,"description":"wake","created_at":"2026-12-06T00:00:00Z"}"""
+        val record = ScheduleRecord(9_007_199_254_740_997L, AgentId(7), triggerAt, null, "wake", createdAt)
+        val wire = """{"schedule_id":"9007199254740997","agent_id":7,"trigger_at":"2026-12-06T00:01:00Z","cron":null,"description":"wake","created_at":"2026-12-06T00:00:00Z"}"""
         with(GlobalBusinessRoutes) {
-            assertEquals(legacyWire, BusinessJson.encode(createSchedule.responseSerializer, legacy))
-            assertEquals("[$legacyWire]", BusinessJson.encode(listSchedules.responseSerializer, listOf(legacy)))
-            assertEquals(legacy, BusinessJson.decode(createSchedule.responseSerializer, legacyWire))
-
-            val sessionId = AcpSessionId(7)
-            val record = legacy.copy(target = ScheduleTarget.AcpSession(sessionId))
-            val acpWire = """{"schedule_id":"9007199254740997","trigger_at":"2026-12-06T00:01:00Z","cron":null,"description":"wake","created_at":"2026-12-06T00:00:00Z","acp_session_id":7}"""
-            assertEquals(acpWire, BusinessJson.encode(createAcpSessionSchedule.responseSerializer, record))
-            assertEquals(listOf(record), BusinessJson.decode(listAcpSessionSchedules.responseSerializer, "[$acpWire]"))
-            for (route in listOf(createAcpSessionSchedule, listAcpSessionSchedules)) {
-                assertEquals("/acp/sessions/{acpSessionId}/schedules", route.relativePath)
-                assertEquals(
-                    BusinessParameters.AcpSession(sessionId),
-                    route.url.decode(mapOf("acpSessionId" to listOf("7")), emptyMap()),
-                )
-                for (bad in listOf(listOf("0"), listOf("2147483648"), listOf("7", "8"))) {
-                    assertFailsWith<SerializationException> {
-                        route.url.decode(mapOf("acpSessionId" to bad), emptyMap())
-                    }
-                }
-            }
-            val catalogWire = """[{"record":$acpWire,"sessionRef":{"type":"acp","sessionId":7}}]"""
-            for (route in listOf(listAllSchedules, getSchedulesFlow)) {
+            assertEquals(wire, BusinessJson.encode(createSchedule.responseSerializer, record))
+            assertEquals("[$wire]", BusinessJson.encode(listSchedules.responseSerializer, listOf(record)))
+            assertEquals(record, BusinessJson.decode(createSchedule.responseSerializer, wire))
+            val catalogWire = """[{"record":$wire}]"""
+            for (route in listOf(listAllSchedules, getSchedule)) {
                 assertEquals(listOf(ManagedScheduleEntry(record)), BusinessJson.decode(route.responseSerializer, catalogWire))
             }
         }
     }
 
     @Test
-    fun unifiedCatalogTypesAndFiltersHaveStableWireShapes() {
-        val root: SessionRef = SessionRef.BuiltIn(AgentId(7))
-        val acp: SessionRef = SessionRef.Acp(AcpSessionId(7))
-        assertEquals("""{"type":"built_in","rootAgentId":7}""", BusinessJson.encode(SessionRef.serializer(), root))
-        assertEquals("""{"type":"acp","sessionId":7}""", BusinessJson.encode(SessionRef.serializer(), acp))
-        assertFalse(root == acp)
-        with(GlobalBusinessRoutes) {
-            assertEquals(UnifiedSessionGroupQuery("env", null), BusinessJson.decode(
-                assertNotNull(listUnifiedSessionsInGroup.requestSerializer), """{"environmentId":"env","cwd":null}""",
-            ))
-            assertEquals(UnifiedTasksQuery(), BusinessJson.decode(assertNotNull(listTaskSessions.requestSerializer), "{}"))
-            assertTrue(BusinessErrorCode.INVALID_SCHEDULE in listSchedules.domainErrors)
-        }
+    fun unifiedCatalogQueriesHaveStableWireShapes() = with(GlobalBusinessRoutes) {
+        assertEquals(
+            UnifiedSessionGroupQuery("env", null),
+            BusinessJson.decode(
+                assertNotNull(listUnifiedSessionsInGroup.requestSerializer),
+                """{"environmentId":"env","cwd":null}""",
+            ),
+        )
+        assertEquals(UnifiedTasksQuery(), BusinessJson.decode(assertNotNull(listTaskSessions.requestSerializer), "{}"))
+        assertTrue(BusinessErrorCode.INVALID_SCHEDULE in listSchedules.domainErrors)
     }
 
     @Test
@@ -334,8 +254,10 @@ class BusinessRoutesGoldenTest {
         assertFailsWith<SerializationException> { BusinessJson.decode(group, """{"includeArchived":false}""") }
         val termRead = assertNotNull(GlobalBusinessRoutes.readEnvironmentTerminalOutput.requestSerializer)
         assertEquals(BusinessRequests.EnvironmentTerminalRead(), BusinessJson.decode(termRead, "{}"))
-        assertEquals("""{"offset":"0","limit":4294967295}""",
-            BusinessJson.encode(termRead, BusinessRequests.EnvironmentTerminalRead()))
+        assertEquals(
+            """{"offset":"0","limit":4294967295}""",
+            BusinessJson.encode(termRead, BusinessRequests.EnvironmentTerminalRead()),
+        )
         val history = assertNotNull(AgentBusinessRoutes.getLastCommitsIn.requestSerializer)
         assertEquals(
             BusinessRequests.HistoryPage(Long.MAX_VALUE, 0, 5, AgentCommitType.All, Int.MAX_VALUE),

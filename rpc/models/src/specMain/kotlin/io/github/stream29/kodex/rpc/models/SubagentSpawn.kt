@@ -11,10 +11,13 @@ public data class SubagentSpawnRequest(
     public val source: SessionSpawnSource,
     public val message: String,
     public val name: String,
+    public val providerId: String? = null,
     public val model: OpenAiModelId? = null,
     public val reasoningEffort: ReasoningEffort? = null,
     public val workingDirectory: String? = null,
     public val expectedEnvironmentName: String? = null,
+    public val acpClientConfigId: String? = null,
+    public val acpConfigOverrides: Map<String, String> = emptyMap(),
 )
 
 @Serializable

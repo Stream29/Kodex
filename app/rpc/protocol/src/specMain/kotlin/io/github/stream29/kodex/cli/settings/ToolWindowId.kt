@@ -28,7 +28,9 @@ public enum class ToolWindowId(public val side: ToolWindowSide) {
     @SerialName("tasks")
     Tasks(ToolWindowSide.Left),
     @SerialName("schedules")
-    Schedules(ToolWindowSide.Left);
+    Schedules(ToolWindowSide.Left),
+    @SerialName("session_config")
+    SessionConfig(ToolWindowSide.Right);
 
     /** Clicking the active tool closes its own side; selecting another leaves that side open. */
     public fun toggle(current: ToolWindowId?): ToolWindowId? {

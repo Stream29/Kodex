@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.ResponsesApiRequest
@@ -74,7 +75,7 @@ val sessionSettingsCasTest by testSuite {
             val agent = KodexAgentState(mockOpenAiClient(), storage)
             val current = storage.getSettingsAt(0)
 
-            assertFalse(agent.compareAndSetSettings(current.copy(turnState = "stale"), current))
+            assertFalse(agent.compareAndSetSettings(current.withResponses { copy(turnState = "stale") }, current))
             assertFalse(agent.compareAndSetSettings(current.copy(name = "stale"), current))
 
             assertEquals(
@@ -263,6 +264,23 @@ val sessionSettingsCasTest by testSuite {
             assertTrue(agent.compareAndSetSettings(current, current))
         }
 
+        test("CAS rejects changes to environmentId, cwd, or runner") {
+            val storage = casStorage()
+            val agent = KodexAgentState(mockOpenAiClient(), storage)
+            val current = storage.getSettingsAt(0)
+
+            assertFailsWith<IllegalArgumentException> {
+                agent.compareAndSetSettings(current, current.copy(environmentId = "other-env"))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                agent.compareAndSetSettings(current, current.copy(cwd = "/other"))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                agent.compareAndSetSettings(current, current.withResponses { copy(model = OpenAiModelId("other")) })
+            }
+            assertEquals(0, storage.latestIndex())
+        }
+
         for (headersFirst in listOf(true, false)) {
             test("response headers and CAS preserve each other with headersFirst=$headersFirst") {
                 val storage = casStorage()
@@ -294,6 +312,7 @@ val sessionSettingsCasTest by testSuite {
                         turnTrigger: String?,
                         turnState: String?,
                         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
+                        target: ProviderTarget?,
                     ): Flow<ResponsesStreamEvent> = flow {
                         requests += ResponsesApiRequest(model = model, input = input)
                         ready.complete(Unit)
@@ -307,8 +326,8 @@ val sessionSettingsCasTest by testSuite {
                 agent.appendUserMessage(listOf(ContentItem.InputText("Test settings editing.")))
                 val settingsIndex = requireNotNull(storage.getCommitAtOrBefore(Int.MAX_VALUE, AgentCommitType.SettingsTypes)?.index)
                 val current = storage.getSettingsAt(storage.latestIndex())
-                val updatedModel = OpenAiModelId("updated")
-                val update = current.copy(model = updatedModel)
+                val updatedName = "updated-session-title"
+                val update = current.copy(name = updatedName)
                 val running = async(start = CoroutineStart.UNDISPATCHED) { agent.requestResponseApi() }
                 ready.await()
                 val requestState = agent.state.value
@@ -321,16 +340,16 @@ val sessionSettingsCasTest by testSuite {
                     assertFalse(agent.compareAndSetSettings(current, update))
                     assertEquals(beforeCas, storage.latestIndex())
                     val fresh = storage.getSettingsAt(beforeCas)
-                    assertTrue(agent.compareAndSetSettings(fresh, fresh.copy(model = updatedModel)))
+                    assertTrue(agent.compareAndSetSettings(fresh, fresh.copy(name = updatedName)))
                 } else {
                     assertTrue(agent.compareAndSetSettings(current, update))
                     deliverHeaders.complete(Unit)
                     headersStored.await()
                 }
                 val finalSettings = storage.getSettingsAt(storage.latestIndex())
-                assertEquals(updatedModel, finalSettings.model)
-                assertEquals("received-turn-state", finalSettings.turnState)
-                assertEquals(current.model, requests.single().model)
+                assertEquals(updatedName, finalSettings.name)
+                assertEquals("received-turn-state", finalSettings.responsesRunner.turnState)
+                assertEquals(current.responsesRunner.model, requests.single().model)
                 assertSame(requestState, agent.state.value)
                 assertEquals(current, storage.getSettingsExact(settingsIndex))
                 running.cancel()
@@ -343,7 +362,7 @@ val sessionSettingsCasTest by testSuite {
 }
 
 private fun casStorage(): InMemoryKodexAgentStorage =
-    InMemoryKodexAgentStorage(KodexAgentSettings(model = OpenAiModelId("initial")))
+    InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("initial")))
 
 private fun interceptSettingsWrites(
     backing: MutableKodexAgentStorage,

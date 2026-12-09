@@ -68,6 +68,14 @@ public interface KodexSessionEntry {
     public val environmentId: String?
         get() = null
 
+    /** Wire runner kind (`responses` or `acp`) for this root Session. */
+    public val runnerKind: String
+        get() = "responses"
+
+    /** Bound ACP client config ID when [runnerKind] is `acp`, otherwise `null`. */
+    public val clientConfigId: String?
+        get() = null
+
     /** Creates the idempotent archive marker for this root Session. */
     public suspend fun archive()
 
@@ -141,10 +149,13 @@ public interface KodexSessionRepository : CoroutineScope {
     public suspend fun create(): AgentId
 
     /**
-     * Creates one uninitialized root Agent bound to [environmentId] (defaulting to the
-     * repository's default environment when `null`), returning its root [AgentId].
+     * Creates one uninitialized root Agent bound to [environmentId] (and optional ACP [clientConfigId]),
+     * returning its root [AgentId].
      */
-    public suspend fun create(environmentId: String?): AgentId = create()
+    public suspend fun create(
+        environmentId: String?,
+        clientConfigId: String? = null,
+    ): AgentId = create()
 
     /**
      * Returns the persisted Session `environment_id` governing [agentId] (for both root and

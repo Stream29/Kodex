@@ -16,10 +16,11 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
@@ -259,7 +260,12 @@ val agentHistoryRendererStateTest by testSuite {
 
     test("real VM navigation accepted before mount renders and acknowledges its exact target") {
         coroutineScope {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(model = OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(
+                KodexAgentSettings(
+                    environmentId = "",
+                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                ),
+            )
             for (index in 1..30) {
                 storage.commit(
                     listOf(StableUserMessage(listOf(ContentItem.InputText("row-$index")))),
@@ -308,8 +314,8 @@ val agentHistoryRendererStateTest by testSuite {
         val viewState = AgentHistoryViewState()
         model.streamingItem.value = HistoryStreamingItem.Started
         model.pendingTools.value = listOf(
-            PendingCustomToolCall(callId = "a", name = "alpha", input = "a"),
-            PendingCustomToolCall(callId = "b", name = "beta", input = "b"),
+            PendingAcpToolCall(toolCallId = "a", title = "alpha", status = "in_progress"),
+            PendingAcpToolCall(toolCallId = "b", title = "beta", status = "in_progress"),
         )
         model.requestScrollToStorageIndex(15)
         val first = model.pendingScrollEffect.value!!

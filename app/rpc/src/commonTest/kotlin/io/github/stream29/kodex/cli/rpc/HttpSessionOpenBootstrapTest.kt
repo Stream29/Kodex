@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -84,7 +85,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                         .pages.getValue(key).entries.single()
                 }
-                catalog.open(entry.ref)
+                catalog.open(entry.rootAgentId)
                 val tab = assertNotNull(root.navigation.value.selectedSession)
                 val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
                 val history = agent.history
@@ -149,7 +150,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                         .pages.getValue(key).entries.single()
                 }
-                val target = entry.ref
+                val target = entry.rootAgentId
 
                 // Click immediately selects a Loading tab before A03 even responds.
                 catalog.open(target)
@@ -257,7 +258,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
             try {
                 withTimeout(5.seconds) {
                     val entries = catalog.state.first { it.pages[key]?.entries?.size == 2 }.pages.getValue(key).entries
-                    catalog.open(entries.single { it.ref == SessionRef.BuiltIn(SessionAId) }.ref)
+                    catalog.open(entries.single { it.rootAgentId == SessionAId }.rootAgentId)
                     val left = assertNotNull(root.navigation.value.selectedSession).rootAgent.first { it != null }!!
                     left.latestResponseTpsSample.first { it == firstSample }
 
@@ -267,7 +268,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
 
                     http.appendMetadata(LlmRequestMeta.Response(25_000, 1_000_000_000, 0))
                     left.latestResponseTpsSample.first { it == zeroSample }
-                    catalog.open(entries.single { it.ref == SessionRef.BuiltIn(SessionBId) }.ref)
+                    catalog.open(entries.single { it.rootAgentId == SessionBId }.rootAgentId)
                     val right = assertNotNull(root.navigation.value.selectedSession).rootAgent.first { it != null }!!
                     right.latestResponseTpsSample.first { it == otherSample }
                     assertEquals(zeroSample, left.latestResponseTpsSample.value)
@@ -299,7 +300,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                         .pages.getValue(key).entries.single()
                 }
-                val target = entry.ref
+                val target = entry.rootAgentId
 
                 // Open tab -> immediately switch away to NewSession while A03 is stalled.
                 catalog.open(target)
@@ -366,7 +367,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                         catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                             .pages.getValue(key).entries.single()
                     }
-                    catalog.open(entry.ref)
+                    catalog.open(entry.rootAgentId)
                     val tab = assertNotNull(root.navigation.value.selectedSession)
                     val failed = withTimeout(5.seconds) {
                         tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
@@ -404,7 +405,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                         catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                             .pages.getValue(key).entries.single()
                     }
-                    catalog.open(entry.ref)
+                    catalog.open(entry.rootAgentId)
                     val tab = assertNotNull(root.navigation.value.selectedSession)
                     val failed = withTimeout(5.seconds) {
                         tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
@@ -441,7 +442,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                         catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                             .pages.getValue(key).entries.single()
                     }
-                    catalog.open(entry.ref)
+                    catalog.open(entry.rootAgentId)
                     val tab = assertNotNull(root.navigation.value.selectedSession)
                     val failed = withTimeout(5.seconds) {
                         tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
@@ -472,7 +473,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
                         .pages.getValue(key).entries.single()
                 }
-                catalog.open(entry.ref)
+                catalog.open(entry.rootAgentId)
                 val tab = assertNotNull(root.navigation.value.selectedSession)
                 withTimeout(5.seconds) { http.mismatchTriggered.await() }
                 assertEquals(PersistedSessionLifecycleState.Loading, tab.lifecycle.value)
@@ -505,9 +506,16 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
     )
     private val ts = Instant.fromEpochMilliseconds(1_700_000_000_000L)
     private val settingsCommit = IndexedAgentCommit(
-        0, KodexAgentSettings(model = OpenAiModelId("gpt-6.2-sol"), name = "Alpha Session", cwd = "/workspace"), ts,
+        0,
+        KodexAgentSettings(
+            environmentId = "local",
+            cwd = "/workspace",
+            name = "Alpha Session",
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("gpt-6.2-sol")),
+        ),
+        ts,
     )
-    private val tokenCommit = IndexedAgentCommit(1, LlmRequestMeta.Legacy(totalTokens = 9_999L), ts)
+    private val tokenCommit = IndexedAgentCommit(1, LlmRequestMeta.Usage(totalTokens = 9_999L), ts)
     private val timeline = MutableStateFlow(listOf(settingsCommit, tokenCommit))
     private val secondTimeline = listOf(
         settingsCommit,
@@ -569,7 +577,7 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
             when {
                 AgentCommitType.AskUserSnapshot in types -> "A10:ask"
                 AgentCommitType.SettingsSnapshot in types -> "A10:settings"
-                AgentCommitType.LlmRequestMetaLegacy in types -> "A10:token"
+                AgentCommitType.LlmRequestMetaUsage in types -> "A10:token"
                 types == setOf(AgentCommitType.LlmRequestMetaResponse) -> "A10:sample"
                 else -> "A10:other"
             }
@@ -607,23 +615,20 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
         val result: Any = when (route) {
             G.getFrontendSettings -> CliFrontendSettings()
             G.getSettings -> BackendSettings(
-                activeCredentialId = null,
                 shell = Shell(ShellType.Bash, Path("/bin/bash")),
                 contextSources = AgentContextSourceSettings(),
                 newSession = KodexNewSessionSettings(),
                 sessionTitle = SessionTitleSettings(enabled = false),
                 mcpServers = emptyMap(),
             )
-            G.getAuthentication -> SettingsAuthenticationState.Authenticated()
-            G.getAccountUsage -> SettingsAccountUsageState.Unavailable
-            G.getModels, G.listOpenAiCredentials, G.getMcpServers -> emptyList<Nothing>()
+            G.listProviders, G.getProviderCatalogs, G.listAcpClientConfigs, G.getMcpServers -> emptyList<Nothing>()
             G.getEnvironments -> listOf(env)
             G.listSessionGroupHeads -> listOf(
                 UnifiedSessionGroupSummary("local", "/workspace", ts, false, true, false, false, false),
             )
             G.listUnifiedSessionsInGroup -> UnifiedSessionGroupPage(
                 entries = UnifiedSessionEntry(
-                    ref = SessionRef.BuiltIn(SessionAId),
+                    rootAgentId = SessionAId,
                     name = "Alpha Session",
                     cwd = "/workspace",
                     createdAt = ts,
@@ -637,7 +642,7 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
                     environmentOnline = true,
                     environmentId = "local",
                 ).let { entry ->
-                    if (includeSecondSession) listOf(entry, entry.copy(ref = SessionRef.BuiltIn(SessionBId), name = "Beta Session"))
+                    if (includeSecondSession) listOf(entry, entry.copy(rootAgentId = SessionBId, name = "Beta Session"))
                     else listOf(entry)
                 },
                 hiddenCount = 0,

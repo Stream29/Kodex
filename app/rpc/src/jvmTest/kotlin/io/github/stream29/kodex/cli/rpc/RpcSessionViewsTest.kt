@@ -3,8 +3,10 @@ package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
@@ -405,20 +407,21 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 val child = agent.runtimeConfiguration
                 val before = agent.settings.value
                 assertSame(child, agent.runtimeConfiguration)
-                child.updateModelConfiguration(OpenAiModelId("edited"), ReasoningEffort.Max, ServiceTier.Fast)
-                agent.settings.first { it.model == OpenAiModelId("edited") }
-                assertEquals(ReasoningEffort.Max, agent.settings.value.reasoning.effort)
-                assertEquals(ServiceTier.Fast, agent.settings.value.serviceTier)
+                child.updateModelConfiguration(null, OpenAiModelId("edited"), ReasoningEffort.Max, ServiceTier.Fast)
+                agent.settings.first { (it.runner as AgentRunnerSettings.Responses).model == OpenAiModelId("edited") }
+                val editedRunner = assertIs<AgentRunnerSettings.Responses>(agent.settings.value.runner)
+                assertEquals(ReasoningEffort.Max, editedRunner.reasoning.effort)
+                assertEquals(ServiceTier.Fast, editedRunner.serviceTier)
                 assertEquals(before.name, agent.settings.value.name)
                 assertEquals(before.instructions, agent.settings.value.instructions)
-                assertEquals(OpenAiModelId("test-model"), other.current().settings.value.model)
+                assertEquals(OpenAiModelId("test-model"), (other.current().settings.value.runner as AgentRunnerSettings.Responses).model)
                 child.updateRequestUserInputMode(RequestUserInputMode.NoQuestion)
                 agent.settings.first { it.requestUserInputMode == RequestUserInputMode.NoQuestion }
                 agent.close()
                 assertTrue(child.state.value.closed)
-                child.updateModelConfiguration(OpenAiModelId("late"), ReasoningEffort.Low, ServiceTier.Default)
-                assertEquals(OpenAiModelId("edited"), view.current().settings.value.model)
-                assertEquals(OpenAiModelId("test-model"), other.current().settings.value.model)
+                child.updateModelConfiguration(null, OpenAiModelId("late"), ReasoningEffort.Low, ServiceTier.Default)
+                assertEquals(OpenAiModelId("edited"), (view.current().settings.value.runner as AgentRunnerSettings.Responses).model)
+                assertEquals(OpenAiModelId("test-model"), (other.current().settings.value.runner as AgentRunnerSettings.Responses).model)
             } finally { agent.close() }
         }
     }
@@ -624,8 +627,8 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             binding.submit(listOf(ContentItem.InputText("stream please")))
             emitted.await()
             val output = binding.displayState.filterIsInstance<KodexAgentStateValue.RequestResponse.Message>().first()
-            val first = async { output.events.first { it is ResponsesStreamEvent.OutputTextDelta } }
-            val second = async { output.events.first { it is ResponsesStreamEvent.OutputTextDelta } }
+            val first = async { output.events.first { it is AgentStreamEvent.TextDelta } }
+            val second = async { output.events.first { it is AgentStreamEvent.TextDelta } }
             assertEquals(first.await(), second.await())
             views.release(view)
             finish.complete(Unit)
@@ -806,11 +809,11 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
     test("output nonce switch discards old replay and same nonce never resubscribes") {
         frontend {
             val state = MutableStateFlow<AgentStateValue>(AgentStateValue.RequestResponse.Message(-7))
-            val first = MutableSharedFlow<ResponsesStreamEvent>(replay = 10)
-            val second = MutableSharedFlow<ResponsesStreamEvent>(replay = 10)
+            val first = MutableSharedFlow<AgentStreamEvent>(replay = 10)
+            val second = MutableSharedFlow<AgentStreamEvent>(replay = 10)
             val calls = MutableStateFlow(emptyList<Long>())
             val rpc = object : AgentRuntimeRpc by services.runtime {
-                override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> = flow {
+                override fun currentFlow(agentId: AgentId, nonce: Long): Flow<AgentStreamEvent> = flow {
                     calls.value += nonce
                     emitAll(if (nonce == -7L) first else second)
                 }
@@ -820,7 +823,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             try {
                 val display = local.projectOutput(AgentId(1), rpc, state)
                 first.subscriptionCount.first { it == 1 }
-                val oldEvent = ResponsesStreamEvent.OutputTextDelta("old", 0, 0, "old")
+                val oldEvent = AgentStreamEvent.TextDelta("0", "old")
                 first.emit(oldEvent)
                 val old = assertIs<KodexAgentStateValue.RequestResponse.Message>(display.value).events
                 assertEquals(oldEvent, old.first())
@@ -832,7 +835,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 val next = display.filterIsInstance<KodexAgentStateValue.RequestResponse.Message>().first()
                 assertTrue(next.events.replayCache.isEmpty())
                 assertEquals(0, first.subscriptionCount.value)
-                val newEvent = ResponsesStreamEvent.OutputTextDelta("new", 1, 0, "new")
+                val newEvent = AgentStreamEvent.TextDelta("0", "new")
                 second.emit(newEvent)
                 assertEquals(newEvent, next.events.first())
                 state.value = AgentStateValue.Compacting
@@ -850,7 +853,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val requested = CompletableDeferred<Unit>()
             var calls = 0
             val rpc = object : AgentRuntimeRpc by services.runtime {
-                override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> = flow {
+                override fun currentFlow(agentId: AgentId, nonce: Long): Flow<AgentStreamEvent> = flow {
                     calls++
                     requested.complete(Unit)
                     throw NoMatchException()
@@ -1181,8 +1184,9 @@ private fun openHttpTerminalTestViews(
     val initCommit = io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit(
         index = 0,
         commit = io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings(
-            model = OpenAiModelId("m"),
+            environmentId = "env-1",
             cwd = "/work",
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("m")),
         ),
     )
     val http = object : BusinessHttpClient {

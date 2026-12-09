@@ -27,6 +27,8 @@ public data class RequestUserInputQuestion(
     public val isOther: Boolean = false,
     @SerialName("isSecret")
     public val isSecret: Boolean = false,
+    @SerialName("isMultiSelect")
+    public val isMultiSelect: Boolean = false,
     /**
      * Nullable because protocol-originated elicitation may ask for free-form
      * text; `null` means the host must render a text answer without choices.

@@ -5,9 +5,10 @@ package io.github.stream29.kodex.rpc.server
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.cli.auth.BackendOpenAiCredentialStore
+import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.cli.auth.CredentialWritePayload
-import io.github.stream29.kodex.cli.auth.InMemoryOpenAiCredentialRepository
+import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
+import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
@@ -73,7 +74,7 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 val backendOAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("backend-owned Device Code flow commits OpenAI credential without changing activeCredentialId") {
+    test("backend-owned Device Code flow commits OpenAI provider and binds empty defaults") {
         withOAuth { f ->
             val listener = OwnedIntegrationListener(McpRedirect)
             val owned = f.ownedOAuth(this, listener)
@@ -103,13 +104,11 @@ val backendOAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
                 assertEquals(1, f.login.exchanged.size)
                 assertEquals("https://auth.openai.com/deviceauth/callback", f.login.exchanged.single().redirectUri)
-                assertEquals(null, f.selected.value)
-                assertEquals(OpenAiAuthState.Unavailable.NotSelected, f.credentials.state.value)
 
-                val created = f.credentials.credentials.value.single()
+                val created = f.providers.providers.value.single()
                 assertEquals("work", created.label)
-                f.selected.value = created.id
-                f.credentials.state.first { it is OpenAiAuthState.Authenticated }
+                assertEquals(created.id, f.global.settings.value.newSession.providerId)
+                f.providers.defaultAuthState.first { it is OpenAiAuthState.Authenticated }
             } finally {
                 owned.closeAndJoin()
             }
@@ -184,7 +183,7 @@ val backendOAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 val started = owned.start(OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("timeout-test")), sink)
                 deadlineStarted.await().complete(Unit)
                 assertEquals(OAuthAttemptState.Expired, sink.waitTerminal(started.ref))
-                assertTrue(f.credentials.credentials.value.isEmpty())
+                assertTrue(f.providers.providers.value.isEmpty())
             } finally {
                 owned.closeAndJoin()
             }
@@ -213,14 +212,14 @@ val backendOAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
     test("Relogin does not resurrect a credential deleted during Device Code login") {
         withOAuth { f ->
-            val existing = f.repository.createNew(
+            val existing = f.repository.createOAuth(
                 id = "cred-relogin",
                 label = "primary",
                 payload = CredentialWritePayload.fromTokens(oauthTokens(), Clock.System.now()),
                 now = Clock.System.now(),
             )
-            assertIs<io.github.stream29.kodex.cli.auth.CreateCredentialResult.Success>(existing)
-            f.credentials.syncFromRepository()
+            assertIs<ProviderMutationResult.Success>(existing)
+            f.providers.syncFromRepository()
 
             val pollGate = CompletableDeferred<Unit>()
             f.login.poll = {
@@ -353,38 +352,37 @@ val backendOAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
 private suspend fun withOAuth(block: suspend CoroutineScope.(OAuthFixture) -> Unit) = coroutineScope {
     val root = Path(SystemTemporaryDirectory, "kodex-rpc-oauth-${Random.nextLong()}")
     val login = OAuthTestLoginClient()
-    val selected = MutableStateFlow<String?>(null)
-    val repository = InMemoryOpenAiCredentialRepository()
+    val repository = InMemoryProviderRepository()
     val deadlines = Channel<CompletableDeferred<Unit>>(Channel.UNLIMITED)
     try {
         coroutineScope {
-            val credentials = BackendOpenAiCredentialStore(
+            val unified = UnifiedSettingsStore.open(
+                root,
+                BackendSettings(
+                    shell = Shell(ShellType.Sh, Path("/bin/sh")),
+                    contextSources = AgentContextSourceSettings(),
+                    newSession = KodexNewSessionSettings(),
+                    sessionTitle = SessionTitleSettings(),
+                    mcpServers = mapOf(
+                        "server" to McpServerConfiguration.StreamableHttp(
+                            "https://mcp.example.test",
+                            oauth = McpOAuthConfiguration.Uninitialized(McpOAuthClient(redirectUri = McpRedirect)),
+                            enabled = false,
+                        ),
+                    ),
+                ),
+            )
+            val providers = BackendProviderStore(
                 owner = this,
                 repository = repository,
-                selectedCredentialId = selected,
+                settingsStore = unified.backendStore,
                 loginClient = login,
+                openAiClient = mockOpenAiClient { listModels { awaitCancellation() } },
                 clock = Clock.System,
                 waitMaintenance = { awaitCancellation() },
             )
-            credentials.start()
+            providers.start()
             try {
-                val unified = UnifiedSettingsStore.open(
-                    root,
-                    BackendSettings(
-                        activeCredentialId = null,
-                        shell = Shell(ShellType.Sh, Path("/bin/sh")),
-                        contextSources = AgentContextSourceSettings(),
-                        newSession = KodexNewSessionSettings(),
-                        sessionTitle = SessionTitleSettings(),
-                        mcpServers = mapOf(
-                            "server" to McpServerConfiguration.StreamableHttp(
-                                "https://mcp.example.test",
-                                oauth = McpOAuthConfiguration.Uninitialized(McpOAuthClient(redirectUri = McpRedirect)),
-                                enabled = false,
-                            ),
-                        ),
-                    ),
-                )
                 lateinit var fixture: OAuthFixture
                 val preparer = McpOAuthLoginPreparer { config ->
                     fixture.mcpPreparations++
@@ -410,18 +408,17 @@ private suspend fun withOAuth(block: suspend CoroutineScope.(OAuthFixture) -> Un
                     root,
                     root,
                     Path(root, "codex"),
-                    mockOpenAiClient { listModels { awaitCancellation() } },
-                    credentials,
+                    providers.asDefaultModelCatalogStore(),
                     preparer,
                     serviceFactory = { _, _ -> OAuthTestMcpService() },
                 ) { global ->
-                    val oauth = BackendOAuth(this, credentials, login, global.mcpManager) { duration ->
+                    val oauth = BackendOAuth(this, providers, login, global.mcpManager) { duration ->
                         assertEquals(10.minutes, duration)
                         val gate = CompletableDeferred<Unit>()
                         deadlines.send(gate)
                         gate.await()
                     }
-                    fixture = OAuthFixture(root, oauth, credentials, repository, global, selected, login, deadlines)
+                    fixture = OAuthFixture(root, oauth, providers, repository, global, login, deadlines)
                     try {
                         block(fixture)
                     } finally {
@@ -429,7 +426,7 @@ private suspend fun withOAuth(block: suspend CoroutineScope.(OAuthFixture) -> Un
                     }
                 }
             } finally {
-                credentials.close()
+                providers.close()
             }
         }
     } finally {
@@ -441,10 +438,9 @@ private suspend fun withOAuth(block: suspend CoroutineScope.(OAuthFixture) -> Un
 private class OAuthFixture(
     val root: Path,
     val oauth: BackendOAuth,
-    val credentials: BackendOpenAiCredentialStore,
-    val repository: InMemoryOpenAiCredentialRepository,
+    val providers: BackendProviderStore,
+    val repository: InMemoryProviderRepository,
     val global: BackendGlobalState,
-    val selected: MutableStateFlow<String?>,
     val login: OAuthTestLoginClient,
     val deadlines: Channel<CompletableDeferred<Unit>>,
 ) {

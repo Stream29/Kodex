@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
@@ -48,11 +47,6 @@ public actual fun collectApplicationTabBar(navigation: ApplicationNavigationStat
         when (tab) {
             is ApplicationTab.BuiltInAgent -> builtIn.next().let {
                 SessionTabPresentation(identity, it.sessionName, it.running)
-            }
-            is ApplicationTab.AcpSession -> key(identity) {
-                val session = tab.tab.state.collectAsState().value.session
-                val title = session?.title?.takeIf { it.isNotBlank() } ?: "Session ${tab.tab.sessionId.value}"
-                SessionTabPresentation(identity, "ACP: $title", session?.state is AcpSessionStateValue.Running)
             }
         }
     }

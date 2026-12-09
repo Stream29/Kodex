@@ -381,7 +381,7 @@ private class ObservedDraft(private val delegate: NewSessionViewModel) : NewSess
     var submissions = 0
     var closes = 0
     var beforeSubmit: suspend () -> Unit = {}
-    override suspend fun submit(expectedRevision: Long): CreatedSession? {
+    override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? {
         submissions++
         beforeSubmit()
         return delegate.submit(expectedRevision)

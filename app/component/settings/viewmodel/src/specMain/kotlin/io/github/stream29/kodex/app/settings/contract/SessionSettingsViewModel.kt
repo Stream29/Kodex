@@ -1,40 +1,52 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
+import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 
-/** Editable configuration fields of one persisted Session. */
-public data class SessionSettingsConfiguration(
-    public val model: OpenAiModelId,
-    public val workingDirectory: String,
-    public val reasoningEffort: ReasoningEffort,
-    public val serviceTier: ServiceTier,
-    public val requestUserInputMode: RequestUserInputMode,
-)
-
 /**
- * Source identity/configuration projection, before joining the model catalog.
- * [revision] is a local exact-target revision, not a backend transaction id.
- * Source-observable identity/configuration/editability changes invalidate it;
- * catalog-only changes do not. Revisions must not be reused for a replacement target.
+ * Source identity and polymorphic settings projection for one captured Session,
+ * before joining provider catalogs and ACP client inventories.
  *
- * @throws IllegalArgumentException if [revision] is negative or [sessionName] is blank.
+ * [revision] is a local exact-target revision, not a backend transaction id.
+ * Source-observable identity/settings/editability changes invalidate it; catalog-only changes do not.
+ *
+ * @throws IllegalArgumentException if [revision] is negative, [sessionName] is blank,
+ * [KodexAgentSettings.environmentId] is blank, or [KodexAgentSettings.autoCompactionTokenLimit] is non-positive.
  */
 public data class SessionSettingsSnapshot(
     public val revision: Long,
     public val sessionName: String,
-    public val configuration: SessionSettingsConfiguration,
+    public val settings: KodexAgentSettings,
     public val editable: Boolean,
     /** Session title is never an Agent-level configuration field. */
     public val canRenameSession: Boolean = true,
+    /** Explicit unavailability projection when the bound provider or ACP client was deleted/disabled. */
+    public val unavailableReason: ExecutionUnavailableReason? = null,
+    /** Live config options observed from an active ACP bridge, if any; overrides cached client options. */
+    public val liveAcpConfigOptions: List<AcpConfigOption> = emptyList(),
 ) {
     init {
         require(revision >= 0) { "A Session Settings revision must not be negative." }
         require(sessionName.isNotBlank()) { "A Session Settings name must not be blank." }
+        require(settings.environmentId.isNotBlank()) { "A Session Settings environmentId must not be blank." }
+        val limit = settings.autoCompactionTokenLimit
+        require(limit == null || limit > 0L) {
+            "A Session Settings autoCompactionTokenLimit must be null or positive."
+        }
     }
 }
 
@@ -45,34 +57,41 @@ public sealed interface SessionSettingsDataState {
 }
 
 /**
- * Infrastructure port bound to one exact persisted binding or no target, transferred to the component.
- * Never resolve the active tab again during delayed commands or CAS retries.
- * Source owns revision production, field-baseline merging and runtime-owned field preservation.
- * A reactivated Session does not revive this source. A no-target source remains unavailable.
+ * Infrastructure port bound to one exact persisted Session binding or no target, transferred to the component.
+ * Never resolves the active tab again during delayed commands or CAS retries.
  */
 public interface SessionSettingsDataSource : AutoCloseable {
     /** Current availability; observation itself does not initiate an edit. */
     public val state: StateFlow<SessionSettingsDataState>
 
     /**
-     * Attempts the frozen [configuration] at [expectedRevision].
-     * Return false for unavailable, stale or nonwritable targets/field-baseline conflicts.
-     * Only changed fields may replace latest values; unrelated/runtime-owned values survive.
-     * True is the source's operation outcome, not a universal disk durability guarantee.
+     * Updates non-execution session fields (`autoCompactionTokenLimit`, `requestUserInputMode`) at [expectedRevision].
+     * Never used to switch `(environmentId, cwd, runner)`; use [tryReconfigureExecution] for execution changes.
      *
      * @throws CancellationException if the caller/source/binding expires while waiting or retrying.
      * @throws Exception if the underlying read/CAS/update fails.
      */
-    public suspend fun tryUpdateConfiguration(
+    public suspend fun tryUpdateSettings(
         expectedRevision: Long,
-        configuration: SessionSettingsConfiguration,
+        settings: KodexAgentSettings,
     ): Boolean
+
+    /**
+     * Atomically reconfigures `(environmentId, cwd, runner)` at [expectedRevision], backed by
+     * `reconfigureAgentExecution`. Handles provider/model/reasoning/service-tier changes, ACP client
+     * switching, ACP config overrides, `Responses <-> Acp` switching, and workspace changes.
+     *
+     * @throws CancellationException if the caller/source/binding expires while waiting or retrying.
+     * @throws Exception if the underlying transport/backend operation fails unexpectedly.
+     */
+    public suspend fun tryReconfigureExecution(
+        expectedRevision: Long,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult
 
     /**
      * Attempts the already trimmed, nonblank name at the frozen revision.
      * Rename admission is revision-based, not gated by configuration [SessionSettingsSnapshot.editable].
-     * Return false for a stale/unavailable target or conflicting name baseline.
-     * An always-unavailable source returns false without validating the name.
      *
      * @throws IllegalArgumentException if a binding-backed source receives a blank [sessionName].
      * @throws CancellationException if the caller/source/binding expires.
@@ -80,39 +99,46 @@ public interface SessionSettingsDataSource : AutoCloseable {
      */
     public suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean
 
-    /**
-     * Idempotently releases only this binding/observation, never the Session or catalog.
-     * Implementations must not throw during cleanup.
-     */
+    /** Idempotently releases only this binding/observation, never the Session or catalogs. */
     override fun close(): Unit
 }
 
 /**
- * Render Unavailable as "No selected session", with no identity/configuration controls.
- * Available renders Identity (name, Rename, cwd, Browse) and Model behavior (four fields).
- * Editable controls configuration/Browse only; Rename remains revision-admissible.
+ * Polymorphic render state for `Settings > Current session`.
+ *
+ * Unavailable renders "No selected session" with no identity/configuration controls.
+ * Available renders Identity (name, Rename, workspace/cwd, Browse, Runner selector),
+ * polymorphic execution behavior (`Responses`: Provider/Model/Reasoning/ServiceTier;
+ * `Acp`: ACP client profile + dynamic `AcpConfigOption` controls), and shared Session behavior
+ * (Questions, Auto-compaction token limit).
  */
 public sealed interface SessionSettingsState {
     public data object Unavailable : SessionSettingsState
 
     /**
-     * [modelOptions] preserves catalog order then appends the current model if absent, deduplicated.
-     * Display stored effort/tier/mode without normalization. Reasoning choices are the fixed known
-     * None/Minimal/Low/Medium/High/XHigh/Max list, tier and questions choices are their enum entries;
-     * these are deliberately not runtime model-capability menus.
+     * For `Responses`, [modelOptions] reflects the bound provider's catalog plus the current model,
+     * deduplicated; for `Acp`, [acpConfigOptions] reflects live or cached ACP client options.
      *
-     * @throws IllegalArgumentException if options repeat or omit the current model.
+     * @throws IllegalArgumentException if [modelOptions] repeats or omits the current `Responses` model.
      */
     public data class Available(
         public val snapshot: SessionSettingsSnapshot,
-        public val modelOptions: List<OpenAiModelId>,
+        public val providerOptions: List<ProviderSummary> = emptyList(),
+        public val modelOptions: List<OpenAiModelId> = emptyList(),
+        public val acpClientOptions: List<AcpClientConfig> = emptyList(),
+        public val acpConfigOptions: List<AcpConfigOption> = emptyList(),
+        public val environmentOptions: List<EnvironmentDescriptor> = emptyList(),
+        public val reconfigureError: String? = null,
     ) : SessionSettingsState {
         init {
             require(modelOptions.distinct().size == modelOptions.size) {
                 "Session Settings model options must be unique."
             }
-            require(snapshot.configuration.model in modelOptions) {
-                "The current Session model must be selectable."
+            val runner = snapshot.settings.runner
+            if (runner is AgentRunnerSettings.Responses) {
+                require(runner.model in modelOptions) {
+                    "The current Session model must be selectable."
+                }
             }
         }
     }
@@ -134,7 +160,6 @@ public class SessionWorkingDirectoryPicker(
 /**
  * Reference-identity rename handle. The exact child owns draft/validation, the parent owns target
  * and dismissal. Render with SessionRenamePopup's Labeled presentation; disposal closes this child.
- * Submission normally returns after revision-checked queue admission, not persistence.
  *
  * @throws IllegalArgumentException if [expectedRevision] is negative.
  */
@@ -147,50 +172,79 @@ public class SessionSettingsRename(
 
 /**
  * Narrow dependencies, not a full RPC/global store. The ViewModel takes ownership of [source] only.
- * [models] is borrowed. Directory factory creates a fresh owned browser or returns null without
- * replacing an existing child. Reporter receives the cwd frozen at command admission, never a
- * newly selected Session's cwd. A null reporter preserves the legacy generic local logging fallback,
- * without logging a settings payload. All interactions are confined to the owner's dispatcher.
+ * [providerCatalogs], [acpClients], [environments], and [defaultNewSessionSettings] are borrowed.
  */
 public data class SessionSettingsDependencies(
     public val source: SessionSettingsDataSource,
-    public val models: StateFlow<List<ModelInfo>>,
-    public val createDirectoryPicker: (String) -> DirectoryPickerViewModel? = { null },
+    public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
+    public val acpClients: StateFlow<List<AcpClientConfig>>? = null,
+    public val environments: StateFlow<List<EnvironmentDescriptor>>? = null,
+    public val defaultNewSessionSettings: StateFlow<KodexNewSessionSettings>? = null,
+    public val createDirectoryPicker: (environmentId: String, currentDirectory: String) -> DirectoryPickerViewModel? = { _, _ -> null },
+    public val createTargetDirectoryPicker: (
+        (
+            initialTarget: WorkspaceTarget,
+            initialDirectory: String,
+            onSelect: suspend (WorkspaceTarget, String) -> Unit,
+        ) -> TargetDirectoryViewModel?
+    )? = null,
     public val reportUnhandledError: ((Throwable, String) -> Unit)? = null,
 )
 
 /**
- * Settings > Session owner, bound to one exact target.
+ * Polymorphic `Settings > Current session` owner, bound to one exact target (`Responses` | `Acp`).
  * Commands are dispatcher-confined and non-suspending admission; closed/stale/unavailable commands
- * do nothing. Frozen revision/configuration/name/cwd enter one FIFO local queue. Source rejection
- * does not imply failure; ordinary asynchronous failures are sent once to the frozen reporter.
- * Cancellation is not reported and stops local pending work, releasing source/children and publishing
- * Unavailable. No optimistic persisted state.
- * Synchronous browser creation failures propagate. Injected reporters must not throw.
- * Creation synchronously projects the initial state and starts one supervised observation/serial
- * command lifetime under the supplied owner scope. Mounting a renderer acquires no second source.
- * Owner cancellation follows close: close children/source and cancel queued CAS/retries, never drain.
+ * do nothing. Frozen commands enter one FIFO local queue.
  */
 public interface SessionSettingsViewModel : AutoCloseable {
     public val state: StateFlow<SessionSettingsState>
     public val directoryPicker: StateFlow<SessionWorkingDirectoryPicker?>
     public val rename: StateFlow<SessionSettingsRename?>
-    /** Admits only the current editable revision; no model capability filtering or auto-correction. */
+
+    /** Updates `Responses.providerId` via `reconfigureAgentExecution` (adapting model when omitted by target catalog). */
+    public fun updateProvider(expectedRevision: Long, providerId: String?): Unit
+
+    /** Updates `Responses.model` via `reconfigureAgentExecution`. */
     public fun updateModel(expectedRevision: Long, model: OpenAiModelId): Unit
-    /** Same admission as updateModel; custom stored values remain displayable. */
+
+    /** Updates `Responses.reasoning.effort` via `reconfigureAgentExecution`. */
     public fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort): Unit
-    /** Same admission as updateModel. */
+
+    /** Updates `Responses.serviceTier` via `reconfigureAgentExecution`. */
     public fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier): Unit
-    /** Same admission as updateModel; changes only the questions field. */
+
+    /** Updates `autoCompactionTokenLimit` (`null` restores automatic default). */
+    public fun updateAutoCompactionTokenLimit(expectedRevision: Long, limit: Long?): Unit
+
+    /** Updates `requestUserInputMode`. */
     public fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode): Unit
 
-    /**
-     * Opens for the current editable revision; null factory result leaves existing children alone.
-     * Successful opening closes any previous directory/rename child.
-     *
-     * @throws CancellationException if the injected browser factory is synchronously cancelled.
-     * @throws Exception if the injected browser factory fails.
-     */
+    /** Switches the session to ACP client [clientConfigId] (or between ACP clients) via `reconfigureAgentExecution`. */
+    public fun selectAcpClient(expectedRevision: Long, clientConfigId: String): Unit
+
+    /** Updates one dynamic ACP config override [optionId] -> [value] via `reconfigureAgentExecution`. */
+    public fun updateAcpConfigOption(expectedRevision: Long, optionId: String, value: String): Unit
+
+    /** Switches the session runner to `Responses` on [environmentId] via `reconfigureAgentExecution`. */
+    public fun switchRunnerToResponses(
+        expectedRevision: Long,
+        environmentId: String,
+        providerId: String? = null,
+        model: OpenAiModelId? = null,
+    ): Unit
+
+    /** Switches the session runner to `Acp` targeting [clientConfigId] via `reconfigureAgentExecution`. */
+    public fun switchRunnerToAcp(expectedRevision: Long, clientConfigId: String): Unit
+
+    /** Explicit atomic execution reconfiguration for `(targetEnvironmentId, targetCwd, targetRunner)`. */
+    public fun reconfigureExecution(
+        expectedRevision: Long,
+        targetEnvironmentId: String,
+        targetCwd: String,
+        targetRunner: AgentRunnerSettings,
+    ): Unit
+
+    /** Opens directory/target picker for the current editable revision. */
     public fun requestWorkingDirectory(expectedRevision: Long): Unit
 
     /** Consumes/closes only the current exact handle without writing. */
@@ -198,19 +252,16 @@ public interface SessionSettingsViewModel : AutoCloseable {
 
     /** Opens an exact rename child for current revision even when configuration is noneditable. */
     public fun requestRename(expectedRevision: Long): Unit
+
     /** Closes only the exact current rename child; stale completion cannot dismiss a replacement. */
     public fun dismissRename(expected: SessionSettingsRename): Boolean
 
-    /**
-     * Disposes unaccepted directory/rename children only, keeping source/catalog observations alive.
-     * Already admitted commands keep running. Renderer removal/page navigation invokes this, not close.
-     */
+    /** Dismisses a visible reconfiguration rejection message. */
+    public fun dismissReconfigureError(): Unit
+
+    /** Disposes unaccepted directory/rename children only, keeping source/catalog observations alive. */
     public fun hidePage(): Unit
 
-    /**
-     * Idempotently rejects edits, disposes all children, closes source, stops observations and
-     * cancels pending CAS/retries (NOT drain). State becomes Unavailable. Does not close models or the
-     * owner scope, and cannot promise rollback of operations already accepted by the backend.
-     */
+    /** Idempotently rejects edits, disposes all children, closes source, and cancels pending commands. */
     override fun close(): Unit
 }

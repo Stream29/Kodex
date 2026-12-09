@@ -8,6 +8,7 @@ import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlError
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
@@ -67,14 +68,16 @@ val postgresUnifiedSettingsPersistenceTest by testSuite(
 
                 // External DB write is picked up by readCandidate + acceptReload.
                 val external = UnifiedSettings(
-                    backend = reopened.current.backend.copy(activeCredentialId = "cred-from-db"),
+                    backend = reopened.current.backend.copy(
+                        toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-from-db"),
+                    ),
                     frontend = reopened.current.frontend,
                 )
                 persistence.save(external)
                 val candidate = store.readCandidate()
-                assertEquals("cred-from-db", candidate.backend.activeCredentialId)
+                assertEquals("cred-from-db", candidate.backend.toolRouting.webSearchProviderId)
                 assertTrue(store.acceptReload(store.current, candidate) { _, _ -> })
-                assertEquals("cred-from-db", store.current.backend.activeCredentialId)
+                assertEquals("cred-from-db", store.current.backend.toolRouting.webSearchProviderId)
 
                 // Read-only Agent SQL role cannot read cloud_settings (contains MCP credentials).
                 val roSql = PostgresAgentSql(fix.database)

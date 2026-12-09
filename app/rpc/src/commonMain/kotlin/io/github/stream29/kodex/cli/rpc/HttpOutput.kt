@@ -1,18 +1,10 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessUtf8
-import io.github.stream29.kodex.openai.AgentMessageInputContent
-import io.github.stream29.kodex.openai.CallToolResult
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.FunctionCallOutputPayload
-import io.github.stream29.kodex.openai.LocalShellAction
-import io.github.stream29.kodex.openai.LocalShellStatus
-import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxFieldBytes
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxFields
@@ -20,7 +12,6 @@ import io.github.stream29.kodex.rpc.models.ActiveTextMaxOutputBytes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.OutputPart
-import io.github.stream29.kodex.rpc.models.OutputPresentation
 import io.github.stream29.kodex.rpc.models.OutputSlot
 import io.github.stream29.kodex.rpc.models.OutputToolKind
 import io.github.stream29.kodex.rpc.models.TextKey
@@ -44,9 +35,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlin.concurrent.Volatile
 
 public actual fun CoroutineScope.openHttpOutput(
@@ -57,7 +45,10 @@ public actual fun CoroutineScope.openHttpOutput(
 ): HttpOutput = HttpOutputImpl(this, agentId, runtime, initialSnapshot, onStateFailure)
 
 internal fun CoroutineScope.projectHttpOutput(
-    agentId: AgentId, runtime: AgentBusiness, initialSnapshot: AgentStateSnapshot, snapshots: Flow<AgentStateSnapshot>,
+    agentId: AgentId,
+    runtime: AgentBusiness,
+    initialSnapshot: AgentStateSnapshot,
+    snapshots: Flow<AgentStateSnapshot>,
 ): HttpOutput = HttpOutputImpl(this, agentId, runtime, initialSnapshot, {}, snapshots)
 
 private class HttpOutputImpl(
@@ -159,7 +150,6 @@ private class HttpOutputImpl(
                 currentEvents = null
                 val fallback = currentSnapshot
                 if (fallback is AgentStateSnapshot.ActiveOutput) {
-                    // Withdraw active text preview references when state observation terminates.
                     currentSnapshot = AgentStateSnapshot.RequestStarted
                     publishLocked()
                 }
@@ -192,7 +182,6 @@ private class HttpOutputImpl(
         val desiredKeysBySlot = HashMap<OutputSlot, OutputPart>(desired.size)
         for (part in desired) desiredKeysBySlot[part.slot] = part
 
-        // Cancel and remove any slot no longer present or whose TextKey/type changed.
         val existingIterator = slots.entries.iterator()
         while (existingIterator.hasNext()) {
             val (slot, model) = existingIterator.next()
@@ -219,7 +208,6 @@ private class HttpOutputImpl(
             }
         }
 
-        // Preserve exact display order from next.parts while keeping running collectors intact.
         val reordered = LinkedHashMap<OutputSlot, SlotModel>(desired.size)
         for (part in desired) {
             val kept = slots[part.slot]
@@ -238,7 +226,6 @@ private class HttpOutputImpl(
                 }
                 reordered[part.slot] = created
                 if (!nonceChanged && created is SlotModel.Text) {
-                    // Clear any replaced prefix in the display stream before new chunks arrive from 0.
                     currentEvents?.emitResetForSlot(next, part.slot)
                 }
             }
@@ -280,7 +267,7 @@ private class HttpOutputImpl(
                         active.buffer.append(chunk)
                         val activeSnapshot = currentSnapshot as? AgentStateSnapshot.ActiveOutput
                         if (activeSnapshot != null) {
-                            emitDeltaLocked(activeSnapshot, active.slot, chunk)
+                            emitDeltaLocked(active.slot, chunk)
                             currentEvents?.updateReplay(buildReplayEventsLocked(activeSnapshot))
                         }
                         publishLocked()
@@ -289,7 +276,6 @@ private class HttpOutputImpl(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
-                // Terminal read rejection / non-retained tail: degrade only this preview field.
                 withContext(NonCancellable) {
                     stateMutex.withLock {
                         if (!closed && currentNonce == nonce) {
@@ -334,37 +320,50 @@ private class HttpOutputImpl(
             is AgentStateSnapshot.ActiveOutput.ToolCall -> {
                 val prevTool = (previous as? AgentStateSnapshot.ActiveOutput.ToolCall)?.presentation
                 if (prevTool != next.presentation) {
-                    if (next.presentation.kind == OutputToolKind.WebSearch && prevTool?.kind == OutputToolKind.WebSearch) {
-                        when (next.presentation.status) {
-                            "starting" -> events.dispatch(ResponsesStreamEvent.WebSearchCallInProgress(next.presentation.identity ?: "", 0L))
-                            "searching" -> events.dispatch(ResponsesStreamEvent.WebSearchCallSearching(next.presentation.identity ?: "", 0L))
-                            "completed" -> events.dispatch(ResponsesStreamEvent.WebSearchCallCompleted(next.presentation.identity ?: "", 0L))
-                            else -> next.toSyntheticAddedItem(slots)?.let { events.dispatch(ResponsesStreamEvent.OutputItemAdded(0L, it)) }
-                        }
+                    val status = next.presentation.status
+                    if (prevTool != null &&
+                        prevTool.kind == next.presentation.kind &&
+                        prevTool.identity == next.presentation.identity &&
+                        prevTool.rawName == next.presentation.rawName &&
+                        status != null
+                    ) {
+                        events.dispatch(
+                            AgentStreamEvent.ToolStatusChanged(
+                                status = status,
+                                summary = next.presentation.summary,
+                            ),
+                        )
                     } else {
-                        next.toSyntheticAddedItem(slots)?.let { events.dispatch(ResponsesStreamEvent.OutputItemAdded(0L, it)) }
+                        events.dispatch(next.toToolCallStarted(slots))
                     }
                 }
             }
             is AgentStateSnapshot.ActiveOutput.Unknown -> {
                 val prevUnknown = (previous as? AgentStateSnapshot.ActiveOutput.Unknown)?.presentation
-                val diagnostic = next.presentation.diagnostic
-                if (prevUnknown != next.presentation && diagnostic != null) {
-                    events.dispatch(ResponsesStreamEvent.Other(diagnostic.payload))
+                if (prevUnknown != next.presentation) {
+                    events.dispatch(
+                        AgentStreamEvent.UnknownItem(
+                            diagnostic = next.presentation.diagnostic?.payload?.toString(),
+                        ),
+                    )
                 }
             }
             is AgentStateSnapshot.ActiveOutput.Message -> {
                 val prevMsg = (previous as? AgentStateSnapshot.ActiveOutput.Message)?.presentation
-                if (prevMsg != next.presentation && next.presentation.role != null) {
-                    next.toSyntheticAddedItem(slots)?.let { events.dispatch(ResponsesStreamEvent.OutputItemAdded(0L, it)) }
+                val role = next.presentation.role
+                if (prevMsg != next.presentation && role != null) {
+                    events.dispatch(AgentStreamEvent.MessageStarted(role = role.toWireRole()))
                 }
             }
             is AgentStateSnapshot.ActiveOutput.AgentMessage -> {
                 val prevAgent = (previous as? AgentStateSnapshot.ActiveOutput.AgentMessage)?.presentation
-                if (prevAgent != next.presentation &&
-                    next.presentation.author != null && next.presentation.recipient != null
-                ) {
-                    next.toSyntheticAddedItem(slots)?.let { events.dispatch(ResponsesStreamEvent.OutputItemAdded(0L, it)) }
+                if (prevAgent != next.presentation) {
+                    events.dispatch(
+                        AgentStreamEvent.AgentMessageStarted(
+                            author = next.presentation.author,
+                            recipient = next.presentation.recipient,
+                        ),
+                    )
                 }
             }
             is AgentStateSnapshot.ActiveOutput.Reasoning -> Unit
@@ -372,73 +371,92 @@ private class HttpOutputImpl(
     }
 
     private fun emitDeltaLocked(
-        snapshot: AgentStateSnapshot.ActiveOutput,
         slot: OutputSlot,
         chunk: String,
     ) {
         val events = currentEvents ?: return
-        val itemId = snapshot.nonce.toString()
         when (slot) {
             is OutputSlot.MessageContent -> events.dispatch(
-                ResponsesStreamEvent.OutputTextDelta(itemId, 0L, slot.contentIndex, chunk),
+                AgentStreamEvent.TextDelta(slot = slot.contentIndex.toString(), delta = chunk),
             )
             is OutputSlot.AgentMessageContent -> events.dispatch(
-                ResponsesStreamEvent.OutputTextDelta(itemId, 0L, slot.contentIndex, chunk),
+                AgentStreamEvent.TextDelta(slot = slot.contentIndex.toString(), delta = chunk),
             )
             is OutputSlot.ReasoningSummary -> events.dispatch(
-                ResponsesStreamEvent.ReasoningSummaryTextDelta(itemId, 0L, chunk, slot.summaryIndex),
+                AgentStreamEvent.ReasoningDelta(slot = slot.summaryIndex.toString(), delta = chunk),
             )
             is OutputSlot.ToolInput -> events.dispatch(
-                ResponsesStreamEvent.ToolCallInputDelta(itemId = itemId, callId = slot.inputKey, delta = chunk),
+                AgentStreamEvent.ToolInputDelta(slot = slot.inputKey, delta = chunk),
             )
         }
     }
 
-    private fun buildReplayEventsLocked(snapshot: AgentStateSnapshot.ActiveOutput): List<ResponsesStreamEvent> {
-        val list = ArrayList<ResponsesStreamEvent>(3)
-        snapshot.toSyntheticAddedItem(slots)?.let { item ->
-            list.add(ResponsesStreamEvent.OutputItemAdded(0L, item))
-        }
-        val itemId = snapshot.nonce.toString()
-        // For slots whose item representation can't carry empty/uninitialized metadata, emit current text parts.
-        if (list.isEmpty()) {
-            for (model in slots.values) {
-                when (val slot = model.slot) {
-                    is OutputSlot.MessageContent -> when (model) {
-                        is SlotModel.Text -> if (model.buffer.isNotEmpty()) {
-                            list.add(ResponsesStreamEvent.OutputTextDone(itemId, 0L, slot.contentIndex, model.buffer.toString()))
-                        }
-                        is SlotModel.ImagePlaceholder -> list.add(
-                            ResponsesStreamEvent.ContentPartAdded(itemId, 0L, slot.contentIndex, ContentItem.InputImage("")),
-                        )
-                        else -> Unit
-                    }
-                    is OutputSlot.AgentMessageContent -> if (model is SlotModel.Text && model.buffer.isNotEmpty()) {
-                        list.add(ResponsesStreamEvent.OutputTextDone(itemId, 0L, slot.contentIndex, model.buffer.toString()))
-                    }
-                    is OutputSlot.ReasoningSummary -> if (model is SlotModel.Text && model.buffer.isNotEmpty()) {
-                        list.add(
-                            ResponsesStreamEvent.ReasoningSummaryTextDone(itemId, 0L, model.buffer.toString(), slot.summaryIndex),
-                        )
-                    }
-                    is OutputSlot.ToolInput -> if (model is SlotModel.Text && model.buffer.isNotEmpty()) {
-                        list.add(ResponsesStreamEvent.ToolCallInputDelta(itemId, slot.inputKey, model.buffer.toString()))
-                    }
+    private fun buildReplayEventsLocked(snapshot: AgentStateSnapshot.ActiveOutput): List<AgentStreamEvent> {
+        val list = ArrayList<AgentStreamEvent>(4)
+        when (snapshot) {
+            is AgentStateSnapshot.ActiveOutput.Message -> {
+                snapshot.presentation.role?.let { role ->
+                    list.add(AgentStreamEvent.MessageStarted(role = role.toWireRole()))
                 }
             }
-        }
-        if (snapshot is AgentStateSnapshot.ActiveOutput.ToolCall && snapshot.presentation.kind == OutputToolKind.WebSearch) {
-            val id = snapshot.presentation.identity ?: ""
-            when (snapshot.presentation.status) {
-                "starting" -> list.add(ResponsesStreamEvent.WebSearchCallInProgress(id, 0L))
-                "searching" -> list.add(ResponsesStreamEvent.WebSearchCallSearching(id, 0L))
-                "completed" -> list.add(ResponsesStreamEvent.WebSearchCallCompleted(id, 0L))
+            is AgentStateSnapshot.ActiveOutput.AgentMessage -> {
+                if (snapshot.presentation.author != null || snapshot.presentation.recipient != null) {
+                    list.add(
+                        AgentStreamEvent.AgentMessageStarted(
+                            author = snapshot.presentation.author,
+                            recipient = snapshot.presentation.recipient,
+                        ),
+                    )
+                }
+            }
+            is AgentStateSnapshot.ActiveOutput.Reasoning -> {
+                list.add(AgentStreamEvent.ReasoningStarted())
+            }
+            is AgentStateSnapshot.ActiveOutput.ToolCall -> {
+                list.add(snapshot.toToolCallStarted(slotsMap = emptyMap()))
+            }
+            is AgentStateSnapshot.ActiveOutput.Unknown -> {
+                list.add(
+                    AgentStreamEvent.UnknownItem(
+                        diagnostic = snapshot.presentation.diagnostic?.payload?.toString(),
+                    ),
+                )
             }
         }
-        if (snapshot is AgentStateSnapshot.ActiveOutput.Unknown) {
-            val diagnostic = snapshot.presentation.diagnostic
-            if (diagnostic != null) {
-                list.add(ResponsesStreamEvent.Other(diagnostic.payload))
+        for (model in slots.values) {
+            when (val slot = model.slot) {
+                is OutputSlot.MessageContent -> when (model) {
+                    is SlotModel.Text -> if (model.buffer.isNotEmpty()) {
+                        list.add(AgentStreamEvent.TextReplace(slot = slot.contentIndex.toString(), text = model.buffer.toString()))
+                    }
+                    is SlotModel.ImagePlaceholder -> list.add(
+                        AgentStreamEvent.TextReplace(slot = slot.contentIndex.toString(), text = "image", isText = false),
+                    )
+                    is SlotModel.EncryptedPlaceholder -> list.add(
+                        AgentStreamEvent.TextReplace(slot = slot.contentIndex.toString(), text = "encrypted", isText = false),
+                    )
+                    is SlotModel.Unavailable -> Unit
+                }
+                is OutputSlot.AgentMessageContent -> when (model) {
+                    is SlotModel.Text -> if (model.buffer.isNotEmpty()) {
+                        list.add(AgentStreamEvent.TextReplace(slot = slot.contentIndex.toString(), text = model.buffer.toString()))
+                    }
+                    is SlotModel.EncryptedPlaceholder -> list.add(
+                        AgentStreamEvent.TextReplace(slot = slot.contentIndex.toString(), text = "encrypted", isText = false),
+                    )
+                    else -> Unit
+                }
+                is OutputSlot.ReasoningSummary -> if (model is SlotModel.Text && model.buffer.isNotEmpty()) {
+                    list.add(
+                        AgentStreamEvent.ReasoningReplace(
+                            slot = slot.summaryIndex.toString(),
+                            text = model.buffer.toString(),
+                        ),
+                    )
+                }
+                is OutputSlot.ToolInput -> if (model is SlotModel.Text && model.buffer.isNotEmpty()) {
+                    list.add(AgentStreamEvent.ToolInputDelta(slot = slot.inputKey, delta = model.buffer.toString()))
+                }
             }
         }
         return list
@@ -468,179 +486,57 @@ private class HttpOutputImpl(
         snapshot: AgentStateSnapshot.ActiveOutput,
         slot: OutputSlot,
     ) {
-        val itemId = snapshot.nonce.toString()
         when (slot) {
-            is OutputSlot.MessageContent,
-            is OutputSlot.AgentMessageContent -> {
-                val index = (slot as? OutputSlot.MessageContent)?.contentIndex
-                    ?: (slot as OutputSlot.AgentMessageContent).contentIndex
-                dispatch(ResponsesStreamEvent.OutputTextDone(itemId, 0L, index, ""))
-            }
-            is OutputSlot.ReasoningSummary -> dispatch(
-                ResponsesStreamEvent.ReasoningSummaryTextDone(itemId, 0L, "", slot.summaryIndex),
+            is OutputSlot.MessageContent -> dispatch(
+                AgentStreamEvent.TextReplace(slot = slot.contentIndex.toString(), text = "", isText = true),
             )
-            is OutputSlot.ToolInput -> {
-                snapshot.toSyntheticAddedItem(slots)?.let { item ->
-                    dispatch(ResponsesStreamEvent.OutputItemAdded(0L, item))
-                }
+            is OutputSlot.AgentMessageContent -> dispatch(
+                AgentStreamEvent.TextReplace(slot = slot.contentIndex.toString(), text = "", isText = true),
+            )
+            is OutputSlot.ReasoningSummary -> dispatch(
+                AgentStreamEvent.ReasoningReplace(slot = slot.summaryIndex.toString(), text = ""),
+            )
+            is OutputSlot.ToolInput -> if (snapshot is AgentStateSnapshot.ActiveOutput.ToolCall) {
+                dispatch(snapshot.toToolCallStarted(slots))
             }
         }
     }
 
-    private fun AgentStateSnapshot.ActiveOutput.toSyntheticAddedItem(
+    private fun AgentStateSnapshot.ActiveOutput.ToolCall.toToolCallStarted(
         slotsMap: Map<OutputSlot, SlotModel>,
-    ): ResponseItem? = when (this) {
-        is AgentStateSnapshot.ActiveOutput.Message -> {
-            val role = presentation.role ?: return null
-            val maxIdx = slotsMap.keys.filterIsInstance<OutputSlot.MessageContent>()
-                .maxOfOrNull { it.contentIndex.toInt() } ?: -1
-            val content = if (maxIdx < 0) emptyList() else (0..maxIdx).map { idx ->
-                when (val m = slotsMap[OutputSlot.MessageContent(idx.toLong())]) {
-                    is SlotModel.ImagePlaceholder -> ContentItem.InputImage("")
-                    is SlotModel.Text -> ContentItem.OutputText(m.buffer.toString())
-                    else -> ContentItem.OutputText("")
-                }
-            }
-            ResponseItem.Message(id = ResponseItemId(nonce.toString()), role = role, content = content)
-        }
-        is AgentStateSnapshot.ActiveOutput.AgentMessage -> {
-            val author = presentation.author ?: return null
-            val recipient = presentation.recipient ?: return null
-            val maxIdx = slotsMap.keys.filterIsInstance<OutputSlot.AgentMessageContent>()
-                .maxOfOrNull { it.contentIndex.toInt() } ?: -1
-            val content = if (maxIdx < 0) emptyList() else (0..maxIdx).map { idx ->
-                when (val m = slotsMap[OutputSlot.AgentMessageContent(idx.toLong())]) {
-                    is SlotModel.EncryptedPlaceholder -> AgentMessageInputContent.EncryptedContent("")
-                    is SlotModel.Text -> AgentMessageInputContent.InputText(m.buffer.toString())
-                    else -> AgentMessageInputContent.InputText("")
-                }
-            }
-            ResponseItem.AgentMessage(
-                id = ResponseItemId(nonce.toString()),
-                author = author,
-                recipient = recipient,
-                content = content,
-            )
-        }
-        is AgentStateSnapshot.ActiveOutput.Reasoning -> {
-            val maxIdx = slotsMap.keys.filterIsInstance<OutputSlot.ReasoningSummary>()
-                .maxOfOrNull { it.summaryIndex.toInt() } ?: -1
-            val summary = if (maxIdx < 0) emptyList() else (0..maxIdx).map { idx ->
-                val m = slotsMap[OutputSlot.ReasoningSummary(idx.toLong())]
-                val text = (m as? SlotModel.Text)?.buffer?.toString().orEmpty()
-                ReasoningItemReasoningSummary.SummaryText(text)
-            }
-            ResponseItem.Reasoning(id = ResponseItemId(nonce.toString()), summary = summary)
-        }
-        is AgentStateSnapshot.ActiveOutput.ToolCall -> {
-            val toolInputText = slotsMap.values
-                .firstOrNull { it.slot is OutputSlot.ToolInput }
-                ?.let { (it as? SlotModel.Text)?.buffer?.toString() }
-                .orEmpty()
-            val (ns, rawToolName) = splitQualifiedName(presentation.rawName)
-            when (presentation.kind) {
-                OutputToolKind.Function -> ResponseItem.FunctionCall(
-                    id = ResponseItemId(nonce.toString()),
-                    name = rawToolName ?: "tool",
-                    namespace = ns,
-                    arguments = toolInputText,
-                    callId = presentation.identity ?: "",
-                )
-                OutputToolKind.Custom -> ResponseItem.CustomToolCall(
-                    id = ResponseItemId(nonce.toString()),
-                    status = presentation.status,
-                    callId = presentation.identity ?: "",
-                    name = rawToolName ?: "tool",
-                    namespace = ns,
-                    input = toolInputText,
-                )
-                OutputToolKind.ClientToolSearch -> ResponseItem.ClientToolSearchCall(
-                    id = ResponseItemId(nonce.toString()),
-                    callId = presentation.identity ?: "",
-                    status = presentation.status,
-                    arguments = JsonObject(emptyMap()),
-                )
-                OutputToolKind.ServerToolSearch -> {
-                    val paths = presentation.summary
-                        ?.takeIf { it.startsWith("Searching cloud tools: ") }
-                        ?.removePrefix("Searching cloud tools: ")
-                        ?.split(", ")
-                        ?.map(::JsonPrimitive)
-                    val args = if (paths != null) JsonObject(mapOf("paths" to JsonArray(paths))) else JsonObject(emptyMap())
-                    ResponseItem.ServerToolSearchCall(
-                        id = presentation.identity?.let(::ResponseItemId),
-                        status = presentation.status,
-                        arguments = args,
-                    )
-                }
-                OutputToolKind.LocalShell -> ResponseItem.LocalShellCall(
-                    id = presentation.identity?.let(::ResponseItemId),
-                    callId = presentation.identity,
-                    status = LocalShellStatus.entries.firstOrNull {
-                        it.name.equals(presentation.status, ignoreCase = true)
-                    } ?: LocalShellStatus.InProgress,
-                    action = LocalShellAction.Exec(command = emptyList()),
-                )
-                OutputToolKind.WebSearch -> ResponseItem.WebSearchCall(
-                    id = presentation.identity?.let(::ResponseItemId),
-                    status = presentation.status,
-                )
-                OutputToolKind.ImageGeneration -> ResponseItem.ImageGenerationCall(
-                    id = presentation.identity?.let(::ResponseItemId),
-                    status = presentation.status ?: "streaming",
-                    result = "",
-                )
-                OutputToolKind.FunctionOutput -> ResponseItem.FunctionCallOutput(
-                    callId = presentation.identity ?: "",
-                    output = FunctionCallOutputPayload.fromText(""),
-                )
-                OutputToolKind.McpOutput -> ResponseItem.McpToolCallOutput(
-                    callId = presentation.identity ?: "",
-                    output = CallToolResult(content = emptyList()),
-                )
-                OutputToolKind.CustomOutput -> ResponseItem.CustomToolCallOutput(
-                    callId = presentation.identity ?: "",
-                    output = FunctionCallOutputPayload.fromText(""),
-                )
-                OutputToolKind.ClientToolSearchOutput -> ResponseItem.ClientToolSearchOutput(
-                    callId = presentation.identity ?: "",
-                    status = presentation.status ?: "streaming",
-                    tools = emptyList(),
-                )
-                OutputToolKind.ServerToolSearchOutput -> ResponseItem.ServerToolSearchOutput(
-                    id = presentation.identity?.let(::ResponseItemId),
-                    status = presentation.status ?: "streaming",
-                    tools = emptyList(),
-                )
-                OutputToolKind.AdditionalTools -> ResponseItem.AdditionalTools(
-                    id = presentation.identity?.let(::ResponseItemId),
-                    role = "",
-                    tools = emptyList(),
-                )
-                OutputToolKind.Other -> null
-            }
-        }
-        is AgentStateSnapshot.ActiveOutput.Unknown -> null
+    ): AgentStreamEvent.ToolCallStarted {
+        val initialInput = slotsMap.values
+            .firstOrNull { it.slot is OutputSlot.ToolInput }
+            ?.let { (it as? SlotModel.Text)?.buffer?.toString() }
+            ?.takeIf { it.isNotEmpty() }
+        return AgentStreamEvent.ToolCallStarted(
+            callId = presentation.identity,
+            name = presentation.rawName ?: "tool",
+            kind = presentation.kind.toWireKind(),
+            summary = presentation.summary,
+            status = presentation.status,
+            initialInput = initialInput,
+        )
     }
 }
 
 @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
 private class ActiveOutputEventFlow(
     private val stateMutex: Mutex,
-) : SharedFlow<ResponsesStreamEvent> {
+) : SharedFlow<AgentStreamEvent> {
     @Volatile
-    private var latestReplay: List<ResponsesStreamEvent> = emptyList()
-    private val subscribers = LinkedHashSet<Channel<ResponsesStreamEvent>>()
+    private var latestReplay: List<AgentStreamEvent> = emptyList()
+    private val subscribers = LinkedHashSet<Channel<AgentStreamEvent>>()
     private var closed = false
 
-    override val replayCache: List<ResponsesStreamEvent>
+    override val replayCache: List<AgentStreamEvent>
         get() = latestReplay
 
-    fun updateReplay(events: List<ResponsesStreamEvent>) {
+    fun updateReplay(events: List<AgentStreamEvent>) {
         latestReplay = events
     }
 
-    fun dispatch(event: ResponsesStreamEvent) {
+    fun dispatch(event: AgentStreamEvent) {
         if (closed) return
         val iterator = subscribers.iterator()
         while (iterator.hasNext()) {
@@ -656,8 +552,8 @@ private class ActiveOutputEventFlow(
         subscribers.clear()
     }
 
-    override suspend fun collect(collector: FlowCollector<ResponsesStreamEvent>): Nothing {
-        val channel = Channel<ResponsesStreamEvent>(capacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    override suspend fun collect(collector: FlowCollector<AgentStreamEvent>): Nothing {
+        val channel = Channel<AgentStreamEvent>(capacity = 256, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         val (initial, alreadyClosed) = stateMutex.withLock {
             val snap = latestReplay
             if (!closed) subscribers.add(channel)
@@ -680,14 +576,28 @@ private class ActiveOutputEventFlow(
     }
 }
 
-private fun splitQualifiedName(rawName: String?): Pair<String?, String?> {
-    if (rawName.isNullOrBlank()) return null to null
-    val dot = rawName.indexOf('.')
-    return if (dot > 0 && dot < rawName.length - 1) {
-        rawName.substring(0, dot) to rawName.substring(dot + 1)
-    } else {
-        null to rawName
-    }
+private fun MessageRole.toWireRole(): String = when (this) {
+    MessageRole.User -> "user"
+    MessageRole.Developer -> "developer"
+    MessageRole.Assistant -> "assistant"
+    MessageRole.Tool -> "tool"
+}
+
+private fun OutputToolKind.toWireKind(): String? = when (this) {
+    OutputToolKind.Function -> "function"
+    OutputToolKind.Custom -> "custom"
+    OutputToolKind.ClientToolSearch -> "client_tool_search"
+    OutputToolKind.ServerToolSearch -> "server_tool_search"
+    OutputToolKind.LocalShell -> "local_shell"
+    OutputToolKind.WebSearch -> "web_search"
+    OutputToolKind.ImageGeneration -> "image_generation"
+    OutputToolKind.FunctionOutput -> "function_output"
+    OutputToolKind.McpOutput -> "mcp_output"
+    OutputToolKind.CustomOutput -> "custom_output"
+    OutputToolKind.ClientToolSearchOutput -> "client_tool_search_output"
+    OutputToolKind.ServerToolSearchOutput -> "server_tool_search_output"
+    OutputToolKind.AdditionalTools -> "additional_tools"
+    OutputToolKind.Other -> null
 }
 
 internal fun AgentStateSnapshot.toLegacyAgentStateValue(): AgentStateValue = when (this) {
@@ -706,7 +616,7 @@ internal fun AgentStateSnapshot.toLegacyAgentStateValue(): AgentStateValue = whe
     is AgentStateSnapshot.ActiveOutput.Unknown -> AgentStateValue.RequestResponse.Unknown(nonce)
 }
 
-private fun AgentStateSnapshot.toDisplayState(events: SharedFlow<ResponsesStreamEvent>?): KodexAgentStateValue = when (this) {
+private fun AgentStateSnapshot.toDisplayState(events: SharedFlow<AgentStreamEvent>?): KodexAgentStateValue = when (this) {
     AgentStateSnapshot.Empty -> KodexAgentStateValue.Empty
     AgentStateSnapshot.UserMessage -> KodexAgentStateValue.UserMessage
     AgentStateSnapshot.AssistantMessage -> KodexAgentStateValue.AssistantMessage

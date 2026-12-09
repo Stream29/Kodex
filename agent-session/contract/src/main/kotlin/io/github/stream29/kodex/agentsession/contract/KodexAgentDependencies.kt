@@ -3,9 +3,13 @@ package io.github.stream29.kodex.agentsession.contract
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
+import io.github.stream29.kodex.agentruntime.contract.AcpTurnDriver
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
@@ -30,9 +34,12 @@ public class KodexAgentDependencies(
     public val clock: Clock = Clock.System,
     public val turnStore: TurnStore? = null,
     public val toolSetFactory: ((state: KodexAgentState, dependencies: KodexAgentDependencies, invocationId: String, environmentId: String) -> Pair<List<Tool>, UnifiedExecClient>?)? = null,
+    public val acpDriverFactory: ((state: KodexAgentState, dependencies: KodexAgentDependencies) -> AcpTurnDriver?)? = null,
     public val remoteContextProvider: (suspend (agentId: AgentId, environmentId: String, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
     public val additionalToolSpecs: List<ToolSpec> = emptyList(),
     public val registeredEnvironmentNames: () -> Map<String, String> = { emptyMap() },
+    public val providerResolver: (suspend (providerId: String?) -> ProviderExecutionTarget?)? = null,
+    public val modelResolver: ((providerId: String?, model: OpenAiModelId) -> ModelInfo)? = null,
 ) : AutoCloseable {
     /**
      * Stops higher-level consumers before closing the OpenAI client they use.

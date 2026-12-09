@@ -8,12 +8,14 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
+            api(project(":acp-contract"))
             api(project(":app-component-composer-viewmodel"))
             api(project(":app-component-runtime-configuration-viewmodel"))
             api(project(":app-component-history-index-viewmodel"))
             api(project(":app-component-request-user-input-viewmodel"))
             api(project(":agent-storage-clean-models"))
             api(project(":app-component-history-viewmodel"))
+            api(project(":app-rpc-protocol"))
             api(project(":env-control-protocol"))
             api(project(":openai-models"))
             api(project(":rpc-models"))

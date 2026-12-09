@@ -4,8 +4,24 @@ package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.TokenUsage
+import io.github.stream29.kodex.openai.TokenUsageInputDetails
+import io.github.stream29.kodex.openai.TokenUsageOutputDetails
+import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
@@ -13,32 +29,22 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.RequestUserInputMode
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.openai.TokenUsage
-import io.github.stream29.kodex.openai.TokenUsageInputDetails
-import io.github.stream29.kodex.openai.TokenUsageOutputDetails
-import io.github.stream29.kodex.openai.UpdatePlanArgs
-import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val agentCommitSerializationTest by testSuite {
-    test("all commit types round-trip wireName, SerialName, and AgentCommitFamily") {
+    test("all 34 commit types round-trip wireName, SerialName, and AgentCommitFamily") {
         val expected = mapOf(
             AgentCommitType.UserMessage to ("user_message" to AgentCommitFamily.Index),
             AgentCommitType.AssistantMessageCommentary to ("assistant_message_commentary" to AgentCommitFamily.Index),
@@ -48,24 +54,26 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.EventAskUser to ("event_ask_user" to AgentCommitFamily.Index),
             AgentCommitType.EventSchedule to ("event_schedule" to AgentCommitFamily.Index),
             AgentCommitType.EventTerminalExited to ("event_terminal_exited" to AgentCommitFamily.Work),
-            AgentCommitType.EventAcpSessionStopped to ("event_acp_session_stopped" to AgentCommitFamily.Work),
             AgentCommitType.EventSubagentCreated to ("event_subagent_created" to AgentCommitFamily.Index),
             AgentCommitType.EventSubagentCompleted to ("event_subagent_completed" to AgentCommitFamily.Index),
             AgentCommitType.ToolCommandExecution to ("tool_command_execution" to AgentCommitFamily.Work),
             AgentCommitType.ToolAwaitEvent to ("tool_await_event" to AgentCommitFamily.Work),
             AgentCommitType.ToolPatch to ("tool_patch" to AgentCommitFamily.Work),
             AgentCommitType.ToolReadMedia to ("tool_read_media" to AgentCommitFamily.Work),
-            AgentCommitType.ToolJson to ("tool_json" to AgentCommitFamily.Work),
-            AgentCommitType.ToolText to ("tool_text" to AgentCommitFamily.Work),
-            AgentCommitType.ToolCustom to ("tool_custom" to AgentCommitFamily.Work),
+            AgentCommitType.ToolSetCwd to ("tool_set_cwd" to AgentCommitFamily.Work),
+            AgentCommitType.FallbackJsonTool to ("fallback_json_tool" to AgentCommitFamily.Work),
+            AgentCommitType.AcpToolCall to ("acp_tool_call" to AgentCommitFamily.Work),
             AgentCommitType.ToolInvalidCall to ("tool_invalid_call" to AgentCommitFamily.Work),
             AgentCommitType.ToolServerSearch to ("tool_server_search" to AgentCommitFamily.Work),
             AgentCommitType.ToolHostedWebSearch to ("tool_hosted_web_search" to AgentCommitFamily.Work),
             AgentCommitType.ToolHostedImageGeneration to ("tool_hosted_image_generation" to AgentCommitFamily.Work),
             AgentCommitType.Reasoning to ("reasoning" to AgentCommitFamily.Work),
             AgentCommitType.PlanUpdate to ("plan_update" to AgentCommitFamily.Index),
+            AgentCommitType.AcpPlanUpdate to ("acp_plan_update" to AgentCommitFamily.Index),
             AgentCommitType.CompactionReplay to ("compaction_replay" to AgentCommitFamily.Index),
-            AgentCommitType.LlmRequestMetaLegacy to ("llm_request_meta_legacy" to AgentCommitFamily.LlmRequestMeta),
+            AgentCommitType.SummaryCompaction to ("summary_compaction" to AgentCommitFamily.Index),
+            AgentCommitType.TurnAborted to ("turn_aborted" to AgentCommitFamily.Index),
+            AgentCommitType.LlmRequestMetaUsage to ("llm_request_meta_usage" to AgentCommitFamily.LlmRequestMeta),
             AgentCommitType.LlmRequestMetaInitialization to ("llm_request_meta_initialization" to AgentCommitFamily.LlmRequestMeta),
             AgentCommitType.LlmRequestMetaCompaction to ("llm_request_meta_compaction" to AgentCommitFamily.LlmRequestMeta),
             AgentCommitType.LlmRequestMetaResponse to ("llm_request_meta_response" to AgentCommitFamily.LlmRequestMeta),
@@ -73,6 +81,7 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.UnstableSnapshot to ("unstable_snapshot" to AgentCommitFamily.Unstable),
             AgentCommitType.AskUserSnapshot to ("ask_user_snapshot" to AgentCommitFamily.AskUser),
         )
+        assertEquals(34, AgentCommitType.entries.size)
         assertEquals(AgentCommitType.entries.toSet(), expected.keys)
         for ((type, spec) in expected) {
             val (wireName, family) = spec
@@ -86,32 +95,6 @@ val agentCommitSerializationTest by testSuite {
         val unphasedAssistant = StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = null)
         assertEquals(AgentCommitType.AssistantMessageFinal, unphasedAssistant.commitType)
         assertEquals(null, (AgentCommitType.AssistantMessageFinal.decodePayloadJson(unphasedAssistant.encodePayloadJson()) as StableAssistantMessage).phase)
-    }
-
-    test("ACP stop round-trips as a work commit and steerable with a model-readable notice") {
-        val event = StableAcpSessionStoppedEvent(
-            acpSessionId = 5,
-            turnId = "turn-1",
-            stopReason = "end_turn",
-            timestamp = Instant.parse("2026-12-06T00:00:00Z"),
-        )
-        val wire = """{"type":"event_acp_session_stopped","acp_session_id":5,"turn_id":"turn-1","stop_reason":"end_turn","timestamp":"2026-12-06T00:00:00Z"}"""
-        val type = AgentCommitType.EventAcpSessionStopped
-        assertEquals(type, event.commitType)
-        assertTrue(type in AgentCommitType.TurnStartBoundaryTypes)
-        assertEquals(event, type.decodePayloadJson(wire))
-        assertEquals(event, Json.decodeFromString(AgentCommit.Steerable.serializer(), wire))
-        val withSummary = event.copy(summary = "Done.")
-        assertEquals(withSummary, type.decodePayloadJson(withSummary.encodePayloadJson()))
-        val steer = Json.encodeToString(AgentCommit.Steerable.serializer(), withSummary)
-        assertEquals(withSummary, Json.decodeFromString(AgentCommit.Steerable.serializer(), steer))
-        assertEquals(
-            listOf(ResponseItem.Message(
-                role = MessageRole.User,
-                content = listOf(ContentItem.InputText("ACP session #5 stopped turn turn-1: end_turn\nDone.")),
-            )),
-            withSummary.toResponseHistoryItems(),
-        )
     }
 
     test("terminal work and steerable payloads require a nonblank single-line name") {
@@ -137,44 +120,61 @@ val agentCommitSerializationTest by testSuite {
         assertEquals(true, type in AgentCommitType.WorkTypes)
         assertEquals(emptySet(), AgentCommitType.IndexTypes.intersect(AgentCommitType.WorkTypes))
         assertEquals(true, AgentCommitType.EventSchedule in AgentCommitType.CompactionRetainedTypes)
+        assertEquals(true, AgentCommitType.AcpPlanUpdate in AgentCommitType.CompactionRetainedTypes)
         assertEquals(false, type in AgentCommitType.CompactionRetainedTypes)
     }
 
-    test("agent settings serialize cwd as a string and use their declared defaults") {
+    test("agent settings serialize environmentId, cwd, and polymorphic runner cleanly") {
         for (rawCwd in listOf("/workspace/project", "C:\\", "\\\\server\\share\\repo", "//server/share/repo", "/dir with spaces/a")) {
             val settings = KodexAgentSettings(
-                model = OpenAiModelId("test-model"),
+                environmentId = "env-local",
                 cwd = rawCwd,
+                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
             )
             val encoded = OpenAiJsonCodec
                 .encodeToJsonElement(KodexAgentSettings.serializer(), settings)
                 .jsonObject
             assertEquals(JsonPrimitive(rawCwd), encoded["cwd"])
+            assertEquals(JsonPrimitive("env-local"), encoded["environmentId"])
             assertEquals(
                 settings,
                 OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded),
             )
         }
 
-        val decoded = OpenAiJsonCodec.decodeFromJsonElement(
+        val acpSettings = KodexAgentSettings(
+            environmentId = "env-mac",
+            cwd = "/repo",
+            name = "ACP Task",
+            runner = AgentRunnerSettings.Acp(
+                clientConfigId = "agy-mac",
+                configOverrides = mapOf("model" to "claude"),
+                externalSessionId = "ext-123",
+            ),
+        )
+        val encodedAcp = OpenAiJsonCodec.encodeToString(KodexAgentSettings.serializer(), acpSettings)
+        assertEquals(acpSettings, OpenAiJsonCodec.decodeFromString(KodexAgentSettings.serializer(), encodedAcp))
+
+        val decoded = OpenAiJsonCodec.decodeFromString(
             KodexAgentSettings.serializer(),
-            JsonObject(mapOf("model" to JsonPrimitive("test-model"))),
+            """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model"}}""",
         )
         assertEquals(".", decoded.cwd)
         assertEquals(RequestUserInputMode.AskUser, decoded.requestUserInputMode)
     }
 
-    test("settings without reasoning or effort retain medium defaults and serialize service tiers") {
+    test("responses runner retains reasoning medium defaults and serializes service tiers") {
         for (source in listOf(
-            """{"model":"test-model"}""",
-            """{"model":"test-model","reasoning":{}}""",
-            """{"model":"test-model","reasoning":{"effort":"low"}}""",
+            """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model"}}""",
+            """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model","reasoning":{}}}""",
+            """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model","reasoning":{"effort":"low"}}}""",
         )) {
             val settings = OpenAiJsonCodec.decodeFromString(KodexAgentSettings.serializer(), source)
             val encoded = OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), settings)
+            val runnerObj = encoded.jsonObject["runner"]!!.jsonObject
             assertEquals(
                 JsonPrimitive(if ("low" in source) "low" else "medium"),
-                encoded.jsonObject["reasoning"]!!.jsonObject["effort"],
+                runnerObj["reasoning"]!!.jsonObject["effort"],
             )
             assertEquals(settings, OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded))
         }
@@ -187,28 +187,34 @@ val agentCommitSerializationTest by testSuite {
                 ServiceTier.Flex to "flex",
                 ServiceTier.Ultrafast to "ultrafast",
             )) {
-                val settings = KodexAgentSettings(OpenAiModelId("original"), serviceTier = tier)
+                val settings = KodexAgentSettings(
+                    environmentId = "env-1",
+                    runner = AgentRunnerSettings.Responses(
+                        model = OpenAiModelId("original"),
+                        serviceTier = tier,
+                    ),
+                )
                 val encoded = codec.encodeToJsonElement(KodexAgentSettings.serializer(), settings)
                 if (tier != ServiceTier.Default) {
-                    assertEquals(JsonPrimitive(wireValue), encoded.jsonObject["serviceTier"])
+                    assertEquals(JsonPrimitive(wireValue), encoded.jsonObject["runner"]!!.jsonObject["serviceTier"])
                 }
                 assertEquals(settings, codec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded))
             }
-            assertEquals(
-                ServiceTier.Default,
-                codec.decodeFromString<KodexAgentSettings>("""{"model":"fixture"}""").serviceTier,
+            val decoded = codec.decodeFromString<KodexAgentSettings>(
+                """{"environmentId":"env-1","runner":{"type":"responses","model":"fixture"}}""",
             )
+            assertEquals(ServiceTier.Default, assertIs<AgentRunnerSettings.Responses>(decoded.runner).serviceTier)
         }
     }
 
     test("stored settings use only the canonical name") {
-        val oldJson = """{"model":"test-model","threadName":"old"}"""
+        val oldJson = """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model"},"threadName":"old"}"""
         val legacy = AgentCommitType.SettingsSnapshot.decodePayloadJson(oldJson) as KodexAgentSettings
         assertEquals("", legacy.name)
         assertEquals(
             "new",
             (AgentCommitType.SettingsSnapshot.decodePayloadJson(
-                """{"model":"test-model","name":"new","threadName":"old"}""",
+                """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model"},"name":"new","threadName":"old"}""",
             ) as KodexAgentSettings).name,
         )
         val named = legacy.copy(name = "canonical")
@@ -218,7 +224,7 @@ val agentCommitSerializationTest by testSuite {
         assertEquals("", OpenAiJsonCodec.decodeFromString(KodexAgentSettings.serializer(), oldJson).name)
     }
 
-    test("llm request meta snapshots round-trip across all four subtypes and preserve type discriminator") {
+    test("llm request meta snapshots round-trip across all four subtypes and enforce contextWindowTokens") {
         val response = LlmRequestMeta.Response(
             totalTokens = 9_007_199_254_740_993L,
             elapsedNanoseconds = 200_000_000L,
@@ -246,7 +252,8 @@ val agentCommitSerializationTest by testSuite {
             ),
         )
         val snapshots = listOf<LlmRequestMeta>(
-            LlmRequestMeta.Legacy(0),
+            LlmRequestMeta.Usage(totalTokens = 1200, contextWindowTokens = 200_000),
+            LlmRequestMeta.Usage(totalTokens = 0, contextWindowTokens = null),
             LlmRequestMeta.Initialization(0),
             LlmRequestMeta.Compaction(10),
             response,
@@ -257,6 +264,8 @@ val agentCommitSerializationTest by testSuite {
             assertEquals(snapshot, OpenAiJsonCodec.decodeFromString(LlmRequestMeta.serializer(), payload))
             assertEquals(snapshot, OpenAiJsonCodec.decodeFromString(AgentCommit.serializer(), payload))
         }
+        assertFailsWith<IllegalArgumentException> { LlmRequestMeta.Usage(totalTokens = 10, contextWindowTokens = 0) }
+        assertFailsWith<IllegalArgumentException> { LlmRequestMeta.Usage(totalTokens = 10, contextWindowTokens = -5) }
 
         val missing = Json.decodeFromString<LlmRequestMeta>(
             """{"type":"llm_request_meta_response","total_tokens":0,"elapsed_ns":1000000,"output_tokens":0}""",
@@ -277,15 +286,16 @@ val agentCommitSerializationTest by testSuite {
         }
     }
 
-    test("all agent commit families round-trip through native AgentCommit polymorphism and payload helpers") {
+    test("all agent commit families including S0 new types round-trip cleanly") {
         val sampleArgs = RequestUserInputArgs(
             questions = listOf(
-                RequestUserInputQuestion(id = "q1", header = "H", question = "Continue?"),
+                RequestUserInputQuestion(id = "q1", header = "H", question = "Continue?", isMultiSelect = true),
             ),
         )
         val sampleResponse = RequestUserInputResponse(
             answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))),
         )
+        val samplePlan = UpdatePlanArgs("step", listOf(PlanItemArg("Do work", StepStatus.InProgress)))
         val commits: List<AgentCommit> = listOf(
             StableUserMessage(listOf(ContentItem.InputText("hi"))),
             StableAskUserEvent(askId = AskId(1), arguments = sampleArgs, response = sampleResponse),
@@ -295,18 +305,48 @@ val agentCommitSerializationTest by testSuite {
             StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer),
             StableAssistantMessage(listOf(ContentItem.OutputText("legacy")), phase = null),
             StableContextCompaction(encryptedContent = "compacted"),
+            StableSummaryCompaction(summary = "Handed off summary", retainedItems = listOf(StableAcpPlanUpdate(samplePlan))),
+            StablePlanUpdate(callId = "p1", arguments = samplePlan, result = StablePlanUpdateResult.Failure("interrupted")),
+            StableAcpPlanUpdate(arguments = samplePlan),
+            StableTurnAborted(reason = TurnAbortReason.Interrupted, message = "connection lost", rawStopReason = "disconnected"),
             StableReasoning(ResponseItem.Reasoning(ResponseItemId("r1"), emptyList())),
+            StableSetCwd(
+                callId = "c_cwd",
+                target = SetCwdWorkspace("env-1", "/repo"),
+                result = StableSetCwdResult.Success(SetCwdWorkspace("env-1", "/"), SetCwdWorkspace("env-1", "/repo")),
+            ),
+            StableAcpToolCall(
+                toolCallId = "acp-1",
+                title = "Read file",
+                kind = "read",
+                status = "completed",
+                summary = "Read README.md",
+                rawInput = buildJsonObject { put("path", "README.md") },
+            ),
+            StableFallbackJsonTool(
+                callId = "fb-1",
+                name = "legacy_tool",
+                arguments = buildJsonObject { put("k", "v") },
+                result = buildJsonObject { put("ok", true) },
+                success = true,
+            ),
             StableAwait(
                 callId = "call_await",
                 arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(4)), name = "Wait for server exit"),
                 result = StableAwaitEventResult.Output(AwaitEventOutput(Instant.parse("2026-11-15T10:00:00Z"))),
             ),
-            KodexAgentSettings(model = OpenAiModelId("gpt-5")),
+            KodexAgentSettings(
+                environmentId = "env-1",
+                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("gpt-5")),
+            ),
             LlmRequestMeta.Initialization(0),
+            LlmRequestMeta.Usage(42, contextWindowTokens = 128_000),
             LlmRequestMeta.Response(42, elapsedNanoseconds = 10_000_000L, outputTokens = 6),
             UnstableSnapshot(
                 listOf(
-                    PendingPlanUpdate("c1", null, UpdatePlanArgs("plan", emptyList())),
+                    PendingPlanUpdate("c1", null, samplePlan),
+                    PendingSetCwd("c_cwd", null, "mac:/repo"),
+                    PendingAcpToolCall("acp-2", "Run tests", status = "in_progress"),
                     PendingAwait("c2", null, AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(4)), name = "Wait for server exit")),
                 ),
             ),
@@ -317,6 +357,7 @@ val agentCommitSerializationTest by testSuite {
                         questions = sampleArgs,
                         answer = AskUserAnswer(sampleResponse, Instant.parse("2026-11-15T10:01:00Z")),
                         createdAt = Instant.parse("2026-11-15T10:00:00Z"),
+                        deliveryMode = AskUserDeliveryMode.SynchronousCli,
                     ),
                 ),
             ),

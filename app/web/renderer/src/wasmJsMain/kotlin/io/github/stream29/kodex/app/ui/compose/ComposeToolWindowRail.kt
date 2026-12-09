@@ -18,7 +18,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.LocalInputModeManager
@@ -44,21 +48,34 @@ internal fun ComposeToolWindowRail(
     active: ToolWindowId?,
     onToggle: (ToolWindowId) -> Unit,
     modifier: Modifier = Modifier,
+    itemFocusRequester: (ToolWindowId) -> FocusRequester? = { null },
 ) {
     val colors = MaterialTheme.colorScheme
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
-    val indicatorAlignment = if ((side == ToolWindowSide.Left) == isLtr) Alignment.CenterStart else Alignment.CenterEnd
+    val outerOnStart = (side == ToolWindowSide.Left) == isLtr
+    val indicatorAlignment = if (outerOnStart) Alignment.CenterStart else Alignment.CenterEnd
+    val hairline = colors.outlineVariant.copy(alpha = 0.55f)
     Column(
-        modifier.width(40.dp).fillMaxHeight().background(colors.surfaceContainer).padding(top = 4.dp),
+        modifier.width(40.dp).fillMaxHeight().background(colors.surfaceContainer)
+            .drawBehind {
+                val stroke = 1.dp.toPx()
+                val x = if (outerOnStart) size.width - stroke / 2f else stroke / 2f
+                drawLine(hairline, Offset(x, 0f), Offset(x, size.height), strokeWidth = stroke)
+            }
+            .padding(top = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        for (id in ToolWindowId.entries) {
-            if (id.side != side) continue
+        val ordered = when (side) {
+            ToolWindowSide.Left -> listOf(ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules)
+            ToolWindowSide.Right -> listOf(ToolWindowId.SessionConfig, ToolWindowId.HistoryIndex, ToolWindowId.TerminalSessions)
+        }
+        for (id in ordered) {
             val label = when (id) {
                 ToolWindowId.Sessions -> "Sessions"
                 ToolWindowId.Tasks -> "Tasks"
                 ToolWindowId.Schedules -> "Schedules"
+                ToolWindowId.SessionConfig -> "Session Config"
                 ToolWindowId.HistoryIndex -> "History Index"
                 ToolWindowId.TerminalSessions -> "Terminal"
             }
@@ -66,14 +83,22 @@ internal fun ComposeToolWindowRail(
                 ToolWindowId.Sessions -> ToolWindowIcon.Sessions
                 ToolWindowId.Tasks -> ToolWindowIcon.Tasks
                 ToolWindowId.Schedules -> ToolWindowIcon.Schedules
+                ToolWindowId.SessionConfig -> ToolWindowIcon.SessionConfig
                 ToolWindowId.HistoryIndex -> ToolWindowIcon.History
                 ToolWindowId.TerminalSessions -> ToolWindowIcon.Terminal
             }
+            val itemModifier = itemFocusRequester(id)?.let { Modifier.focusRequester(it) } ?: Modifier
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                ToolWindowIconButton(label, icon, { onToggle(id) }, size = 36.dp, selected = id == active)
+                ToolWindowIconButton(
+                    label, icon, { onToggle(id) },
+                    modifier = itemModifier,
+                    size = 32.dp,
+                    selected = id == active,
+                    tooltipSide = side,
+                )
                 if (id == active) {
-                    Box(Modifier.align(indicatorAlignment).width(2.dp).height(18.dp)
-                        .background(colors.primary, RoundedCornerShape(1.dp)))
+                    Box(Modifier.align(indicatorAlignment).width(2.5.dp).height(18.dp)
+                        .background(colors.primary, RoundedCornerShape(2.dp)))
                 }
             }
         }
@@ -88,6 +113,7 @@ internal fun ToolWindowIconButton(
     modifier: Modifier = Modifier,
     size: Dp = 32.dp,
     selected: Boolean? = null,
+    tooltipSide: ToolWindowSide? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -104,7 +130,7 @@ internal fun ToolWindowIconButton(
             role = Role.Button, onClick = onClick,
         )
     }
-    ToolWindowTooltip(label) {
+    ToolWindowTooltip(label, tooltipSide) {
         Box(
             modifier.size(size).clip(shape)
                 .background(when {
@@ -134,9 +160,18 @@ internal fun ToolWindowIconButton(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ToolWindowTooltip(label: String, content: @Composable () -> Unit) {
+internal fun ToolWindowTooltip(
+    label: String,
+    side: ToolWindowSide? = null,
+    content: @Composable () -> Unit,
+) {
+    val anchor = when (side) {
+        ToolWindowSide.Left -> TooltipAnchorPosition.End
+        ToolWindowSide.Right -> TooltipAnchorPosition.Start
+        null -> TooltipAnchorPosition.Above
+    }
     TooltipBox(
-        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(anchor),
         tooltip = { PlainTooltip { Text(label) } },
         state = rememberTooltipState(),
         focusable = false,
@@ -163,6 +198,32 @@ internal enum class ToolWindowIcon(val vector: ImageVector) {
         curveTo(2.5f, 5.9f, 5.9f, 2.5f, 10f, 2.5f)
         close()
         moveTo(10f, 6f); lineTo(10f, 10f); lineTo(13f, 12f)
+    }),
+    SessionConfig(toolWindowVector("Session Config") {
+        moveTo(3.5f, 6f); lineTo(6f, 6f)
+        moveTo(9.5f, 6f); lineTo(16.5f, 6f)
+        moveTo(7.75f, 4.25f)
+        curveTo(8.72f, 4.25f, 9.5f, 5.03f, 9.5f, 6f)
+        curveTo(9.5f, 6.97f, 8.72f, 7.75f, 7.75f, 7.75f)
+        curveTo(6.78f, 7.75f, 6f, 6.97f, 6f, 6f)
+        curveTo(6f, 5.03f, 6.78f, 4.25f, 7.75f, 4.25f)
+        close()
+        moveTo(3.5f, 10f); lineTo(11f, 10f)
+        moveTo(14.5f, 10f); lineTo(16.5f, 10f)
+        moveTo(12.75f, 8.25f)
+        curveTo(13.72f, 8.25f, 14.5f, 9.03f, 14.5f, 10f)
+        curveTo(14.5f, 10.97f, 13.72f, 11.75f, 12.75f, 11.75f)
+        curveTo(11.78f, 11.75f, 11f, 10.97f, 11f, 10f)
+        curveTo(11f, 9.03f, 11.78f, 8.25f, 12.75f, 8.25f)
+        close()
+        moveTo(3.5f, 14f); lineTo(7f, 14f)
+        moveTo(10.5f, 14f); lineTo(16.5f, 14f)
+        moveTo(8.75f, 12.25f)
+        curveTo(9.72f, 12.25f, 10.5f, 13.03f, 10.5f, 14f)
+        curveTo(10.5f, 14.97f, 9.72f, 15.75f, 8.75f, 15.75f)
+        curveTo(7.78f, 15.75f, 7f, 14.97f, 7f, 14f)
+        curveTo(7f, 13.03f, 7.78f, 12.25f, 8.75f, 12.25f)
+        close()
     }),
     History(toolWindowVector("History Index") {
         moveTo(6f, 5f); lineTo(17f, 5f)

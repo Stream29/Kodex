@@ -5,7 +5,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -125,7 +124,6 @@ private fun AgentCommit.Steerable.previewText(): String = when (this) {
     is StableAskUserEvent -> "Answer for ask #$askId"
     is StableScheduleEvent -> "Schedule #$scheduleId: ${description.singleLine()}"
     is StableSubagentCompletedEvent -> notice
-    is StableAcpSessionStoppedEvent -> "ACP session #$acpSessionId stopped: ${stopReason.singleLine()}"
     is StableTerminalExitedEvent ->
         "Terminal ${name.takeIf(String::isNotBlank) ?: "#$sessionId"} exited ($exitCode): ${command.singleLine()}"
 }.ifBlank { "[empty message]" }

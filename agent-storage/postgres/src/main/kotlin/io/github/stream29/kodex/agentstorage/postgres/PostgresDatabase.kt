@@ -38,6 +38,10 @@ public class PostgresDatabase internal constructor(
     public val ioDispatcher: CoroutineDispatcher
         get() = virtualThreadDispatcher
 
+    /** App-role JDBC DataSource for direct SQL stores sharing this pool. */
+    public val jdbcDataSource: javax.sql.DataSource
+        get() = appDataSource
+
     public val hasReadOnlyPool: Boolean
         get() = readOnlyDataSource != null
 

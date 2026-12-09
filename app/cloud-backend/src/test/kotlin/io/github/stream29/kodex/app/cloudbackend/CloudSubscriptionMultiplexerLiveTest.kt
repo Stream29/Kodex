@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -12,7 +13,6 @@ import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
-import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -20,11 +20,15 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionTarget
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
 import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.rpc.models.UpdateSubscriptionStreamRequest
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
@@ -82,7 +86,7 @@ private fun testStreams(
     stateFlow: MutableStateFlow<AgentStateSnapshot>,
     fastCounterOpened: AtomicInteger? = null,
 ): Map<String, RegisteredBusinessStream<*, *, *>> = listOf<RegisteredBusinessStream<*, *, *>>(
-    RegisteredBusinessStream(GlobalBusinessRoutes.getModelsFlow) { _, _ ->
+    RegisteredBusinessStream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ ->
         flow { emit(emptyList()); awaitCancellation() }
     },
     RegisteredBusinessStream(GlobalBusinessRoutes.getEnvironmentsFlow) { _, _ ->
@@ -94,7 +98,7 @@ private fun testStreams(
     RegisteredBusinessStream(GlobalBusinessRoutes.getSessionGroupNonceFlow) { _, g ->
         flow { emit(g.cwd.orEmpty().length.toLong() + 100L); awaitCancellation() }
     },
-    RegisteredBusinessStream(AcpBusinessRoutes.streamCatalogNonce) { _, _ ->
+    RegisteredBusinessStream(GlobalBusinessRoutes.unifiedSessionCatalogNonce) { _, _ ->
         fastCounterOpened?.incrementAndGet()
         flow {
             var tick = 1L
@@ -104,15 +108,35 @@ private fun testStreams(
             }
         }
     },
-    RegisteredBusinessStream(AcpBusinessRoutes.followText) { p, _ ->
+    RegisteredBusinessStream(AgentBusinessRoutes.awaitAskUserAnswer) { p, _ ->
         flow {
-            if (p.textKey == "AAAAAAAAAAAAAAAAAAAAAQ") return@flow
-            if (p.textKey == "AAAAAAAAAAAAAAAAAAAAAg") {
-                emit("x".repeat(GlobalBusinessRoutes.openSubscriptionStream.budget.responseBytes))
-                return@flow
+            when (p.askId.value) {
+                1 -> return@flow
+                2 -> {
+                    emit(
+                        RequestUserInputResponse(
+                            mapOf("q" to RequestUserInputAnswer(listOf("x".repeat(GlobalBusinessRoutes.openSubscriptionStream.budget.responseBytes)))),
+                        ),
+                    )
+                    return@flow
+                }
+                else -> {
+                    emit(RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("ACP-")))))
+                    emit(RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("流完成")))))
+                }
             }
-            emit("ACP-")
-            emit("流完成")
+        }
+    },
+    RegisteredBusinessStream(GlobalBusinessRoutes.followEnvironmentTerminalOutput) { p, _ ->
+        flow {
+            emit(
+                EnvironmentTerminalFollowChunk(
+                    ref = p.ref,
+                    text = "ok",
+                    nextOffset = 2uL,
+                    status = io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus.Running,
+                ),
+            )
         }
     },
     RegisteredBusinessStream(AgentBusinessRoutes.getStateFlow) { p, _ ->
@@ -162,7 +186,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                 configure = { configureCloudJetty(); connector { host = "127.0.0.1"; port = 0 } },
             ) {
                 routing {
-                    get("/api/models") {
+                    get("/api/providers/catalogs") {
                         val reqId = call.request.headers[HttpHeaders.XRequestId] ?: UUID.randomUUID().toString()
                         call.response.header(HttpHeaders.XRequestId, reqId)
                         call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
@@ -251,7 +275,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                         }
                         add(launch {
                             openStreamTerminations[9].complete(runCatching {
-                                http.snapshots(GlobalBusinessRoutes.getModelsFlow, Unit, Unit)
+                                http.snapshots(GlobalBusinessRoutes.getProviderCatalogsFlow, Unit, Unit)
                                     .collect { modelsReady.complete(it.size) }
                             }.exceptionOrNull())
                         })
@@ -278,33 +302,36 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                             assertEquals(1, subscriptions.snapshot().open)
                             assertEquals(0, subscriptions.snapshot().pending)
 
-                            // Schedules, ACP catalog, and ACP FiniteStream (non-empty and empty) share the same SSE stream.
+                            // Schedules, unified catalog, and FiniteStream (non-empty and empty) share the same SSE stream.
                             assertEquals(
                                 listOf(emptyList()),
                                 http.snapshots(GlobalBusinessRoutes.getSchedulesFlow, Unit, Unit).take(1).toList(),
                             )
-                            assertTrue(http.snapshots(AcpBusinessRoutes.streamCatalogNonce, Unit, Unit).first() >= 1L)
+                            assertTrue(http.snapshots(GlobalBusinessRoutes.unifiedSessionCatalogNonce, Unit, Unit).first() >= 1L)
                             assertEquals(
-                                listOf("ACP-", "流完成"),
+                                listOf(
+                                    RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("ACP-")))),
+                                    RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("流完成")))),
+                                ),
                                 http.snapshots(
-                                    AcpBusinessRoutes.followText,
-                                    BusinessParameters.AcpText("AAAAAAAAAAAAAAAAAAAAAA"),
+                                    AgentBusinessRoutes.awaitAskUserAnswer,
+                                    BusinessParameters.Ask(AgentId(37), AskId(0)),
                                     Unit,
                                 ).toList(),
                             )
                             assertEquals(
                                 emptyList(),
                                 http.snapshots(
-                                    AcpBusinessRoutes.followText,
-                                    BusinessParameters.AcpText("AAAAAAAAAAAAAAAAAAAAAQ"),
+                                    AgentBusinessRoutes.awaitAskUserAnswer,
+                                    BusinessParameters.Ask(AgentId(37), AskId(1)),
                                     Unit,
                                 ).toList(),
                             )
 
                             val limited = runCatching {
                                 http.snapshots(
-                                    AcpBusinessRoutes.followText,
-                                    BusinessParameters.AcpText("AAAAAAAAAAAAAAAAAAAAAg"),
+                                    AgentBusinessRoutes.awaitAskUserAnswer,
+                                    BusinessParameters.Ask(AgentId(37), AskId(2)),
                                     Unit,
                                 ).toList()
                             }.exceptionOrNull()
@@ -313,21 +340,18 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                                 assertIs<BusinessCallFailure.Reported>(assertIs<BusinessCallException>(limited).failure).error.code,
                             )
 
-                            // Invalid Opaque128 token in AcpText is rejected by server spec.url.decode with INVALID_REQUEST.
+                            // Invalid Opaque128 token in Output is rejected before dispatch by url.encode.
                             val badToken = runCatching {
                                 http.snapshots(
-                                    AcpBusinessRoutes.followText,
-                                    BusinessParameters.AcpText("not-opaque-128"),
+                                    AgentBusinessRoutes.followText,
+                                    BusinessParameters.Output(AgentId(37), 1L, TextKey("not-opaque-128"), 0u),
                                     Unit,
                                 ).toList()
                             }.exceptionOrNull()
-                            assertEquals(
-                                BusinessErrorCode.INVALID_REQUEST,
-                                assertIs<BusinessCallFailure.Reported>(assertIs<BusinessCallException>(badToken).failure).error.code,
-                            )
+                            assertIs<IllegalArgumentException>(badToken)
 
                             // Unary HTTP call runs cleanly without deadlocking on the 3-connection pool.
-                            assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.getModels, Unit, Unit))
+                            assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.getProviderCatalogs, Unit, Unit))
 
                             // Isolated SubError for missing agent does not disturb active streams.
                             val subErr = runCatching {
@@ -394,11 +418,23 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
             val finiteRuns = AtomicInteger(0)
             val modelsRuns = AtomicInteger(0)
             val streams = mapOf<String, RegisteredBusinessStream<*, *, *>>(
-                AcpBusinessRoutes.followText.id to RegisteredBusinessStream(AcpBusinessRoutes.followText) { _, _ ->
-                    finiteRuns.incrementAndGet()
-                    flow { emit("once") }
+                GlobalBusinessRoutes.followEnvironmentTerminalOutput.id to RegisteredBusinessStream(GlobalBusinessRoutes.followEnvironmentTerminalOutput) { p, _ ->
+                    flow {
+                        emit(
+                            EnvironmentTerminalFollowChunk(
+                                ref = p.ref,
+                                text = "ok",
+                                nextOffset = 2uL,
+                                status = io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus.Running,
+                            ),
+                        )
+                    }
                 },
-                GlobalBusinessRoutes.getModelsFlow.id to RegisteredBusinessStream(GlobalBusinessRoutes.getModelsFlow) { _, _ ->
+                AgentBusinessRoutes.awaitAskUserAnswer.id to RegisteredBusinessStream(AgentBusinessRoutes.awaitAskUserAnswer) { _, _ ->
+                    finiteRuns.incrementAndGet()
+                    flow { emit(RequestUserInputResponse(emptyMap())) }
+                },
+                GlobalBusinessRoutes.getProviderCatalogsFlow.id to RegisteredBusinessStream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ ->
                     modelsRuns.incrementAndGet()
                     flow { emit(emptyList()); awaitCancellation() }
                 },
@@ -426,21 +462,21 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
             try {
                 withTimeout(5.seconds) {
                     assertFalse(session.reconcileFromRedis { null })
-                    // 1. Handcrafted invalid Opaque128 textKey is rejected by server spec.url.decode with INVALID_REQUEST.
+                    // 1. Handcrafted invalid Opaque128 terminal ref is rejected by server spec.url.decode with INVALID_REQUEST.
                     val badItem = BusinessSubscriptionItem(
                         subId = 1L,
                         requestId = "req-bad-key",
                         target = BusinessSubscriptionTarget(
-                            routeId = AcpBusinessRoutes.followText.id,
-                            path = mapOf("textKey" to "invalid_non_opaque_key!!"),
+                            routeId = GlobalBusinessRoutes.followEnvironmentTerminalOutput.id,
+                            path = mapOf("ref" to "invalid_non_opaque_key!!"),
                         ),
                     )
                     val finiteItem = BusinessSubscriptionItem(
                         subId = 2L,
                         requestId = "req-finite",
                         target = BusinessSubscriptionTarget(
-                            routeId = AcpBusinessRoutes.followText.id,
-                            path = mapOf("textKey" to "AAAAAAAAAAAAAAAAAAAAAA"),
+                            routeId = AgentBusinessRoutes.awaitAskUserAnswer.id,
+                            path = mapOf("agentId" to "37", "askId" to "1"),
                         ),
                     )
                     session.reconcileFromRedis {
@@ -461,7 +497,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                     val modelsItem = BusinessSubscriptionItem(
                         subId = 3L,
                         requestId = "req-models",
-                        target = BusinessSubscriptionTarget(routeId = GlobalBusinessRoutes.getModelsFlow.id),
+                        target = BusinessSubscriptionTarget(routeId = GlobalBusinessRoutes.getProviderCatalogsFlow.id),
                     )
                     session.reconcileFromRedis {
                         RedisDesiredSnapshot(
@@ -643,7 +679,7 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                         // Keep a high-frequency stream (every 40ms) continuously busy so Node A never enters idle timeout!
                         val busyFrames = AtomicInteger(0)
                         val busyJob = launch {
-                            http.snapshots(AcpBusinessRoutes.streamCatalogNonce, Unit, Unit).collect {
+                            http.snapshots(GlobalBusinessRoutes.unifiedSessionCatalogNonce, Unit, Unit).collect {
                                 busyFrames.incrementAndGet()
                             }
                         }
@@ -654,7 +690,7 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                                 // Dynamic G83 routed to node B wakes node A via Redis Pub/Sub.
                                 assertEquals(
                                     listOf(emptyList()),
-                                    http.snapshots(GlobalBusinessRoutes.getModelsFlow, Unit, Unit).take(1).toList(),
+                                    http.snapshots(GlobalBusinessRoutes.getProviderCatalogsFlow, Unit, Unit).take(1).toList(),
                                 )
                                 assertTrue(nodeBUpdates.get() >= 1)
 

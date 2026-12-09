@@ -3,10 +3,10 @@ package io.github.stream29.kodex.cli.newsession
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.test.*
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
-import io.github.stream29.kodex.app.session.contract.CreatedSession
 import io.github.stream29.kodex.cli.rpc.RpcNewSessionSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -55,7 +55,7 @@ val newSessionViewModelTest by testSuite {
             val sibling = draft()
             try {
                 sibling.composer.update("still usable")
-                val persisted = assertIs<CreatedSession.BuiltIn>(sibling.submit(sibling.composer.state.value.revision)).session
+                val persisted = assertNotNull(sibling.submit(sibling.composer.state.value.revision))
                 assertSame(persisted, sessions.open(persisted.rootAgentId))
             } finally { sibling.close() }
         }
@@ -85,7 +85,7 @@ val newSessionViewModelTest by testSuite {
                 val child = draft.runtimeConfiguration
                 assertSame(child, draft.runtimeConfiguration)
                 assertSame(global.models, draft.models)
-                child.updateModelConfiguration(OpenAiModelId("selected"), ReasoningEffort.Max, ServiceTier.Fast)
+                child.updateModelConfiguration(null, OpenAiModelId("selected"), ReasoningEffort.Max, ServiceTier.Fast)
                 child.updateRequestUserInputMode(RequestUserInputMode.NoQuestion)
                 val changed = page.state.first {
                     it.settings.model == OpenAiModelId("selected") &&
@@ -94,7 +94,7 @@ val newSessionViewModelTest by testSuite {
                 assertEquals(ReasoningEffort.Max, changed.settings.reasoningEffort)
                 assertEquals(ServiceTier.Fast, changed.settings.serviceTier)
                 draft.settings.first {
-                    it.model == OpenAiModelId("selected") &&
+                    (it.runner as? AgentRunnerSettings.Responses)?.model == OpenAiModelId("selected") &&
                         it.requestUserInputMode == RequestUserInputMode.NoQuestion && it.cwd == cwd
                 }
                 assertEquals("retained", draft.composer.state.value.text)
@@ -107,8 +107,9 @@ val newSessionViewModelTest by testSuite {
                 page.updateRequestUserInputMode(afterTier.revision, RequestUserInputMode.AskUser)
                 page.state.first { it.settings.requestUserInputMode == RequestUserInputMode.AskUser }
                 draft.settings.first {
-                    it.model == OpenAiModelId("from-settings") && it.reasoning.effort == ReasoningEffort.High &&
-                        it.serviceTier == ServiceTier.Ultrafast && it.requestUserInputMode == RequestUserInputMode.AskUser
+                    val runner = it.runner as? AgentRunnerSettings.Responses
+                    runner?.model == OpenAiModelId("from-settings") && runner.reasoning.effort == ReasoningEffort.High &&
+                        runner.serviceTier == ServiceTier.Ultrafast && it.requestUserInputMode == RequestUserInputMode.AskUser
                 }
                 assertEquals(cwd, draft.settings.value.cwd)
                 assertEquals(original, persisted.settings.value)
@@ -130,10 +131,13 @@ val newSessionViewModelTest by testSuite {
                 draft.updateModel(OpenAiModelId("shared-model"))
                 global.settings.first { it.newSession.model == OpenAiModelId("shared-model") }
                 val revision = draft.composer.update("first message")
-                val first = assertIs<CreatedSession.BuiltIn>(draft.submit(revision)).session
+                val first = assertNotNull(draft.submit(revision))
                 assertSame(first, sessions.open(first.rootAgentId))
                 assertEquals("Session ${first.rootAgentId}", first.settings.value.name)
-                assertEquals(OpenAiModelId("shared-model"), first.settings.value.model)
+                assertEquals(
+                    OpenAiModelId("shared-model"),
+                    assertIs<AgentRunnerSettings.Responses>(first.settings.value.runner).model,
+                )
                 assertEquals(tmpDir, first.settings.value.cwd)
                 assertEquals("", draft.composer.state.value.text)
                 draft.settings.first { it.cwd == root.toString() }
@@ -142,7 +146,7 @@ val newSessionViewModelTest by testSuite {
                 val next = draft.composer.update("second message")
                 assertNull(draft.submit(revision))
                 assertEquals("second message", draft.composer.state.value.text)
-                val second = assertIs<CreatedSession.BuiltIn>(draft.submit(next)).session
+                val second = assertNotNull(draft.submit(next))
                 assertNotEquals(first.rootAgentId, second.rootAgentId)
                 assertEquals(root.toString(), second.settings.value.cwd)
                 assertEquals(2, services.global.getSessionCatalog(true).size)
@@ -164,7 +168,7 @@ val newSessionViewModelTest by testSuite {
                 draft.settings.first { it.cwd == tmpDir }
 
                 val rev = draft.composer.update("run on remote mac")
-                val created = assertIs<CreatedSession.BuiltIn>(draft.submit(rev)).session
+                val created = assertNotNull(draft.submit(rev))
                 assertEquals(fixtureDaemon, services.global.getSessionEnvironmentId(created.rootAgentId))
                 assertEquals(fixtureDaemon, created.environmentId.value)
                 assertEquals(fixtureDaemon, assertNotNull(created.rootAgent.value).environmentId.value)

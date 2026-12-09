@@ -37,7 +37,7 @@ val agentStateHardCutoverTest by testSuite {
     } asContextForEach {
         test("factory loading failure cancels its child and preserves borrowed resources") {
             val backing = InMemoryKodexAgentStorage(
-                KodexAgentSettings(OpenAiModelId("test")),
+                testResponsesSettings(model = OpenAiModelId("test")),
             )
             val failure = IllegalStateException("injected latest read failure")
             val storage = object : MutableKodexAgentStorage by backing {
@@ -71,7 +71,7 @@ val agentStateHardCutoverTest by testSuite {
         test("appended user messages use final versus commentary turn boundaries") {
             for (phase in listOf(MessagePhase.FinalAnswer, MessagePhase.Commentary)) {
                 val storage = InMemoryKodexAgentStorage(
-                    KodexAgentSettings(OpenAiModelId("test")),
+                    testResponsesSettings(model = OpenAiModelId("test")),
                 )
                 val agent = KodexAgentState(mockOpenAiClient(), storage)
                 agent.appendUserMessage(listOf(ContentItem.InputText("first")))
@@ -96,7 +96,7 @@ val agentStateHardCutoverTest by testSuite {
 
         test("compaction checkpoint preserves settings accepted during its wait") {
             val storage = InMemoryKodexAgentStorage(
-                KodexAgentSettings(OpenAiModelId("test"), name = "before"),
+                testResponsesSettings(model = OpenAiModelId("test"), name = "before"),
             )
             val entered = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()

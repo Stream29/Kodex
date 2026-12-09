@@ -31,6 +31,7 @@ val globalSettingsGroupingTest by testSuite {
                     ),
                 )
                 override fun setEnabled(enabled: Boolean) {}
+                override fun setProviderId(providerId: String?) {}
                 override fun setModel(model: OpenAiModelId?) {}
                 override fun setReasoningEffort(reasoningEffort: ReasoningEffort) {}
                 override fun dismissFailure() {}

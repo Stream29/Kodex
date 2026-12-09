@@ -30,7 +30,7 @@ public data class StablePatch(
     public val itemId: ResponseItemId? = null,
     public val diff: Patch,
     public val result: StablePatchToolExecutionResult,
-) : WorkCommit, AgentCommit.CompletedTool {
+) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             ResponseItem.CustomToolCall(

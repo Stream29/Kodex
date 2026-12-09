@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
@@ -760,7 +761,13 @@ private class ActiveTextHttpFixture(
     suspend fun root(): AgentId {
         val id = repo.create(activeTextEnv.value)
         repo.open(id).runtime.modify {
-            it.initialize(KodexAgentSettings(model = activeTextModel, cwd = fixture.root.toString()))
+            it.initialize(
+                KodexAgentSettings(
+                    environmentId = activeTextEnv.value,
+                    cwd = fixture.root.toString(),
+                    runner = AgentRunnerSettings.Responses(model = activeTextModel),
+                ),
+            )
         }
         return id
     }

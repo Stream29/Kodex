@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.agentschedule.contract
 
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.datetime.TimeZone
@@ -51,32 +50,21 @@ public interface ScheduleRepository {
 
     /**
      * Creates and persists a one-shot (`cron == null`) or recurring 5-field cron schedule
-     * targeting [target], updating [nextTriggerAt].
+     * targeting root session [agentId], updating [nextTriggerAt].
      *
      * @throws IllegalArgumentException if [cron] is non-null and not a valid 5-field cron expression.
+     * @throws NonRootScheduleTargetException if [agentId] is a child agent.
      */
-    public suspend fun create(
-        target: ScheduleTarget,
-        triggerAt: Instant,
-        cron: String? = null,
-        description: String,
-        createdAt: Instant = Clock.System.now(),
-    ): ScheduleRecord
-
-    /** Creates a schedule targeting a built-in agent. */
     public suspend fun create(
         agentId: AgentId,
         triggerAt: Instant,
         cron: String? = null,
         description: String,
         createdAt: Instant = Clock.System.now(),
-    ): ScheduleRecord = create(ScheduleTarget.BuiltInAgent(agentId), triggerAt, cron, description, createdAt)
+    ): ScheduleRecord
 
-    /** Lists active schedules targeting [target], ordered ascending by `(triggerAt, scheduleId)`. */
-    public suspend fun list(target: ScheduleTarget): List<ScheduleRecord>
-
-    /** Lists active schedules targeting a built-in agent. */
-    public suspend fun list(agentId: AgentId): List<ScheduleRecord> = list(ScheduleTarget.BuiltInAgent(agentId))
+    /** Lists active schedules targeting [agentId], ordered ascending by `(triggerAt, scheduleId)`. */
+    public suspend fun list(agentId: AgentId): List<ScheduleRecord>
 
     /** Returns the schedule with [scheduleId], or `null` if it does not exist. */
     public suspend fun get(scheduleId: Long): ScheduleRecord?
@@ -117,9 +105,6 @@ public interface ScheduleRepository {
 
     /** Deletes [scheduleId], returning `true` if it existed. */
     public suspend fun delete(scheduleId: Long): Boolean
-
-    /** Removes all schedules for the ACP session while its deletion is serialized by the session service. */
-    public suspend fun deleteForAcpSession(acpSessionId: AcpSessionId)
 }
 
 /**

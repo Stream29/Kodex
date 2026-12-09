@@ -30,6 +30,7 @@ public val ReservedMcpServerNames: Set<String> = setOf(
     "hook",
     "tool",
     "auth",
+    "provider",
     "settings",
 )
 

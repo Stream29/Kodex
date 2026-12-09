@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
+import io.github.stream29.kodex.app.history.contract.defaultHistoryCanRevertAndForkState
 import io.github.stream29.kodex.app.history.contract.defaultHistoryEnvironmentNamesState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
@@ -19,4 +20,5 @@ public expect fun createAgentHistoryViewModel(
     ownerScope: CoroutineScope,
     running: StateFlow<Boolean>,
     environmentNames: StateFlow<Map<String, String>> = defaultHistoryEnvironmentNamesState(),
+    canRevertAndFork: StateFlow<Boolean> = defaultHistoryCanRevertAndForkState(),
 ): AgentHistoryViewModel

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -11,7 +12,12 @@ import kotlin.test.assertEquals
 val kodexRequestProjectionTest by testSuite {
     test("default cache key follows thread only and overrides remain untouched") {
         for (override in listOf(null, "", " ", "explicit")) {
-            val settings = KodexAgentSettings(OpenAiModelId("test"), promptCacheKey = override)
+            val settings = testResponsesSettings(
+                runner = AgentRunnerSettings.Responses(
+                    model = OpenAiModelId("test"),
+                    promptCacheKey = override,
+                ),
+            )
             for (thread in listOf("thread-a", "thread-b")) {
                 for (window in listOf("0", "1")) {
                     for (kind in listOf("turn", "compaction")) {
@@ -23,7 +29,7 @@ val kodexRequestProjectionTest by testSuite {
                         val encoded = OpenAiJsonCodec.encodeToJsonElement(ResponsesApiRequest.serializer(), request).jsonObject
                         assertEquals(override ?: thread, request.promptCacheKey)
                         assertEquals(JsonPrimitive(override ?: thread), encoded["prompt_cache_key"])
-                        assertEquals(override, settings.promptCacheKey)
+                        assertEquals(override, settings.responsesRunner.promptCacheKey)
                     }
                 }
             }

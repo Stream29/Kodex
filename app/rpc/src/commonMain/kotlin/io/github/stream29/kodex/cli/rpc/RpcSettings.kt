@@ -3,18 +3,20 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.application.contract.SidebarWidthRequests
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
-import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.Job
@@ -29,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -53,16 +56,43 @@ internal suspend fun <T, F> SuspendMutableStateFlow<T>.editField(
 
 public actual class RpcGlobalSettings private constructor(
     public actual val settings: SuspendMutableStateFlow<BackendSettings>,
-    public actual val models: StateFlow<List<ModelInfo>>,
-    public actual val credentials: StateFlow<List<CloudOpenAiCredentialSummary>>,
-    public actual val authentication: StateFlow<SettingsAuthenticationState>,
-    public actual val usage: StateFlow<SettingsAccountUsageState>,
+    public actual val providers: StateFlow<List<ProviderSummary>>,
+    public actual val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     public actual val mcp: StateFlow<List<McpManagedServerState>>,
     public actual val environments: StateFlow<List<EnvironmentDescriptor>>,
     internal val frontend: RpcFrontendSettings,
     private val widths: MutableStateFlow<SidebarWidthRequests>,
+    private val localScope: CoroutineScope,
     private val owner: Job,
 ) : AutoCloseable {
+    public actual val models: StateFlow<List<ModelInfo>> = providerCatalogs.projectState { catalogs ->
+        catalogs
+            .filter { ProviderCapability.Llm in it.provider.capabilities }
+            .flatMap { it.models }
+            .distinctBy { it.slug }
+    }
+    private val mutableAcpClients = MutableStateFlow<List<AcpClientConfig>?>(null)
+    /** Null until ACP client configs have been loaded at least once. */
+    internal val acpClientsOrNull: StateFlow<List<AcpClientConfig>?> = mutableAcpClients.asStateFlow()
+    internal val acpClients: StateFlow<List<AcpClientConfig>> = acpClientsOrNull.projectState { it.orEmpty() }
+
+    internal fun updateAcpClients(clients: List<AcpClientConfig>) {
+        mutableAcpClients.value = clients
+    }
+
+    internal fun refreshAcpClientsAsync(rpc: GlobalRpc) {
+        if (!owner.isActive) return
+        localScope.launch {
+            try {
+                mutableAcpClients.value = rpc.listAcpClientConfigs()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Keep last observed list on auxiliary refresh failure.
+            }
+        }
+    }
+
     internal val requestedSidebarWidths = widths.asStateFlow()
     public actual val sidebarWidths: StateFlow<Pair<Int, Int>> = WholeColumnWidths(requestedSidebarWidths)
     private val mutableOperationFailure = MutableStateFlow(false)
@@ -112,21 +142,44 @@ public actual class RpcGlobalSettings private constructor(
             val local = CoroutineScope(scope.coroutineContext + owner)
             try {
                 val settings = local.resilientRpcStateIn("Settings", rpc::getSettings, rpc::getSettingsFlow, notifications)
-                val models = local.resilientRpcStateIn("Models", rpc::getModels, rpc::getModelsFlow, notifications)
-                val credentials = local.resilientRpcStateIn("Credentials", rpc::listOpenAiCredentials, rpc::getOpenAiCredentialsFlow, notifications)
-                val auth = local.resilientRpcStateIn("OpenAI authentication", rpc::getAuthentication, rpc::getAuthenticationFlow, notifications)
-                val usage = local.resilientRpcStateIn("Account usage", rpc::getAccountUsage, rpc::getAccountUsageFlow, notifications)
+                val providers = local.resilientRpcStateIn("Providers", rpc::listProviders, rpc::getProvidersFlow, notifications)
+                val providerCatalogs = local.resilientRpcStateIn(
+                    "Provider catalogs",
+                    rpc::getProviderCatalogs,
+                    rpc::getProviderCatalogsFlow,
+                    notifications,
+                )
                 val mcp = local.resilientRpcStateIn("MCP servers", rpc::getMcpServers, rpc::getMcpServersFlow, notifications)
                 val environments = local.resilientRpcStateIn("Environments", rpc::getEnvironments, rpc::getEnvironmentsFlow, notifications)
                 val frontend = RpcFrontendSettings.open(rpc, local, notifications)
                 val initialWidth = (applicationWidth / 4).toDouble()
                 val widths = MutableStateFlow(SidebarWidthRequests(initialWidth, initialWidth))
                 return RpcGlobalSettings(
-                    settings.asSuspendMutableStateFlow { expect, update ->
+                    settings = settings.asSuspendMutableStateFlow { expect, update ->
                         owner.ensureActive()
                         rpc.compareAndSetSettings(expect, update)
-                    }, models, credentials, auth, usage, mcp, environments, frontend, widths, owner,
-                )
+                    },
+                    providers = providers,
+                    providerCatalogs = providerCatalogs,
+                    mcp = mcp,
+                    environments = environments,
+                    frontend = frontend,
+                    widths = widths,
+                    localScope = local,
+                    owner = owner,
+                ).also { instance ->
+                    local.launch {
+                        environments.collect {
+                            try {
+                                instance.updateAcpClients(rpc.listAcpClientConfigs())
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                // Auxiliary ACP client inventory refresh never fails global settings.
+                            }
+                        }
+                    }
+                }
             } catch (error: Throwable) {
                 owner.cancel()
                 throw error

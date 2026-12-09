@@ -12,8 +12,40 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlin.time.Clock
 import kotlin.time.Instant
+
+/** Inclusive commit-index interval passed to [KodexAgentStorage.summarizeWorkIntervals]. */
+@Serializable
+public data class WorkIntervalRange(
+    @SerialName("start_index")
+    public val startIndex: Int,
+    @SerialName("end_index")
+    public val endIndex: Int,
+) {
+    init {
+        require(startIndex >= 0 && endIndex >= startIndex) {
+            "Invalid WorkIntervalRange: $startIndex..$endIndex."
+        }
+    }
+
+    public fun toIntRange(): IntRange = startIndex..endIndex
+}
+
+/** Aggregated work-commit metadata for one [WorkIntervalRange] without decoding payloads. */
+@Serializable
+public data class WorkIntervalSummary(
+    @SerialName("first_index")
+    public val firstIndex: Int? = null,
+    @SerialName("last_index")
+    public val lastIndex: Int? = null,
+    @SerialName("item_count")
+    public val itemCount: Int = 0,
+    @SerialName("last_created_at")
+    public val lastCreatedAt: Instant? = null,
+)
 
 /**
  * Optimistic concurrency frontier for one agent's persisted commit log.
@@ -91,6 +123,38 @@ public interface KodexAgentStorage {
         types: Set<AgentCommitType> = AgentCommitType.All,
         limit: Int = Int.MAX_VALUE,
     ): List<IndexedAgentCommit>
+
+    /**
+     * Summarizes [AgentCommitType.WorkTypes] commits across multiple [ranges] in one batch
+     * without decoding work payloads, returning one [WorkIntervalSummary] per input range.
+     */
+    public suspend fun summarizeWorkIntervals(
+        ranges: List<WorkIntervalRange>,
+    ): List<WorkIntervalSummary> =
+        ranges.map { range ->
+            val intRange = range.toIntRange()
+            val count = countCommitsIn(intRange, AgentCommitType.WorkTypes)
+            if (count <= 0) {
+                WorkIntervalSummary()
+            } else {
+                val firstWork = getFirstCommitsIn(intRange, AgentCommitType.WorkTypes, limit = 1).firstOrNull()
+                val lastWork = if (count == 1) {
+                    firstWork
+                } else {
+                    getLastCommitsIn(intRange, AgentCommitType.WorkTypes, limit = 1).lastOrNull()
+                }
+                if (firstWork == null || lastWork == null) {
+                    WorkIntervalSummary()
+                } else {
+                    WorkIntervalSummary(
+                        firstIndex = firstWork.index,
+                        lastIndex = lastWork.index,
+                        itemCount = count,
+                        lastCreatedAt = lastWork.createdAt,
+                    )
+                }
+            }
+        }
 }
 
 /** Mutable form of [KodexAgentStorage]. */

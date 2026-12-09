@@ -27,6 +27,7 @@ public actual suspend fun CoroutineScope.httpCachedAgentStorage(
         { nonce, from, to, types -> historyRead { runtime.countCommitsIn(agentId, nonce, from, to, types) } },
         { nonce, from, to, types, limit -> historyRead { runtime.getFirstCommitsIn(agentId, nonce, from, to, types, limit) } },
         { nonce, from, to, types, limit -> historyRead { runtime.getLastCommitsIn(agentId, nonce, from, to, types, limit) } },
+        { nonce, ranges -> historyRead { runtime.summarizeWorkIntervals(agentId, nonce, ranges) } },
     ),
 )
 
@@ -43,6 +44,7 @@ public actual fun CoroutineScope.httpCachedAgentStorage(
         { n, from, to, types -> pageRead { runtime.countCommitsIn(agentId, n, from, to, types) } },
         { n, from, to, types, limit -> pageRead { runtime.getFirstCommitsIn(agentId, n, from, to, types, limit) } },
         { n, from, to, types, limit -> pageRead { runtime.getLastCommitsIn(agentId, n, from, to, types, limit) } },
+        { n, ranges -> pageRead { runtime.summarizeWorkIntervals(agentId, n, ranges) } },
     ),
     nonce, latestIndex, readEpoch = readEpoch,
 )

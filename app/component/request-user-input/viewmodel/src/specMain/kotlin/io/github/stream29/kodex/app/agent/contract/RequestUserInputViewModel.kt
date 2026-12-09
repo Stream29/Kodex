@@ -27,6 +27,23 @@ public sealed interface RequestUserInputDraftAnswer {
     public data class FreeForm(
         public val text: String,
     ) : RequestUserInputDraftAnswer
+
+    /**
+     * A set of model-provided options selected for a multi-select question, with an optional
+     * free-form Other note.
+     * @throws IllegalArgumentException if any label is blank.
+     */
+    public data class MultiSelect(
+        public val selectedLabels: Set<String> = emptySet(),
+        public val otherSelected: Boolean = false,
+        public val otherText: String = "",
+    ) : RequestUserInputDraftAnswer {
+        init {
+            require(selectedLabels.all(String::isNotBlank)) {
+                "Every request-user-input option label must not be blank."
+            }
+        }
+    }
 }
 
 /** Submission phase for one ask-user answer draft. */
@@ -105,9 +122,9 @@ public interface RequestUserInputViewModel : AutoCloseable {
     public val state: StateFlow<RequestUserInputState>
 
     /**
-     * Selects a declared option and increments revision, even for a repeated selection.
-     * False for closed/stale/submitting entries, absent question or undeclared label.
-     * Clears Failed on an admitted edit.
+     * Selects a declared option (or toggles it for a multi-select question) and increments
+     * revision, even for a repeated selection. False for closed/stale/submitting entries,
+     * absent question or undeclared label. Clears Failed on an admitted edit.
      * @throws IllegalStateException if an admitted edit exhausts the revision counter.
      * @throws IllegalArgumentException if the pending arguments declare a blank option label.
      */
@@ -118,9 +135,10 @@ public interface RequestUserInputViewModel : AutoCloseable {
     ): Boolean
 
     /**
-     * Sets an empty free-form draft for a question allowing Other, and increments revision.
-     * False for closed/stale/submitting entries, absent question or disallowed Other.
-     * Clears Failed; option-less questions instead accept direct [updateFreeForm].
+     * Selects an empty free-form draft (or toggles Other for a multi-select question) for a
+     * question allowing Other, and increments revision. False for closed/stale/submitting entries,
+     * absent question or disallowed Other. Clears Failed; option-less questions instead accept
+     * direct [updateFreeForm].
      * @throws IllegalStateException if an admitted edit exhausts the revision counter.
      */
     public fun selectOther(
@@ -190,11 +208,46 @@ public interface RequestUserInputDependencies {
 public val RequestUserInputQuestion.allowsOtherAnswer: Boolean
     get() = isOther || options.orEmpty().isNotEmpty()
 
+/** Whether [label] is currently selected in this draft (single- or multi-select). */
+public fun RequestUserInputDraftAnswer?.isOptionSelected(label: String): Boolean = when (this) {
+    is RequestUserInputDraftAnswer.Option -> this.label == label
+    is RequestUserInputDraftAnswer.MultiSelect -> label in selectedLabels
+    is RequestUserInputDraftAnswer.FreeForm, null -> false
+}
+
+/** Whether the free-form / Other input is active for this draft. */
+public val RequestUserInputDraftAnswer?.isOtherSelected: Boolean
+    get() = when (this) {
+        is RequestUserInputDraftAnswer.FreeForm -> true
+        is RequestUserInputDraftAnswer.MultiSelect -> otherSelected
+        is RequestUserInputDraftAnswer.Option, null -> false
+    }
+
+/** Current free-form text for this draft, or empty when no free-form input is active. */
+public val RequestUserInputDraftAnswer?.freeFormText: String
+    get() = when (this) {
+        is RequestUserInputDraftAnswer.FreeForm -> text
+        is RequestUserInputDraftAnswer.MultiSelect -> otherText
+        is RequestUserInputDraftAnswer.Option, null -> ""
+    }
+
 private fun RequestUserInputDraftAnswer?.isValidFor(
     question: RequestUserInputQuestion,
 ): Boolean = when (this) {
     is RequestUserInputDraftAnswer.Option ->
-        question.options.orEmpty().any { option -> option.label == label }
+        !question.isMultiSelect &&
+            question.options.orEmpty().any { option -> option.label == label }
+
+    is RequestUserInputDraftAnswer.MultiSelect -> {
+        if (!question.isMultiSelect) {
+            false
+        } else {
+            val declared = question.options.orEmpty().mapTo(mutableSetOf()) { it.label }
+            val labelsValid = selectedLabels.all { it in declared }
+            val otherValid = !otherSelected || otherText.trim().isNotEmpty()
+            labelsValid && otherValid && (selectedLabels.isNotEmpty() || otherSelected)
+        }
+    }
 
     is RequestUserInputDraftAnswer.FreeForm -> text.trim().isNotEmpty()
     null -> false

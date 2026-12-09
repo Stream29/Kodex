@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.client
 
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -9,6 +10,10 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialStatus
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -48,6 +53,11 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(SubagentSpawnResult::class, SubagentSpawnResult.serializer())
     contextual(CloudOpenAiCredentialStatus::class, CloudOpenAiCredentialStatus.serializer())
     contextual(CloudOpenAiCredentialSummary::class, CloudOpenAiCredentialSummary.serializer())
+    contextual(ProviderSummary::class, ProviderSummary.serializer())
+    contextual(ProviderCatalogEntry::class, ProviderCatalogEntry.serializer())
+    contextual(ProviderCompactionStrategy::class, ProviderCompactionStrategy.serializer())
+    contextual(ExecutionUnavailableReason::class, ExecutionUnavailableReason.serializer())
+    contextual(AgentStreamEvent::class, AgentStreamEvent.serializer())
     contextual(OAuthTarget::class, OAuthTarget.serializer())
     contextual(OpenAiOAuthTarget::class, OpenAiOAuthTarget.serializer())
     contextual(OAuthChallenge::class, OAuthChallenge.serializer())

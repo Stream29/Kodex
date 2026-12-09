@@ -35,25 +35,11 @@ public val AwaitEventParametersSchema: ObjectPropertyDefinition =
                             }
                         }
                         obj {
-                            eventType("acp_session_stopped")
-                            property("acp_session_id") {
-                                required = true
-                                integer {
-                                    description = "Kodex ACP session ID to watch for a turn stop."
-                                    minimum = 1.0
-                                    maximum = Int.MAX_VALUE.toDouble()
-                                }
-                            }
-                            property("expected_turn_id") {
-                                string { description = "Optional turn ID. A different current turn also satisfies the wait." }
-                            }
-                        }
-                        obj {
                             eventType("agent_stopped")
                             property("agent_id") {
                                 required = true
                                 integer {
-                                    description = "Built-in Agent ID."
+                                    description = "Kodex Agent ID (covers both Responses and ACP sessions)."
                                     minimum = 0.0
                                     maximum = Int.MAX_VALUE.toDouble()
                                 }

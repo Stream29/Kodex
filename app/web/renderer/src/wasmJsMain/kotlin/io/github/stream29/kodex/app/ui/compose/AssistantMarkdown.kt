@@ -96,15 +96,20 @@ internal fun AssistantMarkdownText(value: String) {
     CompositionLocalProvider(LocalUriHandler provides guarded) {
         SelectionContainer {
             if (LocalAssistantMarkdownRaw.current || !value.startsWith(markdown.content.toString())) {
-                Text(value, Modifier.fillMaxWidth())
+                Text(
+                    value,
+                    Modifier.fillMaxWidth(),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = colors.onSurface,
+                )
             } else {
                 Markdown(
                     streamingMarkdownState = markdown,
                     colors = markdownColor(
                         text = colors.onSurface,
-                        codeBackground = colors.surfaceContainerLow,
-                        inlineCodeBackground = colors.surfaceContainerHigh,
-                        dividerColor = colors.outlineVariant,
+                        codeBackground = colors.surfaceContainer,
+                        inlineCodeBackground = colors.surfaceContainerHighest,
+                        dividerColor = colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
                         tableBackground = colors.surfaceContainerLowest,
                     ),
                     typography = assistantMarkdownTypography(),
@@ -114,13 +119,13 @@ internal fun AssistantMarkdownText(value: String) {
                         listItemTop = 2.dp,
                         listItemBottom = 2.dp,
                         listIndent = 6.dp,
-                        codeBlock = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        codeBlock = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
                     ),
                     dimens = markdownDimens(
                         codeBackgroundCornerSize = 8.dp,
                         tableCellWidth = 84.dp,
                         tableCellPadding = 8.dp,
-                        tableCornerSize = 6.dp,
+                        tableCornerSize = 8.dp,
                     ),
                     components = rememberAssistantMarkdownComponents(),
                     modifier = Modifier.fillMaxWidth(),
@@ -162,9 +167,9 @@ private fun AssistantCodeBlockBox(code: String, language: String?, style: TextSt
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(8.dp)
     MarkdownCodeBackground(
-        color = colors.surfaceContainerLow,
+        color = colors.surfaceContainer,
         shape = shape,
-        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.7f)),
+        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha)),
         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
         showHeader = true,
         language = language?.takeIf { it.isNotBlank() } ?: "code",
@@ -178,7 +183,7 @@ private fun AssistantCodeBlockBox(code: String, language: String?, style: TextSt
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 9.dp),
         )
     }
 }
@@ -333,16 +338,25 @@ private fun IdeaWrappingMarkdownTable(
 @Composable
 internal fun assistantMarkdownTypography(): MarkdownTypography {
     val mono = browserMonospaceFontFamily()
-    val body = MaterialTheme.typography.bodyMedium.copy(
-        fontSize = 16.sp,
-        lineHeight = 24.sp,
+    val body = MaterialTheme.typography.bodyLarge.copy(
+        fontSize = 14.sp,
+        lineHeight = 21.sp,
         fontWeight = FontWeight.Normal,
         letterSpacing = 0.sp,
     )
-    val codeStyle = body.copy(fontFamily = mono)
-    val h1 = body.copy(fontSize = 18.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold)
-    val h2 = body.copy(fontSize = 17.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
-    val subheading = body.copy(fontSize = 16.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
+    val codeStyle = body.copy(
+        fontFamily = mono,
+        fontSize = 13.sp,
+        lineHeight = 19.sp,
+    )
+    val inlineCodeStyle = body.copy(
+        fontFamily = mono,
+        fontSize = 13.sp,
+        lineHeight = 20.sp,
+    )
+    val h1 = body.copy(fontSize = 18.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold)
+    val h2 = body.copy(fontSize = 16.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold)
+    val subheading = body.copy(fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold)
     return markdownTypography(
         h1 = h1,
         h2 = h2,
@@ -352,11 +366,11 @@ internal fun assistantMarkdownTypography(): MarkdownTypography {
         h6 = subheading,
         text = body,
         code = codeStyle,
-        inlineCode = body.copy(fontFamily = mono),
+        inlineCode = inlineCodeStyle,
         paragraph = body,
         ordered = body,
         bullet = body,
         list = body,
-        table = body,
+        table = body.copy(fontSize = 13.sp, lineHeight = 19.sp),
     )
 }

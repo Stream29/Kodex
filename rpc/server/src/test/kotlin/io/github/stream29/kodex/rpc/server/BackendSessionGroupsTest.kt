@@ -15,6 +15,8 @@ import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
@@ -87,7 +89,15 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                     }
                     assertEquals("Grouped fixture", observer.listSessionsInGroup(oldPath, false, environmentId = FixtureDaemonId).entries.single().name)
                     change(observer.getSessionGroupsNonceFlow()) {
-                        assertTrue(runtime.compareAndSetSettings(sessionId, renamed, renamed.copy(cwd = newCwd.toString())))
+                        val reconfigured = runtime.reconfigureAgentExecution(
+                            sessionId,
+                            ReconfigureAgentExecutionRequest(
+                                targetEnvironmentId = FixtureDaemonId,
+                                targetCwd = newCwd.toString(),
+                                targetRunner = renamed.runner,
+                            ),
+                        )
+                        assertIs<ReconfigureAgentExecutionResult.Updated>(reconfigured)
                     }
                     assertEquals(listOf(newPath), observer.listSessionGroups().map { it.cwd })
                     assertTrue(observer.listSessionGroups().single().hasUnarchived)

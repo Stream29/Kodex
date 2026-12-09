@@ -57,7 +57,7 @@ private suspend fun ramp(
     version: HttpClient.Version, oneCredential: Boolean, levels: List<Int>,
 ) {
     val held = ConcurrentLinkedQueue<ProbeLease>()
-    val paths = listOf(localModels, localState, localAcp, localSidebar, localGroup, localAcpCatalog, localAgentText)
+    val paths = listOf(localModels, localState, localSchedules, localSidebar, localGroup, localUnifiedCatalog, localAgentText)
     val scope = if (oneCredential) "credential" else "instance"
     try {
         var previous = 0

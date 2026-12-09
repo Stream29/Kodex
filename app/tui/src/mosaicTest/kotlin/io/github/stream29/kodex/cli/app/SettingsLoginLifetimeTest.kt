@@ -435,8 +435,8 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                         clickText(awaitRootText("[Log in]"), "[Log in]")
                         withTimeout(2_000) { ports.preparing.await() }
                         if (phase == "opener") withTimeout(2_000) { opened.await() }
-                        root.owner.viewModel.selectPage(SettingsPage.OpenAi)
-                        clickText(awaitRootText("[Add credential]"), "[Add credential]")
+                        root.owner.viewModel.selectPage(SettingsPage.Providers)
+                        clickText(awaitRootText("[+ Add ChatGPT OAuth]"), "[+ Add ChatGPT OAuth]")
                         awaitRootText("Sign in to OpenAI")
                         assertSame(root.owner, assertIs<ApplicationPopupState.Login>(root.popup.value).returnTo)
                         assertFalse(mcp.state.value.closed)
@@ -448,7 +448,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                         assertEquals(0, ports.logins.single().cancellations)
                         opening.complete(Unit)
                         sendKeyEvent(KeyboardEvent(codepoint = 27))
-                        awaitRootText("[Add credential]")
+                        awaitRootText("[+ Add ChatGPT OAuth]")
                         assertSame(root.owner, root.popup.value)
                         assertSame(root.original, app.viewModel.popup.value)
                         assertEquals(0, ports.logins.single().cancellations)
@@ -489,13 +489,13 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     mcp.details("server")
                     clickText(awaitRootText("[Log in]"), "[Log in]")
                     withTimeout(2_000) { opened.await() }
-                    root.owner.viewModel.selectPage(SettingsPage.OpenAi)
-                    clickText(awaitRootText("[Add credential]"), "[Add credential]")
+                    root.owner.viewModel.selectPage(SettingsPage.Providers)
+                    clickText(awaitRootText("[+ Add ChatGPT OAuth]"), "[+ Add ChatGPT OAuth]")
                     awaitRootText("Sign in to OpenAI")
                     ports.logins.first().completion.complete(Unit)
                     withTimeout(2_000) { ports.logins.first().released.await() }
                     sendKeyEvent(KeyboardEvent(codepoint = 27))
-                    awaitRootText("[Add credential]")
+                    awaitRootText("[+ Add ChatGPT OAuth]")
                     root.owner.viewModel.selectPage(SettingsPage.Mcp)
                     mcp.details("server")
                     clickText(awaitRootText("[Log in]"), "[Log in]")
@@ -544,8 +544,8 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     visible = true
                     clickText(awaitRootText("[Log in]"), "[Log in]")
                     withTimeout(2_000) { ports.secondPrepared.await() }
-                    root.owner.viewModel.selectPage(SettingsPage.OpenAi)
-                    clickText(awaitRootText("[Add credential]"), "[Add credential]")
+                    root.owner.viewModel.selectPage(SettingsPage.Providers)
+                    clickText(awaitRootText("[+ Add ChatGPT OAuth]"), "[+ Add ChatGPT OAuth]")
                     awaitRootText("Sign in to OpenAI")
                     assertSame(root.owner, assertIs<ApplicationPopupState.Login>(root.popup.value).returnTo)
                     assertTrue(root.closeTab(requireNotNull(root.owner.target)))

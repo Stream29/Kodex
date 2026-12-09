@@ -163,10 +163,6 @@ moduleTree("app") {
     module("client-agent")
     module("cloud-backend")
     moduleTree("component") {
-        moduleTree("acp") {
-            module("view")
-            module("viewmodel")
-        }
         moduleTree("agent") {
             module("contract")
             module("view")

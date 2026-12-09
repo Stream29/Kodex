@@ -1,14 +1,17 @@
 package io.github.stream29.kodex.app.history.contract
 
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
 /** Empty map flow used by fake [AgentHistoryViewModel] implementations without an environment catalog. */
 public expect fun defaultHistoryEnvironmentNamesState(): StateFlow<Map<String, String>>
+
+/** Default revert/fork capability flow used by callers and fakes that do not gate on runner kind. */
+public expect fun defaultHistoryCanRevertAndForkState(): StateFlow<Boolean>
 
 /**
  * One immutable newest-first snapshot of the materialized history-item window.
@@ -92,7 +95,7 @@ public sealed interface HistoryStreamingItem {
     /** Render this borrowed high-frequency stream in one transient row. */
     public data class Output(
         public val kind: HistoryStreamingKind,
-        public val events: SharedFlow<ResponsesStreamEvent>,
+        public val events: SharedFlow<AgentStreamEvent>,
     ) : HistoryStreamingItem
 
     /** Render the transient compaction indicator. */
@@ -174,6 +177,10 @@ public interface AgentHistoryViewModel : AutoCloseable {
     /** Registered environment display names keyed by environment ID for `set_cwd` history projection. */
     public val environmentNames: StateFlow<Map<String, String>>
         get() = defaultHistoryEnvironmentNamesState()
+
+    /** Whether Revert / Edit / Fork actions are permitted for this Agent's runner (`false` for ACP). */
+    public val canRevertAndFork: StateFlow<Boolean>
+        get() = defaultHistoryCanRevertAndForkState()
 
     /**
      * Portable intent, initially true. Genuine scrolling away sets false; genuine return to

@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -194,8 +195,9 @@ private fun settings(
     goal: ThreadGoal? = null,
 ): KodexAgentSettings =
     KodexAgentSettings(
-        model = OpenAiModelId("test-model"),
+        environmentId = "test-env",
         cwd = cwd.toString(),
+        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
         plan = plan,
         goal = goal,
     )

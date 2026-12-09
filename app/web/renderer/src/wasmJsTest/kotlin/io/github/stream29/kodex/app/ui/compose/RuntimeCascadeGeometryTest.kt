@@ -35,6 +35,13 @@ val runtimeCascadeGeometryTest by testSuite {
             IntOffset(140, 140),
             RuntimeCascadeGeometry.child(IntRect(220, 0, 300, 180), IntRect(220, 175, 300, 195), menu, window),
         )
+        // Once a cascade has flipped left from the right edge, deeper children stay to the left instead of covering level 0.
+        assertEquals(
+            IntOffset(60, 40),
+            RuntimeCascadeGeometry.child(
+                IntRect(140, 0, 220, 180), IntRect(140, 40, 220, 60), menu, window, preferLeft = true,
+            ),
+        )
     }
 
     test("oversized child remains adjacent rather than becoming another page") {

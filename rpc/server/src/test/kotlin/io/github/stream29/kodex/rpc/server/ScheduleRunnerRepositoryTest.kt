@@ -2,16 +2,14 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryAcpScheduleSession
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryScheduleRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -42,31 +40,42 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("managed ACP schedules use their own session metadata and keep their target on edit") {
+    test("managed ACP-runner schedules use unified session metadata and cascade on session delete") {
         testKodexAgentDependencies(mockOpenAiClient { }, Clock.System).use { dependencies ->
-            val id = AcpSessionId(7)
-            val target = ScheduleTarget.AcpSession(id)
-            val metadata = InMemoryAcpScheduleSession("ACP workspace", "/acp/work", "acp-env")
-            val backend = InMemoryBackendPersistence(this, dependencies, acpSessions = mapOf(id to metadata))
+            val backend = InMemoryBackendPersistence(this, dependencies)
             try {
+                val sessions = backend.sessions
+                val agentId = sessions.create(FixtureDaemonId)
+                val session = sessions.open(agentId)
+                session.runtime.modify {
+                    it.initialize(
+                        KodexAgentSettings(
+                            environmentId = FixtureDaemonId,
+                            cwd = "/acp/work",
+                            name = "ACP workspace",
+                            runner = AgentRunnerSettings.Acp(clientConfigId = "acp-1"),
+                        ),
+                    )
+                }
                 val schedules = backend.scheduleRepository
-                val original = schedules.create(target, Clock.System.now() + 60.seconds, description = "before")
+                val original = schedules.create(agentId, Clock.System.now() + 60.seconds, null, "before", Clock.System.now())
                 val updated = schedules.update(original.scheduleId) { it.copy(description = "after") }
                 assertEquals(original.copy(description = "after"), updated)
                 assertEquals(
                     ManagedScheduleEntry(
                         checkNotNull(updated),
-                        sessionName = metadata.title,
-                        cwd = metadata.cwd,
-                        environmentId = metadata.environmentId,
+                        sessionName = "ACP workspace",
+                        cwd = "/acp/work",
+                        environmentId = FixtureDaemonId,
+                        environmentOnline = true,
                     ),
                     backend.listManagedSchedules().single(),
                 )
                 assertTrue(schedules.delete(original.scheduleId))
                 assertTrue(backend.listManagedSchedules().isEmpty())
-                schedules.create(target, original.triggerAt, description = "delete with session")
+                schedules.create(agentId, original.triggerAt, null, "delete with session", Clock.System.now())
                 val beforeCascade = schedules.changesNonce.value
-                schedules.deleteForAcpSession(id)
+                sessions.delete(agentId)
                 assertTrue(schedules.changesNonce.value > beforeCascade)
                 assertTrue(backend.listManagedSchedules().isEmpty())
             } finally {
@@ -147,7 +156,14 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                     val sessions = backend.sessions
                     val agentId = sessions.create()
                     val session = sessions.open(agentId)
-                    session.runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
+                    session.runtime.modify {
+                        it.initialize(
+                            KodexAgentSettings(
+                                environmentId = FixtureDaemonId,
+                                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                            ),
+                        )
+                    }
                     schedules.create(agentId, due, null, "retry fixture", due)
                     observeAttempts.value = true
                     backend.startScheduleRunner(AgentEventBus(backend.sessionRepository))

@@ -13,12 +13,12 @@ public data class SettingsPageFields(
     public val title: SettingsRenderer,
     public val defaults: SettingsRenderer,
     public val session: SettingsRenderer,
-    public val authentication: SettingsRenderer,
+    public val providers: SettingsRenderer,
 )
 
 public data class SettingsNavigationEntry(public val page: SettingsPage, public val label: String)
-public enum class SettingsFieldGroup { Preferences, Title, Defaults, Session, Authentication, Access }
-public enum class SettingsModalFrame { ContextSource, Logout, UsageReset, Access }
+public enum class SettingsFieldGroup { Preferences, Title, Defaults, Session, Providers, Access }
+public enum class SettingsModalFrame { ContextSource, Providers, UsageReset, Access }
 
 /** Actual host adapter readiness, not mutable Settings or backend authorization. */
 public data class SettingsHostCapabilities(
@@ -39,9 +39,12 @@ public interface SettingsRootRenderer {
 
     @Composable
     public fun Frame(
-        selectedPage: SettingsPage, navigation: List<SettingsNavigationEntry>,
-        onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit,
-        banner: @Composable () -> Unit, content: @Composable () -> Unit,
+        selectedPage: SettingsPage,
+        navigation: List<SettingsNavigationEntry>,
+        onSelect: (SettingsPage) -> Unit,
+        onDismiss: () -> Unit,
+        banner: @Composable () -> Unit,
+        content: @Composable () -> Unit,
     )
 
     /** Clears renderer-only menu/focus state when the selected page changes. */
@@ -51,7 +54,10 @@ public interface SettingsRootRenderer {
     @Composable public fun Menus(group: SettingsFieldGroup)
     @Composable public fun FailureBanner(onDismiss: () -> Unit)
     @Composable public fun Modal(
-        kind: SettingsModalFrame, title: String, onDismiss: () -> Unit, content: @Composable () -> Unit,
+        kind: SettingsModalFrame,
+        title: String,
+        onDismiss: () -> Unit,
+        content: @Composable () -> Unit,
     )
     @Composable public fun Rename(viewModel: SessionRenameViewModel, onDismiss: () -> Unit)
     @Composable public fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit)
@@ -68,7 +74,9 @@ public expect fun SettingsPage.settingsLabel(): String
  */
 @Composable
 public expect fun SettingsContent(
-    viewModel: SettingsViewModel, renderer: SettingsRootRenderer,
-    onDismissRequest: () -> Unit, onOpenLogin: (OpenAiOAuthTarget) -> Unit,
+    viewModel: SettingsViewModel,
+    renderer: SettingsRootRenderer,
+    onDismissRequest: () -> Unit,
+    onOpenLogin: (OpenAiOAuthTarget) -> Unit,
     capabilities: SettingsHostCapabilities = SettingsHostCapabilities(),
 )

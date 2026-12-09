@@ -6,12 +6,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCustomTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
@@ -24,7 +24,6 @@ import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
-import io.github.stream29.kodex.openai.FunctionCallOutputPayload
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
@@ -75,7 +74,7 @@ val historyItemHeaderFactoryTest by testSuite {
 
     test("migratedFunctionHeaderMapsSuccessAndFailureSummary") {
         fun header(success: Boolean?) = assertIs<ToolHistoryItemHeader.Summary>(
-            StableJsonTool(
+            StableFallbackJsonTool(
                 callId = "mcp",
                 name = "inspect",
                 namespace = "filesystem",
@@ -90,6 +89,30 @@ val historyItemHeaderFactoryTest by testSuite {
         assertEquals("completed", header(success = null).status)
         assertEquals("failed", header(success = false).status)
         assertEquals("Failed to run filesystem.inspect", header(success = false).summary)
+    }
+
+    test("acpToolHeaderUsesTitleKindAndStatus") {
+        val titled = assertIs<ToolHistoryItemHeader.Summary>(
+            StableAcpToolCall(
+                toolCallId = "acp-1",
+                title = "Read build.gradle.kts",
+                kind = "read",
+                status = "completed",
+            ).toHistoryHeader(4.milliseconds),
+        )
+        assertEquals("Read build.gradle.kts", titled.summary)
+        assertEquals("completed", titled.status)
+
+        val fallback = assertIs<ToolHistoryItemHeader.Summary>(
+            StableAcpToolCall(
+                toolCallId = "acp-2",
+                title = "",
+                kind = "execute",
+                status = "failed",
+            ).toHistoryHeader(5.milliseconds),
+        )
+        assertEquals("execute", fallback.summary)
+        assertEquals("failed", fallback.status)
     }
 
     test("command header retains only its own intent name and outcome discriminators") {
@@ -221,20 +244,16 @@ val historyItemHeaderFactoryTest by testSuite {
         assertEquals("Search available tools", header.summary)
     }
 
-    test("customWebHeaderIncludesTheSearchQuery") {
-        val event = StableCustomTool(
-            callId = "web",
-            name = "run",
-            namespace = "web",
-            input = """{"search_query":[{"q":"Kotlin Duration"}]}""",
-            result = FunctionCallOutputPayload.fromText("done"),
-            success = true,
+    test("customWebSummaryIncludesTheSearchQuery") {
+        assertEquals(
+            "Search the web: Kotlin Duration",
+            customToolSummary(
+                name = "run",
+                namespace = "web",
+                input = """{"search_query":[{"q":"Kotlin Duration"}]}""",
+                failed = false,
+            ),
         )
-
-        val header = assertIs<ToolHistoryItemHeader.Summary>(
-            event.toHistoryHeader(5.milliseconds),
-        )
-        assertEquals("Search the web: Kotlin Duration", header.summary)
     }
 
     test("patchHeaderUsesBasenameForOneFileAndCountForMultipleFiles") {

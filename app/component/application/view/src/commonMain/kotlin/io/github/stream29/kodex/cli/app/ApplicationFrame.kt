@@ -10,8 +10,6 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleSt
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexParentAnchor
@@ -39,22 +37,13 @@ private class RootFrame(
 ) : ApplicationFrame
 
 @Composable
+@Suppress("UNUSED_PARAMETER")
 public actual fun collectSessionGroupFocus(viewModel: ApplicationViewModel, frame: ApplicationFrame): SessionGroupFocus? {
-    val ref = frame.navigation.selectedSessionRef ?: return null
-    val group = when (ref) {
-        is SessionRef.BuiltIn -> frame.tabs.tabs.firstOrNull { it.target.agentId == ref.rootAgentId }?.agent?.let {
-            SessionGroupKey(it.environmentId.collectAsState().value, it.settings.collectAsState().value.cwd)
-        }
-        is SessionRef.Acp -> {
-            val tab = frame.navigation.selectedApplicationTab as ApplicationTab.AcpSession
-            val session = tab.tab.state.collectAsState().value.session
-            val targets = viewModel.newSession.workspaceTargets.collectAsState().value
-            val target = targets.map { it.target }.filterIsInstance<WorkspaceTarget.AcpClient>()
-                .firstOrNull { it.clientConfigId == session?.clientConfigId }
-            if (session != null && target != null) SessionGroupKey(target.environmentId, session.cwd) else null
-        }
+    val rootAgentId = frame.navigation.selectedRootAgentId ?: return null
+    val group = frame.tabs.tabs.firstOrNull { it.target.agentId == rootAgentId }?.agent?.let {
+        SessionGroupKey(it.environmentId.collectAsState().value, it.settings.collectAsState().value.cwd)
     }
-    return SessionGroupFocus(group, ref)
+    return SessionGroupFocus(group, rootAgentId)
 }
 
 @Composable

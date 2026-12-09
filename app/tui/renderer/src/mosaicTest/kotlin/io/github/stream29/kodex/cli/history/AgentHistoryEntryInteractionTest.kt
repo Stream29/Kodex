@@ -18,7 +18,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import kotlinx.serialization.json.JsonPrimitive
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
@@ -427,11 +428,11 @@ private class FakeTool(
         elapsed = Duration.ZERO,
     ),
 ) : ToolHistoryItemViewModel {
-    private val event = StableTextTool(
+    private val event = StableFallbackJsonTool(
         callId = "call-$index",
         name = "demo",
         arguments = JsonObject(emptyMap()),
-        result = "done",
+        result = JsonPrimitive("done"),
         success = true,
     )
 

@@ -1,33 +1,68 @@
 package io.github.stream29.kodex.app.settings.contract
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.io.files.Path
 import kotlin.test.*
 
 val sessionSettingsContractTest by testSuite {
-    val configuration = SessionSettingsConfiguration(OpenAiModelId("current"), "/cwd", ReasoningEffort.Medium,
-        ServiceTier.Default, RequestUserInputMode.AskUser)
-    test("snapshot constructors enforce authoritative revision and name invariants") {
+    val responsesSettings = KodexAgentSettings(
+        environmentId = "env-1",
+        cwd = "/cwd",
+        name = "name",
+        runner = AgentRunnerSettings.Responses(
+            providerId = "prov-1",
+            model = OpenAiModelId("current"),
+            reasoning = Reasoning(effort = ReasoningEffort.Medium),
+            serviceTier = ServiceTier.Default,
+        ),
+        requestUserInputMode = RequestUserInputMode.AskUser,
+    )
+    val acpSettings = KodexAgentSettings(
+        environmentId = "env-1",
+        cwd = "/cwd",
+        name = "acp-session",
+        runner = AgentRunnerSettings.Acp(clientConfigId = "acp-1"),
+    )
+
+    test("snapshot constructors enforce authoritative revision, name, environment, and compaction limit invariants") {
         assertFailsWith<IllegalArgumentException> {
-            SessionSettingsSnapshot(-1, "name", configuration, true)
+            SessionSettingsSnapshot(-1, "name", responsesSettings, true)
         }
         assertFailsWith<IllegalArgumentException> {
-            SessionSettingsSnapshot(0, "  ", configuration, true)
+            SessionSettingsSnapshot(0, "  ", responsesSettings, true)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SessionSettingsSnapshot(0, "name", responsesSettings.copy(environmentId = " "), true)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            SessionSettingsSnapshot(0, "name", responsesSettings.copy(autoCompactionTokenLimit = 0L), true)
         }
     }
-    test("frontend options must be unique and include exact stored model") {
-        val snapshot = SessionSettingsSnapshot(0, "name", configuration, true)
-        assertFailsWith<IllegalArgumentException> { SessionSettingsState.Available(snapshot, emptyList()) }
+
+    test("frontend options must be unique and include exact stored model for Responses, while Acp allows empty modelOptions") {
+        val responsesSnapshot = SessionSettingsSnapshot(0, "name", responsesSettings, true)
+        val responsesModel = (responsesSettings.runner as AgentRunnerSettings.Responses).model
         assertFailsWith<IllegalArgumentException> {
-            SessionSettingsState.Available(snapshot, listOf(configuration.model, configuration.model))
+            SessionSettingsState.Available(responsesSnapshot, modelOptions = emptyList())
         }
-        assertEquals(snapshot, SessionSettingsState.Available(snapshot, listOf(configuration.model)).snapshot)
+        assertFailsWith<IllegalArgumentException> {
+            SessionSettingsState.Available(responsesSnapshot, modelOptions = listOf(responsesModel, responsesModel))
+        }
+        assertEquals(
+            responsesSnapshot,
+            SessionSettingsState.Available(responsesSnapshot, modelOptions = listOf(responsesModel)).snapshot,
+        )
+
+        val acpSnapshot = SessionSettingsSnapshot(0, "acp-session", acpSettings, true)
+        assertEquals(acpSnapshot, SessionSettingsState.Available(acpSnapshot, modelOptions = emptyList()).snapshot)
     }
+
     test("owned handles reject negative revision and retain reference identity") {
         val directory = object : WorkingDirectoryViewModel {
             override val picker: DirectoryPickerViewModel get() = error("This invariant test never renders a browser.")

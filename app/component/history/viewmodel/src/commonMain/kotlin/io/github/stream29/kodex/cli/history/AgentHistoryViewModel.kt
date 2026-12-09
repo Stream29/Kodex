@@ -25,9 +25,12 @@ import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewMo
 import io.github.stream29.kodex.app.history.contract.item.PlanUpdateHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.app.history.contract.item.RequestUserInputHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.TurnStatusHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import kotlinx.coroutines.CancellationException
@@ -59,6 +62,7 @@ internal class AgentHistoryViewModelImpl(
     private val scope: CoroutineScope,
     private val runningTurn: StateFlow<Boolean>,
     override val environmentNames: StateFlow<Map<String, String>>,
+    override val canRevertAndFork: StateFlow<Boolean>,
 ) : AgentHistoryViewModel {
     private val commands = Channel<HistoryCommand>(capacity = Channel.BUFFERED)
     private val olderDemandPending = MutableStateFlow(false)
@@ -394,8 +398,19 @@ internal class AgentHistoryViewModelImpl(
             HistoryItemKind.PlanUpdate ->
                 PlanUpdateHistoryItemViewModelImpl(descriptor.index, descriptor, context)
 
-            HistoryItemKind.ContextCompaction ->
-                ContextCompactionHistoryItemViewModel(descriptor.index, descriptor.elapsed)
+            HistoryItemKind.ContextCompaction -> {
+                val summary = (descriptor.event as? StableSummaryCompaction)
+                    ?.summary
+                    ?.takeIf(String::isNotBlank)
+                ContextCompactionHistoryItemViewModel(descriptor.index, descriptor.elapsed, summary)
+            }
+
+            HistoryItemKind.TurnStatus ->
+                TurnStatusHistoryItemViewModel(
+                    index = descriptor.index,
+                    event = descriptor.event as StableTurnAborted,
+                    elapsed = descriptor.elapsed,
+                )
         }
     }
 
@@ -1031,7 +1046,8 @@ public actual fun createAgentHistoryViewModel(
     ownerScope: CoroutineScope,
     running: StateFlow<Boolean>,
     environmentNames: StateFlow<Map<String, String>>,
-): AgentHistoryViewModel = AgentHistoryViewModelImpl(source, ownerScope, running, environmentNames)
+    canRevertAndFork: StateFlow<Boolean>,
+): AgentHistoryViewModel = AgentHistoryViewModelImpl(source, ownerScope, running, environmentNames, canRevertAndFork)
 
 private fun KodexAgentStateValue.toStreamingItem(): HistoryStreamingItem? = when (this) {
     KodexAgentStateValue.RequestResponse.Started -> HistoryStreamingItem.Started
@@ -1063,6 +1079,7 @@ private val HistoryItemViewModel.storageIndex: Int
         is PatchHistoryItemViewModel -> index
         is PlanUpdateHistoryItemViewModel -> index
         is ContextCompactionHistoryItemViewModel -> index
+        is TurnStatusHistoryItemViewModel -> index
         is WorkGroupHistoryItemViewModel -> indexRange.last
     }
 

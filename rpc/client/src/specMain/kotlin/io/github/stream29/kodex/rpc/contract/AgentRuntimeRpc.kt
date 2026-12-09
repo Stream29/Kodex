@@ -1,19 +1,25 @@
 package io.github.stream29.kodex.rpc.contract
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -95,6 +101,32 @@ public interface AgentRuntimeRpc {
         limit: Int = Int.MAX_VALUE,
     ): List<IndexedAgentCommit>
 
+    /** Batch-summarizes closed Work intervals in one request. */
+    public suspend fun summarizeWorkIntervals(
+        agentId: AgentId,
+        cacheNonce: Long,
+        ranges: List<WorkIntervalRange>,
+    ): List<WorkIntervalSummary> = emptyList()
+
+    /** Atomically reconfigures `(environmentId, cwd, runner)` with optional compaction. */
+    public suspend fun reconfigureAgentExecution(
+        agentId: AgentId,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult = error("Execution reconfiguration is unavailable.")
+
+    /** Manually renames a session (sets `sessions.manually_renamed = TRUE` and commits `settings.name`). */
+    public suspend fun renameSession(agentId: AgentId, name: String): Unit =
+        error("Session rename is unavailable.")
+
+    public suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> = emptyList()
+    public fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>> =
+        kotlinx.coroutines.flow.flowOf(emptyList())
+    public suspend fun setAcpConfigOption(
+        agentId: AgentId,
+        configId: String,
+        value: String,
+    ): List<AcpConfigOption> = error("ACP config options are unavailable.")
+
     /**
      * Compares the current complete settings with [expect] using value equality and, if equal,
      * commits [update] through the backend's existing settings-write boundary.
@@ -133,7 +165,7 @@ public interface AgentRuntimeRpc {
      * Original SharedFlow does not finish by itself. Cancellation releases this subscription,
      * not the Agent; it neither requests a model retry nor renews the Session TTL.
      */
-    public fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent>
+    public fun currentFlow(agentId: AgentId, nonce: Long): Flow<AgentStreamEvent>
 
     /**
      * Submits one user message through the global `AgentEventBus.submitUserMessage` channel.
@@ -186,7 +218,13 @@ public interface AgentRuntimeRpc {
     public suspend fun createAskUser(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
     ): AskUserEntry
+
+    public suspend fun awaitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+    ): RequestUserInputResponse = error("Synchronous ask wait is unavailable.")
 
     /**
      * Executes a Codex web-search query batch using the backend's authenticated OpenAI client and

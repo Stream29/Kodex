@@ -1,14 +1,11 @@
 package io.github.stream29.kodex.app.schedules
 
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,36 +32,37 @@ class SchedulesCatalogViewModelTest {
         assertTrue(vm.state.value.loading)
         runCurrent()
         assertFalse(vm.state.value.loading)
-        val root = entry(id = 9).copy(environmentId = "dev", cwd = "/repo", sessionRunning = true, sessionHasPendingAsk = true)
+        val root = entry(id = 9, root = 1).copy(environmentId = "dev", cwd = "/repo", sessionRunning = true, sessionHasPendingAsk = true)
         val second = root.copy(record = root.record.copy(scheduleId = 2))
         val archived = entry(id = 1, root = 2).copy(environmentId = "other", cwd = "/repo", sessionArchived = true)
-        val acp = acpEntry(id = 10, session = 1).copy(environmentId = "dev", cwd = "/repo", environmentOnline = true)
-        port.snapshots.value = listOf(archived, acp, root, second)
+        val other = entry(id = 10, root = 11, sessionName = null).copy(environmentId = "dev", cwd = "/repo", environmentOnline = true)
+        port.snapshots.value = listOf(archived, other, root, second)
         runCurrent()
         val environment = vm.state.value.groups.single()
         assertEquals("dev", environment.environmentId)
         val directory = environment.directories.single()
         assertEquals("/repo", directory.cwd)
         val (builtIn, client) = directory.sessions
-        assertEquals(listOf(root.sessionRef, acp.sessionRef), directory.sessions.map { it.ref })
+        assertEquals(listOf(root.rootAgentId, other.rootAgentId), directory.sessions.map { it.rootAgentId })
         assertTrue(builtIn.running && builtIn.hasPendingAsk && builtIn.expanded)
         assertEquals(listOf(2L, 9L), builtIn.items.map { it.scheduleId })
         assertEquals(2, builtIn.scheduleCount)
+        assertEquals("Session #11", client.title)
         assertTrue(client.environmentOnline && client.expanded)
         assertEquals(10L, client.items.single().scheduleId)
-        vm.toggleSession(builtIn.ref)
+        vm.toggleSession(builtIn.rootAgentId)
         vm.setShowArchived(true)
         assertEquals(setOf("dev", "other"), vm.state.value.groups.map { it.environmentId }.toSet())
         vm.setShowArchived(false)
         assertFalse(vm.state.value.groups.single().directories.single().sessions.first().expanded)
-        vm.open(root.sessionRef)
-        vm.open(acp.sessionRef)
-        vm.rename(acp.sessionRef)
-        vm.setArchived(root.sessionRef, true)
-        vm.requestDelete(root.sessionRef) // Running rows cannot request deletion.
-        vm.requestDelete(acp.sessionRef)
-        assertEquals(listOf("open" to root.sessionRef, "open" to acp.sessionRef, "rename" to acp.sessionRef,
-            "archive" to root.sessionRef, "delete" to acp.sessionRef), actions.calls)
+        vm.open(root.rootAgentId)
+        vm.open(other.rootAgentId)
+        vm.rename(other.rootAgentId)
+        vm.setArchived(root.rootAgentId, true)
+        vm.requestDelete(root.rootAgentId) // Running rows cannot request deletion.
+        vm.requestDelete(other.rootAgentId)
+        assertEquals(listOf("open" to root.rootAgentId, "open" to other.rootAgentId, "rename" to other.rootAgentId,
+            "archive" to root.rootAgentId, "delete" to other.rootAgentId), actions.calls)
         vm.close()
         runCurrent()
         assertEquals(0, port.snapshots.subscriptionCount.value)
@@ -136,11 +134,11 @@ class SchedulesCatalogViewModelTest {
     }
 
     private class RecordingSessionActions : SessionGroupActions {
-        val calls = mutableListOf<Pair<String, SessionRef>>()
-        override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.ref }
-        override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.ref }
-        override suspend fun setArchived(ref: SessionRef, archived: Boolean) { calls += "archive" to ref }
-        override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.ref }
+        val calls = mutableListOf<Pair<String, AgentId>>()
+        override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.rootAgentId }
+        override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
+        override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { calls += "archive" to rootAgentId }
+        override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.rootAgentId }
         override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
     }
 
@@ -180,20 +178,12 @@ class SchedulesCatalogViewModelTest {
         }
     }
 
-    private fun entry(id: Long, root: Int = 1, minute: Int = 0): ManagedScheduleEntry =
+    private fun entry(id: Long, root: Int = 1, minute: Int = 0, sessionName: String? = "Root $root"): ManagedScheduleEntry =
         ManagedScheduleEntry(
             ScheduleRecord(
                 id, AgentId(root), Instant.parse("2030-02-03T08:0$minute:00Z"),
                 description = "Schedule $id", createdAt = Instant.parse("2029-12-31T00:00:00Z"),
             ),
-            sessionName = "Root $root",
-        )
-
-    private fun acpEntry(id: Long, session: Int, minute: Int = 0): ManagedScheduleEntry =
-        ManagedScheduleEntry(
-            ScheduleRecord(
-                id, ScheduleTarget.AcpSession(AcpSessionId(session)), Instant.parse("2030-02-03T08:0$minute:00Z"),
-                description = "Schedule $id", createdAt = Instant.parse("2029-12-31T00:00:00Z"),
-            ),
+            sessionName = sessionName,
         )
 }

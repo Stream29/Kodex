@@ -9,8 +9,10 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseContentType
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
-import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
@@ -127,10 +129,10 @@ class MultiplexedBusinessHttpClientTest {
 
         suspend fun handleItem(item: BusinessSubscriptionItem) {
             when (val routeId = item.target.routeId) {
-                GlobalBusinessRoutes.getModelsFlow.id -> emitMux(
+                GlobalBusinessRoutes.getProvidersFlow.id -> emitMux(
                     SubscriptionStreamFrame.Snapshot(
                         item.subId,
-                        BusinessJson.encodeToElement(GlobalBusinessRoutes.getModelsFlow.responseSerializer, emptyList()),
+                        BusinessJson.encodeToElement(GlobalBusinessRoutes.getProvidersFlow.responseSerializer, emptyList()),
                     ),
                 )
                 GlobalBusinessRoutes.getSessionGroupNonceFlow.id -> emitMux(
@@ -164,12 +166,15 @@ class MultiplexedBusinessHttpClientTest {
                     emitMux(SubscriptionStreamFrame.Text(item.subId, "你好"))
                     emitMux(SubscriptionStreamFrame.Text(item.subId, "世界"))
                 }
-                AcpBusinessRoutes.followText.id -> {
-                    if (item.target.path["textKey"] != "AAAAAAAAAAAAAAAAAAAAAQ") {
+                AgentBusinessRoutes.awaitAskUserAnswer.id -> {
+                    if (item.target.path["askId"] == "1") {
                         emitMux(
                             SubscriptionStreamFrame.Snapshot(
                                 item.subId,
-                                BusinessJson.encodeToElement(AcpBusinessRoutes.followText.responseSerializer, "ACP文本"),
+                                BusinessJson.encodeToElement(
+                                    AgentBusinessRoutes.awaitAskUserAnswer.responseSerializer,
+                                    RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("ok")))),
+                                ),
                             ),
                         )
                     }
@@ -223,13 +228,13 @@ class MultiplexedBusinessHttpClientTest {
                     ).first()
                 }
             }
-            val modelsWaiter = async { http.snapshots(GlobalBusinessRoutes.getModelsFlow, Unit, Unit).first() }
+            val providersWaiter = async { http.snapshots(GlobalBusinessRoutes.getProvidersFlow, Unit, Unit).first() }
             val stateWaiter = async {
                 http.snapshots(AgentBusinessRoutes.getStateFlow, BusinessParameters.Agent(agentId), Unit).take(2).toList()
             }
 
             assertEquals(List(8) { 42L }, groupWaiters.awaitAll())
-            assertEquals(emptyList(), modelsWaiter.await())
+            assertEquals(emptyList(), providersWaiter.await())
 
             // Late server frames for already-cancelled .first() subscriptions must never disrupt sibling streams.
             val cancelledGroupSubId = mutex.withLock {
@@ -267,12 +272,12 @@ class MultiplexedBusinessHttpClientTest {
             textReader.cancelAndJoin()
             assertEquals(listOf(0u to "你好", 6u to "世界"), chunks)
             assertEquals(
-                listOf("ACP文本"),
-                http.snapshots(AcpBusinessRoutes.followText, BusinessParameters.AcpText("AAAAAAAAAAAAAAAAAAAAAA"), Unit).toList(),
+                listOf(RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("ok"))))),
+                http.snapshots(AgentBusinessRoutes.awaitAskUserAnswer, BusinessParameters.Ask(agentId, AskId(1)), Unit).toList(),
             )
             assertEquals(
                 emptyList(),
-                http.snapshots(AcpBusinessRoutes.followText, BusinessParameters.AcpText("AAAAAAAAAAAAAAAAAAAAAQ"), Unit).toList(),
+                http.snapshots(AgentBusinessRoutes.awaitAskUserAnswer, BusinessParameters.Ask(agentId, AskId(2)), Unit).toList(),
             )
 
             val stateSubId = mutex.withLock {

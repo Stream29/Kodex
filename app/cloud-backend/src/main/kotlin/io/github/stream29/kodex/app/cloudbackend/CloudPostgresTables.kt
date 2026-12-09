@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.agentstorage.postgres.instantWithTimeZone
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.eq
 
 internal object CloudBackendMetadataTable : Table("cloud_backend_metadata") {
@@ -106,6 +107,35 @@ internal object CloudOpenAiCredentialsTable : Table("cloud_openai_credentials") 
     override val primaryKey = PrimaryKey(id)
 }
 
+internal object CloudProvidersTable : Table("cloud_providers") {
+    val id = text("id")
+    val label = text("label").uniqueIndex("uq_cloud_providers_label")
+    val protocol = text("protocol").check("chk_cloud_providers_protocol") { it inList listOf("chatgpt_oauth", "codex_api") }
+    val capabilitiesJson = text("capabilities_json")
+    val compactionStrategyJson = text("compaction_strategy_json")
+    val baseUrl = text("base_url").nullable()
+    val apiKey = text("api_key").nullable()
+    val imageModel = text("image_model").nullable()
+    val customModelsJson = text("custom_models_json").default("[]")
+    val accountId = text("account_id").nullable()
+    val email = text("email").nullable()
+    val subscriptionPlan = text("subscription_plan").nullable()
+    val accessToken = text("access_token").nullable()
+    val refreshToken = text("refresh_token").nullable()
+    val idToken = text("id_token").nullable()
+    val expiresAt = instantWithTimeZone("expires_at").nullable()
+    val lastRefreshAt = instantWithTimeZone("last_refresh_at").nullable()
+    val health = text("health").default("active").check("chk_cloud_providers_health") {
+        it inList listOf("active", "refresh_failed")
+    }
+    val lastError = text("last_error").nullable()
+    val generation = long("generation").default(0L)
+    val createdAt = instantWithTimeZone("created_at")
+    val updatedAt = instantWithTimeZone("updated_at")
+
+    override val primaryKey = PrimaryKey(id)
+}
+
 internal object CloudSettingsTable : Table("cloud_settings") {
     val singletonKey = integer("singleton_key").check("chk_cloud_settings_singleton") { it eq 1 }
     val backendJson = text("backend_json")
@@ -122,6 +152,6 @@ internal val CloudAuthTables: List<Table> = listOf(
     CloudBrowserSessionsTable,
     CloudAdminUserTable,
     CloudWebAuthnCredentialsTable,
-    CloudOpenAiCredentialsTable,
+    CloudProvidersTable,
     CloudSettingsTable,
 )

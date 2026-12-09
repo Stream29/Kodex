@@ -1,9 +1,6 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -23,31 +20,4 @@ public data class PendingCommandExecution(
             is PendingCommandExecutionAction.WriteStdin -> "write_stdin"
         }
     override val toolNamespace: String? = null
-
-    override fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
-        listOf(action.toFunctionCall(callId, itemId))
 }
-
-private fun PendingCommandExecutionAction.toFunctionCall(
-    callId: String,
-    itemId: ResponseItemId?,
-): ResponseItem.FunctionCall =
-    when (this) {
-        is PendingCommandExecutionAction.ExecCommand ->
-            pendingFunctionCall(
-                callId = callId,
-                itemId = itemId,
-                name = "exec_command",
-                serializer = ExecCommandArguments.serializer(),
-                arguments = arguments,
-            )
-
-        is PendingCommandExecutionAction.WriteStdin ->
-            pendingFunctionCall(
-                callId = callId,
-                itemId = itemId,
-                name = "write_stdin",
-                serializer = WriteStdinArguments.serializer(),
-                arguments = arguments,
-            )
-    }

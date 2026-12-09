@@ -53,9 +53,12 @@ public class PostgresSchemaCatalog(connection: Connection) {
     public fun hasRelation(name: String): Boolean = name in relations
 
     public fun rejectLegacySessions() {
-        for (name in listOf("session_catalog_view", "acp_sessions")) {
-            val relation = relations[name] ?: continue
-            requireLayout(relation.kind == "v") { "'$name' is not a compatibility view." }
+        val catalogView = relations["session_catalog_view"]
+        if (catalogView != null) {
+            requireLayout(catalogView.kind == "v") { "'session_catalog_view' is not a compatibility view." }
+        }
+        for (retired in listOf("acp_sessions", "acp_session_runtime", "acp_session_commits", "acp_submit_commands", "acp_session_id_seq")) {
+            requireLayout(retired !in relations) { "Retired legacy ACP relation '$retired' still exists." }
         }
     }
 

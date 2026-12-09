@@ -12,7 +12,6 @@ import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.ScheduleDirectoryGroup
@@ -22,7 +21,6 @@ import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.schedules.scheduleTriggerTimeLabel
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,7 +63,7 @@ val mosaicSchedulesCatalogTest by testSuite {
             clickText(collapsed, "[▸ (2)]")
             clickText(awaitText("Later trigger"), "Later trigger")
             awaitText("Later trigger", ready = { catalog.opened.isNotEmpty() })
-            assertEquals(listOf(release.ref), catalog.opened)
+            assertEquals(listOf(release.rootAgentId), catalog.opened)
 
             clickText(awaitText("Show archived"), "[ ] Show archived")
             val filtered = awaitText("Other trigger")
@@ -74,9 +72,9 @@ val mosaicSchedulesCatalogTest by testSuite {
         }
     }
 
-    test("both kinds share the same directory and session menu but retain typed targets") {
+    test("multiple sessions share the same directory and session menu while retaining exact ids") {
         val builtIn = group(8, "Planning", schedule(10, "Morning check"))
-        val profile = group(8, "Review", schedule(11, "Evening check")).copy(ref = SessionRef.Acp(AcpSessionId(8)))
+        val profile = group(9, "Review", schedule(11, "Evening check"))
         val catalog = RecordingSchedulesCatalog(builtIn, profile)
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
@@ -90,17 +88,17 @@ val mosaicSchedulesCatalogTest by testSuite {
             clickText(awaitText("Review"), "Review", MouseEvent.Button.Right)
             clickText(awaitText("Rename"), "Rename")
             awaitText("Review", absent = "Rename", ready = { catalog.renamed.isNotEmpty() })
-            assertEquals(listOf(profile.ref), catalog.opened)
-            assertEquals(listOf(profile.ref), catalog.renamed)
+            assertEquals(listOf(profile.rootAgentId), catalog.opened)
+            assertEquals(listOf(profile.rootAgentId), catalog.renamed)
 
             clickText(awaitText("Planning"), "Planning", MouseEvent.Button.Right)
             clickText(awaitText("Rename"), "Archive")
             awaitText("Planning", absent = "Rename", ready = { catalog.archived.isNotEmpty() })
-            assertEquals(listOf(builtIn.ref to true), catalog.archived)
+            assertEquals(listOf(builtIn.rootAgentId to true), catalog.archived)
             clickText(awaitText("Review"), "Review", MouseEvent.Button.Right)
             clickText(awaitText("Rename"), "Delete")
             awaitText("Review", absent = "Rename", ready = { catalog.requestedDelete.isNotEmpty() })
-            assertEquals(listOf(profile.ref), catalog.requestedDelete)
+            assertEquals(listOf(profile.rootAgentId), catalog.requestedDelete)
         }
     }
 
@@ -222,7 +220,7 @@ private fun schedule(
 ) = ScheduleItem(id, description, cron, Instant.parse("2030-05-01T12:00:00Z") + id.minutes)
 
 private fun group(id: Int, title: String, vararg items: ScheduleItem): ScheduleSessionGroup = ScheduleSessionGroup(
-    SessionRef.BuiltIn(AgentId(id)), title, expanded = true, running = false, hasPendingAsk = false,
+    AgentId(id), title, expanded = true, running = false, hasPendingAsk = false,
     archived = false, environmentOnline = true, items = items.toList(),
 )
 
@@ -231,10 +229,10 @@ private data class ScheduleUpdate(val id: Long, val trigger: ScheduleTriggerSpec
 private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : SchedulesCatalogViewModel {
     override val state = MutableStateFlow(SchedulesCatalogState(loading = false))
     private var groups = initial.toList()
-    val opened = mutableListOf<SessionRef>()
-    val renamed = mutableListOf<SessionRef>()
-    val archived = mutableListOf<Pair<SessionRef, Boolean>>()
-    val requestedDelete = mutableListOf<SessionRef>()
+    val opened = mutableListOf<AgentId>()
+    val renamed = mutableListOf<AgentId>()
+    val archived = mutableListOf<Pair<AgentId, Boolean>>()
+    val requestedDelete = mutableListOf<AgentId>()
     val deleted = mutableListOf<Long>()
     val updated = mutableListOf<ScheduleUpdate>()
     init { setShowArchived(false) }
@@ -253,13 +251,13 @@ private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : 
             showArchived = enabled,
         )
     }
-    override fun toggleSession(ref: SessionRef) {
-        replace(*groups.map { if (it.ref == ref) it.copy(expanded = !it.expanded) else it }.toTypedArray())
+    override fun toggleSession(rootAgentId: AgentId) {
+        replace(*groups.map { if (it.rootAgentId == rootAgentId) it.copy(expanded = !it.expanded) else it }.toTypedArray())
     }
-    override suspend fun open(ref: SessionRef) { opened += ref }
-    override suspend fun rename(ref: SessionRef) { renamed += ref }
-    override suspend fun setArchived(ref: SessionRef, archived: Boolean) { this.archived += ref to archived }
-    override suspend fun requestDelete(ref: SessionRef) { requestedDelete += ref }
+    override suspend fun open(rootAgentId: AgentId) { opened += rootAgentId }
+    override suspend fun rename(rootAgentId: AgentId) { renamed += rootAgentId }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { this.archived += rootAgentId to archived }
+    override suspend fun requestDelete(rootAgentId: AgentId) { requestedDelete += rootAgentId }
     override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
         updated += ScheduleUpdate(scheduleId, trigger, description)
     }

@@ -56,8 +56,24 @@ internal class RequestUserInputViewModelImpl(
         label: String,
     ): Boolean = edit(askId, questionId) { current, question ->
         if (question.options.orEmpty().none { option -> option.label == label }) return@edit null
+        val updatedAnswers = if (question.isMultiSelect) {
+            val existing = current.answers[questionId] as? RequestUserInputDraftAnswer.MultiSelect
+                ?: RequestUserInputDraftAnswer.MultiSelect()
+            val nextLabels = if (label in existing.selectedLabels) {
+                existing.selectedLabels - label
+            } else {
+                existing.selectedLabels + label
+            }
+            if (nextLabels.isEmpty() && !existing.otherSelected) {
+                current.answers - questionId
+            } else {
+                current.answers + (questionId to existing.copy(selectedLabels = nextLabels))
+            }
+        } else {
+            current.answers + (questionId to RequestUserInputDraftAnswer.Option(label))
+        }
         current.copy(
-            answers = current.answers + (questionId to RequestUserInputDraftAnswer.Option(label)),
+            answers = updatedAnswers,
             revision = current.nextRevision(),
             submission = RequestUserInputSubmissionState.Editing,
         )
@@ -68,8 +84,20 @@ internal class RequestUserInputViewModelImpl(
         questionId: String,
     ): Boolean = edit(askId, questionId) { current, question ->
         if (!question.allowsOtherAnswer) return@edit null
+        val updatedAnswers = if (question.isMultiSelect && question.options.orEmpty().isNotEmpty()) {
+            val existing = current.answers[questionId] as? RequestUserInputDraftAnswer.MultiSelect
+                ?: RequestUserInputDraftAnswer.MultiSelect()
+            val nextOther = !existing.otherSelected
+            if (!nextOther && existing.selectedLabels.isEmpty()) {
+                current.answers - questionId
+            } else {
+                current.answers + (questionId to existing.copy(otherSelected = nextOther, otherText = ""))
+            }
+        } else {
+            current.answers + (questionId to RequestUserInputDraftAnswer.FreeForm(""))
+        }
         current.copy(
-            answers = current.answers + (questionId to RequestUserInputDraftAnswer.FreeForm("")),
+            answers = updatedAnswers,
             revision = current.nextRevision(),
             submission = RequestUserInputSubmissionState.Editing,
         )
@@ -81,7 +109,20 @@ internal class RequestUserInputViewModelImpl(
         text: String,
     ): Boolean = edit(askId, questionId) { current, question ->
         val answer = current.answers[questionId]
-        if (question.options.orEmpty().isNotEmpty() && answer !is RequestUserInputDraftAnswer.FreeForm) {
+        val hasOptions = question.options.orEmpty().isNotEmpty()
+        if (question.isMultiSelect && hasOptions) {
+            val existing = answer as? RequestUserInputDraftAnswer.MultiSelect
+            if (existing == null || !existing.otherSelected) return@edit null
+            if (existing.otherText == text && current.submission is RequestUserInputSubmissionState.Editing) {
+                return@edit current
+            }
+            return@edit current.copy(
+                answers = current.answers + (questionId to existing.copy(otherText = text)),
+                revision = current.nextRevision(),
+                submission = RequestUserInputSubmissionState.Editing,
+            )
+        }
+        if (hasOptions && answer !is RequestUserInputDraftAnswer.FreeForm) {
             return@edit null
         }
         val updated = RequestUserInputDraftAnswer.FreeForm(text)
@@ -203,6 +244,16 @@ private fun RequestUserInputArgs.toResponse(
             answers = when (answer) {
                 is RequestUserInputDraftAnswer.Option -> listOf(answer.label)
                 is RequestUserInputDraftAnswer.FreeForm -> listOf("user_note: ${answer.text.trim()}")
+                is RequestUserInputDraftAnswer.MultiSelect -> buildList {
+                    question.options.orEmpty().forEach { option ->
+                        if (option.label in answer.selectedLabels) {
+                            add(option.label)
+                        }
+                    }
+                    if (answer.otherSelected) {
+                        add("user_note: ${answer.otherText.trim()}")
+                    }
+                }
             },
         )
     },

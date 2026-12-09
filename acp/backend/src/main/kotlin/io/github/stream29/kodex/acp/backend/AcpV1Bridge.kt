@@ -5,7 +5,6 @@ import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
 import io.github.stream29.kodex.acp.contract.AcpContractJson
-import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -59,6 +58,12 @@ private fun JsonObject.systemPromptCapability(): AcpSystemPromptCapability {
     } else {
         AcpSystemPromptCapability.Unsupported
     }
+}
+
+/** One prompt content block sent over ACP v1 `session/prompt`. */
+public sealed interface AcpPromptPart {
+    public data class Text(public val text: String) : AcpPromptPart
+    public data class Image(public val mimeType: String, public val dataBase64: String) : AcpPromptPart
 }
 
 /** Parsed `session/new` or `session/resume` result from `agy acp` v1. */

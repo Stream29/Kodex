@@ -26,6 +26,7 @@ import io.github.stream29.kodex.cli.patch.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.app.history.contract.*
@@ -53,7 +54,7 @@ val offscreenHistoryEventsTest by testSuite {
         test("generic JSON details use monospace and wrap width=$width") { offscreenTest {
             val arguments = JsonObject(mapOf("query" to JsonPrimitive("Unicode 漢字 " + "detail ".repeat(30))))
             val result = JsonArray(listOf(JsonPrimitive(42), JsonPrimitive(false)))
-            val event = StableJsonTool("generic-json", name = "external", arguments = arguments, result = result)
+            val event = StableFallbackJsonTool("generic-json", name = "external", arguments = arguments, result = result)
             val scene = OffscreenScene.create(width = width, height = 1800) {
                 HistoryEventContent(event, rememberComposeHistoryContentRenderer())
             }
@@ -101,17 +102,22 @@ val offscreenHistoryEventsTest by testSuite {
                 }
             }
             try {
-                fun check(value: String, weight: FontWeight) {
+                fun check(
+                    value: String,
+                    weight: FontWeight,
+                    size: androidx.compose.ui.unit.TextUnit = 14.sp,
+                    height: androidx.compose.ui.unit.TextUnit = 21.sp,
+                ) {
                     val layouts = mutableListOf<TextLayoutResult>()
                     assertTrue(assertNotNull(scene.text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
                     val actual = layouts.single().layoutInput.style
-                    assertEquals(16.sp, actual.fontSize, value)
-                    assertEquals(24.sp, actual.lineHeight, value)
+                    assertEquals(size, actual.fontSize, value)
+                    assertEquals(height, actual.lineHeight, value)
                     assertEquals(weight, actual.fontWeight, value)
                 }
                 scene.settle { scene.hasText("Outside heading") }
                 check("Outside heading", FontWeight.Bold)
-                check("Worked for 2s", FontWeight.Normal)
+                check("Worked for 2s", FontWeight.Normal, size = 12.sp, height = 17.sp)
                 scene.clickDescription("History tool: Tool heading")
                 scene.settle { scene.hasText("Section heading") }
                 check("Section heading", FontWeight.Normal)
@@ -358,10 +364,10 @@ val offscreenHistoryEventsTest by testSuite {
     } }
 
     val pending = listOf(
-        Triple(PendingFunctionToolCall("function", name = "external", arguments = emptyHistoryArguments),
+        Triple(PendingAcpToolCall("function", title = "Running external", kind = "external", rawInput = emptyHistoryArguments),
             "Running external", "Tool: external"),
-        Triple(PendingCustomToolCall("custom", name = "external", input = "raw input"),
-            "Running external", "Tool: external"),
+        Triple(PendingSetCwd("set-cwd", rawCwd = "/workspace"),
+            "Changing working directory", "set_cwd"),
         Triple(PendingCommandExecution("exec", action = PendingCommandExecutionAction.ExecCommand(
             ExecCommandArguments("pwd", name = "Check cwd", yieldTimeMillis = 10_000))),
             "Check cwd", "Tool: exec_command"),
@@ -383,8 +389,6 @@ val offscreenHistoryEventsTest by testSuite {
             "Run a command", "error: Invalid"),
         Triple(PendingServerToolSearch(ResponseItem.ServerToolSearchCall(arguments = emptyHistoryArguments)),
             "Searching cloud tools", "Tool: server_tool_search"),
-        Triple(PendingFunctionToolCall("unresolved", name = "exec_command", arguments = emptyHistoryArguments),
-            "Run a command", "Tool: exec_command"),
     )
     for ((index, case) in pending.withIndex()) {
         test("shared pending dispatch uses real graphical disclosure branch=$index") { offscreenTest {
@@ -406,7 +410,7 @@ val offscreenHistoryEventsTest by testSuite {
     }
 
     test("JSON fallback keeps lazy sections and suppresses inline media before rendering") { offscreenTest {
-        val event = StableJsonTool("json", name = "external", arguments = emptyHistoryArguments,
+        val event = StableFallbackJsonTool("json", name = "external", arguments = emptyHistoryArguments,
             result = Json.parseToJsonElement("""{"nested":{"image_url":"data:image/png;base64,SECRET"}}"""))
         val scene = OffscreenScene.create { HistoryEventContent(event, rememberComposeHistoryContentRenderer()) }
         try {
@@ -452,8 +456,8 @@ val offscreenHistoryEventsTest by testSuite {
             "Wait for fixture exit", "error: fixture wait failed",
         ),
         Triple(
-            StableTextTool("utility", name = "get_context_remaining", arguments = emptyHistoryArguments,
-                result = "Original returned sentence.", success = true),
+            StableFallbackJsonTool("utility", name = "get_context_remaining", arguments = emptyHistoryArguments,
+                result = JsonPrimitive("Original returned sentence."), success = true),
             "Check remaining context", "Original returned sentence.",
         ),
         Triple(
@@ -533,12 +537,12 @@ val offscreenHistoryEventsTest by testSuite {
                     "failed" -> scheme.error
                     else -> scheme.onSurface
                 }
-                check(presentation.header, 16, 24, FontWeight.SemiBold, false, titleColor)
+                check(presentation.header, 14, 21, FontWeight.SemiBold, false, titleColor)
                 val collapsed = layout(presentation.header).layoutInput.style
                 scene.clickDescription("History tool: ${presentation.header}")
                 scene.settle { scene.hasText("apply_patch") }
                 assertEquals(collapsed, layout(presentation.header).layoutInput.style)
-                check("apply_patch", 14, 20, FontWeight.Normal, false, scheme.onSurfaceVariant)
+                check("apply_patch", 12, 17, FontWeight.Normal, false, scheme.onSurfaceVariant)
                 for (line in presentation.lines) {
                     val metadata = line.kind == PatchPresentationLineKind.Metadata
                     val mono = line.kind in listOf(PatchPresentationLineKind.File, PatchPresentationLineKind.Context,
@@ -549,7 +553,7 @@ val offscreenHistoryEventsTest by testSuite {
                         PatchPresentationLineKind.Removal, PatchPresentationLineKind.Failure -> scheme.error
                         else -> scheme.onSurfaceVariant
                     }
-                    check(line.text, if (metadata) 14 else 16, if (metadata) 20 else 24,
+                    check(line.text, if (metadata) 12 else 13, if (metadata) 17 else 19,
                         if (line.kind == PatchPresentationLineKind.File) FontWeight.Bold else FontWeight.Normal, mono, color)
                     assertEquals(line.text, layout(line.text).layoutInput.text.text)
                     assertTrue(layout(line.text).layoutInput.softWrap)
@@ -575,8 +579,8 @@ val offscreenHistoryEventsTest by testSuite {
                 val layouts = mutableListOf<TextLayoutResult>()
                 assertTrue(assertNotNull(scene.text(label).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
                 val style = layouts.single().layoutInput.style
-                assertEquals(14.sp, style.fontSize)
-                assertEquals(20.sp, style.lineHeight)
+                assertEquals(13.sp, style.fontSize)
+                assertEquals(18.sp, style.lineHeight)
                 assertEquals(FontWeight.Medium, style.fontWeight)
                 assertNotEquals(FontFamily.Monospace, style.fontFamily)
                 assertEquals(buttonColor, style.color)
@@ -673,12 +677,12 @@ val offscreenHistoryEventsTest by testSuite {
     } }
 
     test("streaming tool replay merges exact input deltas behind a lazy section") { offscreenTest {
-        val events = MutableSharedFlow<ResponsesStreamEvent>(replay = 16)
-        events.tryEmit(ResponsesStreamEvent.OutputItemAdded(0, ResponseItem.FunctionCall(
-            id = ResponseItemId("tool"), name = "run", namespace = "shell", arguments = "{", callId = "call",
-        )))
-        events.tryEmit(ResponsesStreamEvent.ToolCallInputDelta(itemId = "tool", callId = "call", delta = "\"command\":\"pwd\""))
-        events.tryEmit(ResponsesStreamEvent.ToolCallInputDelta(callId = "call", delta = ",\"tty\":true}"))
+        val events = MutableSharedFlow<AgentStreamEvent>(replay = 16)
+        events.tryEmit(AgentStreamEvent.ToolCallStarted(
+            callId = "call", name = "shell.run", summary = "Running a command", initialInput = "{",
+        ))
+        events.tryEmit(AgentStreamEvent.ToolInputDelta(slot = "call", delta = "\"command\":\"pwd\""))
+        events.tryEmit(AgentStreamEvent.ToolInputDelta(slot = "call", delta = ",\"tty\":true}"))
         val scene = OffscreenScene.create {
             HistoryStreamingContent(HistoryStreamingItem.Output(HistoryStreamingKind.ToolCall, events), rememberComposeHistoryContentRenderer())
         }

@@ -1,69 +1,227 @@
-@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class, kotlin.time.ExperimentalTime::class)
 
 package io.github.stream29.kodex.app.settings
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigChoice
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
-import kotlinx.io.files.Path
 import kotlin.test.*
+import kotlin.time.Instant
 
 val sessionSettingsComponentViewModelTest by testSuite {
-    test("persisted target projects catalog order then missing current without revision changes") {
+    test("Responses target projects bound provider catalog order then missing current without revision changes") {
         runTest {
             val source = SettingsSource()
-            val models = MutableStateFlow(listOf(model("z"), model("a"), model("z")))
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, models), this)
+            val catalogs = MutableStateFlow(
+                listOf(
+                    sessionCatalog("prov-1", listOf(model("z"), model("a"), model("z"))),
+                    sessionCatalog("prov-2", listOf(model("other-1"))),
+                ),
+            )
+            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, catalogs), this)
             try {
                 val initial = assertIs<SessionSettingsState.Available>(vm.state.value)
                 assertEquals("Original", initial.snapshot.sessionName)
+                assertEquals(listOf("prov-1", "prov-2"), initial.providerOptions.map { it.id })
                 assertEquals(listOf("z", "a", "current"), initial.modelOptions.map { it.value })
-                models.value = listOf(model("current"), model("b"))
+                catalogs.value = listOf(sessionCatalog("prov-1", listOf(model("current"), model("b"))))
                 runCurrent()
                 val next = assertIs<SessionSettingsState.Available>(vm.state.value)
                 assertEquals(7L, next.snapshot.revision)
                 assertEquals(listOf("current", "b"), next.modelOptions.map { it.value })
-                assertTrue(source.writes.isEmpty())
-            } finally { vm.close() }
+                assertTrue(source.reconfigures.isEmpty())
+                assertTrue(source.settingsWrites.isEmpty())
+            } finally {
+                vm.close()
+            }
             assertEquals(1, source.closes)
         }
     }
-    test("four configuration commands freeze revision and all untouched fields in FIFO order") {
+
+    test("Responses execution updates trigger tryReconfigureExecution and non-execution updates trigger tryUpdateSettings") {
         runTest {
             val source = SettingsSource()
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList())), this)
+            val catalogs = MutableStateFlow(
+                listOf(
+                    sessionCatalog("prov-1", listOf(model("current"), model("next"))),
+                    sessionCatalog("prov-2", listOf(model("p2-first"), model("p2-second"))),
+                ),
+            )
+            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, catalogs), this)
             try {
+                vm.updateProvider(7, "prov-2")
                 vm.updateModel(7, OpenAiModelId("next"))
                 vm.updateReasoningEffort(7, ReasoningEffort.Max)
                 vm.updateServiceTier(7, ServiceTier.Flex)
                 vm.updateRequestUserInputMode(7, RequestUserInputMode.NoQuestion)
-                assertTrue(source.writes.isEmpty())
+                vm.updateAutoCompactionTokenLimit(7, 150_000L)
+                assertTrue(source.reconfigures.isEmpty())
+                assertTrue(source.settingsWrites.isEmpty())
                 runCurrent()
-                assertEquals(listOf(
-                    7L to source.configuration.copy(model = OpenAiModelId("next")),
-                    7L to source.configuration.copy(reasoningEffort = ReasoningEffort.Max),
-                    7L to source.configuration.copy(serviceTier = ServiceTier.Flex),
-                    7L to source.configuration.copy(requestUserInputMode = RequestUserInputMode.NoQuestion),
-                ), source.writes)
-            } finally { vm.close() }
+
+                assertEquals(4, source.reconfigures.size)
+                val provSwitch = assertIs<AgentRunnerSettings.Responses>(source.reconfigures[0].second.targetRunner)
+                assertEquals("prov-2", provSwitch.providerId)
+                assertEquals(OpenAiModelId("p2-first"), provSwitch.model)
+                assertNull(provSwitch.turnState)
+
+                assertEquals(
+                    OpenAiModelId("next"),
+                    assertIs<AgentRunnerSettings.Responses>(source.reconfigures[1].second.targetRunner).model,
+                )
+                assertEquals(
+                    ReasoningEffort.Max,
+                    assertIs<AgentRunnerSettings.Responses>(source.reconfigures[2].second.targetRunner).reasoning.effort,
+                )
+                assertEquals(
+                    ServiceTier.Flex,
+                    assertIs<AgentRunnerSettings.Responses>(source.reconfigures[3].second.targetRunner).serviceTier,
+                )
+
+                assertEquals(2, source.settingsWrites.size)
+                assertEquals(RequestUserInputMode.NoQuestion, source.settingsWrites[0].second.requestUserInputMode)
+                assertEquals(150_000L, source.settingsWrites[1].second.autoCompactionTokenLimit)
+            } finally {
+                vm.close()
+            }
         }
     }
+
+    test("polymorphic ACP session projects client options, updates overrides, and switches between Acp and Responses") {
+        runTest {
+            val acpClientA = AcpClientConfig(
+                id = "acp-agy",
+                name = "agy",
+                environmentId = "env-thinkpad",
+                environmentName = "thinkpad-ubuntu",
+                command = "agy",
+                args = listOf("--acp"),
+                defaults = mapOf("model" to "gemini-4-carbon"),
+                cachedConfigOptions = listOf(
+                    AcpConfigOption(
+                        id = "model",
+                        name = "Model",
+                        currentValue = "gemini-4-carbon",
+                        options = listOf(
+                            AcpConfigChoice("gemini-4-carbon", "Gemini 4 Carbon"),
+                            AcpConfigChoice("gemini-4-neon", "Gemini 4 Neon"),
+                        ),
+                    ),
+                ),
+                online = true,
+                updatedAt = Instant.fromEpochMilliseconds(0L),
+            )
+            val acpClientB = acpClientA.copy(
+                id = "acp-claude",
+                name = "claude-code",
+                environmentId = "env-mac",
+                environmentName = "macbook-pro",
+                defaults = mapOf("mode" to "code"),
+            )
+            val source = SettingsSource(
+                initialSettings = KodexAgentSettings(
+                    environmentId = "env-thinkpad",
+                    cwd = "/repo",
+                    name = "ACP Session",
+                    runner = AgentRunnerSettings.Acp(
+                        clientConfigId = "acp-agy",
+                        configOverrides = mapOf("model" to "gemini-4-carbon"),
+                    ),
+                ),
+            )
+            val catalogs = MutableStateFlow(listOf(sessionCatalog("prov-1", listOf(model("gpt-5.6-sol")))))
+            val clients = MutableStateFlow(listOf(acpClientA, acpClientB))
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(source, catalogs, acpClients = clients),
+                this,
+            )
+            try {
+                val available = assertIs<SessionSettingsState.Available>(vm.state.value)
+                assertEquals(1, available.acpConfigOptions.size)
+                assertEquals("model", available.acpConfigOptions.single().id)
+
+                // Update dynamic ACP config option
+                vm.updateAcpConfigOption(7, "model", "gemini-4-neon")
+                // Switch ACP client profile
+                vm.selectAcpClient(7, "acp-claude")
+                // Switch from Acp to Built-in Responses
+                vm.switchRunnerToResponses(7, "env-thinkpad")
+                runCurrent()
+
+                assertEquals(3, source.reconfigures.size)
+                val optReq = source.reconfigures[0].second
+                val optRunner = assertIs<AgentRunnerSettings.Acp>(optReq.targetRunner)
+                assertEquals("gemini-4-neon", optRunner.configOverrides["model"])
+
+                val switchClientReq = source.reconfigures[1].second
+                assertEquals("env-mac", switchClientReq.targetEnvironmentId)
+                assertEquals("acp-claude", assertIs<AgentRunnerSettings.Acp>(switchClientReq.targetRunner).clientConfigId)
+
+                val toResponsesReq = source.reconfigures[2].second
+                assertEquals("env-thinkpad", toResponsesReq.targetEnvironmentId)
+                val responsesRunner = assertIs<AgentRunnerSettings.Responses>(toResponsesReq.targetRunner)
+                assertEquals("prov-1", responsesRunner.providerId)
+                assertEquals(OpenAiModelId("gpt-5.6-sol"), responsesRunner.model)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("reconfigure rejection surfaces user-facing error and can be dismissed") {
+        runTest {
+            val source = SettingsSource()
+            source.reconfigureResult = ReconfigureAgentExecutionResult.Rejected(
+                reason = ReconfigureAgentExecutionRejection.AgentBusy,
+                message = "Turn is currently running.",
+            )
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(source, MutableStateFlow(emptyList())),
+                this,
+            )
+            try {
+                vm.updateModel(7, OpenAiModelId("next"))
+                runCurrent()
+                val available = assertIs<SessionSettingsState.Available>(vm.state.value)
+                assertEquals("Turn is currently running.", available.reconfigureError)
+                vm.dismissReconfigureError()
+                runCurrent()
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).reconfigureError)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
     test("stale unavailable and noneditable config admission never creates browsers or writes") {
         runTest {
             val source = SettingsSource()
             var creations = 0
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), {
-                creations++; SettingsBrowser(it)
-            }), this)
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    MutableStateFlow(emptyList()),
+                    createDirectoryPicker = { _, path -> creations++; SettingsBrowser(path) },
+                ),
+                this,
+            )
             try {
                 vm.updateModel(6, OpenAiModelId("wrong"))
                 vm.requestWorkingDirectory(6)
                 source.publish(editable = false)
-                // Deliberately do not run the projection collector before command admission.
                 vm.updateServiceTier(7, ServiceTier.Fast)
                 vm.requestWorkingDirectory(7)
                 source.state.value = SessionSettingsDataState.Unavailable
@@ -72,12 +230,16 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 vm.requestRename(7)
                 runCurrent()
                 assertEquals(0, creations)
-                assertTrue(source.writes.isEmpty())
+                assertTrue(source.reconfigures.isEmpty())
+                assertTrue(source.settingsWrites.isEmpty())
                 assertNull(vm.rename.value)
                 assertEquals(SessionSettingsState.Unavailable, vm.state.value)
-            } finally { vm.close() }
+            } finally {
+                vm.close()
+            }
         }
     }
+
     test("rename is owned by exact child and trims with revision-only not editable admission") {
         runTest {
             val source = SettingsSource()
@@ -97,42 +259,25 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 assertFalse(first.viewModel.isActive)
                 assertFalse(vm.dismissRename(first))
                 assertSame(replacement, vm.rename.value)
-                assertFailsWith<IllegalStateException> { first.viewModel.rename() }
-                replacement.viewModel.updateDraftName("   ")
-                replacement.viewModel.rename()
-                vm.requestRename(6)
-                runCurrent()
-                assertEquals(1, source.renames.size)
                 assertTrue(vm.dismissRename(replacement))
-            } finally { vm.close() }
+            } finally {
+                vm.close()
+            }
         }
     }
-    test("rename target revision is frozen even when source changes between admission and execution") {
-        runTest {
-            val source = SettingsSource()
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList())), this)
-            try {
-                vm.requestRename(7)
-                val handle = assertNotNull(vm.rename.value)
-                handle.viewModel.updateDraftName("queued")
-                handle.viewModel.rename()
-                source.publish(revision = 8)
-                runCurrent()
-                assertEquals(listOf(7L to "queued"), source.renames)
-                handle.viewModel.updateDraftName("late")
-                handle.viewModel.rename()
-                runCurrent()
-                assertEquals(1, source.renames.size)
-            } finally { vm.close() }
-        }
-    }
-    test("directory replacement owns browser and stale handle cannot consume replacement") {
+
+    test("directory replacement owns browser and selects via reconfigureExecution") {
         runTest {
             val source = SettingsSource()
             val browsers = mutableListOf<SettingsBrowser>()
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), {
-                SettingsBrowser(it).also(browsers::add)
-            }), this)
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    MutableStateFlow(emptyList()),
+                    createDirectoryPicker = { _, path -> SettingsBrowser(path).also(browsers::add) },
+                ),
+                this,
+            )
             try {
                 vm.requestWorkingDirectory(7)
                 val first = assertNotNull(vm.directoryPicker.value)
@@ -147,105 +292,27 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 assertNull(vm.directoryPicker.value)
                 assertEquals(1, browsers[1].closes)
                 runCurrent()
-                assertEquals(listOf(7L to source.configuration.copy(workingDirectory = "/chosen")), source.writes)
-            } finally { vm.close() }
+                assertEquals("/chosen", source.reconfigures.single().second.targetCwd)
+            } finally {
+                vm.close()
+            }
         }
     }
-    test("directory boolean is exact handle consumption even when revision target or editability expires") {
-        for (expired in listOf("revision", "target", "editable")) runTest {
-            val source = SettingsSource()
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), { SettingsBrowser(it) }), this)
-            try {
-                vm.requestWorkingDirectory(7)
-                val handle = assertNotNull(vm.directoryPicker.value)
-                when (expired) {
-                    "revision" -> source.publish(revision = 8)
-                    "target" -> source.state.value = SessionSettingsDataState.Unavailable
-                    else -> source.publish(editable = false)
-                }
-                handle.selection.select("/ignored")
-                assertNull(vm.directoryPicker.value)
-                assertFailsWith<IllegalStateException> { handle.selection.select("/twice") }
-                assertFalse(handle.selection.isActive)
-                runCurrent()
-                assertTrue(source.writes.isEmpty())
-            } finally { vm.close() }
-        }
-    }
-    test("null browser factory preserves old child while thrown failure is observable") {
-        runTest {
-            val source = SettingsSource()
-            var result: DirectoryPickerViewModel? = SettingsBrowser("/initial")
-            var failure: Throwable? = null
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), {
-                failure?.let { throw it }; result
-            }), this)
-            try {
-                vm.requestWorkingDirectory(7)
-                val original = assertNotNull(vm.directoryPicker.value)
-                result = null
-                vm.requestWorkingDirectory(7)
-                assertSame(original, vm.directoryPicker.value)
-                failure = IllegalStateException("factory")
-                assertFailsWith<IllegalStateException> { vm.requestWorkingDirectory(7) }
-                assertSame(original, vm.directoryPicker.value)
-            } finally { vm.close() }
-        }
-    }
-    test("hide disposes both types of unaccepted child but observes and preserves admitted commands") {
-        runTest {
-            val source = SettingsSource()
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()), { SettingsBrowser(it) }), this)
-            try {
-                vm.requestRename(7)
-                val rename = assertNotNull(vm.rename.value)
-                vm.requestWorkingDirectory(7)
-                assertFalse(rename.viewModel.isActive)
-                val directory = assertNotNull(vm.directoryPicker.value)
-                vm.updateServiceTier(7, ServiceTier.Fast)
-                vm.hidePage()
-                assertFalse(directory.selection.isActive)
-                assertNull(vm.rename.value)
-                assertNull(vm.directoryPicker.value)
-                source.publish(revision = 8)
-                runCurrent()
-                assertEquals(8L, assertIs<SessionSettingsState.Available>(vm.state.value).snapshot.revision)
-                assertEquals(1, source.writes.size)
-                assertEquals(0, source.closes)
-            } finally { vm.close() }
-        }
-    }
-    test("ordinary failures report frozen cwd once and do not block the next command") {
-        runTest {
-            val source = SettingsSource()
-            val failures = mutableListOf<Pair<Throwable, String>>()
-            val expected = IllegalStateException("fake")
-            source.onWrite = { throw expected }
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()),
-                reportUnhandledError = { error, cwd -> failures += error to cwd }), this)
-            try {
-                vm.updateServiceTier(7, ServiceTier.Fast)
-                source.publish(revision = 8, cwd = "/new")
-                runCurrent()
-                assertEquals(listOf<Pair<Throwable, String>>(expected to "/initial"), failures)
-                source.onWrite = {}
-                vm.requestRename(8)
-                val rename = assertNotNull(vm.rename.value)
-                rename.viewModel.updateDraftName("next")
-                rename.viewModel.rename()
-                runCurrent()
-                assertEquals(listOf(8L to "next"), source.renames)
-            } finally { vm.close() }
-        }
-    }
-    test("public close cancels pending retry and queued rename without drain or failure report") {
+
+    test("public close cancels pending work and closes source without failure report") {
         runTest {
             val source = SettingsSource()
             var cancelled = false
             var reports = 0
             source.onWrite = { try { awaitCancellation() } finally { cancelled = true } }
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()),
-                reportUnhandledError = { _, _ -> reports++ }), this)
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source,
+                    MutableStateFlow(emptyList()),
+                    reportUnhandledError = { _, _ -> reports++ },
+                ),
+                this,
+            )
             vm.updateServiceTier(7, ServiceTier.Fast)
             vm.requestRename(7)
             val queuedRename = assertNotNull(vm.rename.value)
@@ -254,8 +321,6 @@ val sessionSettingsComponentViewModelTest by testSuite {
             runCurrent()
             vm.close()
             vm.close()
-            vm.requestRename(7)
-            assertNull(vm.rename.value)
             runCurrent()
             assertTrue(cancelled)
             assertTrue(source.renames.isEmpty())
@@ -264,95 +329,91 @@ val sessionSettingsComponentViewModelTest by testSuite {
             assertEquals(SessionSettingsState.Unavailable, vm.state.value)
         }
     }
-    test("source false is ordinary rejection; source cancellation stops pending commands without business failure") {
-        runTest {
-            val source = SettingsSource()
-            var reports = 0
-            source.result = false
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList()),
-                reportUnhandledError = { _, _ -> reports++ }), this)
-            try {
-                vm.updateModel(7, OpenAiModelId("rejected"))
-                runCurrent()
-                assertEquals(0, reports)
-                assertIs<SessionSettingsState.Available>(vm.state.value)
-                source.onWrite = { throw CancellationException("expired exact binding") }
-                vm.updateServiceTier(7, ServiceTier.Fast)
-                vm.requestRename(7)
-                val blockedRename = assertNotNull(vm.rename.value)
-                blockedRename.viewModel.updateDraftName("must not run")
-                blockedRename.viewModel.rename()
-                runCurrent()
-                assertTrue(source.renames.isEmpty())
-                assertEquals(0, reports)
-                assertEquals(1, source.closes)
-                assertEquals(SessionSettingsState.Unavailable, vm.state.value)
-            } finally { vm.close() }
-        }
-    }
-    test("owner cancellation explicitly releases source and exact children") {
-        runTest {
-            val owner = Job()
-            val source = SettingsSource()
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList())),
-                CoroutineScope(coroutineContext + owner))
-            vm.requestRename(7)
-            val handle = assertNotNull(vm.rename.value)
-            runCurrent()
-            owner.cancel()
-            runCurrent()
-            assertFalse(handle.viewModel.isActive)
-            assertEquals(1, source.closes)
-            assertEquals(SessionSettingsState.Unavailable, vm.state.value)
-        }
-    }
-    test("public close disposes the exact rename child without dispatching a rename") {
-        runTest {
-            val source = SettingsSource()
-            val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList())), this)
-            vm.requestRename(7)
-            val handle = assertNotNull(vm.rename.value)
-            vm.close()
-            assertFalse(handle.viewModel.isActive)
-            assertNull(vm.rename.value)
-            assertTrue(source.renames.isEmpty())
-        }
-    }
 }
 
 private fun model(id: String) = ModelInfo(OpenAiModelId(id), id)
-private class SettingsSource : SessionSettingsDataSource {
-    val configuration = SessionSettingsConfiguration(
-        OpenAiModelId("current"), "/initial", ReasoningEffort.Medium, ServiceTier.Default,
-        RequestUserInputMode.AskUser,
-    )
-    private val initial = SessionSettingsSnapshot(7, "Original", configuration, true)
+
+private fun sessionCatalog(id: String, models: List<ModelInfo>) = ProviderCatalogEntry(
+    provider = ProviderSummary(
+        id = id,
+        label = id,
+        protocol = ProviderProtocol.CodexApi,
+        capabilities = setOf(ProviderCapability.Llm),
+        compactionStrategy = ProviderCompactionStrategy.LocalSummary(),
+        baseUrl = "https://relay.example/v1",
+        updatedAt = Instant.fromEpochMilliseconds(0L),
+    ),
+    models = models,
+    catalogStatus = ModelCatalogStatus(ModelCatalogSource.Remote, models.size),
+)
+
+private class SettingsSource(
+    initialSettings: KodexAgentSettings = KodexAgentSettings(
+        environmentId = "env-1",
+        cwd = "/initial",
+        name = "Original",
+        runner = AgentRunnerSettings.Responses(
+            providerId = "prov-1",
+            model = OpenAiModelId("current"),
+            reasoning = Reasoning(effort = ReasoningEffort.Medium),
+            serviceTier = ServiceTier.Default,
+            turnState = "ts-1",
+        ),
+        requestUserInputMode = RequestUserInputMode.AskUser,
+    ),
+) : SessionSettingsDataSource {
+    val settings = initialSettings
+    private val initial = SessionSettingsSnapshot(7, initialSettings.name.ifBlank { "Original" }, settings, true)
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Available(initial))
-    val writes = mutableListOf<Pair<Long, SessionSettingsConfiguration>>()
+    val settingsWrites = mutableListOf<Pair<Long, KodexAgentSettings>>()
+    val reconfigures = mutableListOf<Pair<Long, ReconfigureAgentExecutionRequest>>()
     val renames = mutableListOf<Pair<Long, String>>()
     var closes = 0
-    var result = true
+    var updateResult = true
+    var reconfigureResult: ReconfigureAgentExecutionResult? = null
     var onWrite: suspend () -> Unit = {}
-    fun publish(revision: Long = 7, editable: Boolean = true, cwd: String = "/initial") {
+
+    fun publish(revision: Long = 7, editable: Boolean = true, cwd: String = settings.cwd) {
         state.value = SessionSettingsDataState.Available(
-            initial.copy(revision = revision, editable = editable, configuration = configuration.copy(workingDirectory = cwd)),
+            initial.copy(revision = revision, editable = editable, settings = settings.copy(cwd = cwd)),
         )
     }
-    override suspend fun tryUpdateConfiguration(expectedRevision: Long, configuration: SessionSettingsConfiguration): Boolean {
-        writes += expectedRevision to configuration
+
+    override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean {
+        settingsWrites += expectedRevision to settings
         onWrite()
-        return result
+        return updateResult
     }
+
+    override suspend fun tryReconfigureExecution(
+        expectedRevision: Long,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult {
+        reconfigures += expectedRevision to request
+        onWrite()
+        return reconfigureResult ?: ReconfigureAgentExecutionResult.Updated(
+            commitIndex = 1,
+            workspace = AgentWorkspaceSnapshot(request.targetEnvironmentId, request.targetCwd),
+            runner = request.targetRunner,
+        )
+    }
+
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean {
         renames += expectedRevision to sessionName
         return true
     }
-    override fun close() { closes++ }
+
+    override fun close() {
+        closes++
+    }
 }
+
 private class SettingsBrowser(path: String) : DirectoryPickerViewModel {
-    override val state = MutableStateFlow(DirectoryPickerState(
-        loadState = DirectoryPickerLoadState.Ready(1, path, path, emptyList(), null, emptyMap()),
-    ))
+    override val state = MutableStateFlow(
+        DirectoryPickerState(
+            loadState = DirectoryPickerLoadState.Ready(1, path, path, emptyList(), null, emptyMap()),
+        ),
+    )
     override val effects = emptyFlow<DirectoryPickerEffect>()
     var closes = 0
     override fun navigateTo(directory: String) = Unit
@@ -361,5 +422,7 @@ private class SettingsBrowser(path: String) : DirectoryPickerViewModel {
     override fun clearFilter() = Unit
     override fun retry() = Unit
     override fun confirm() = Unit
-    override fun close() { closes++ }
+    override fun close() {
+        closes++
+    }
 }

@@ -1,13 +1,16 @@
 package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Instant
+
+/** Default revert/fork capability flow used by callers and fakes that do not gate on runner kind. */
+public expect fun defaultHistoryIndexCanRevertAndForkState(): StateFlow<Boolean>
 
 /**
  * Oldest-first snapshot of one captured Agent's sparse index timeline. Indexes are actual stored
@@ -38,7 +41,7 @@ public data class HistoryIndexWindow(
 /** Exact entry classification; renderer uses the corresponding message/tool title in hover. */
 public enum class HistoryIndexEntryKind {
     CompactionPoint, UserMessage, AssistantCommentary, AssistantFinal,
-    DeveloperMessage, AgentMessage, RequestUserInput, PlanUpdate,
+    DeveloperMessage, AgentMessage, RequestUserInput, PlanUpdate, TurnAborted,
 }
 
 /**
@@ -52,7 +55,7 @@ public data class HistoryIndexEntryDetail(
     public val kind: HistoryIndexEntryKind,
     public val content: String,
     public val requestUserInput: StableAskUserEvent? = null,
-    public val plan: StablePlanUpdate? = null,
+    public val plan: PlanCommit? = null,
 )
 
 /**
@@ -97,6 +100,9 @@ public interface HistoryIndexDependencies {
      * triggers replacement rescan even at the same index. Other Agent state is not required.
      */
     public val externalWrite: StateFlow<Boolean>
+    /** Whether Revert / Edit / Fork actions are permitted for this Agent's runner (`false` for ACP). */
+    public val canRevertAndFork: StateFlow<Boolean>
+        get() = defaultHistoryIndexCanRevertAndForkState()
     /**
      * Synchronously request complete History viewport positioning on the captured Agent.
      * No selected-Agent lookup, revert, fork, new RPC, or run/resume. Called only after exact
@@ -115,6 +121,9 @@ public interface HistoryIndexDependencies {
 public interface HistoryIndexViewModel : AutoCloseable {
     /** Sparse oldest-first projection. Initial empty value is not proof that scanning succeeded. */
     public val window: StateFlow<HistoryIndexWindow>
+    /** Whether Revert / Edit / Fork actions are permitted for this Agent's runner (`false` for ACP). */
+    public val canRevertAndFork: StateFlow<Boolean>
+        get() = defaultHistoryIndexCanRevertAndForkState()
     /** False after close or owner cancellation; retained window is no longer actionable. */
     public val isActive: Boolean
     /** False for closed, removed index, destructive scan in flight, or differing nonce/generation. */

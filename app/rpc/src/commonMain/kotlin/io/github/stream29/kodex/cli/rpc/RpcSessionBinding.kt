@@ -2,9 +2,11 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -37,6 +39,8 @@ import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
@@ -58,7 +62,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlin.time.Instant
@@ -74,6 +80,11 @@ internal interface SessionBindingActions {
     suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
     suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long)
     suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
+    suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
+    suspend fun renameSession(name: String)
+    suspend fun getAcpConfigOptions(): List<AcpConfigOption>
+    fun getAcpConfigOptionsFlow(): Flow<List<AcpConfigOption>>
+    suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption>
     val supportsWorkspaceApi: Boolean get() = false
     suspend fun getWorkspace(): AgentWorkspaceSnapshot = error("Workspace read is unavailable.")
     suspend fun compareAndSetWorkspace(
@@ -97,11 +108,38 @@ public actual class RpcSessionBinding private constructor(
     public actual val tokenCount: StateFlow<LlmRequestMeta?>,
     public actual val latestResponseTpsSample: StateFlow<ResponseTpsSample?>,
     internal val initialWorkspace: AgentWorkspaceSnapshot?,
+    bindingScope: CoroutineScope,
     private val owner: Job,
     private val actions: SessionBindingActions,
     private val invalidate: (Throwable) -> Unit,
     private val core: BuiltInSessionCore? = null,
 ) {
+    public actual val llmRequestMeta: StateFlow<LlmRequestMeta?> = tokenCount
+    private val mutableAcpConfigOptions = MutableStateFlow<List<AcpConfigOption>>(emptyList())
+    public actual val acpConfigOptions: StateFlow<List<AcpConfigOption>> = mutableAcpConfigOptions.asStateFlow()
+
+    init {
+        bindingScope.launch {
+            settings.map { it.runner is AgentRunnerSettings.Acp }.distinctUntilChanged().collectLatest { isAcp ->
+                if (!isAcp) {
+                    mutableAcpConfigOptions.value = emptyList()
+                    return@collectLatest
+                }
+                try {
+                    mutableAcpConfigOptions.value = actions.getAcpConfigOptions()
+                    actions.getAcpConfigOptionsFlow().collect { options ->
+                        mutableAcpConfigOptions.value = options
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    // Keep last observed ACP config options on auxiliary stream error.
+                }
+            }
+        }
+    }
+
     public actual fun ensureActive(): Unit = owner.ensureActive()
     internal val coreSync = core?.sync ?: defaultAgentCoreSyncState()
     internal val historyReadEpoch = core?.readEpoch
@@ -130,6 +168,16 @@ public actual class RpcSessionBinding private constructor(
         command(requiresCore = false) { actions.readEnvironmentTerminalOutput(ref, offset, limit) }
     public actual suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit =
         command(requiresCore = false) { actions.killEnvironmentTerminal(ref) }
+    public actual suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
+        command { actions.reconfigureExecution(request) }
+    public actual suspend fun renameSession(name: String): Unit =
+        command { actions.renameSession(name) }
+    public actual suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption> =
+        command {
+            actions.setAcpConfigOption(configId, value).also {
+                mutableAcpConfigOptions.value = it
+            }
+        }
     public actual suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long): Unit =
         command { actions.revertHistory(untilExclusive, selectedCacheNonce) }
     public actual suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
@@ -188,6 +236,13 @@ public actual class RpcSessionBinding private constructor(
                     httpBinding.revertHistory(untilExclusive, selectedCacheNonce)
                 override suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long) =
                     global.forkAgentHistory(agentId, untilExclusive, selectedCacheNonce)
+                override suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest) =
+                    httpBinding.reconfigureExecution(request)
+                override suspend fun renameSession(name: String) = httpBinding.renameSession(name)
+                override suspend fun getAcpConfigOptions() = httpBinding.getAcpConfigOptions()
+                override fun getAcpConfigOptionsFlow() = httpBinding.getAcpConfigOptionsFlow()
+                override suspend fun setAcpConfigOption(configId: String, value: String) =
+                    httpBinding.setAcpConfigOption(configId, value)
                 override val supportsWorkspaceApi: Boolean get() = true
                 override suspend fun getWorkspace(): AgentWorkspaceSnapshot = runtime.getWorkspace(agentId)
                 override suspend fun compareAndSetWorkspace(
@@ -212,6 +267,7 @@ public actual class RpcSessionBinding private constructor(
                 tokenCount = bootstrap.tokenCount,
                 latestResponseTpsSample = bootstrap.latestResponseTpsSample,
                 initialWorkspace = bootstrap.workspace,
+                bindingScope = scope,
                 owner = owner,
                 actions = actions,
                 invalidate = invalidate,
@@ -299,6 +355,16 @@ public actual class RpcSessionBinding private constructor(
                     services.runtime.revertHistory(agentId, untilExclusive, selectedCacheNonce)
                 override suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long) =
                     services.global.forkAgentHistory(agentId, untilExclusive, selectedCacheNonce)
+                override suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest) =
+                    services.runtime.reconfigureAgentExecution(agentId, request)
+                override suspend fun renameSession(name: String) =
+                    services.runtime.renameSession(agentId, name)
+                override suspend fun getAcpConfigOptions() =
+                    services.runtime.getAcpConfigOptions(agentId)
+                override fun getAcpConfigOptionsFlow() =
+                    services.runtime.getAcpConfigOptionsFlow(agentId)
+                override suspend fun setAcpConfigOption(configId: String, value: String) =
+                    services.runtime.setAcpConfigOption(agentId, configId, value)
             }
             return RpcSessionBinding(
                 agentId = agentId,
@@ -317,6 +383,7 @@ public actual class RpcSessionBinding private constructor(
                 tokenCount = tokenCount,
                 latestResponseTpsSample = scope.observeLatestResponseTpsSample(storage),
                 initialWorkspace = null,
+                bindingScope = scope,
                 owner = owner,
                 actions = actions,
                 invalidate = invalidate,

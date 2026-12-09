@@ -1,10 +1,12 @@
 package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
@@ -15,8 +17,14 @@ import kotlin.time.Duration
 internal const val UnnamedCommandHistoryTitle = "Run a command"
 
 @Composable
-public actual fun HistoryPlanContent(event: StablePlanUpdate, renderer: HistoryContentRenderer) {
+public actual fun HistoryPlanContent(event: PlanCommit, renderer: HistoryContentRenderer) {
     PlanContent(event.arguments.explanation, event.arguments.plan, false, renderer)
+    if (event is StablePlanUpdate) {
+        val failure = event.result as? StablePlanUpdateResult.Failure
+        failure?.message?.takeIf(String::isNotBlank)?.let { message ->
+            renderer.RecordedError(message, HistoryTextStyle.Dim)
+        }
+    }
 }
 
 @Composable

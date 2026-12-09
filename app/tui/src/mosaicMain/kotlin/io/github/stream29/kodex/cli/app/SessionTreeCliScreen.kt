@@ -28,18 +28,11 @@ import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
-import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
-import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
-import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexPreview
-import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexState
-import io.github.stream29.kodex.cli.acp.MosaicAcpSession
-import io.github.stream29.kodex.cli.components.LazyListState
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
@@ -83,18 +76,11 @@ public actual fun SessionTreeCliScreen(
     val rightContent = when (activeRight) {
         ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
         ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
-        null, ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules -> SidebarContent.None
+        null, ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules, ToolWindowId.SessionConfig -> SidebarContent.None
     }
+    val tuiActiveRight = activeRight.takeIf { rightContent != SidebarContent.None }
     val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
-    val acpTabs = navigation.tabs.filterIsInstance<ApplicationTab.AcpSession>().map { it.tab }
-    val acpRenderStates = remember(viewModel) { mutableListOf<Pair<AcpSessionTabViewModel, AcpTabRenderState>>() }
-    acpRenderStates.removeAll { (owner, _) -> acpTabs.none { it === owner } }
-    val selectedAcpTab = (navigation.selectedApplicationTab as? ApplicationTab.AcpSession)?.tab
-    val selectedAcpRender = selectedAcpTab?.let { tab ->
-        acpRenderStates.firstOrNull { it.first === tab }?.second
-            ?: AcpTabRenderState().also { acpRenderStates += tab to it }
-    }
     val agentSummary = summarizeOpenAgents(tabStates)
     TerminalTitleEffect(agentSummary.agentCount, agentSummary.runningAgentCount)
 
@@ -115,7 +101,7 @@ public actual fun SessionTreeCliScreen(
     val targetSidebarColumns = resolveSessionSidebarColumns(
         columns = columns,
         leftColumns = if (activeLeft != null) leftSidebarPreferredColumns else 0,
-        rightColumns = if (activeRight != null) rightSidebarPreferredColumns else 0,
+        rightColumns = if (tuiActiveRight != null) rightSidebarPreferredColumns else 0,
     )
     val animatedLeftSidebarColumns by animateIntAsState(
         targetValue = targetSidebarColumns.left,
@@ -128,7 +114,7 @@ public actual fun SessionTreeCliScreen(
     val displayedSidebarColumns = resolveSessionSidebarColumns(
         columns = columns,
         leftColumns = if (activeLeft != null) leftSidebarResizeColumns ?: animatedLeftSidebarColumns else 0,
-        rightColumns = if (activeRight != null) rightSidebarResizeColumns ?: animatedRightSidebarColumns else 0,
+        rightColumns = if (tuiActiveRight != null) rightSidebarResizeColumns ?: animatedRightSidebarColumns else 0,
     )
     val leftSidebarColumns = displayedSidebarColumns.left
     val rightSidebarColumns = displayedSidebarColumns.right
@@ -240,14 +226,9 @@ public actual fun SessionTreeCliScreen(
                     columns = columns,
                     onOperationFailure = onOperationFailure,
                     onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
-                    onOpenAcpTabMenu = {
-                        if (viewModel.popup.value == ApplicationPopupState.Closed) {
-                            overlays.openMenu(ApplicationOverlayMenu.AcpTab(it))
-                        }
-                    },
                 )
                 if (rows >= ApplicationTopBarRows) {
-                    ToolWindowBar(terminal.size.columns, activeLeft, activeRight, onToggle = { id ->
+                    ToolWindowBar(terminal.size.columns, activeLeft, tuiActiveRight, onToggle = { id ->
                         if (id.side == ToolWindowSide.Right) overlays.clearSide(SessionSidebarSide.Right)
                         runWindowCommand { sidebarSettings.toggle(id) }
                     })
@@ -316,7 +297,7 @@ public actual fun SessionTreeCliScreen(
                                 if (leftPanelVisible && activeLeft == ToolWindowId.Tasks) {
                                     val catalog = viewModel.tasksCatalog
                                     if (catalog == null || groupsRenderer == null) Text("Tasks unavailable", Modifier.width(panelColumns))
-                                    else TasksCatalogContent(catalog, navigation.selectedSessionRef, groupsRenderer, onOperationFailure)
+                                    else TasksCatalogContent(catalog, navigation.selectedRootAgentId, groupsRenderer, onOperationFailure)
                                 } else if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
                                     if (schedulesRenderer == null) Text("Schedules unavailable", Modifier.width(panelColumns))
                                     else schedulesRenderer.Content(panelColumns)
@@ -338,14 +319,6 @@ public actual fun SessionTreeCliScreen(
                         Box(modifier = Modifier.width(contentColumns).height(contentRows)) {
                             ApplicationPageContent(
                                 viewModel, navigation, onOperationFailure,
-                                acpTab = { tab ->
-                                    val history = selectedAcpRender?.history
-                                    if (history != null) key(history) {
-                                        MosaicAcpSession(tab, history, contentColumns, contentRows, currentNewLineKey) {
-                                            runWindowCommand { viewModel.openSettingsPopup(null, SettingsPage.Acp) }
-                                        }
-                                    }
-                                },
                                 newSession = { draft, submit ->
                                     MosaicNewSessionPage(
                                         viewModel = draft,
@@ -398,8 +371,6 @@ public actual fun SessionTreeCliScreen(
                                 selectedAgent = selectedAgent,
                                 columns = rightSidebarColumns,
                                 rows = contentRows,
-                                acpHistoryIndex = selectedAcpTab?.historyIndex,
-                                acpIndexState = selectedAcpRender?.index,
                                 onToggleExpanded = { collapseWindow(ToolWindowSide.Right) },
                                 onShellSessionHoverChanged = ::updateShellSessionRowHover,
                                 onOpenShellSessionOutput = { request ->
@@ -481,11 +452,6 @@ public actual fun SessionTreeCliScreen(
                 }
             }
 
-            if (selectedAcpTab != null && selectedAcpRender != null && rightPanelVisible &&
-                rightContent == SidebarContent.HistoryIndex && popup == ApplicationPopupState.Closed && overlays.menu == null
-            ) {
-                MosaicAcpHistoryIndexPreview(selectedAcpTab.historyIndex, selectedAcpRender.index, contentColumns, contentRows)
-            }
             ApplicationSidebarOverlaysContent(
                 overlays, selectedAgent,
                 rememberMosaicSidebarOverlayRenderer(contentColumns, contentRows),
@@ -523,11 +489,6 @@ public actual fun SessionTreeCliScreen(
                     val current = overlays.menu as? ApplicationOverlayMenu.History
                     if (current?.opening === expected) overlays.dismissMenu(current) else false
                 },
-                acpTabOpening = (overlays.menu as? ApplicationOverlayMenu.AcpTab)?.opening,
-                admitAcpTab = { expected ->
-                    val current = overlays.menu as? ApplicationOverlayMenu.AcpTab
-                    if (current?.opening === expected) overlays.dismissMenu(current) else false
-                },
                 focusEditedComposer = { owner ->
                     if (currentSelectedAgent === owner) currentComposerFocusRequester.requestFocus()
                 },
@@ -546,11 +507,6 @@ public actual fun SessionTreeCliScreen(
         }
     }
     }
-}
-
-private class AcpTabRenderState {
-    val history = LazyListState()
-    val index = MosaicAcpHistoryIndexState()
 }
 
 private const val ApplicationTopBarRows: Int = 2

@@ -29,8 +29,9 @@ public class PostgresUnifiedSettingsPersistence(
     private val clock: Clock = Clock.System,
 ) : UnifiedSettingsPersistence {
 
-    override suspend fun load(defaults: UnifiedSettings): UnifiedSettings =
-        database.suspendTransaction(database.ioDispatcher) {
+    override suspend fun load(defaults: UnifiedSettings): UnifiedSettings {
+        migrateCloudProvidersAndSettingsBeforeLoad(database)
+        return database.suspendTransaction(database.ioDispatcher) {
             val existing = CloudSettingsTable
                 .selectAll()
                 .where { CloudSettingsTable.singletonKey eq SINGLETON_KEY }
@@ -61,6 +62,7 @@ public class PostgresUnifiedSettingsPersistence(
                 frontendRaw = row[CloudSettingsTable.frontendJson],
             )
         }
+    }
 
     override suspend fun save(value: UnifiedSettings) {
         val encodedBackend = cloudSettingsJson.encodeToString(BackendSettings.serializer(), value.backend)

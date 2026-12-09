@@ -1,15 +1,24 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
-
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
+import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogStatus
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.*
@@ -19,6 +28,7 @@ import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonObject
 
 public actual fun globalBusinessViewPort(business: GlobalBusiness): GlobalRpc = GlobalBusinessViewPort(business)
@@ -42,25 +52,79 @@ private class GlobalBusinessViewPort(private val g: GlobalBusiness) : GlobalRpc 
     override fun getSettingsFlow() = g.getSettingsFlow()
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
         g.compareAndSetSettings(expect, update)
-    override suspend fun getModels() = g.getModels()
-    override fun getModelsFlow() = g.getModelsFlow()
-    override suspend fun getModelCatalogStatus() = g.getModelCatalogStatus()
-    override suspend fun refreshModelCatalog() = g.refreshModelCatalog()
-    override suspend fun getAuthentication() = g.getAuthentication()
-    override fun getAuthenticationFlow() = g.getAuthenticationFlow()
-    override suspend fun getAccountUsage() = g.getAccountUsage()
-    override fun getAccountUsageFlow() = g.getAccountUsageFlow()
-    override suspend fun refreshAccountUsage() = g.refreshAccountUsage()
-    override suspend fun consumeUsageReset(creditId: String) = g.consumeUsageReset(creditId)
+
+    // --- Providers Registry, Per-Provider Catalogs & Usage ---
+    override suspend fun listProviders() = g.listProviders()
+    override fun getProvidersFlow() = g.getProvidersFlow()
+    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest) =
+        g.upsertCodexApiProvider(request)
+    override suspend fun updateProvider(request: UpdateProviderRequest) = g.updateProvider(request)
+    override suspend fun deleteProvider(providerId: String) = g.deleteProvider(providerId)
+    override suspend fun testProviderConnection(providerId: String) = g.testProviderConnection(providerId)
+    override suspend fun getProviderCatalogs() = g.getProviderCatalogs()
+    override fun getProviderCatalogsFlow() = g.getProviderCatalogsFlow()
+    override suspend fun refreshProviderModelCatalog(providerId: String) = g.refreshProviderModelCatalog(providerId)
+    override suspend fun getProviderAccountUsage(providerId: String) = g.getProviderAccountUsage(providerId)
+    override fun getProviderAccountUsageFlow(providerId: String) = g.getProviderAccountUsageFlow(providerId)
+    override suspend fun refreshProviderAccountUsage(providerId: String) = g.refreshProviderAccountUsage(providerId)
+    override suspend fun consumeProviderUsageReset(providerId: String, creditId: String) =
+        g.consumeProviderUsageReset(providerId, creditId)
+
+    // --- ACP Client Profiles ---
+    override suspend fun listAcpEnvironments() = g.listAcpEnvironments()
+    override suspend fun listAcpClientConfigs() = g.listAcpClientConfigs()
+    override suspend fun upsertAcpClientConfig(
+        id: String?,
+        name: String,
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        defaults: Map<String, String>,
+    ) = g.upsertAcpClientConfig(id, name, environmentId, command, args, defaults)
+    override suspend fun deleteAcpClientConfig(id: String) = g.deleteAcpClientConfig(id)
+    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?) =
+        g.probeAcpClientConfigOptions(id, cwd)
+
+    // --- Retired single-account legacy GlobalRpc members (never called by HTTP frontend) ---
+    override suspend fun getModels(): List<ModelInfo> = g.getProviderCatalogs()
+        .filter { ProviderCapability.Llm in it.provider.capabilities }
+        .flatMap { it.models }
+        .distinctBy { it.slug }
+    override fun getModelsFlow(): Flow<List<ModelInfo>> = g.getProviderCatalogsFlow().map { catalogs ->
+        catalogs.filter { ProviderCapability.Llm in it.provider.capabilities }
+            .flatMap { it.models }
+            .distinctBy { it.slug }
+    }
+    override suspend fun getModelCatalogStatus(): ModelCatalogStatus =
+        error("Legacy single-account model catalog status is retired; use getProviderCatalogs.")
+    override suspend fun refreshModelCatalog(): ModelCatalogRefreshResult =
+        error("Legacy single-account model catalog refresh is retired; use refreshProviderModelCatalog.")
+    override suspend fun getAuthentication(): SettingsAuthenticationState =
+        error("Legacy single-account authentication is retired; use listProviders.")
+    override fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> =
+        error("Legacy single-account authentication is retired; use getProvidersFlow.")
+    override suspend fun getAccountUsage(): SettingsAccountUsageState =
+        error("Legacy single-account usage is retired; use getProviderAccountUsage.")
+    override fun getAccountUsageFlow(): Flow<SettingsAccountUsageState> =
+        error("Legacy single-account usage is retired; use getProviderAccountUsageFlow.")
+    override suspend fun refreshAccountUsage(): Unit =
+        error("Legacy single-account usage is retired; use refreshProviderAccountUsage.")
+    override suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome =
+        error("Legacy single-account usage reset is retired; use consumeProviderUsageReset.")
     override fun startOAuthLogin(target: OAuthTarget): Flow<OAuthLoginEvent> =
         error("Inject the exact-attempt login factory; there is no legacy OAuth adapter.")
     override suspend fun cancelOAuthLogin(attemptId: Long): Unit =
         error("Legacy OAuth attempt IDs cannot address HTTP OAuth.")
     override suspend fun reportFrontendError(message: String?) = g.reportFrontendError(message)
-    override suspend fun removeAuthentication(credentialId: String) = g.removeAuthentication(credentialId)
-    override suspend fun listOpenAiCredentials() = g.listOpenAiCredentials()
-    override fun getOpenAiCredentialsFlow() = g.getOpenAiCredentialsFlow()
-    override suspend fun renameOpenAiCredential(id: String, label: String) = g.renameOpenAiCredential(id, label)
+    override suspend fun removeAuthentication(credentialId: String): Unit =
+        error("Legacy removeAuthentication is retired; use deleteProvider.")
+    override suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary> =
+        error("Legacy OpenAI credentials list is retired; use listProviders.")
+    override fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> =
+        error("Legacy OpenAI credentials flow is retired; use getProvidersFlow.")
+    override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
+        error("Legacy renameOpenAiCredential is retired; use updateProvider.")
+
     override suspend fun getMcpServers() = g.getMcpServers()
     override fun getMcpServersFlow() = g.getMcpServersFlow()
     override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean) = g.setMcpServerEnabled(serverName, enabled)
@@ -85,7 +149,13 @@ private class GlobalBusinessViewPort(private val g: GlobalBusiness) : GlobalRpc 
     override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String) =
         g.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
     override suspend fun isRootAgent(agentId: AgentId) = g.isRootAgent(agentId)
-    override suspend fun createSession(cwd: String, environmentId: String) = g.createSession(cwd, environmentId)
+    override suspend fun createSession(
+        cwd: String,
+        environmentId: String,
+        providerId: String?,
+        acpClientConfigId: String?,
+        acpConfigOverrides: Map<String, String>,
+    ) = g.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides)
     override suspend fun spawnSession(request: SessionSpawnRequest) = g.spawnSession(request)
     override suspend fun queryAgentSql(sql: String) = g.queryAgentSql(sql)
     override suspend fun getAgentSqlSchema() = g.getAgentSqlSchema()

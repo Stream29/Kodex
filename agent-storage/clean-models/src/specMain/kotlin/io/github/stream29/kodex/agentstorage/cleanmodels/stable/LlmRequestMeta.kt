@@ -12,13 +12,21 @@ import kotlinx.serialization.Serializable
 public sealed interface LlmRequestMeta : AgentCommit {
     public val totalTokens: Long
 
-    /** Usage-only fallback when a provider response has no complete measurement. */
+    /** Usage-only snapshot (e.g., ACP `usage_update` or legacy usage-only records). */
     @Serializable
-    @SerialName("llm_request_meta_legacy")
-    public data class Legacy(
+    @SerialName("llm_request_meta_usage")
+    public data class Usage(
         @SerialName("total_tokens")
         override val totalTokens: Long,
-    ) : LlmRequestMeta
+        @SerialName("context_window_tokens")
+        public val contextWindowTokens: Long? = null,
+    ) : LlmRequestMeta {
+        init {
+            require(contextWindowTokens == null || contextWindowTokens > 0) {
+                "Usage context_window_tokens must be positive when present."
+            }
+        }
+    }
 
     @Serializable
     @SerialName("llm_request_meta_initialization")

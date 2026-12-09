@@ -1,17 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.acp.backend.AcpHotSnapshot
-import io.github.stream29.kodex.acp.backend.AcpSessionService
-import io.github.stream29.kodex.acp.contract.AcpCommitDirection
-import io.github.stream29.kodex.acp.contract.AcpCommitType
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommitPhase
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -40,10 +35,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.isActive
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -53,9 +44,6 @@ internal fun EnvironmentTerminalSummary.exitEvent(): AwaitTriggeredEvent.Termina
         EnvironmentTerminalStatus.Exited, EnvironmentTerminalStatus.Disconnected ->
             AwaitTriggeredEvent.TerminalExited(ref, status, exitCode)
     }
-
-internal fun AcpSessionStateValue.satisfiesAcpStop(expectedTurnId: String?): Boolean =
-    this !is AcpSessionStateValue.Running || (expectedTurnId != null && turnId != expectedTurnId)
 
 internal suspend fun KodexSessionRepository.isAwaitTargetRunning(agentId: AgentId): Boolean =
     openSessions.value[agentId]?.takeIf { it.isActive }?.runtime?.runningTurn?.value != null ||
@@ -80,7 +68,6 @@ private fun KodexSessionRepository.awaitResident(agentId: AgentId) = openSession
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class CloudAwaitEventSources(
     private val terminals: EnvironmentTerminalStore?,
-    private val acp: AcpSessionService,
     private val repository: KodexSessionRepository,
     private val runtime: AgentRuntimeRpc,
     private val database: PostgresDatabase,
@@ -93,7 +80,6 @@ internal class CloudAwaitEventSources(
                 (it ?: rejectBusiness(SHELL_NOT_REGISTERED)).exitEvent()
             }.filterNotNull())
         }
-        is CliAwaitEventInput.AcpSessionStopped -> observeAcp(input)
         is CliAwaitEventInput.AgentStopped -> {
             val agentId = AgentId(input.agentId)
             observation(repository.observeAwaitAgentChanges(agentId)) { checkAgentStop(agentId, input.expectedCacheNonce) }
@@ -103,7 +89,6 @@ internal class CloudAwaitEventSources(
             val askId = AskId(input.askId)
             val controlSignals = repository.turnStore.subscribeControls(agentId).transformLatest { controls ->
                 emit(Unit)
-                // The remote control can precede the durable AskUserSnapshot commit.
                 if (controls.any { envelope ->
                         (envelope.control as? TurnControl.Steer)?.events?.any { it is StableAskUserEvent && it.askId == askId } == true
                     }
@@ -120,7 +105,7 @@ internal class CloudAwaitEventSources(
                 repository.awaitResident(agentId).flatMapLatest { session ->
                     session?.storage?.latestIndexFlow?.map { Unit } ?: flowOf(Unit)
                 },
-                reconciliation(), // A remote answer can commit after its Redis control was published.
+                reconciliation(),
             )
             observation(updates) {
                 val storage = storage(agentId)
@@ -131,59 +116,6 @@ internal class CloudAwaitEventSources(
             }
         }
         is CliAwaitEventInput.Timeout -> error("Timeouts are owned by the coordinator")
-    }
-
-    private suspend fun observeAcp(input: CliAwaitEventInput.AcpSessionStopped): AwaitEventObservation {
-        val id = AcpSessionId(input.acpSessionId)
-        suspend fun read() = acp.getSessionSummary(id) ?: rejectBusiness(SESSION_NOT_FOUND)
-        val initial = read()
-        suspend fun result(state: AcpSessionStateValue, seq: Int, turnId: String?): AwaitTriggeredEvent.AcpSessionStopped {
-            val explicitlyStopped = state == AcpSessionStateValue.Stopped
-            val reason = if (seq < 0) {
-                "stopped".takeIf { explicitlyStopped }
-            } else if (state is AcpSessionStateValue.Running) {
-                null
-            } else {
-                val types = if (explicitlyStopped) setOf(AcpCommitType.Stopped)
-                else setOf(AcpCommitType.TurnFinished, AcpCommitType.Error, AcpCommitType.Stopped)
-                val tail = acp.queryCommits(
-                    id, if (explicitlyStopped) 0 else seq, seq, types,
-                    AcpCommitDirection.Desc, 1,
-                ).records.singleOrNull()
-                when (tail?.type) {
-                    AcpCommitType.TurnFinished -> {
-                        val payload = Json.parseToJsonElement(tail.payloadJson) as? JsonObject
-                        (payload?.get("stopReason") as? JsonPrimitive)?.content
-                    }
-                    AcpCommitType.Error -> "failed"
-                    AcpCommitType.Stopped -> {
-                        val payload = Json.parseToJsonElement(tail.payloadJson) as? JsonObject
-                        (payload?.get("reason") as? JsonPrimitive)?.contentOrNull ?: "stopped"
-                    }
-                    else -> "stopped".takeIf { explicitlyStopped }
-                }
-            }
-            return AwaitTriggeredEvent.AcpSessionStopped(id.value, state, turnId, reason, seq)
-        }
-        val ready = if (initial.state.satisfiesAcpStop(input.expectedTurnId)) {
-            result(initial.state, initial.latestSeq, input.expectedTurnId)
-        } else null
-        return AwaitEventObservation(ready, flow {
-            var lastRunning = (initial.state as? AcpSessionStateValue.Running)?.turnId
-            val recheck = reconciliation().map<Unit, AcpHotSnapshot?> { null }
-            merge(acp.observeHotStateChanges(id), recheck).collect { signal ->
-                // A queued turn can start before an authoritative re-read. Keep the published
-                // stopped state rather than reading it away; initial/reconnect reads use the store.
-                val summary = if (signal == null) read() else null
-                val state = signal?.state ?: checkNotNull(summary).state
-                val seq = signal?.latestSeq ?: checkNotNull(summary).latestSeq
-                if (state.satisfiesAcpStop(input.expectedTurnId)) {
-                    emit(result(state, seq, input.expectedTurnId ?: lastRunning))
-                } else {
-                    lastRunning = (state as? AcpSessionStateValue.Running)?.turnId
-                }
-            }
-        })
     }
 
     private suspend fun storage(agentId: AgentId): KodexAgentStorage =
@@ -221,29 +153,20 @@ private fun reconciliation(): Flow<Unit> = flow {
     }
 }
 
-// Mirror the stable timeline projection used to initialize a runtime without opening a Session.
-private val DormantAgentPhases = buildMap<AgentCommitType, AwaitAgentPhase> {
-    for (type in listOf(
-        AgentCommitType.UserMessage, AgentCommitType.AgentMessage, AgentCommitType.EventAskUser,
-        AgentCommitType.EventSchedule, AgentCommitType.EventSubagentCompleted,
-        AgentCommitType.EventTerminalExited, AgentCommitType.EventAcpSessionStopped,
-    )) put(type, AwaitAgentPhase.UserMessage)
-    for (type in listOf(AgentCommitType.AssistantMessageCommentary, AgentCommitType.AssistantMessageFinal)) {
-        put(type, AwaitAgentPhase.AssistantMessage)
-    }
-    for (type in listOf(
-        AgentCommitType.ToolAwaitEvent, AgentCommitType.PlanUpdate, AgentCommitType.ToolCommandExecution,
-        AgentCommitType.ToolPatch, AgentCommitType.ToolReadMedia, AgentCommitType.ToolInvalidCall,
-        AgentCommitType.ToolServerSearch, AgentCommitType.ToolHostedWebSearch, AgentCommitType.ToolHostedImageGeneration,
-        AgentCommitType.ToolJson, AgentCommitType.ToolText, AgentCommitType.ToolCustom,
-    )) put(type, AwaitAgentPhase.ToolCompleted)
-}
-
 private suspend fun KodexAgentStorage.readDormantState(latest: Int): AwaitAgentPhase {
     if (latest < 0) return AwaitAgentPhase.Empty
     if (getUnstableAtOrNull(latest).orEmpty().any { it is PendingToolCall }) return AwaitAgentPhase.ToolPending
-    val type = getLastCommitsIn(0..latest, DormantAgentPhases.keys, limit = 1).lastOrNull()?.commit?.commitType
-    return DormantAgentPhases[type] ?: AwaitAgentPhase.Empty
+    val type = getLastCommitsIn(0..latest, AgentCommitType.StatePhaseCommitTypes, limit = 1)
+        .lastOrNull()
+        ?.commit
+        ?.commitType
+        ?: return AwaitAgentPhase.Empty
+    return when (type.toStableCommitPhase()) {
+        StableCommitPhase.UserMessage -> AwaitAgentPhase.UserMessage
+        StableCommitPhase.AssistantMessage -> AwaitAgentPhase.AssistantMessage
+        StableCommitPhase.ToolCompleted -> AwaitAgentPhase.ToolCompleted
+        null -> AwaitAgentPhase.Empty
+    }
 }
 
 private fun AgentStateValue.awaitPhase(): AwaitAgentPhase = when (this) {

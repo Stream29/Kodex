@@ -9,7 +9,6 @@ import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
-import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
@@ -74,8 +73,7 @@ internal fun BusinessHttpRoute<*, *, *>.isMultiplexableStream(): Boolean =
 internal fun BusinessHttpRoute<*, *, *>.isConflatableStream(): Boolean =
     response == BusinessHttpResponse.Snapshot &&
         recovery == BusinessRecovery.RefreshSnapshot &&
-        this != GlobalBusinessRoutes.followEnvironmentTerminalOutput &&
-        this != AcpBusinessRoutes.streamSession
+        this != GlobalBusinessRoutes.followEnvironmentTerminalOutput
 
 private sealed interface MuxPayload {
     data class Snapshot(val element: JsonElement) : MuxPayload

@@ -70,6 +70,18 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
         assertEquals(null, activeRight("left: history_index, active_right: null"))
         assertEquals(null, activeRight("left: none, right: none"))
         assertEquals(ToolWindowId.HistoryIndex, activeRight("right: terminal_sessions, active_right: history_index"))
+        assertEquals(ToolWindowId.SessionConfig, activeRight("right: terminal_sessions, active_right: session_config"))
+        val sessionConfigFrontend = decodeCliFrontendSettingsFile(
+            yamlMap("new_line_key: enter\nsidebars: {active_left: null, active_right: session_config}\nhooks: []"),
+            defaults,
+        )
+        assertEquals(ToolWindowId.SessionConfig, sessionConfigFrontend.sidebars.activeRight)
+        val encodedSessionConfig = encodeCliFrontendSettingsFile(sessionConfigFrontend)
+        assertTrue("active_right: session_config" in encodedSessionConfig)
+        assertEquals(
+            sessionConfigFrontend,
+            decodeCliFrontendSettingsFile(yamlMap(encodedSessionConfig), defaults),
+        )
         assertFailsWith<IllegalArgumentException> { activeRight("right: unsupported") }
         withSettingsDirectory { directory ->
             val path = Path(directory, "settings.yml")

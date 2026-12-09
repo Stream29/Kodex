@@ -3,9 +3,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -40,7 +38,6 @@ internal fun launchCloudScheduleRunner(
     scope: CoroutineScope,
     schedules: PostgresScheduleRepository,
     sessions: PostgresKodexSessionRepository,
-    acpSessions: () -> AcpSessionService?,
     clock: Clock,
     isStopping: () -> Boolean,
     ensureOpen: () -> Unit,
@@ -77,45 +74,33 @@ internal fun launchCloudScheduleRunner(
                 hadDeliveryFailure = true
                 break
             }
-            val target = record.target
-            val acp = if (target is ScheduleTarget.AcpSession) acpSessions() else null
+            val targetAgentId = record.agentId
             try {
                 schedules.withHandoffLock {
-                    // An edit can change the description/cron without moving this occurrence.
                     val current = schedules.get(record.scheduleId)
                         ?.takeIf { it.triggerAt == record.triggerAt } ?: return@withHandoffLock
                     val receiptKey = "${current.scheduleId}:${current.triggerAt.toEpochMilliseconds()}"
-                    val targetExists = when (target) {
-                        is ScheduleTarget.BuiltInAgent -> {
-                            if (sessions.getAgentRecord(target.agentId) == null) {
-                                false
-                            } else {
-                                sessions.turnStore.enqueueScheduleTriggerIfNotRecorded(
-                                    agentId = target.agentId,
-                                    receiptKey = receiptKey,
-                                    control = TurnControl.Steer(
-                                        commandId = "schedule:$receiptKey",
-                                        targetEpoch = null,
-                                        events = listOf(StableScheduleEvent(current.scheduleId, current.description)),
-                                    ),
-                                )
-                                true
-                            }
-                        }
-                        is ScheduleTarget.AcpSession ->
-                            checkNotNull(acp) { "ACP session service is not ready." }.deliverSystemEvent(
-                                target.acpSessionId, receiptKey, current.scheduleId, current.description,
-                            )
+                    val targetExists = if (sessions.getAgentRecord(targetAgentId) == null) {
+                        false
+                    } else {
+                        sessions.turnStore.enqueueScheduleTriggerIfNotRecorded(
+                            agentId = targetAgentId,
+                            receiptKey = receiptKey,
+                            control = TurnControl.Steer(
+                                commandId = "schedule:$receiptKey",
+                                targetEpoch = null,
+                                events = listOf(StableScheduleEvent(current.scheduleId, current.description)),
+                            ),
+                        )
+                        true
                     }
                     if (!targetExists) {
                         runnerLogger.warn {
-                            "Dropping orphan schedule ${current.scheduleId} for missing target $target."
+                            "Dropping orphan schedule ${current.scheduleId} for missing target agent $targetAgentId."
                         }
                         schedules.deleteIfAt(current.scheduleId, current.triggerAt)
                         return@withHandoffLock
                     }
-                    // Keep the lock through settlement so a partial edit sees the advanced row
-                    // (or a missing one-shot). Keep the receipt when settlement fails for dedup.
                     withContext(NonCancellable) {
                         val nextAt = current.cron?.let { cron ->
                             runCatching { nextCronTriggerAt(cron, maxOf(fireTime, current.triggerAt)) }.getOrNull()
@@ -126,12 +111,7 @@ internal fun launchCloudScheduleRunner(
                             schedules.advanceIfAt(current.scheduleId, current.triggerAt, nextAt)
                         }
                         runCatching {
-                            when (target) {
-                                is ScheduleTarget.BuiltInAgent ->
-                                    sessions.turnStore.clearScheduleTriggerReceipt(target.agentId, receiptKey)
-                                is ScheduleTarget.AcpSession ->
-                                    checkNotNull(acp).clearSystemEventReceipt(target.acpSessionId, receiptKey)
-                            }
+                            sessions.turnStore.clearScheduleTriggerReceipt(targetAgentId, receiptKey)
                         }
                     }
                 }
@@ -139,7 +119,7 @@ internal fun launchCloudScheduleRunner(
                 throw cancellation
             } catch (failure: Exception) {
                 runnerLogger.warn(failure) {
-                    "Failed to hand off or settle schedule ${record.scheduleId} (target $target); will retry."
+                    "Failed to hand off or settle schedule ${record.scheduleId} (agent $targetAgentId); will retry."
                 }
                 hadDeliveryFailure = true
             }

@@ -4,15 +4,6 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.backend.PostgresAcpStore
-import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
-import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
-import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
-import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
-import io.github.stream29.kodex.acp.contract.AcpCommitType
-import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -21,10 +12,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -95,54 +86,6 @@ val globalBusinessLiveTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
-    test("Tasks groups offline ACP recovery, but not archived or explicitly stopped ACP sessions") {
-        withTimeout(30.seconds) {
-            withGlobalBusinessLiveFixture {
-                val store = PostgresAcpStore(CloudAcpDataSource(db))
-                val profile = store.upsertClientConfig(null, "Offline", A.value, "not-launched", emptyList(), emptyMap())
-                val acp = checkNotNull(cloud.environmentHub.acpSessions)
-                suspend fun create(title: String) = store.createSession(profile, title, "/recovery", title).sessionId
-                val interrupted = create("interrupted")
-                val archived = create("archived")
-                val queued = create("queued")
-                val stopped = create("stopped")
-                val continuation = create("queued answer")
-                val delivered = create("delivered answer")
-                for (id in listOf(interrupted, archived, stopped)) {
-                    store.appendCommit(id, AcpCommitType.UserMessage, "{}")
-                    store.appendCommit(id, AcpCommitType.Error, """{"interrupted":true}""")
-                }
-                suspend fun queueAnswer(id: AcpSessionId): Int {
-                    val ask = acp.createAcpAskUser(id, AcpAskUserArgs(listOf(AcpAskUserQuestion("q", "Decision", "Continue?"))))
-                    acp.submitAcpAskUserAnswer(id, ask.askId, AcpAskUserAnswer(mapOf("q" to AcpAskUserQuestionAnswer(listOf("Yes")))))
-                    return ask.askId
-                }
-                queueAnswer(continuation)
-                val deliveredAsk = queueAnswer(delivered)
-                store.appendCommit(delivered, AcpCommitType.Error, """{"answer_ask_id":$deliveredAsk}""")
-                queueAnswer(stopped)
-                store.setArchived(archived, true)
-                assertTrue(acp.submitPrompt(queued, listOf(AcpPromptPart.Text("next")), "queued-test").accepted)
-                acp.stopSession(stopped)
-                assertEquals(AcpSessionStateValue.Stopped, acp.getSessionSummary(stopped)?.state)
-                business { g ->
-                    assertFalse(g.listTaskSessions().entries.any { it.ref == SessionRef.Acp(archived) })
-                    val tasks = g.listTaskSessions(UnifiedTasksQuery(includeArchived = true)).entries.associateBy { it.ref }
-                    for (id in listOf(interrupted, queued, continuation)) {
-                        val row = tasks.getValue(SessionRef.Acp(id))
-                        assertTrue(row.awaitingEvent)
-                        assertEquals(TaskSessionStatus.AwaitingEvent, row.taskStatus)
-                    }
-                    for (id in listOf(archived, stopped, delivered)) {
-                        val row = tasks.getValue(SessionRef.Acp(id))
-                        assertFalse(row.awaitingEvent)
-                        assertEquals(TaskSessionStatus.Idle, row.taskStatus)
-                    }
-                }
-            }
-        }
-    }
-
     test("G84-G87 use root-only PG and Redis facts; filter before paging and keep restricted tokens out") {
         withTimeout(60.seconds) {
             withGlobalBusinessLiveFixture(useRedisTurns = true) {
@@ -152,7 +95,7 @@ val globalBusinessLiveTest by testSuite(
                     val nonces = g.unifiedSessionCatalogNonce().produceIn(this)
                     try {
                         nonces.receive()
-                        val (askingRef, acpRef) = daemon(A, "unified") {
+                        val askingRef = daemon(A, "unified") {
                             val asking = g.createSession(shared, A.value)
                             val waiting = g.createSession(shared, A.value)
                             val idle = g.createSession(shared, A.value)
@@ -169,14 +112,6 @@ val globalBusinessLiveTest by testSuite(
                             ))))
                             sessions.turnStore.startTurn(asking, "catalog-root")
                             sessions.turnStore.startTurn(child, "catalog-child")
-                            // The cold ACP session shares the idle root's numeric ID, environment and cwd.
-                            val store = PostgresAcpStore(CloudAcpDataSource(db))
-                            val client = store.upsertClientConfig(null, "Fixture", A.value, "not-launched", emptyList(), emptyMap())
-                            val acpId = AcpSessionId(idle.value)
-                            store.createSession(client, "fixture-session", shared, "ACP pending", sessionId = acpId)
-                            checkNotNull(cloud.environmentHub.acpSessions).createAcpAskUser(
-                                acpId, AcpAskUserArgs(listOf(AcpAskUserQuestion("q", "Decision", "Continue?"))),
-                            )
                             val trigger = ScheduleTriggerSpec.DelaySeconds(3_600)
                             val schedule = g.createSchedule(scheduled, trigger, "future")
                             g.createSchedule(both, trigger, "archived future")
@@ -194,9 +129,7 @@ val globalBusinessLiveTest by testSuite(
                             }
 
                             val openBefore = sessions.openSessions.value
-                            val builtInAsk = SessionRef.BuiltIn(asking)
-                            val externalAsk = SessionRef.Acp(acpId)
-                            val default = setOf(builtInAsk, externalAsk, SessionRef.BuiltIn(waiting), SessionRef.BuiltIn(idle))
+                            val default = setOf(asking, waiting, idle)
                             val head = g.listSessionGroupHeads().single()
                             assertEquals(A.value, head.environmentId)
                             assertEquals(shared, head.cwd)
@@ -205,43 +138,38 @@ val globalBusinessLiveTest by testSuite(
                             for (a in listOf(false, true)) for (s in listOf(false, true)) {
                                 val expected = buildSet {
                                     addAll(default)
-                                    if (a) add(SessionRef.BuiltIn(archived))
-                                    if (s) add(SessionRef.BuiltIn(scheduled))
-                                    if (a && s) add(SessionRef.BuiltIn(both))
+                                    if (a) add(archived)
+                                    if (s) add(scheduled)
+                                    if (a && s) add(both)
                                 }
                                 val q = query.copy(includeArchived = a, includeScheduled = s)
                                 val complete = g.listUnifiedSessionsInGroup(q)
-                                assertEquals(expected, complete.entries.map { it.ref }.toSet())
+                                assertEquals(expected, complete.entries.map { it.rootAgentId }.toSet())
                                 val page = g.listUnifiedSessionsInGroup(q.copy(limit = 1))
                                 assertEquals(complete.entries.take(1), page.entries)
                                 assertEquals(expected.size - 1, page.hiddenCount)
                                 assertEquals(expected.size, g.listUnifiedSessionsInGroup(q.copy(limit = 0)).hiddenCount)
                                 val tasks = g.listTaskSessions(UnifiedTasksQuery(a, s)).entries
-                                assertEquals(expected, tasks.map { it.ref }.toSet())
+                                assertEquals(expected, tasks.map { it.rootAgentId }.toSet())
                                 assertEquals(complete.entries.sortedBy { it.taskStatus }, tasks)
                             }
-                            val byRef = g.listTaskSessions(UnifiedTasksQuery(true, true)).entries.associateBy { it.ref }
-                            with(byRef.getValue(builtInAsk)) {
+                            val byId = g.listTaskSessions(UnifiedTasksQuery(true, true)).entries.associateBy { it.rootAgentId }
+                            with(byId.getValue(asking)) {
                                 assertTrue(running && hasPendingAsk && environmentOnline)
                                 assertEquals(TaskSessionStatus.AwaitingReply, taskStatus)
                             }
-                            assertEquals(TaskSessionStatus.AwaitingReply, byRef.getValue(externalAsk).taskStatus)
-                            assertEquals(TaskSessionStatus.AwaitingEvent, byRef.getValue(SessionRef.BuiltIn(waiting)).taskStatus)
-                            assertEquals(TaskSessionStatus.Idle, byRef.getValue(SessionRef.BuiltIn(idle)).taskStatus)
-                            with(byRef.getValue(SessionRef.BuiltIn(scheduled))) {
+                            assertEquals(TaskSessionStatus.AwaitingEvent, byId.getValue(waiting).taskStatus)
+                            assertEquals(TaskSessionStatus.Idle, byId.getValue(idle).taskStatus)
+                            with(byId.getValue(scheduled)) {
                                 assertTrue(hasSchedule)
                                 assertFalse(awaitingEvent)
                                 assertEquals(TaskSessionStatus.Idle, taskStatus)
                             }
                             assertEquals(openBefore, sessions.openSessions.value)
                             assertEquals(6, g.queryAgentSql("select root_agent_id from session_catalog_view").rows?.size)
-                            assertNotNull(g.queryAgentSql("select acp_session_id from acp_sessions").error)
-                            val acpSql = io.github.stream29.kodex.acp.backend.AcpSqlQueryService(CloudAcpDataSource(db))
-                            assertEquals(1, runCloudAcpSql(acpSql, "select acp_session_id from acp_sessions").rows?.size)
-                            assertNotNull(runCloudAcpSql(acpSql, "select root_agent_id from session_catalog_view").error)
                             val askSchedule = g.createSchedule(asking, trigger, "after reply")
                             val summary = g.listAllSchedules().single { it.record.scheduleId == askSchedule.scheduleId }
-                            assertEquals(builtInAsk, summary.sessionRef)
+                            assertEquals(asking, summary.rootAgentId)
                             assertTrue(summary.sessionRunning && summary.sessionHasPendingAsk && summary.environmentOnline)
                             assertFalse(summary.sessionArchived)
                             assertTrue(g.deleteSchedule(askSchedule.scheduleId))
@@ -250,19 +178,17 @@ val globalBusinessLiveTest by testSuite(
                             val observed = g.unifiedSessionCatalogNonce().first()
                             assertTrue(g.deleteSchedule(schedule.scheduleId))
                             g.unifiedSessionCatalogNonce().first { it > observed }
-                            assertTrue(g.listTaskSessions().entries.any { it.ref == SessionRef.BuiltIn(scheduled) && !it.hasSchedule })
+                            assertTrue(g.listTaskSessions().entries.any { it.rootAgentId == scheduled && !it.hasSchedule })
                             assertTrue(observations.any { it.operation == "G82" })
                             assertTrue(observations.any { it.operation == "G83" })
                             assertTrue(observations.none { it.operation == "G87" })
-                            builtInAsk to externalAsk
+                            asking
                         }
                         g.getEnvironmentsFlow().first { envs -> envs.none { it.environmentId == A && it.status == EnvironmentStatus.Online } }
-                        val offline = g.listTaskSessions().entries.associateBy { it.ref }
-                        for (ref in listOf(askingRef, acpRef)) {
-                            val entry = offline.getValue(ref)
-                            assertFalse(entry.environmentOnline)
-                            assertEquals(TaskSessionStatus.AwaitingReply, entry.taskStatus)
-                        }
+                        val offline = g.listTaskSessions().entries.associateBy { it.rootAgentId }
+                        val entry = offline.getValue(askingRef)
+                        assertFalse(entry.environmentOnline)
+                        assertEquals(TaskSessionStatus.AwaitingReply, entry.taskStatus)
                     } finally {
                         nonces.cancel()
                     }
@@ -507,23 +433,19 @@ val globalBusinessLiveTest by testSuite(
                             )))
                     }
                     assertEquals(changedBackend, g.getSettings())
-                    assertEquals(g.getModels(), g.getModelsFlow().first())
-                    assertEquals(g.getAuthentication(), g.getAuthenticationFlow().first())
-                    assertEquals(g.getAccountUsage(), g.getAccountUsageFlow().first())
-                    g.refreshAccountUsage()
-                    assertEquals(g.getAccountUsage(), g.getAccountUsageFlow().first())
-                    val blank = request("/api/accounts/usage/consume-reset", HttpMethod.Post, bearer = operator, body = """{"creditId":" "}""", nonce = nonce())
+                    assertEquals(g.getProviderCatalogs(), g.getProviderCatalogsFlow().first())
+                    val blank = request("/api/providers/missing/usage/consume-reset", HttpMethod.Post, bearer = operator, body = """{"creditId":" "}""", nonce = nonce())
                     assertError(BusinessErrorCode.INVALID_REQUEST, blank)
                     assertEquals(FrontendErrorAdmission.Admitted, g.reportFrontendError(null))
                     assertError(BusinessErrorCode.REQUEST_TOO_LARGE, request("/api/frontend-errors", HttpMethod.Post,
                         bearer = operator, body = """{"message":"${"中".repeat(2731)}"}""", nonce = nonce()))
-                    assertEquals(emptyList(), g.listOpenAiCredentials())
-                    assertEquals(emptyList(), g.getOpenAiCredentialsFlow().first())
+                    assertEquals(emptyList(), g.listProviders())
+                    assertEquals(emptyList(), g.getProvidersFlow().first())
                     reported(BusinessErrorCode.CREDENTIAL_NOT_FOUND) {
-                        g.renameOpenAiCredential("missing-credential-id", "Updated")
+                        g.updateProvider(UpdateProviderRequest(id = "missing-credential-id", label = "Updated"))
                     }
-                    g.removeAuthentication("missing-credential-id")
-                    assertEquals(g.getAuthentication(), g.getAuthenticationFlow().first())
+                    assertFalse(g.deleteProvider("missing-credential-id"))
+                    assertEquals(emptyList(), g.getProvidersFlow().first())
                 }
             }
         }
@@ -573,7 +495,7 @@ val globalBusinessLiveTest by testSuite(
 
                             // G79 is covered by its own HTTP fixture with both CLI identities.
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27", "G79") }
-                            assertEquals(83, every.size)
+                            assertEquals(85, every.size)
                             val sampleOpaqueRef = "AAAAAAAAAAAAAAAAAAAAAA"
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
@@ -584,15 +506,10 @@ val globalBusinessLiveTest by testSuite(
                                 assertError(BusinessErrorCode.FORBIDDEN, request(path, method, bearer = a.credential))
                             }
                             assertEquals(404, request("/api/oauth/attempts", HttpMethod.Post, bearer = operator).status.value)
-                            val missingAcp = AcpSessionId(Int.MAX_VALUE)
-                            reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.listAcpSessionSchedules(missingAcp) }
-                            reported(BusinessErrorCode.SESSION_NOT_FOUND) {
-                                g.createAcpSessionSchedule(missingAcp, ScheduleTriggerSpec.DelaySeconds(600), "missing")
-                            }
 
                             business(cli.plaintextToken) { restricted ->
-                                assertEquals(g.getModels(), restricted.getModels())
-                                assertEquals(restricted.getModels(), restricted.getModelsFlow().first())
+                                assertEquals(g.getProviderCatalogs(), restricted.getProviderCatalogs())
+                                assertEquals(restricted.getProviderCatalogs(), restricted.getProviderCatalogsFlow().first())
                                 assertTrue(restricted.getEnvironments().any { it.environmentId == A })
                                 assertTrue(restricted.getEnvironmentsFlow().first().any { it.environmentId == A })
                                 val cliConnect = restricted.createEnvironmentConnectCommand(EnvironmentConnectRequest("live-cli-paired"))

@@ -9,6 +9,21 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
+/** Delivery semantics when an `ask_user` entry is answered. */
+@Serializable
+public enum class AskUserDeliveryMode {
+    /** Answer enqueues a `StableAskUserEvent` steer/continuation turn for the agent. */
+    @SerialName("steer_turn")
+    SteerTurn,
+
+    /**
+     * Answer persists `AskUserSnapshot` + `StableAskUserEvent` and wakes any waiting
+     * `kodex ask create --wait` caller without preempting or starting a turn.
+     */
+    @SerialName("synchronous_cli")
+    SynchronousCli,
+}
+
 /** Immutable completion payload recorded once an `ask_user` entry has been answered. */
 @Serializable
 public data class AskUserAnswer(
@@ -32,6 +47,8 @@ public data class AskUserEntry(
     public val answer: AskUserAnswer? = null,
     @SerialName("created_at")
     public val createdAt: Instant,
+    @SerialName("delivery_mode")
+    public val deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
 )
 
 /**

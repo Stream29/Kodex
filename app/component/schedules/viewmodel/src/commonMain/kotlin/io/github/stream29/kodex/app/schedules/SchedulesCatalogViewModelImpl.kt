@@ -2,9 +2,9 @@ package io.github.stream29.kodex.app.schedules
 
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -36,8 +36,8 @@ private class SchedulesCatalogViewModelImpl(
     private val requests = MutableStateFlow(0L)
     private val mutableState = MutableStateFlow(SchedulesCatalogState())
     override val state = mutableState.asStateFlow()
-    private var catalog: Map<SessionRef, List<ManagedScheduleEntry>> = emptyMap()
-    private val collapsed = mutableSetOf<SessionRef>()
+    private var catalog: Map<AgentId, List<ManagedScheduleEntry>> = emptyMap()
+    private val collapsed = mutableSetOf<AgentId>()
     private var streamReady = false
 
     init {
@@ -82,27 +82,38 @@ private class SchedulesCatalogViewModelImpl(
         mutableState.update { it.copy(showArchived = enabled, groups = visibleGroups(enabled)) }
     }
 
-    override fun toggleSession(ref: SessionRef) {
-        if (row(ref) == null) return
-        if (!collapsed.add(ref)) collapsed.remove(ref)
+    override fun toggleSession(rootAgentId: AgentId) {
+        if (row(rootAgentId) == null) return
+        if (!collapsed.add(rootAgentId)) collapsed.remove(rootAgentId)
         mutableState.update { it.copy(groups = visibleGroups(it.showArchived)) }
     }
 
-    private fun row(ref: SessionRef): SessionCatalogRow? {
+    private fun row(rootAgentId: AgentId): SessionCatalogRow? {
         owner.ensureActive()
-        val entry = catalog[ref]?.first() ?: return null
+        val entry = catalog[rootAgentId]?.first() ?: return null
         if (entry.sessionArchived && !state.value.showArchived) return null
-        return SessionCatalogRow(ref, entry.sessionName, entry.cwd, entry.environmentId, entry.sessionArchived,
-            true, entry.sessionRunning, entry.sessionHasPendingAsk, !entry.environmentOnline, null, null)
+        return SessionCatalogRow(
+            rootAgentId = rootAgentId,
+            name = entry.sessionName,
+            cwd = entry.cwd,
+            environmentId = entry.environmentId,
+            archived = entry.sessionArchived,
+            hasSchedule = true,
+            running = entry.sessionRunning,
+            hasPendingAsk = entry.sessionHasPendingAsk,
+            offline = !entry.environmentOnline,
+            updatedAt = null,
+            createdAt = null,
+        )
     }
 
-    override suspend fun open(ref: SessionRef) { row(ref)?.let { actions.open(it) } }
-    override suspend fun rename(ref: SessionRef) { row(ref)?.let { actions.rename(it) } }
-    override suspend fun setArchived(ref: SessionRef, archived: Boolean) {
-        if (row(ref) != null) actions.setArchived(ref, archived)
+    override suspend fun open(rootAgentId: AgentId) { row(rootAgentId)?.let { actions.open(it) } }
+    override suspend fun rename(rootAgentId: AgentId) { row(rootAgentId)?.let { actions.rename(it) } }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
+        if (row(rootAgentId) != null) actions.setArchived(rootAgentId, archived)
     }
-    override suspend fun requestDelete(ref: SessionRef) {
-        row(ref)?.takeUnless { it.running }?.let { actions.requestDelete(it) }
+    override suspend fun requestDelete(rootAgentId: AgentId) {
+        row(rootAgentId)?.takeUnless { it.running }?.let { actions.requestDelete(it) }
     }
 
     override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
@@ -129,7 +140,7 @@ private class SchedulesCatalogViewModelImpl(
     }
 
     private fun publish(entries: List<ManagedScheduleEntry>) {
-        catalog = entries.sortedWith(compareBy({ it.record.triggerAt }, { it.record.scheduleId })).groupBy { it.sessionRef }
+        catalog = entries.sortedWith(compareBy({ it.record.triggerAt }, { it.record.scheduleId })).groupBy { it.rootAgentId }
         collapsed.retainAll(catalog.keys)
         mutableState.update {
             it.copy(groups = visibleGroups(it.showArchived), loading = false, loadError = null)
@@ -147,16 +158,19 @@ private class SchedulesCatalogViewModelImpl(
                 ScheduleEnvironmentGroup(environment, sessions.groupBy { it.first().cwd }.map { (cwd, directorySessions) ->
                     ScheduleDirectoryGroup(cwd, directorySessions.map { entries ->
                         val session = entries.first()
-                        val ref = session.sessionRef
-                        val id = when (ref) {
-                            is SessionRef.BuiltIn -> ref.rootAgentId.value
-                            is SessionRef.Acp -> ref.sessionId.value
-                        }
-                        ScheduleSessionGroup(ref, session.sessionName?.takeIf { it.isNotBlank() } ?: "Session #$id",
-                            ref !in collapsed, session.sessionRunning, session.sessionHasPendingAsk, session.sessionArchived,
-                            session.environmentOnline, entries.map {
+                        val rootAgentId = session.rootAgentId
+                        ScheduleSessionGroup(
+                            rootAgentId = rootAgentId,
+                            title = session.sessionName?.takeIf { it.isNotBlank() } ?: "Session #${rootAgentId.value}",
+                            expanded = rootAgentId !in collapsed,
+                            running = session.sessionRunning,
+                            hasPendingAsk = session.sessionHasPendingAsk,
+                            archived = session.sessionArchived,
+                            environmentOnline = session.environmentOnline,
+                            items = entries.map {
                                 ScheduleItem(it.record.scheduleId, it.record.description, it.record.cron, it.record.triggerAt)
-                            })
+                            },
+                        )
                     })
                 })
             }

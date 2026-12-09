@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
@@ -19,5 +18,4 @@ public expect fun ApplicationPageContent(
     onOperationFailure: (Throwable) -> Unit,
     newSession: @Composable (NewSessionViewModel, onSubmit: (Long) -> Unit) -> Unit,
     agentTab: @Composable (AgentTabViewModel) -> Unit,
-    acpTab: @Composable (AcpSessionTabViewModel) -> Unit,
 )

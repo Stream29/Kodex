@@ -21,8 +21,6 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.ComposeViewport
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.acp.AcpHistoryItem
-import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -107,7 +105,7 @@ val offscreenWorkspaceTopBarTest by testSuite {
 
     for (dark in listOf(false, true)) {
         test("workspace stays one row at 320 pixels and reveals selection without chasing wheel input, dark=$dark") { offscreenTest {
-            val tabs = List(20) { loadingTopBarSession(it + 1, "Tab $it · " + "long session title ".repeat(12)) }
+            val tabs = List(20) { loadingTopBarSession(it + 1, "Tab $it - " + "long session title ".repeat(12)) }
             val app = TopBarApplication(tabs)
             val sidebars = TestSidebarPreferences(SidebarSettings())
             val newLine = MutableStateFlow(NewLineKey.Enter)
@@ -172,25 +170,23 @@ val offscreenWorkspaceTopBarTest by testSuite {
         } }
     }
 
-    test("combined Agent and ACP tabs retain drafts and history and return Settings focus to the actual opener") {
+    test("unified Agent tabs retain drafts and return Settings focus to the actual opener") {
         runtimeScene { _, runtime, owner ->
             val fixture = RootSettingsFixture(owner)
             val agent = pageAgent("builtin draft", runtime, owner)
             val builtIn = object : NavigationSession(71, "Built-in", agent) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
             }
-            val spare = loadingTopBarSession(72, "Spare Agent")
-            val acp = AcpTabProbe().apply {
-                val draft = "unsent ACP draft"
-                composer.update(draft, draft.length)
-                history.window.value = AcpWebWindow((47 downTo 0).map {
-                    AcpHistoryItem.Assistant(it, Instant.fromEpochSeconds(it.toLong()), "ACP row $it", null)
-                })
+            val secondAgent = pageAgent("second draft", runtime, owner)
+            secondAgent.composer.update("unsent second draft", "unsent second draft".length)
+            val second = object : NavigationSession(73, "Second session", secondAgent) {
+                override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
             }
-            val app = TopBarApplication(listOf(builtIn, spare), fixture, acp)
-            val sidebars = TestSidebarPreferences(SidebarSettings())
+            val spare = loadingTopBarSession(72, "Spare Agent")
+            val app = TopBarApplication(listOf(builtIn, spare, second), fixture)
+            val sidebars = TestSidebarPreferences(SidebarSettings(rightWidth = 30, activeRight = ToolWindowId.SessionConfig))
             val newLine = MutableStateFlow(NewLineKey.Enter)
-            val scene = OffscreenScene.create(width = 960, height = 700) {
+            val scene = OffscreenScene.create(width = 1100, height = 700) {
                 WithUiRenderer(TopBarEditorProbe) {
                     ComposeApplicationScreen(app, newLine, sidebars, { throw it }, { false })
                 }
@@ -201,7 +197,7 @@ val offscreenWorkspaceTopBarTest by testSuite {
                 assertEquals(page, app.openings.last().second)
             }
             try {
-                scene.settle { scene.hasText("retained builtin draft") && scene.hasText("Settings") }
+                scene.settle { scene.hasText("retained builtin draft") && scene.hasDescription("Session settings") }
                 scene.focus(scene.described("Global settings"))
                 scene.key(Key.Enter)
                 settingsContent(SettingsPage.General)
@@ -216,22 +212,17 @@ val offscreenWorkspaceTopBarTest by testSuite {
                 scene.clickDescription("Dismiss settings")
                 scene.settle { app.popup.value == ApplicationPopupState.Closed && sessionSettings().isFocused }
 
-                scene.click("ACP: Example")
-                scene.settle { scene.hasText("ACP row 47") && scene.hasText("unsent ACP draft") }
-                scene.wheelAt(scene.text("ACP row 47").boundsInWindow.center, -50_000f)
-                scene.settle { !scene.hasText("ACP row 47") }
-                val anchor = (0..46).map { "ACP row $it" }.first { scene.hasText(it) && scene.text(it).boundsInWindow.height > 0f }
-                val anchorY = scene.text(anchor).boundsInWindow.top
+                scene.click("Second session")
+                scene.settle { scene.hasText("unsent second draft") && !scene.hasText("retained builtin draft") }
                 scene.click("Built-in")
-                scene.settle { scene.hasText("retained builtin draft") && !scene.hasText("unsent ACP draft") }
-                scene.click("ACP: Example")
-                scene.settle { scene.hasText("unsent ACP draft") && scene.hasText(anchor) }
-                assertEquals(anchorY, scene.text(anchor).boundsInWindow.top, 1f)
+                scene.settle { scene.hasText("retained builtin draft") && !scene.hasText("unsent second draft") }
+                scene.click("Second session")
+                scene.settle { scene.hasText("unsent second draft") }
 
                 scene.focus(sessionSettings())
                 scene.key(Key.Enter)
-                settingsContent(SettingsPage.Acp)
-                assertNull(app.openings.last().first)
+                settingsContent(SettingsPage.CurrentSession)
+                assertSame(second, app.openings.last().first)
                 // An opener that disappeared while the modal was open must not steal focus.
                 app.selectTab(builtIn)
                 scene.settle { scene.hasText("retained builtin draft") }
@@ -244,15 +235,16 @@ val offscreenWorkspaceTopBarTest by testSuite {
                 scene.click("Close Agent tab")
                 scene.settle { !scene.hasText("Spare Agent") }
                 assertSame(spare, app.closed.single())
-                scene.contextText("ACP: Example")
-                scene.settle { scene.hasText("Close ACP tab") }
-                scene.click("Close ACP tab")
-                scene.settle { !scene.hasText("ACP: Example") }
-                assertSame(acp, app.closed.last())
+                scene.contextText("Second session")
+                scene.settle { scene.hasText("Close Agent tab") }
+                scene.click("Close Agent tab")
+                scene.settle { !scene.hasText("Second session") }
+                assertSame(second, app.closed.last())
                 assertSame(builtIn, app.navigation.value.selectedTab)
             } finally {
                 scene.close()
                 agent.closeFixture()
+                secondAgent.closeFixture()
                 fixture.root.close()
             }
         }
@@ -299,7 +291,7 @@ val offscreenWorkspaceTopBarTest by testSuite {
             scene.clickDescription("Global settings")
             scene.settle { scene.hasDescription("Settings content General") }
             assertFalse(scene.hasText("Sign-out request failed."))
-            page(SettingsPage.OpenAi)
+            page(SettingsPage.Providers)
             assertFalse(scene.hasText("Browser session"))
             page(SettingsPage.Access)
             assertTrue(scene.hasText("Sign-out request failed."))
@@ -323,7 +315,6 @@ private fun loadingTopBarSession(id: Int, label: String) = object : NavigationSe
 private class TopBarApplication(
     tabs: List<NavigationSession>,
     private val settings: RootSettingsFixture? = null,
-    acp: AcpTabProbe? = null,
 ) : NavigationApplication(tabs) {
     override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
     val openings = mutableListOf<Pair<PersistedSessionViewModel?, SettingsPage>>()
@@ -331,7 +322,7 @@ private class TopBarApplication(
 
     init {
         navigation.value = ApplicationNavigationState(
-            tabs.map { ApplicationTab.BuiltInAgent(it) } + listOfNotNull(acp?.let { ApplicationTab.AcpSession(it) }),
+            tabs.map { ApplicationTab.BuiltInAgent(it) },
             ApplicationTabSelection.SelectedTab(0),
         )
     }
@@ -347,17 +338,6 @@ private class TopBarApplication(
 
     override fun dismissPopup(expected: ApplicationPopupState.Open) =
         popup.compareAndSet(expected, ApplicationPopupState.Closed)
-
-    override suspend fun selectAcpTab(target: AcpSessionTabViewModel): Boolean {
-        val snapshot = navigation.value
-        val index = snapshot.tabs.indexOfFirst { (it as? ApplicationTab.AcpSession)?.tab === target }
-        check(index >= 0)
-        navigation.value = snapshot.copy(selection = ApplicationTabSelection.SelectedTab(index))
-        return true
-    }
-
-    override suspend fun closeAcpTab(target: AcpSessionTabViewModel) =
-        remove(target) { (it as? ApplicationTab.AcpSession)?.tab === target }
 
     override suspend fun closeTab(target: AgentTabViewModel) =
         remove(target) { (it as? ApplicationTab.BuiltInAgent)?.tab === target }

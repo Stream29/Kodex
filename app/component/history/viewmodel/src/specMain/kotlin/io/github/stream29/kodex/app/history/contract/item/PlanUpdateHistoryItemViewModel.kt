@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.history.contract.item
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
@@ -14,7 +14,7 @@ public interface PlanUpdateHistoryItemViewModel : HistoryItemViewModel {
 public sealed interface PlanUpdateHistoryItemState {
     /** @throws IllegalArgumentException if [elapsed] is negative or infinite. */
     public data class Ready(
-        public val event: StablePlanUpdate,
+        public val event: PlanCommit,
         public val elapsed: Duration,
     ) : PlanUpdateHistoryItemState {
         init {

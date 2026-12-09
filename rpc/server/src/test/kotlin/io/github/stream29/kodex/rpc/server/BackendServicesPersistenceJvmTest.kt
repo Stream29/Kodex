@@ -72,8 +72,11 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                     InMemoryBackendPersistence(owner, dependencies, admission)
                 },
             ) { services ->
-                assertEquals(SearchResponse(output = "test-default"), services.providerTools.runGlobalWebSearch(SearchCommands(), null))
-                assertEquals(SearchResponse(output = "test-explicit"), services.providerTools.runGlobalWebSearch(SearchCommands(), "test-explicit"))
+                services.providerStore.commitOAuthLogin(
+                    OpenAiOAuthTarget.CreateNew("global-tools-oauth"),
+                    OpenAiSubscriptionTokens("id-tok", "access-tok", "refresh-tok", "acct-1"),
+                )
+                assertEquals(SearchResponse(output = DefaultWebSearchModel.value), services.providerTools.runGlobalWebSearch(SearchCommands()))
                 assertEquals("AQID", services.providerTools.generateGlobalImage(ImageGenToolArguments(prompt = "landscape")).base64)
                 assertEquals(emptyList(), services.global.getSessionCatalog(includeArchived = true))
             }
@@ -201,7 +204,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                     assertEquals("https://auth.openai.com/codex/device", challenge.verificationUrl)
                     assertEquals("JVM-9999", challenge.userCode)
                     assertEquals(OAuthLoginEvent.Committed, events[1])
-                    assertEquals("jvm-label", services.global.listOpenAiCredentials().single().label)
+                    assertEquals("jvm-label", services.global.listProviders().single().label)
                 }
             } finally {
                 withContext(NonCancellable) { removeJvmTestTree(root) }

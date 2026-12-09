@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -237,7 +238,7 @@ class HttpOutputTest {
             toolStream.emit("""{"q":"kodex"}""")
             runCurrent()
             val toolDisplay = assertIs<KodexAgentStateValue.RequestResponse.ToolCall>(output.displayState.value)
-            assertTrue(toolDisplay.events.replayCache.any { it is ResponsesStreamEvent.WebSearchCallSearching })
+            assertTrue(toolDisplay.events.replayCache.any { it is AgentStreamEvent.ToolCallStarted && it.kind == "web_search" })
 
             state.value = AgentStateSnapshot.ActiveOutput.Unknown(
                 nonce = 305L,
@@ -246,7 +247,7 @@ class HttpOutputTest {
             )
             runCurrent()
             val unknownDisplay = assertIs<KodexAgentStateValue.RequestResponse.Unknown>(output.displayState.value)
-            assertTrue(unknownDisplay.events.replayCache.any { it is ResponsesStreamEvent.Other })
+            assertTrue(unknownDisplay.events.replayCache.any { it is AgentStreamEvent.UnknownItem })
 
             // Re-enter active text and close binding without stream EOF.
             state.value = AgentStateSnapshot.ActiveOutput.ToolCall(

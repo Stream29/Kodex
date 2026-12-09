@@ -1,9 +1,9 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
@@ -76,7 +76,7 @@ internal class RuntimeStreams(
         activeOutput?.nonce
     }
 
-    fun outputFlow(nonce: Long): Flow<ResponsesStreamEvent> = flow {
+    fun outputFlow(nonce: Long): Flow<AgentStreamEvent> = flow {
         val output = whileActive(stateLock) {
             publishState()
             activeOutput?.takeIf { it.nonce == nonce }
@@ -170,14 +170,13 @@ internal class RuntimeStreams(
 
     private class Output(
         val nonce: Long,
-        val source: SharedFlow<ResponsesStreamEvent>,
+        val source: SharedFlow<AgentStreamEvent>,
         scope: CoroutineScope,
     ) {
         private val lock = Mutex()
-        private val buffer = ArrayList<ResponsesStreamEvent>()
-        private val subscribers = mutableListOf<Channel<ResponsesStreamEvent>>()
+        private val buffer = ArrayList<AgentStreamEvent>()
+        private val subscribers = mutableListOf<Channel<AgentStreamEvent>>()
         private var written = 0
-        private var index: Long? = null
         private var completed = false
         private val writer: Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             source.takeWhile { event ->
@@ -186,7 +185,7 @@ internal class RuntimeStreams(
             }.collect()
         }
 
-        private suspend fun write(event: ResponsesStreamEvent) = withContext(NonCancellable) {
+        private suspend fun write(event: AgentStreamEvent) = withContext(NonCancellable) {
             lock.withLock {
                 if (completed) return@withLock
                 buffer.add(event)
@@ -195,10 +194,6 @@ internal class RuntimeStreams(
                 while (iterator.hasNext()) {
                     val ch = iterator.next()
                     if (ch.trySend(event).isClosed) iterator.remove()
-                }
-                if (event is ResponsesStreamEvent.OutputItemAdded) index = event.outputIndex
-                if (event is ResponsesStreamEvent.OutputItemDone && event.outputIndex == index) {
-                    completeLocked()
                 }
             }
         }
@@ -211,8 +206,8 @@ internal class RuntimeStreams(
             }
         }
 
-        fun read(): Flow<ResponsesStreamEvent> = flow {
-            val channel = Channel<ResponsesStreamEvent>(capacity = Channel.UNLIMITED)
+        fun read(): Flow<AgentStreamEvent> = flow {
+            val channel = Channel<AgentStreamEvent>(capacity = Channel.UNLIMITED)
             val (snapshot, isDone) = lock.withLock {
                 val copy = buffer.toList()
                 if (!completed) {
@@ -254,7 +249,7 @@ internal class RuntimeStreams(
     }
 }
 
-private fun KodexAgentStateValue.outputEvents(): SharedFlow<ResponsesStreamEvent>? = when (this) {
+private fun KodexAgentStateValue.outputEvents(): SharedFlow<AgentStreamEvent>? = when (this) {
     is KodexAgentStateValue.RequestResponse.Message -> events
     is KodexAgentStateValue.RequestResponse.AgentMessage -> events
     is KodexAgentStateValue.RequestResponse.Reasoning -> events

@@ -8,13 +8,20 @@ import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 
 val subagentCreationModeTest by testSuite {
-    test("old settings default to auto approve while both explicit wire values decode") {
+    test("settings default to auto approve while both explicit wire values decode") {
         val serializer = KodexAgentSettings.serializer()
-        fun read(extra: String) = OpenAiJsonCodec.decodeFromString(serializer, """{"model":"fixture"$extra}""")
+        fun read(extra: String) = OpenAiJsonCodec.decodeFromString(
+            serializer,
+            """{"environmentId":"env-1","runner":{"type":"responses","model":"fixture"}$extra}""",
+        )
         assertEquals(SubagentCreationMode.AutoApprove, read("").subagentCreationMode)
         assertEquals(SubagentCreationMode.AutoApprove, read(""","subagentCreationMode":"auto_approve"""").subagentCreationMode)
         assertEquals(SubagentCreationMode.Reject, read(""","subagentCreationMode":"reject"""").subagentCreationMode)
-        val value = KodexAgentSettings(OpenAiModelId("fixture"), subagentCreationMode = SubagentCreationMode.Reject)
+        val value = KodexAgentSettings(
+            environmentId = "env-1",
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("fixture")),
+            subagentCreationMode = SubagentCreationMode.Reject,
+        )
         val payload = OpenAiJsonCodec.encodeToJsonElement(serializer, value).jsonObject
         assertEquals(JsonPrimitive("reject"), payload.getValue("subagentCreationMode"))
         assertEquals(value, OpenAiJsonCodec.decodeFromString(serializer, payload.toString()))

@@ -15,7 +15,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
 import io.github.stream29.kodex.app.history.contract.item.*
@@ -27,6 +27,7 @@ import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.*
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -98,8 +99,8 @@ val offscreenHistoryToolHierarchyTest by testSuite {
         test("ordinary stored tool title and detail hierarchy width=$width dark=$dark failed=$failed") { offscreenTest {
             val summary = if (failed) "Failed to run external" else "external"
             val status = if (failed) "failed" else "succeeded"
-            val event = StableTextTool("hierarchy", name = "external", arguments = JsonObject(emptyMap()),
-                result = "full result\n  retained", success = !failed)
+            val event = StableFallbackJsonTool("hierarchy", name = "external", arguments = JsonObject(emptyMap()),
+                result = JsonPrimitive("full result\n  retained"), success = !failed)
             val header = ToolHistoryItemHeader.Summary(summary, status, 0.milliseconds)
             val states = MutableStateFlow<ToolHistoryItemState>(ToolHistoryItemState.Collapsed(header))
             val item = object : ToolHistoryItemViewModel {
@@ -177,7 +178,7 @@ val offscreenHistoryToolHierarchyTest by testSuite {
                 MaterialTheme(colorScheme = scheme) {
                     val renderer = rememberComposeHistoryItemRenderer()
                     renderer.Text("Body reference", HistoryTextStyle.Normal)
-                    HistoryEventContent(PendingFunctionToolCall("running", name = "external", arguments = JsonObject(emptyMap())), renderer)
+                    HistoryEventContent(PendingAcpToolCall("running", title = "Running external", kind = "external", status = "in_progress"), renderer)
                     HistoryEventContent(StableReadMedia("media", arguments = ReadMediaToolArguments("sample.png"),
                         result = StableReadMediaResult.Failure("fixture failed")), renderer)
                 }

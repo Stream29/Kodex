@@ -34,7 +34,7 @@ private class RpcNewSessionDefaultsDependencies(
     private val updates = SettingsUpdateQueue(applicationScope, global::reportOperationFailure)
     private var closed = false
     override val defaults = global.settings.projectState { it.newSession }
-    override val models = global.models
+    override val providerCatalogs = global.providerCatalogs
     override val operationFailure = global.operationFailure
 
     private fun <F> admit(
@@ -52,6 +52,8 @@ private class RpcNewSessionDefaultsDependencies(
             catch (failure: Throwable) { global.reportOperationFailure(failure) }
         }
     }
+    override fun admitProvider(expected: String?, requested: String?) =
+        admit(expected, { it.providerId }, { it.copy(providerId = requested) })
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) =
         admit(expected, { it.model }, { it.copy(model = requested) })
     override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) =

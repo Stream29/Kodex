@@ -1,15 +1,18 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlin.reflect.KFunction
@@ -52,6 +55,10 @@ public object AgentBusinessRoutes {
     public val getLastCommitsIn: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.HistoryPage, List<IndexedAgentCommit>> =
         a("A10", AgentBusiness::getLastCommitsIn, "/agents/{agentId}/history/last", HistoryWindow,
         errors = history).post(agentUrl, BusinessRequests.HistoryPage.serializer(), ListSerializer(IndexedAgentCommit.serializer()), QX)
+    public val summarizeWorkIntervals: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.WorkIntervals, List<WorkIntervalSummary>> =
+        a("A37", AgentBusiness::summarizeWorkIntervals, "/agents/{agentId}/history/summarize-work-intervals", HistoryWindow,
+        legacy = null, errors = history)
+        .post(agentUrl, BusinessRequests.WorkIntervals.serializer(), ListSerializer(WorkIntervalSummary.serializer()), QX)
     public val compareAndSetSettings: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompareAndSet<KodexAgentSettings>, Boolean> =
         a("A11", AgentBusiness::compareAndSetSettings,
         "/agents/{agentId}/settings/compare-and-set", ActiveAgent,
@@ -84,6 +91,10 @@ public object AgentBusinessRoutes {
     public val createAskUser: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CreateAsk, AskUserEntry> =
         a("A19", AgentBusiness::createAskUser, "/agents/{agentId}/asks", ActiveAgent,
         errors = arrayOf(*active, ASK_DISABLED)).post(agentUrl, BusinessRequests.CreateAsk.serializer(), AskUserEntry.serializer(), W)
+    public val awaitAskUserAnswer: BusinessHttpRoute<BusinessParameters.Ask, Unit, RequestUserInputResponse> =
+        a("A39", AgentBusiness::awaitAskUserAnswer, "/agents/{agentId}/asks/{askId}/await", Ask,
+        legacy = null, errors = arrayOf(AGENT_NOT_FOUND, ASK_NOT_FOUND, UNAVAILABLE))
+        .watch(askUrl, RequestUserInputResponse.serializer(), BusinessRecovery.FiniteStream)
     public val runWebSearch: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.WebSearch, SearchResponse> =
         a("A20", AgentBusiness::runWebSearch, "/agents/{agentId}/provider/web-search", ActiveAgent,
         errors = provider).post(agentUrl, BusinessRequests.WebSearch.serializer(), SearchResponse.serializer(), WP)
@@ -124,13 +135,36 @@ public object AgentBusinessRoutes {
         a("A36", AgentBusiness::compareAndSetWorkspace, "/agents/{agentId}/workspace/compare-and-set", ActiveAgent,
         legacy = null, errors = active)
         .post(agentUrl, BusinessRequests.CompareAndSet.serializer(AgentWorkspaceSnapshot.serializer()), AgentWorkspaceUpdateResult.serializer(), W)
+    public val reconfigureAgentExecution: BusinessHttpRoute<BusinessParameters.Agent, ReconfigureAgentExecutionRequest, ReconfigureAgentExecutionResult> =
+        a("A38", AgentBusiness::reconfigureAgentExecution, "/agents/{agentId}/execution/reconfigure", ActiveAgent,
+        legacy = null, errors = arrayOf(*active, TURN_BUSY, INVALID_SETTINGS))
+        .post(agentUrl, ReconfigureAgentExecutionRequest.serializer(), ReconfigureAgentExecutionResult.serializer(), WL)
+    public val getAcpConfigOptions: BusinessHttpRoute<BusinessParameters.Agent, Unit, List<AcpConfigOption>> =
+        a("A40", AgentBusiness::getAcpConfigOptions, "/agents/{agentId}/acp-config", ActiveAgent,
+        legacy = null, errors = active)
+        .get(agentUrl, ListSerializer(AcpConfigOption.serializer()), Q)
+    public val getAcpConfigOptionsFlow: BusinessHttpRoute<BusinessParameters.Agent, Unit, List<AcpConfigOption>> =
+        a("A41", AgentBusiness::getAcpConfigOptionsFlow, "/agents/{agentId}/acp-config/changes", ActiveAgent,
+        legacy = null, errors = active)
+        .watch(agentUrl, ListSerializer(AcpConfigOption.serializer()))
+    public val setAcpConfigOption: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.SetAcpConfigOption, List<AcpConfigOption>> =
+        a("A42", AgentBusiness::setAcpConfigOption, "/agents/{agentId}/acp-config", ActiveAgent,
+        legacy = null, errors = arrayOf(*active, INVALID_REQUEST, UNAVAILABLE))
+        .post(agentUrl, BusinessRequests.SetAcpConfigOption.serializer(), ListSerializer(AcpConfigOption.serializer()), W)
+    public val renameSession: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.RenameSession, Unit> =
+        a("A43", AgentBusiness::renameSession, "/agents/{agentId}/rename", PersistentAgent,
+        legacy = null, errors = arrayOf(AGENT_NOT_FOUND, INVALID_REQUEST))
+        .command(agentUrl, BusinessRequests.RenameSession.serializer(), W)
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         spawnSubagent, completeAgent, keepAgentAlive, getCacheNonce, getCacheNonceFlow, getLatestIndex, getLatestIndexFlow,
-        countCommitsIn, getFirstCommitsIn, getLastCommitsIn, compareAndSetSettings, getState, getStateFlow, followText,
-        submit, submitAskUserAnswer, getPendingSteer, getPendingSteerFlow, createAskUser, runWebSearch, generateImage,
+        countCommitsIn, getFirstCommitsIn, getLastCommitsIn, summarizeWorkIntervals,
+        compareAndSetSettings, getState, getStateFlow, followText,
+        submit, submitAskUserAnswer, getPendingSteer, getPendingSteerFlow, createAskUser, awaitAskUserAnswer,
+        runWebSearch, generateImage,
         resume, requestResume, forcedCompact, clearPending, revertHistory, getRunningTurn, getRunningTurnFlow, cancelRunningTurn,
-        getWorkspace, compareAndSetWorkspace,
+        getWorkspace, compareAndSetWorkspace, reconfigureAgentExecution,
+        getAcpConfigOptions, getAcpConfigOptionsFlow, setAcpConfigOption, renameSession,
     )
 }
 

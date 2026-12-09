@@ -9,11 +9,11 @@ import io.github.stream29.kodex.app.contextsourcesettings.ContextSourcePathPolic
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsDependencies
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsDependencies
 import io.github.stream29.kodex.app.settings.contract.BuiltInContextSource
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.cli.sessiontitle.DefaultSessionTitleModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -91,12 +91,16 @@ internal class RpcSessionTitleSettingsDependencies(
     override val settings: StateFlow<SessionTitleSettings>,
     private val writes: RpcConfigurationWrites,
 ) : SessionTitleSettingsDependencies {
-    override val models: StateFlow<List<ModelInfo>> = global.models
+    override val providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
     override val defaultModel: OpenAiModelId = DefaultSessionTitleModel
     override val operationFailure: StateFlow<Boolean> = global.operationFailure
     override fun setEnabled(expected: Boolean, enabled: Boolean): Boolean =
         writes.edit(expected, { it.sessionTitle.enabled }) {
             it.copy(sessionTitle = it.sessionTitle.copy(enabled = enabled))
+        }
+    override fun setProviderId(expected: String?, providerId: String?): Boolean =
+        writes.edit(expected, { it.sessionTitle.providerId }) {
+            it.copy(sessionTitle = it.sessionTitle.copy(providerId = providerId))
         }
     override fun setModel(expected: OpenAiModelId?, model: OpenAiModelId?): Boolean =
         writes.edit(expected, { it.sessionTitle.model }) {

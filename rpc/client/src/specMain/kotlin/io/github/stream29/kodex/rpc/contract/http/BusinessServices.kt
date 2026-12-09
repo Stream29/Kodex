@@ -1,43 +1,36 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
-
-import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
-import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
-import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
-import io.github.stream29.kodex.acp.contract.AcpCommitDirection
-import io.github.stream29.kodex.acp.contract.AcpCommitPage
-import io.github.stream29.kodex.acp.contract.AcpCommitType
-import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpReadPage
-import io.github.stream29.kodex.acp.contract.AcpReadView
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
-import io.github.stream29.kodex.acp.contract.AcpSessionSummary
-import io.github.stream29.kodex.acp.contract.AcpSubmitReceipt
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -45,8 +38,6 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
-import io.github.stream29.kodex.openai.ModelCatalogStatus
-import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -62,8 +53,6 @@ import kotlinx.serialization.json.JsonObject
 public interface FrontendBusiness {
     public val global: GlobalBusiness
     public val agent: AgentBusiness
-    public val acp: AcpBusiness
-        get() = error("ACP business is unavailable.")
 }
 
 /**
@@ -88,16 +77,36 @@ public interface GlobalBusiness {
     public suspend fun getSettings(): BackendSettings
     public fun getSettingsFlow(): Flow<BackendSettings>
     public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
-    public suspend fun getModels(): List<ModelInfo>
-    public fun getModelsFlow(): Flow<List<ModelInfo>>
-    public suspend fun getModelCatalogStatus(): ModelCatalogStatus
-    public suspend fun refreshModelCatalog(): ModelCatalogRefreshResult
-    public suspend fun getAuthentication(): SettingsAuthenticationState
-    public fun getAuthenticationFlow(): Flow<SettingsAuthenticationState>
-    public suspend fun getAccountUsage(): SettingsAccountUsageState
-    public fun getAccountUsageFlow(): Flow<SettingsAccountUsageState>
-    public suspend fun refreshAccountUsage()
-    public suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome
+
+    // --- Providers Registry, Per-Provider Catalog & Per-Provider Account Usage ---
+    public suspend fun listProviders(): List<ProviderSummary>
+    public fun getProvidersFlow(): Flow<List<ProviderSummary>>
+    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary
+    public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary
+    public suspend fun deleteProvider(providerId: String): Boolean
+    public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult
+    public suspend fun getProviderCatalogs(): List<ProviderCatalogEntry>
+    public fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>>
+    public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult
+    public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState
+    public fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState>
+    public suspend fun refreshProviderAccountUsage(providerId: String)
+    public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome
+
+    // --- ACP Client Profiles ---
+    public suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary>
+    public suspend fun listAcpClientConfigs(): List<AcpClientConfig>
+    public suspend fun upsertAcpClientConfig(
+        id: String? = null,
+        name: String,
+        environmentId: String,
+        command: String,
+        args: List<String> = emptyList(),
+        defaults: Map<String, String> = emptyMap(),
+    ): AcpClientConfig
+    public suspend fun deleteAcpClientConfig(id: String): Boolean
+    public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig
+
     /** One start; a lost reply cannot be recovered by retrying start or looking up the target. */
     public suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted
     /** Read the same ref; the terminal result is non-consuming. */
@@ -109,10 +118,6 @@ public interface GlobalBusiness {
     /** Requests cancellation even after callback acceptance; never rolls back proven commits. */
     public suspend fun cancelOAuthAttempt(ref: AttemptRef)
     public suspend fun reportFrontendError(message: String?): FrontendErrorAdmission
-    public suspend fun removeAuthentication(credentialId: String)
-    public suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary>
-    public fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>>
-    public suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary
     public suspend fun getMcpServers(): List<McpManagedServerState>
     public fun getMcpServersFlow(): Flow<List<McpManagedServerState>>
     public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState
@@ -136,18 +141,18 @@ public interface GlobalBusiness {
         cwd: String?, includeArchived: Boolean, limit: Int? = null, environmentId: String = "",
     ): SessionGroupPage
     public suspend fun isRootAgent(agentId: AgentId): Boolean
-    public suspend fun createSession(cwd: String, environmentId: String): AgentId
+    public suspend fun createSession(
+        cwd: String,
+        environmentId: String,
+        providerId: String? = null,
+        acpClientConfigId: String? = null,
+        acpConfigOverrides: Map<String, String> = emptyMap(),
+    ): AgentId
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     public suspend fun queryAgentSql(sql: String): AgentSqlQueryResult
     public suspend fun getAgentSqlSchema(): AgentSqlSchemaResult
     public suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord
     public suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord>
-    public suspend fun createAcpSessionSchedule(
-        acpSessionId: AcpSessionId,
-        trigger: ScheduleTriggerSpec,
-        description: String,
-    ): ScheduleRecord
-    public suspend fun listAcpSessionSchedules(acpSessionId: AcpSessionId): List<ScheduleRecord>
     public suspend fun deleteSchedule(scheduleId: Long): Boolean
     /** Operator catalog of active schedules across all sessions. */
     public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
@@ -195,7 +200,7 @@ public interface GlobalBusiness {
     /** One SSE attempt; callers own any retry and its remaining timeout. */
     public fun awaitEvents(request: AwaitEventsRequest): Flow<AwaitEventsResult>
     public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
-    public suspend fun runGlobalWebSearch(commands: SearchCommands, model: String? = null): SearchResponse
+    public suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse
     public suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload
 }
 
@@ -223,12 +228,23 @@ public interface AgentBusiness {
         agentId: AgentId, cacheNonce: Long, fromInclusive: Int, toInclusive: Int,
         types: Set<AgentCommitType> = AgentCommitType.All, limit: Int = Int.MAX_VALUE,
     ): List<IndexedAgentCommit>
+    public suspend fun summarizeWorkIntervals(
+        agentId: AgentId, cacheNonce: Long, ranges: List<WorkIntervalRange>,
+    ): List<WorkIntervalSummary>
     public suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean
     public suspend fun getWorkspace(agentId: AgentId): AgentWorkspaceSnapshot =
         error("Workspace read is unavailable.")
     public suspend fun compareAndSetWorkspace(
         agentId: AgentId, expect: AgentWorkspaceSnapshot, update: AgentWorkspaceSnapshot,
     ): AgentWorkspaceUpdateResult = error("Workspace update is unavailable.")
+    public suspend fun reconfigureAgentExecution(
+        agentId: AgentId,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult
+    public suspend fun renameSession(agentId: AgentId, name: String)
+    public suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption>
+    public fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>>
+    public suspend fun setAcpConfigOption(agentId: AgentId, configId: String, value: String): List<AcpConfigOption>
     public suspend fun getState(agentId: AgentId): AgentStateSnapshot
     public fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot>
     /** Append-only text for this exact field from a UTF-8 byte offset; EOF is not business completion. */
@@ -237,7 +253,12 @@ public interface AgentBusiness {
     public suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse)
     public suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable>
     public fun getPendingSteerFlow(agentId: AgentId): Flow<List<AgentCommit.Steerable>>
-    public suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs): AskUserEntry
+    public suspend fun createAskUser(
+        agentId: AgentId,
+        arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
+    ): AskUserEntry
+    public suspend fun awaitAskUserAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse
     public suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands): SearchResponse
     public suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments): GeneratedImagePayload
     /** Waits for completion. Cancelling this wait does not request Stop. */
@@ -251,100 +272,4 @@ public interface AgentBusiness {
     public fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean>
     /** Requests cancellation of the current turn; does not wait for the slot to clear. */
     public suspend fun cancelRunningTurn(agentId: AgentId)
-}
-
-/**
- * Parallel ACP session remote control business capabilities.
- * Completely independent from built-in [AgentBusiness] and `agent_commits`.
- */
-public interface AcpBusiness {
-    /** Current catalog revision followed by invalidations. Re-read the catalog on each revision. */
-    public fun streamCatalogNonce(): Flow<Long>
-
-    /** Current accumulated text, then appended chunks until this key is finalized. */
-    public fun followText(textKey: String): Flow<String>
-
-    public suspend fun listEnvironments(): List<AcpEnvironmentSummary>
-    public suspend fun listClientConfigs(): List<AcpClientConfig>
-    public suspend fun upsertClientConfig(
-        id: String? = null,
-        name: String,
-        environmentId: String,
-        command: String,
-        args: List<String> = emptyList(),
-        defaults: Map<String, String> = emptyMap(),
-    ): AcpClientConfig
-    public suspend fun deleteClientConfig(id: String): Boolean
-    public suspend fun probeClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig
-    public suspend fun listSessions(
-        environmentName: String? = null,
-        includeArchived: Boolean = false,
-    ): List<AcpSessionSummary>
-    /** The required client profile supplies the environment, launch command, and defaults. */
-    public suspend fun spawnSession(
-        clientConfigId: String,
-        cwd: String,
-        configOverrides: Map<String, String> = emptyMap(),
-        initialParts: List<AcpPromptPart>? = null,
-    ): AcpSessionSummary
-    public suspend fun getSession(sessionId: AcpSessionId): AcpSessionSummary
-    public suspend fun readEvents(
-        sessionId: AcpSessionId,
-        afterSeq: Int? = null,
-        beforeSeq: Int? = null,
-        limit: Int = 100,
-        view: AcpReadView = AcpReadView.Full,
-    ): AcpReadPage
-    /** Counts matching commits in a closed interval without reading their payloads. */
-    public suspend fun countCommitsIn(
-        sessionId: AcpSessionId,
-        fromInclusive: Int,
-        toInclusive: Int,
-        types: Set<AcpCommitType>,
-    ): Int
-    /** Reads from the selected end of a closed interval, returning ascending commit indices. */
-    public suspend fun queryCommits(
-        sessionId: AcpSessionId,
-        fromInclusive: Int,
-        toInclusive: Int,
-        types: Set<AcpCommitType>,
-        direction: AcpCommitDirection,
-        limit: Int,
-    ): AcpCommitPage
-    /** Declares synchronous delivery at creation so answering can race safely with starting the wait. */
-    public suspend fun createAcpAskUser(
-        sessionId: AcpSessionId,
-        args: AcpAskUserArgs,
-        waitForAnswer: Boolean = false,
-    ): AcpAskUserEntry
-    public suspend fun submitAcpAskUserAnswer(
-        sessionId: AcpSessionId,
-        askId: Int,
-        answers: AcpAskUserAnswer,
-    ): AcpAskUserEntry
-    /** Watches a single question for its durable answer; may also be called after it was answered. */
-    public suspend fun awaitAcpAskUserAnswer(
-        sessionId: AcpSessionId,
-        askId: Int,
-    ): AcpAskUserAnswer
-    /** Each subscription starts with a snapshot whose `latestSeq` can be used to catch up via reads. */
-    public fun streamSession(sessionId: AcpSessionId): Flow<AcpSessionStreamEvent>
-    public suspend fun submitPrompt(
-        sessionId: AcpSessionId,
-        parts: List<AcpPromptPart>,
-        commandId: String,
-    ): AcpSubmitReceipt
-    public suspend fun stopSession(sessionId: AcpSessionId)
-    /** Renews an ACP session's residency TTL and asynchronously prewarms attachment when online. */
-    public suspend fun keepSessionAlive(sessionId: AcpSessionId)
-    public suspend fun setSessionConfig(
-        sessionId: AcpSessionId,
-        configId: String,
-        value: String,
-    ): AcpSessionSummary
-    public suspend fun renameSession(sessionId: AcpSessionId, title: String): AcpSessionSummary
-    public suspend fun setArchived(sessionId: AcpSessionId, archived: Boolean): AcpSessionSummary
-    public suspend fun deleteSession(sessionId: AcpSessionId): Boolean
-    public suspend fun queryAcpSql(sql: String): AgentSqlQueryResult
-    public suspend fun getAcpSqlSchema(): AgentSqlSchemaResult
 }

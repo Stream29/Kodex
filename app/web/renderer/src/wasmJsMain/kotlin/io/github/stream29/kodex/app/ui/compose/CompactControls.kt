@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -70,6 +71,7 @@ internal fun CompactTextButton(
     colors: ButtonColors = ButtonDefaults.textButtonColors(),
     border: BorderStroke? = null,
     contentPadding: PaddingValues = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+    interactionSource: MutableInteractionSource? = null,
     content: @Composable RowScope.() -> Unit,
 ) {
     val admitted by rememberUpdatedState(enabled)
@@ -93,6 +95,7 @@ internal fun CompactTextButton(
             colors = colors,
             border = resolvedBorder,
             contentPadding = contentPadding,
+            interactionSource = interactionSource,
             content = content,
         )
     }

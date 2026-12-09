@@ -1,8 +1,11 @@
 package io.github.stream29.kodex.app.agent.contract
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -14,6 +17,8 @@ import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -41,6 +46,8 @@ import kotlinx.io.files.Path
 public interface AgentSettingsViewModel {
     public val settings: StateFlow<KodexAgentSettings>
     public val models: StateFlow<List<ModelInfo>>
+    public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
+        get() = defaultAgentProviderCatalogState()
 
     /**
      * @throws CancellationException when the owner/binding is closed or the caller stops waiting.
@@ -90,6 +97,16 @@ public interface AgentSettingsViewModel {
         reasoningEffort: ReasoningEffort,
         serviceTier: ServiceTier,
     ): Unit
+
+    /**
+     * Atomically updates the provider and model configuration selected by the runtime model menu.
+     */
+    public suspend fun updateModelConfiguration(
+        providerId: String?,
+        model: OpenAiModelId,
+        reasoningEffort: ReasoningEffort,
+        serviceTier: ServiceTier,
+    ): Unit = updateModelConfiguration(model, reasoningEffort, serviceTier)
 }
 
 /**
@@ -142,6 +159,15 @@ public interface AgentViewModel :
     public val running: StateFlow<Boolean>
     public val latestIndex: StateFlow<Int>
     public val tokenCount: StateFlow<Long?>
+    /** Latest persisted [LlmRequestMeta], preserving context window size for both Responses and ACP. */
+    public val llmRequestMeta: StateFlow<LlmRequestMeta?>
+        get() = defaultAgentLlmRequestMetaState()
+    /** Non-null when this session's bound Provider or ACP client config was deleted or disabled. */
+    public val executionUnavailable: StateFlow<ExecutionUnavailableReason?>
+        get() = defaultAgentExecutionUnavailableState()
+    /** Live ACP configuration options reported by the active ACP bridge, when `runner is Acp`. */
+    public val acpConfigOptions: StateFlow<List<AcpConfigOption>>
+        get() = defaultAgentAcpConfigOptionsState()
     /** Latest completed response in this Agent's visible history, if measured. */
     public val latestResponseTpsSample: StateFlow<ResponseTpsSample?> get() = noResponseTpsSample
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
@@ -194,6 +220,25 @@ public interface AgentViewModel :
         updateWorkingDirectory(targetWorkingDirectory)
         return AgentWorkspaceSnapshot(targetEnvironmentId, targetWorkingDirectory)
     }
+
+    /**
+     * Atomically reconfigures `(environmentId, cwd, runner)` in place via `reconfigureAgentExecution`.
+     */
+    public suspend fun reconfigureExecution(
+        targetEnvironmentId: String,
+        targetCwd: String,
+        targetRunner: AgentRunnerSettings,
+    ): KodexAgentSettings = throw UnsupportedOperationException(
+        "Execution reconfiguration is not supported by this Agent view.",
+    )
+
+    /** Sets one live ACP config option (`A40`) on an active ACP session. */
+    public suspend fun setAcpConfigOption(
+        configId: String,
+        value: String,
+    ): Unit = throw UnsupportedOperationException(
+        "ACP config options are not supported by this Agent view.",
+    )
 
     /**
      * Submits content to this exact Agent address; accepted append is not replayed on recovery.

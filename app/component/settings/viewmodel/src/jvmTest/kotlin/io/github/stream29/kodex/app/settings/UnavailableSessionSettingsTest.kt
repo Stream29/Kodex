@@ -3,31 +3,56 @@
 package io.github.stream29.kodex.app.settings
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.app.test.withRpcFrontend
-import io.github.stream29.kodex.cli.rpc.*
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.io.files.Path
 import kotlin.test.*
+
+private object TestUnavailableSessionSettingsDataSource : SessionSettingsDataSource {
+    override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Unavailable)
+    override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean = false
+    override suspend fun tryReconfigureExecution(
+        expectedRevision: Long,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult =
+        ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.Unsupported)
+    override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = false
+    override fun close() = Unit
+}
 
 val unavailableSessionSettingsTest by testSuite {
     test("no-target source always rejects writes and repeated close has no effect") {
         runTest {
-            val source = UnavailableSessionSettingsDataSource
+            val source = TestUnavailableSessionSettingsDataSource
             val state = source.state
-            val configuration = SessionSettingsConfiguration(
-                OpenAiModelId("unused"), "/unused", ReasoningEffort.High,
-                ServiceTier.Fast, RequestUserInputMode.NoQuestion,
+            val settings = KodexAgentSettings(
+                environmentId = "env-unused",
+                cwd = "/unused",
+                runner = AgentRunnerSettings.Responses(
+                    model = OpenAiModelId("unused"),
+                    reasoning = Reasoning(effort = ReasoningEffort.High),
+                    serviceTier = ServiceTier.Fast,
+                ),
+                requestUserInputMode = RequestUserInputMode.NoQuestion,
+            )
+            val request = ReconfigureAgentExecutionRequest(
+                targetEnvironmentId = "env-unused",
+                targetCwd = "/unused",
+                targetRunner = settings.runner,
             )
             repeat(3) {
                 assertSame(state, source.state)
                 assertEquals(SessionSettingsDataState.Unavailable, state.value)
                 for (revision in listOf(-1L, 0L, Long.MAX_VALUE)) {
-                    assertFalse(source.tryUpdateConfiguration(revision, configuration))
+                    assertFalse(source.tryUpdateSettings(revision, settings))
+                    assertIs<ReconfigureAgentExecutionResult.Rejected>(source.tryReconfigureExecution(revision, request))
                     assertFalse(source.tryRenameSession(revision, "unused"))
                     assertFalse(source.tryRenameSession(revision, ""))
                 }
@@ -36,24 +61,29 @@ val unavailableSessionSettingsTest by testSuite {
             assertEquals(SessionSettingsDataState.Unavailable, state.value)
         }
     }
+
     test("no-target components never admit editors and share the source without shared disposal") {
         runTest {
-            val models = MutableStateFlow<List<ModelInfo>>(emptyList())
+            val catalogs = MutableStateFlow<List<ProviderCatalogEntry>>(emptyList())
             val dependencies = SessionSettingsDependencies(
-                UnavailableSessionSettingsDataSource, models,
-                createDirectoryPicker = { error("An unavailable editor cannot browse.") },
+                TestUnavailableSessionSettingsDataSource,
+                catalogs,
+                createDirectoryPicker = { _, _ -> error("An unavailable editor cannot browse.") },
                 reportUnhandledError = { _, _ -> error("Rejection is not an operation failure.") },
             )
             val first = createSessionSettingsViewModel(dependencies, this)
             val second = createSessionSettingsViewModel(dependencies, this)
             try {
+                first.updateProvider(0, "prov-1")
                 first.updateModel(0, OpenAiModelId("ignored"))
                 first.updateReasoningEffort(0, ReasoningEffort.Max)
                 first.updateServiceTier(0, ServiceTier.Flex)
                 first.updateRequestUserInputMode(0, RequestUserInputMode.NoQuestion)
+                first.updateAutoCompactionTokenLimit(0, 100_000L)
+                first.selectAcpClient(0, "acp-1")
+                first.updateAcpConfigOption(0, "model", "gemini")
                 first.requestWorkingDirectory(0)
                 first.requestRename(0)
-                models.value = listOf(ModelInfo(OpenAiModelId("catalog"), "Catalog"))
                 runCurrent()
                 assertEquals(SessionSettingsState.Unavailable, first.state.value)
                 assertNull(first.directoryPicker.value)
@@ -67,44 +97,10 @@ val unavailableSessionSettingsTest by testSuite {
                 assertNull(second.rename.value)
                 assertNull(second.directoryPicker.value)
                 assertEquals(SessionSettingsDataState.Unavailable, dependencies.source.state.value)
-            } finally { first.close(); second.close() }
-        }
-    }
-    test("nullable Settings inputs keep Current Session unavailable while shared defaults remain editable") {
-        withRpcFrontend {
-            val arguments = SettingsViewModelArguments(target = null, initialPage = SettingsPage.CurrentSession)
-            val settings = RpcGlobalSettings.open(services.global, this, 120)
-            val editor = RpcGlobalEditor(settings, services.global, this, root.toString())
-            val session = createSessionSettingsViewModel(
-                SessionSettingsDependencies(UnavailableSessionSettingsDataSource, models), this,
-            )
-            val defaults = RpcNewSessionSettings(settings, this)
-            val vm = createSettingsViewModel(arguments.initialPage, editor, session, defaults)
-            try {
-                assertNull(arguments.target)
-                assertEquals(SettingsPage.CurrentSession, vm.selectedPage.value)
-                assertEquals(SessionSettingsState.Unavailable, vm.session.state.value)
-                val persisted = create("real target is unrelated")
-                val original = persisted.settings.value
-                val title = settings.settings.value.sessionTitle
-                vm.session.updateServiceTier(0, ServiceTier.Fast)
-                vm.session.requestRename(0)
-                vm.session.requestWorkingDirectory(0)
-                vm.selectPage(SettingsPage.NewSession)
-                val before = defaults.state.value
-                val tier = if (before.settings.serviceTier == ServiceTier.Flex) ServiceTier.Fast else ServiceTier.Flex
-                vm.newSession.updateServiceTier(before.revision, tier)
-                settings.settings.first { it.newSession.serviceTier == tier }
-                assertEquals(title, settings.settings.value.sessionTitle)
-                assertSame(session, vm.session)
-                assertEquals(SessionSettingsState.Unavailable, session.state.value)
-                assertNull(session.rename.value)
-                assertNull(session.directoryPicker.value)
-                assertEquals(original, persisted.settings.value)
-                vm.selectPage(SettingsPage.CurrentSession)
-                assertEquals(SessionSettingsState.Unavailable, vm.session.state.value)
-                assertNull(arguments.target)
-            } finally { vm.close(); settings.close() }
+            } finally {
+                first.close()
+                second.close()
+            }
         }
     }
 }

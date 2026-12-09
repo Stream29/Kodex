@@ -15,6 +15,7 @@ class ToolWindowIdTest {
             ToolWindowId.TerminalSessions to "terminal_sessions",
             ToolWindowId.Tasks to "tasks",
             ToolWindowId.Schedules to "schedules",
+            ToolWindowId.SessionConfig to "session_config",
         )
         for ((id, name) in names) {
             val encoded = "\"$name\""
@@ -29,5 +30,11 @@ class ToolWindowIdTest {
             assertNull(id.toggle(id))
             assertFailsWith<IllegalArgumentException> { id.toggle(ToolWindowId.HistoryIndex) }
         }
+        assertEquals(ToolWindowSide.Right, ToolWindowId.SessionConfig.side)
+        assertEquals(ToolWindowId.SessionConfig, ToolWindowId.SessionConfig.toggle(null))
+        assertEquals(ToolWindowId.SessionConfig, ToolWindowId.SessionConfig.toggle(ToolWindowId.HistoryIndex))
+        assertEquals(ToolWindowId.HistoryIndex, ToolWindowId.HistoryIndex.toggle(ToolWindowId.SessionConfig))
+        assertNull(ToolWindowId.SessionConfig.toggle(ToolWindowId.SessionConfig))
+        assertFailsWith<IllegalArgumentException> { ToolWindowId.SessionConfig.toggle(ToolWindowId.Sessions) }
     }
 }

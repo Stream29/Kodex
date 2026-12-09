@@ -23,7 +23,7 @@ import kotlin.test.assertTrue
 val backendServicesOAuthSocketTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("real RPC and Device Code OAuth persist credentials, require explicit activation, and retain usage behavior") {
         val pollGate = CompletableDeferred<Unit>()
-        withServices { services, login ->
+        withServices(seedDefaultProvider = false) { services, login ->
             login.devicePollGate = { pollGate.await() }
             withInMemoryRpc(services::register) { raw ->
                 val global = RestoringRpcClient(raw).withService<GlobalRpc>()
@@ -35,16 +35,12 @@ val backendServicesOAuthSocketTest by testSuite(compartment = { TestCompartment.
                 assertEquals("ABCD-1234", deviceChallenge.userCode)
                 pollGate.complete(Unit)
                 observation.awaitCommitted()
-                // Creating a new credential does not implicitly set activeCredentialId.
-                val creds = global.listOpenAiCredentials()
-                assertEquals(1, creds.size)
-                val created = creds.single()
+                // Creating the first OAuth provider binds default newSession/toolRouting and activates authentication.
+                val providers = global.listProviders()
+                assertEquals(1, providers.size)
+                val created = providers.single()
                 assertEquals("work", created.label)
-                assertEquals(null, global.getSettings().activeCredentialId)
-                assertIs<SettingsAuthenticationState.Unavailable>(global.getAuthentication())
-
-                val old = global.getSettings()
-                assertTrue(global.compareAndSetSettings(old, old.copy(activeCredentialId = created.id)))
+                assertEquals(created.id, global.getSettings().newSession.providerId)
                 val summary = global.getAuthenticationFlow().filterIsInstance<SettingsAuthenticationState.Authenticated>().first()
                 assertEquals("account", summary.accountId)
                 assertEquals(1, login.exchanges)
@@ -53,9 +49,9 @@ val backendServicesOAuthSocketTest by testSuite(compartment = { TestCompartment.
                 global.refreshAccountUsage()
                 assertEquals(CodexRateLimitResetOutcome.NoCredit, global.consumeUsageReset("specific"))
                 global.cancelOAuthLogin(authorization.attemptId)
-                global.removeAuthentication(created.id)
+                assertTrue(global.deleteProvider(created.id))
                 global.getAuthenticationFlow().filterIsInstance<SettingsAuthenticationState.Unavailable>().first()
-                assertTrue(global.listOpenAiCredentials().isEmpty())
+                assertTrue(global.listProviders().isEmpty())
             }
         }
     }

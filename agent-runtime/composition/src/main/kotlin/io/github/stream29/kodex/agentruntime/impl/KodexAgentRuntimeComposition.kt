@@ -5,8 +5,8 @@ import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedExce
 import kotlinx.coroutines.ensureActive
 import io.github.oshai.kotlinlogging.KLogger
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrar
-import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentruntime.contract.AcpTurnDriver
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
@@ -16,11 +16,15 @@ import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstate.contract.ReconfigureExecutionResult
 import io.github.stream29.kodex.agentstate.contract.canAppendUserMessage
 import io.github.stream29.kodex.agentstate.contract.clearPending
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -33,6 +37,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -112,7 +117,6 @@ public fun KodexAgentState.buildMasterAgentRuntime(
     admitTurn: suspend (() -> Unit) -> Unit = { claim -> claim() },
     turnStore: TurnStore = this.turnStore,
     environmentId: String,
-    acpAwaitRegistrar: AcpAwaitRegistrar? = coroutineContext[AcpAwaitRegistrarContext]?.registrar,
     recoverInterruptedTurns: Boolean = false,
     awaitLifecycleObserver: AwaitLifecycleObserver? = coroutineContext[AwaitLifecycleObserverContext]?.observer,
 ): AgentRuntime {
@@ -122,9 +126,11 @@ public fun KodexAgentState.buildMasterAgentRuntime(
         val runtime = try {
             val invocationId = Uuid.random().toString()
             val fixedTools = fixedTools(dependencies, invocationId, environmentId)
+            val acpTurnDriver = dependencies.acpDriverFactory?.invoke(this, dependencies)
             val delegate = fixedTools.tools.closeOnFailure {
                 compactionRuntime(
                     modelCatalog = dependencies.modelCatalog,
+                    modelResolver = dependencies.modelResolver,
                     logger = logger,
                 )
                     .toolRuntime(
@@ -133,6 +139,7 @@ public fun KodexAgentState.buildMasterAgentRuntime(
                     )
                     .also {
                         coroutineContext.job.invokeOnCompletion {
+                            runCatching { acpTurnDriver?.close() }
                             fixedTools.tools.closeAll(logger)
                         }
                     }
@@ -148,12 +155,12 @@ public fun KodexAgentState.buildMasterAgentRuntime(
             AgentRuntimeImpl(
                 delegate = delegate,
                 unifiedExecToolClient = fixedTools.unifiedExecToolClient,
+                acpTurnDriver = acpTurnDriver,
                 logger = logger,
                 clock = dependencies.clock,
                 invocationId = invocationId,
                 admitTurn = admitTurn,
                 turnStore = turnStore,
-                acpAwaitRegistrar = acpAwaitRegistrar,
                 recoverInterruptedTurns = recoverInterruptedTurns,
                 awaitLifecycleObserver = awaitLifecycleObserver,
             ).also { it.observeParkedLifecycleAwaits() }
@@ -188,15 +195,60 @@ private interface ActiveTurnLease {
 private class AgentRuntimeImpl(
     private val delegate: ResumableAgentLayer,
     override val unifiedExecToolClient: UnifiedExecClient,
+    private val acpTurnDriver: AcpTurnDriver?,
     private val logger: KLogger,
     private val clock: Clock,
     override val invocationId: String,
     private val admitTurn: suspend (() -> Unit) -> Unit,
     override val turnStore: TurnStore,
-    private val acpAwaitRegistrar: AcpAwaitRegistrar?,
     private val recoverInterruptedTurns: Boolean,
     private val awaitLifecycleObserver: AwaitLifecycleObserver?,
 ) : AgentRuntime, KodexAgentState by delegate {
+    private val emptyAcpOptions = MutableStateFlow<List<AcpConfigOption>>(emptyList())
+    override val acpConfigOptions: StateFlow<List<AcpConfigOption>> =
+        acpTurnDriver?.liveConfigOptions ?: emptyAcpOptions.asStateFlow()
+
+    override suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption> {
+        val driver = checkNotNull(acpTurnDriver) { "ACP turn driver is not configured for this runtime." }
+        return driver.setConfigOption(delegate, configId, value)
+    }
+
+    override suspend fun produceAcpHandoffSummary(snapshotIndex: Int): String? =
+        acpTurnDriver?.produceHandoffSummary(delegate, snapshotIndex)
+
+    override suspend fun closeAcpBridge() {
+        acpTurnDriver?.closeBridge()
+    }
+
+    override suspend fun onEnvironmentDisconnected(environmentId: String, generation: Long) {
+        acpTurnDriver?.onEnvironmentDisconnected(environmentId, generation)
+    }
+
+    override suspend fun reconfigureExecution(
+        expectNonce: Long?,
+        targetEnvironmentId: String,
+        targetCwd: String,
+        targetRunner: AgentRunnerSettings,
+        advanceWindow: Boolean,
+        checkpoint: CompactionCheckpoint?,
+    ): ReconfigureExecutionResult = withRunningTurn { _ ->
+        try {
+            val result = delegate.reconfigureExecution(
+                expectNonce = expectNonce,
+                targetEnvironmentId = targetEnvironmentId,
+                targetCwd = targetCwd,
+                targetRunner = targetRunner,
+                advanceWindow = advanceWindow,
+                checkpoint = checkpoint,
+            )
+            if (result.matched) {
+                acpTurnDriver?.closeBridge()
+            }
+            result
+        } finally {
+            needsSubmittedSteerDrain.store(false)
+        }
+    }
     private val turnAgentId: AgentId = delegate.agentId ?: AgentId(0)
     private val runningTurnSlot: MutableStateFlow<Job?> = MutableStateFlow(null)
     // Metadata for the original slot, not another running-state projection or a lease owner.
@@ -365,9 +417,9 @@ private class AgentRuntimeImpl(
             }
             started = wake == null
             try {
-                // Self-heal any non-PendingAwait ordinary PendingToolCall left orphaned by a prior crash
-                // without replaying side effects, preserving PendingAwait untouched.
-                healOrphanedNonAwaitPendingCalls()
+                // Self-heal any non-PendingAwait ordinary PendingToolCall / PendingAcpToolCall /
+                // PendingServerToolSearch left orphaned by a prior crash without replaying side effects.
+                delegate.healOrphanedPendingRecords("tool execution interrupted before completion")
                 if (wake != null) {
                     if (resolvePendingAwaitEvents(wake) != AwaitResolution.Completed) {
                         completedNormally = true
@@ -383,10 +435,20 @@ private class AgentRuntimeImpl(
                     val resumeControls = lease.controlMirror.value
                         .ifEmpty { turnStore.listControls(turnAgentId) }
                         .filter { it.control is TurnControl.Resume }
-                    if (resumeControls.isNotEmpty()) {
+                    val hadResumeControl = resumeControls.isNotEmpty()
+                    if (hadResumeControl) {
                         turnStore.removeControlsBatch(turnAgentId, resumeControls.map { it.raw })
                     }
-                    delegate.resume()
+                    val currentRunner = currentRunnerOrNull()
+                    when (currentRunner) {
+                        null, is AgentRunnerSettings.Responses -> delegate.resume()
+                        is AgentRunnerSettings.Acp -> {
+                            val driver = checkNotNull(acpTurnDriver) {
+                                "ACP turn driver is not configured for this runtime."
+                            }
+                            driver.runTurn(delegate, lease.controlMirror, hadResumeControl)
+                        }
+                    }
                     val pending = delegate.state.value as? KodexAgentStateValue.ToolPending
                     if (pending != null) {
                         val unsupported = pending.events.filterNot { it is PendingAwait }
@@ -439,6 +501,12 @@ private class AgentRuntimeImpl(
         }
     }
 
+    private suspend fun currentRunnerOrNull(): AgentRunnerSettings? {
+        val latest = delegate.latestIndex.value
+        if (latest < 0) return null
+        return runCatching { delegate.storage.getSettingsAt(latest).runner }.getOrNull()
+    }
+
     override suspend fun compact(
         trigger: CompactionTrigger,
         reason: CompactionReason,
@@ -446,7 +514,15 @@ private class AgentRuntimeImpl(
     ): Int =
         withRunningTurn { _ ->
             try {
-                delegate.compact(trigger, reason, phase)
+                when (currentRunnerOrNull()) {
+                    null, is AgentRunnerSettings.Responses -> delegate.compact(trigger, reason, phase)
+                    is AgentRunnerSettings.Acp -> {
+                        val driver = checkNotNull(acpTurnDriver) {
+                            "ACP turn driver is not configured for this runtime."
+                        }
+                        driver.compact(delegate, trigger, reason, phase)
+                    }
+                }
             } finally {
                 // Per AgentRuntime.compact contract, standalone compaction preserves queued steer
                 // without consuming it or automatically launching a resume turn on completion.
@@ -464,8 +540,10 @@ private class AgentRuntimeImpl(
         askId: AskId,
         response: RequestUserInputResponse,
     ) {
-        delegate.answerAskUser(askId, response)
-        ensureTurnRunningForSubmittedSteer()
+        val answered = delegate.answerAskUser(askId, response)
+        if (answered.deliveryMode == AskUserDeliveryMode.SteerTurn) {
+            ensureTurnRunningForSubmittedSteer()
+        }
     }
 
     private fun isWakeableStateForSubmittedSteer(): Boolean {
@@ -552,17 +630,10 @@ private class AgentRuntimeImpl(
         val lifecycleChecks = if (hasSteer) emptyMap() else awaits.associate { pending ->
             pending.callId to checkLifecycleAwait(pending, activeSessions)
         }
-        val acpChecks = mutableMapOf<String, AcpAwaitCheck>()
         val due = awaits.any { it.timeoutAt?.let { deadline -> deadline <= now } == true }
-        val alreadyFinishing = missingByCall.isNotEmpty() || unavailableByCall.isNotEmpty() ||
+        val triggered = lifecycleChecks.values.flatMap { it.triggered }.distinct()
+        val completeBatch = hasSteer || missingByCall.isNotEmpty() || unavailableByCall.isNotEmpty() ||
             exited.isNotEmpty() || due || lifecycleChecks.values.any { it.failure != null || it.triggered.isNotEmpty() }
-        if (!hasSteer) {
-            for (pending in awaits) {
-                acpChecks[pending.callId] = checkAcpAwait(pending, register = !alreadyFinishing)
-            }
-        }
-        val triggered = (lifecycleChecks.values.flatMap { it.triggered } + acpChecks.values.flatMap { it.triggered }).distinct()
-        val completeBatch = hasSteer || alreadyFinishing || acpChecks.values.any { it.triggered.isNotEmpty() || it.failure != null }
         if (wake is AwaitWake.Lifecycle && !completeBatch) return@modify AwaitResolution.Parked
 
         if (exited.isNotEmpty()) {
@@ -602,8 +673,6 @@ private class AgentRuntimeImpl(
                 )
                 lifecycleChecks[pending.callId]?.failure != null ->
                     StableAwaitEventResult.Failure(checkNotNull(lifecycleChecks.getValue(pending.callId).failure))
-                acpChecks[pending.callId]?.failure != null ->
-                    StableAwaitEventResult.Failure(checkNotNull(acpChecks.getValue(pending.callId).failure))
                 singleTerminalLabel != null ->
                     StableAwaitEventResult.Failure(
                         "Awaiting only terminal $singleTerminalLabel can wait indefinitely. Add a timeout event.",
@@ -628,7 +697,6 @@ private class AgentRuntimeImpl(
             if (record is PendingAwait) {
                 record.copy(
                     armedForAgentId = agentId?.takeIf { record.timeoutAt != null },
-                    acpTargets = acpChecks[record.callId]?.targets ?: record.acpTargets,
                 )
             } else record
         }
@@ -667,45 +735,6 @@ private class AgentRuntimeImpl(
             }
         }
         return LifecycleAwaitCheck(triggered)
-    }
-
-    private data class AcpAwaitCheck(
-        val targets: Map<Int, String> = emptyMap(),
-        val triggered: List<AwaitEventTrigger.AcpSessionStopped> = emptyList(),
-        val failure: String? = null,
-    )
-
-    private suspend fun checkAcpAwait(pending: PendingAwait, register: Boolean): AcpAwaitCheck {
-        val inputs = pending.arguments.events.filterIsInstance<AwaitEventInput.AcpSessionStopped>().distinct()
-        if (inputs.isEmpty()) return AcpAwaitCheck()
-        // An isolated host can still supply an explicit steer without a backing ACP service.
-        val registrar = acpAwaitRegistrar ?: return AcpAwaitCheck()
-        val owner = agentId ?: return AcpAwaitCheck(failure = "A stored agent is required to await ACP sessions.")
-        val targets = mutableMapOf<Int, String>()
-        val triggered = mutableListOf<AwaitEventTrigger.AcpSessionStopped>()
-        for (input in inputs) {
-            val id = input.acpSessionId
-            val anchor = input.expectedTurnId ?: pending.acpTargets[id]
-            when (val state = registrar.state(id)) {
-                AcpAwaitRegistrar.State.Missing -> {
-                    if (id !in pending.acpTargets) return AcpAwaitCheck(failure = "Unknown ACP session ID: $id")
-                    triggered += AwaitEventTrigger.AcpSessionStopped(id, anchor)
-                }
-                AcpAwaitRegistrar.State.Stopped -> triggered += AwaitEventTrigger.AcpSessionStopped(id, anchor)
-                is AcpAwaitRegistrar.State.Running -> {
-                    if (anchor != null && anchor != state.turnId) {
-                        triggered += AwaitEventTrigger.AcpSessionStopped(id, anchor)
-                    } else {
-                        targets[id] = state.turnId
-                    }
-                }
-            }
-        }
-        if (register && triggered.isEmpty()) {
-            val raced = targets.entries.firstOrNull { (id, turnId) -> registrar.registerOrCheckReady(id, turnId, owner) }
-            if (raced != null) triggered += AwaitEventTrigger.AcpSessionStopped(raced.key, raced.value)
-        }
-        return AcpAwaitCheck(targets, triggered)
     }
 
     private enum class AwaitResolution { Inactive, Completed, Parked }
@@ -760,15 +789,6 @@ private class AgentRuntimeImpl(
             throw cancellation
         } catch (failure: Throwable) {
             logger.warn(failure) { "Unable to project an AgentStopEvent." }
-        }
-    }
-
-    private suspend fun healOrphanedNonAwaitPendingCalls() {
-        val pending = delegate.state.value as? KodexAgentStateValue.ToolPending ?: return
-        val orphaned = pending.events.filterNot { it is PendingAwait }
-        if (orphaned.isEmpty()) return
-        for (call in orphaned) {
-            completeToolCall(call.toFailedToolEvent("tool execution interrupted before completion"))
         }
     }
 

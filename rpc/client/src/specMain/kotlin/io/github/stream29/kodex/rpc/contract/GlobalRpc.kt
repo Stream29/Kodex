@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.rpc.contract
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
@@ -30,8 +32,13 @@ import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -256,6 +263,46 @@ public interface GlobalRpc {
     /** Renames an existing OpenAI credential while enforcing unique labels. */
     public suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary
 
+    // --- Providers Registry, Per-Provider Catalogs & Usage ---
+    public suspend fun listProviders(): List<ProviderSummary> = error("Providers registry is unavailable.")
+    public fun getProvidersFlow(): Flow<List<ProviderSummary>> = error("Providers registry is unavailable.")
+    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+        error("Providers registry is unavailable.")
+    public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
+        error("Providers registry is unavailable.")
+    public suspend fun deleteProvider(providerId: String): Boolean = error("Providers registry is unavailable.")
+    public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
+        error("Providers registry is unavailable.")
+    public suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> =
+        error("Provider catalogs are unavailable.")
+    public fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> =
+        error("Provider catalogs are unavailable.")
+    public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
+        error("Provider catalogs are unavailable.")
+    public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
+        error("Provider account usage is unavailable.")
+    public fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
+        error("Provider account usage is unavailable.")
+    public suspend fun refreshProviderAccountUsage(providerId: String): Unit =
+        error("Provider account usage is unavailable.")
+    public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
+        error("Provider account usage is unavailable.")
+
+    // --- ACP Client Profiles ---
+    public suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary> = emptyList()
+    public suspend fun listAcpClientConfigs(): List<AcpClientConfig> = emptyList()
+    public suspend fun upsertAcpClientConfig(
+        id: String? = null,
+        name: String,
+        environmentId: String,
+        command: String,
+        args: List<String> = emptyList(),
+        defaults: Map<String, String> = emptyMap(),
+    ): AcpClientConfig = error("ACP client profiles are unavailable.")
+    public suspend fun deleteAcpClientConfig(id: String): Boolean = false
+    public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig =
+        error("ACP client profiles are unavailable.")
+
     /** Reads the initial MCP manager snapshot, including disabled configured servers. */
     public suspend fun getMcpServers(): List<McpManagedServerState>
 
@@ -398,6 +445,9 @@ public interface GlobalRpc {
     public suspend fun createSession(
         cwd: String,
         environmentId: String,
+        providerId: String? = null,
+        acpClientConfigId: String? = null,
+        acpConfigOverrides: Map<String, String> = emptyMap(),
     ): AgentId
 
     /** Creates an independent root with verified source settings and/or explicit overrides. Never submits work. */

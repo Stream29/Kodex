@@ -19,9 +19,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -50,6 +55,10 @@ import io.github.stream29.kodex.tool.applypatch.ApplyPatchToolClient
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.plan.PlanTools
 import io.github.stream29.kodex.tool.plan.updatePlanTool
+import io.github.stream29.kodex.tool.readmedia.MediaDetail
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
+import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
@@ -89,8 +98,8 @@ val kodexToolRuntimeTest by testSuite {
         cancelAndJoin()
     } asContextForEach {
         test("pending calls are handled before requesting another response") {
-            val extraTool = RuntimeTestTool("dynamic")
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val extraTool = ReadMediaTestTool()
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             var requestCount = 0
             val client = mockOpenAiClient {
                 createResponse {
@@ -100,8 +109,8 @@ val kodexToolRuntimeTest by testSuite {
                             ResponsesStreamEvent.OutputItemDone(
                                 outputIndex = 0,
                                 item = ResponseItem.FunctionCall(
-                                    name = "dynamic",
-                                    arguments = "{}",
+                                    name = ReadMediaTools.Name,
+                                    arguments = """{"path":"sample.png"}""",
                                     callId = "call_dynamic",
                                 ),
                             ),
@@ -131,35 +140,32 @@ val kodexToolRuntimeTest by testSuite {
 
             assertEquals(2, requestCount)
             val history = storage.stableHistoryItems()
+            assertEquals(true, assertIs<ResponseItem.FunctionCallOutput>(history[2]).output.success)
             assertEquals(
-                FunctionCallOutputPayload(FunctionCallOutputBody.Text("done"), success = true),
-                assertIs<ResponseItem.FunctionCallOutput>(history[2]).output,
-            )
-            assertEquals(
-                StableTextTool(
+                StableReadMedia(
                     callId = "call_dynamic",
-                    name = "dynamic",
-                    arguments = JsonObject(emptyMap()),
-                    result = "done",
-                    success = true,
+                    arguments = ReadMediaToolArguments(path = "sample.png"),
+                    result = StableReadMediaResult.Success(
+                        ReadMediaToolOutput("data:image/png;base64,done", MediaDetail.High),
+                    ),
                 ),
                 storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.WorkTypes)
                     .map { it.commit }
-                    .filterIsInstance<StableTextTool>()
+                    .filterIsInstance<StableReadMedia>()
                     .single(),
             )
             assertEquals(emptyList(), storage.getUnstableAtOrNull(storage.latestIndex()))
         }
 
-        test("ToolRouting rejects ResponsesApiNamespace specs and leaves namespaced pending calls unmatched") {
+        test("ToolRouting rejects ResponsesApiNamespace specs and namespaced calls complete as invalid without invoking plain tool") {
             val namespaceTool = object : Tool {
                 override val spec: ToolSpec = ResponsesApiNamespace(
                     name = "shared",
                     description = "namespace",
                     tools = listOf(
                         ResponsesApiTool(
-                            name = "dynamic",
-                            description = "dynamic",
+                            name = ReadMediaTools.Name,
+                            description = "read_media",
                             parameters = PropertyBuilder().obj { additionalProperties = false },
                         ),
                     ),
@@ -174,23 +180,36 @@ val kodexToolRuntimeTest by testSuite {
                 ToolRouting.index(listOf(namespaceTool))
             }
 
-            val plainTool = RuntimeTestTool("dynamic")
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            var plainCalls = 0
+            val plainTool = ReadMediaTestTool {
+                plainCalls++
+                "done"
+            }
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
+            var requestCount = 0
             val state = KodexAgentState(
                 client = mockOpenAiClient {
                     createResponse {
-                        flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                outputIndex = 0,
-                                item = ResponseItem.FunctionCall(
-                                    name = "dynamic",
-                                    namespace = "shared",
-                                    arguments = "{}",
-                                    callId = "call_namespaced",
+                        requestCount++
+                        if (requestCount == 1) {
+                            flowOf(
+                                ResponsesStreamEvent.OutputItemDone(
+                                    outputIndex = 0,
+                                    item = ResponseItem.FunctionCall(
+                                        name = ReadMediaTools.Name,
+                                        namespace = "shared",
+                                        arguments = """{"path":"a.png"}""",
+                                        callId = "call_namespaced",
+                                    ),
                                 ),
-                            ),
-                            ResponsesStreamEvent.Completed(Response(id = "response_1", endTurn = false)),
-                        )
+                                ResponsesStreamEvent.Completed(Response(id = "response_1", endTurn = false)),
+                            )
+                        } else {
+                            flowOf(
+                                ResponsesStreamEvent.OutputItemDone(0, assistantMessage()),
+                                ResponsesStreamEvent.Completed(Response(id = "response_2", endTurn = true)),
+                            )
+                        }
                     }
                 },
                 storage = storage,
@@ -199,12 +218,16 @@ val kodexToolRuntimeTest by testSuite {
             state.appendUserMessage(listOf(ContentItem.InputText("Try namespaced call.")))
             RequestOnlyRuntime(state).testToolRuntime(listOf(plainTool)).resume()
 
-            val pending = assertIs<KodexAgentStateValue.ToolPending>(state.state.value)
-            assertEquals(listOf("call_namespaced"), pending.events.map(PendingToolCall::callId))
+            assertEquals(0, plainCalls)
+            val invalid = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.WorkTypes)
+                .map { it.commit }
+                .filterIsInstance<StableInvalidToolCall>()
+                .single()
+            assertEquals("call_namespaced", invalid.callId)
         }
 
         test("unowned pending calls stop at the state boundary") {
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val state = KodexAgentState(
                 client = mockOpenAiClient {
                     createResponse {
@@ -212,8 +235,8 @@ val kodexToolRuntimeTest by testSuite {
                             ResponsesStreamEvent.OutputItemDone(
                                 outputIndex = 0,
                                 item = ResponseItem.FunctionCall(
-                                    name = "host_only",
-                                    arguments = "{}",
+                                    name = "set_cwd",
+                                    arguments = """{"cwd":"dev:/repo"}""",
                                     callId = "call_host_only",
                                 ),
                             ),
@@ -237,16 +260,16 @@ val kodexToolRuntimeTest by testSuite {
             var failedCalls = 0
             var successfulCalls = 0
             val rootFailure = IllegalStateException("private failure")
-            val failing = RuntimeTestTool("failing") {
+            val failing = ReadMediaTestTool {
                 failedCalls++
                 throw rootFailure
             }
-            val successful = RuntimeTestTool("successful") {
+            val successful = SetCwdTestTool {
                 successfulCalls++
-                "done"
+                SetCwdWorkspace("test-env", "/ok")
             }
             val recordingLogger = FailureRecordingLogger()
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             var requestCount = 0
             val client = mockOpenAiClient {
                 createResponse {
@@ -256,16 +279,16 @@ val kodexToolRuntimeTest by testSuite {
                             ResponsesStreamEvent.OutputItemDone(
                                 0,
                                 ResponseItem.FunctionCall(
-                                    name = "failing",
-                                    arguments = "{}",
+                                    name = ReadMediaTools.Name,
+                                    arguments = """{"path":"fail.png"}""",
                                     callId = "failed",
                                 ),
                             ),
                             ResponsesStreamEvent.OutputItemDone(
                                 1,
                                 ResponseItem.FunctionCall(
-                                    name = "successful",
-                                    arguments = "{}",
+                                    name = "set_cwd",
+                                    arguments = """{"cwd":"dev:/ok"}""",
                                     callId = "succeeded",
                                 ),
                             ),
@@ -292,13 +315,10 @@ val kodexToolRuntimeTest by testSuite {
                 )
                 .resume()
 
-            val outputs = storage.stableHistoryItems().filterIsInstance<ResponseItem.FunctionCallOutput>()
-            assertEquals(2, outputs.size)
-            assertEquals(
-                FunctionCallOutputPayload(FunctionCallOutputBody.Text("Tool execution failed."), success = false),
-                outputs[0].output,
-            )
-            assertEquals(FunctionCallOutputPayload(FunctionCallOutputBody.Text("done"), success = true), outputs[1].output)
+            val workCommits = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.WorkTypes).map { it.commit }
+            val failedResult = assertIs<StableReadMedia>(workCommits[0]).result
+            assertEquals(StableReadMediaResult.Failure("Tool execution failed."), failedResult)
+            assertIs<StableSetCwdResult.Success>(assertIs<StableSetCwd>(workCommits[1]).result)
             assertEquals(1, failedCalls)
             assertEquals(1, successfulCalls)
             assertEquals(2, requestCount)
@@ -309,21 +329,20 @@ val kodexToolRuntimeTest by testSuite {
 
         test("a tool that completes itself before throwing is not completed twice") {
             lateinit var state: KodexAgentStateContract
-            val tool = RuntimeTestTool("self_complete") { pending ->
+            val tool = ReadMediaTestTool { pending ->
                 state.completeToolCall(
-                    StableTextTool(
+                    StableReadMedia(
                         callId = pending.callId,
                         itemId = pending.itemId,
-                        name = pending.name,
-                        namespace = pending.namespace,
                         arguments = pending.arguments,
-                        result = "already completed",
-                        success = true,
+                        result = StableReadMediaResult.Success(
+                            ReadMediaToolOutput("data:image/png;base64,already", MediaDetail.High),
+                        ),
                     ),
                 )
                 error("failure after completion")
             }
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             var requestCount = 0
             val client = mockOpenAiClient {
                 createResponse {
@@ -333,8 +352,8 @@ val kodexToolRuntimeTest by testSuite {
                             ResponsesStreamEvent.OutputItemDone(
                                 0,
                                 ResponseItem.FunctionCall(
-                                    name = "self_complete",
-                                    arguments = "{}",
+                                    name = ReadMediaTools.Name,
+                                    arguments = """{"path":"self.png"}""",
                                     callId = "self",
                                 ),
                             ),
@@ -355,17 +374,22 @@ val kodexToolRuntimeTest by testSuite {
             )
             state.appendUserMessage(listOf(ContentItem.InputText("Use the tool.")))
             RequestOnlyRuntime(state).testToolRuntime(listOf(tool)).resume()
-            val outputs = storage.stableHistoryItems().filterIsInstance<ResponseItem.FunctionCallOutput>()
-            assertEquals(1, outputs.size)
-            assertEquals(FunctionCallOutputPayload(FunctionCallOutputBody.Text("already completed"), success = true), outputs.single().output)
+            val completed = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.WorkTypes)
+                .map { it.commit }
+                .filterIsInstance<StableReadMedia>()
+            assertEquals(1, completed.size)
+            assertEquals(
+                StableReadMediaResult.Success(ReadMediaToolOutput("data:image/png;base64,already", MediaDetail.High)),
+                completed.single().result,
+            )
             assertEquals(2, requestCount)
         }
 
         test("persistence failure propagates with the original execution failure") {
             val executionFailure = IllegalStateException("tool failure")
             val persistenceFailure = IllegalStateException("storage failure")
-            val tool = RuntimeTestTool("failing") { throw executionFailure }
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val tool = ReadMediaTestTool { throw executionFailure }
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             var requestCount = 0
             val client = mockOpenAiClient {
                 createResponse {
@@ -374,8 +398,8 @@ val kodexToolRuntimeTest by testSuite {
                         ResponsesStreamEvent.OutputItemDone(
                             0,
                             ResponseItem.FunctionCall(
-                                name = "failing",
-                                arguments = "{}",
+                                name = ReadMediaTools.Name,
+                                arguments = """{"path":"fail.png"}""",
                                 callId = "call",
                             ),
                         ),
@@ -405,28 +429,28 @@ val kodexToolRuntimeTest by testSuite {
         test("tool cancellation propagates and does not run the next tool") {
             var otherCalls = 0
             val cancellation = CancellationException("cancel tool")
-            val failing = RuntimeTestTool("failing") { throw cancellation }
-            val successful = RuntimeTestTool("successful") {
+            val failing = ReadMediaTestTool { throw cancellation }
+            val successful = SetCwdTestTool {
                 otherCalls++
-                "done"
+                SetCwdWorkspace("test-env", "/ok")
             }
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val client = mockOpenAiClient {
                 createResponse {
                     flowOf(
                         ResponsesStreamEvent.OutputItemDone(
                             0,
                             ResponseItem.FunctionCall(
-                                name = "failing",
-                                arguments = "{}",
+                                name = ReadMediaTools.Name,
+                                arguments = """{"path":"cancel.png"}""",
                                 callId = "cancelled",
                             ),
                         ),
                         ResponsesStreamEvent.OutputItemDone(
                             1,
                             ResponseItem.FunctionCall(
-                                name = "successful",
-                                arguments = "{}",
+                                name = "set_cwd",
+                                arguments = """{"cwd":"dev:/ok"}""",
                                 callId = "untouched",
                             ),
                         ),
@@ -451,17 +475,17 @@ val kodexToolRuntimeTest by testSuite {
         }
 
         test("direct tool execution preserves handler input and successful output") {
-            val handledCalls = mutableListOf<PendingFunctionToolCall>()
-            val tool = RuntimeTestTool("dynamic") { pending ->
+            val handledCalls = mutableListOf<PendingReadMedia>()
+            val tool = ReadMediaTestTool { pending ->
                 handledCalls += pending
                 "original"
             }
             val call = ResponseItem.FunctionCall(
-                name = "dynamic",
-                arguments = "{\"value\":\"before\"}",
+                name = ReadMediaTools.Name,
+                arguments = """{"path":"before.png"}""",
                 callId = "call_hooked",
             )
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             var requestCount = 0
             val client = mockOpenAiClient {
                 createResponse {
@@ -492,11 +516,17 @@ val kodexToolRuntimeTest by testSuite {
             assertEquals(Unit, runtime.resume())
 
             assertEquals(
-                buildJsonObject { put("value", JsonPrimitive("before")) },
+                ReadMediaToolArguments(path = "before.png"),
                 handledCalls.single().arguments,
             )
-            val output = storage.stableHistoryItems().filterIsInstance<ResponseItem.FunctionCallOutput>().single()
-            assertEquals(FunctionCallOutputPayload(FunctionCallOutputBody.Text("original"), success = true), output.output)
+            val completed = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.WorkTypes)
+                .map { it.commit }
+                .filterIsInstance<StableReadMedia>()
+                .single()
+            assertEquals(
+                StableReadMediaResult.Success(ReadMediaToolOutput("data:image/png;base64,original", MediaDetail.High)),
+                completed.result,
+            )
         }
 
         test("custom tool uses the latest cwd and preserves original input") {
@@ -521,7 +551,7 @@ val kodexToolRuntimeTest by testSuite {
                 name = "apply_patch",
                 input = patch,
             )
-            val initialSettings = KodexAgentSettings(
+            val initialSettings = testResponsesSettings(
                 model = OpenAiModelId("test-model"),
                 cwd = initialRoot.toString(),
             )
@@ -743,26 +773,47 @@ private object TestDaemonExecClient : UnifiedExecClient {
     override fun close(): Unit = Unit
 }
 
-private class RuntimeTestTool(
-    name: String,
-    private val handler: suspend (PendingFunctionToolCall) -> String = { "done" },
+private class ReadMediaTestTool(
+    private val handler: suspend (PendingReadMedia) -> String = { "done" },
 ) : Tool {
     override val spec: ToolSpec = ResponsesApiTool(
-        name = name,
-        description = "$name tool",
+        name = ReadMediaTools.Name,
+        description = "read_media test tool",
         parameters = PropertyBuilder().obj { additionalProperties = false },
     )
 
     override suspend fun handle(pending: PendingToolCall): AgentCommit.CompletedTool {
-        val functionPending = assertIs<PendingFunctionToolCall>(pending)
-        return StableTextTool(
-            callId = functionPending.callId,
-            itemId = functionPending.itemId,
-            name = functionPending.name,
-            namespace = functionPending.namespace,
-            arguments = functionPending.arguments,
-            result = handler(functionPending),
-            success = true,
+        val mediaPending = assertIs<PendingReadMedia>(pending)
+        return StableReadMedia(
+            callId = mediaPending.callId,
+            itemId = mediaPending.itemId,
+            arguments = mediaPending.arguments,
+            result = StableReadMediaResult.Success(
+                ReadMediaToolOutput("data:image/png;base64,${handler(mediaPending)}", MediaDetail.High),
+            ),
+        )
+    }
+
+    override fun close(): Unit = Unit
+}
+
+private class SetCwdTestTool(
+    private val handler: suspend (PendingSetCwd) -> SetCwdWorkspace = { SetCwdWorkspace("test-env", "/ok") },
+) : Tool {
+    override val spec: ToolSpec = ResponsesApiTool(
+        name = "set_cwd",
+        description = "set_cwd test tool",
+        parameters = PropertyBuilder().obj { additionalProperties = false },
+    )
+
+    override suspend fun handle(pending: PendingToolCall): AgentCommit.CompletedTool {
+        val cwdPending = assertIs<PendingSetCwd>(pending)
+        val updated = handler(cwdPending)
+        return StableSetCwd(
+            callId = cwdPending.callId,
+            itemId = cwdPending.itemId,
+            target = updated,
+            result = StableSetCwdResult.Success(updated = updated),
         )
     }
 
@@ -775,9 +826,7 @@ private data class ToolCallTestState(
 )
 
 private suspend fun CoroutineScope.testStateWithCalls(
-    settings: KodexAgentSettings = KodexAgentSettings(
-        model = OpenAiModelId("test-model"),
-    ),
+    settings: KodexAgentSettings = testResponsesSettings(),
     vararg calls: ResponseItem.ToolCall,
 ): ToolCallTestState {
     var requestCount = 0

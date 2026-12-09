@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
@@ -289,7 +290,10 @@ private class CoreTransport : BusinessHttpTransport {
                     throw BusinessTransportUnavailable()
                 }
                 val settings = KodexAgentSettings(
-                    model = OpenAiModelId("fixture"), name = "Settings for nonce $nonce", cwd = "/fixture",
+                    environmentId = "local",
+                    cwd = "/fixture",
+                    name = "Settings for nonce $nonce",
+                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("fixture")),
                 )
                 value(A.getLastCommitsIn, listOf(IndexedAgentCommit(0, settings, Instant.DISTANT_PAST)))
             }

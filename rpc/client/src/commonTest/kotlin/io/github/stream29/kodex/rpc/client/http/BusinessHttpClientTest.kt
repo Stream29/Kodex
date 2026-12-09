@@ -1,19 +1,10 @@
 package io.github.stream29.kodex.rpc.client.http
 
-import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
-import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
-import io.github.stream29.kodex.acp.contract.AcpAskUserEntry
-import io.github.stream29.kodex.acp.contract.AcpAskUserQuestion
-import io.github.stream29.kodex.acp.contract.AcpAskUserQuestionAnswer
-import io.github.stream29.kodex.acp.contract.AcpAskUserSource
-import io.github.stream29.kodex.acp.contract.AcpCommitDirection
-import io.github.stream29.kodex.acp.contract.AcpCommitPage
-import io.github.stream29.kodex.acp.contract.AcpCommitRecord
-import io.github.stream29.kodex.acp.contract.AcpCommitType
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.backend.http.*
-import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -29,6 +20,10 @@ import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
@@ -53,24 +48,14 @@ class BusinessHttpClientTest {
         BusinessSseEvent.Snapshot, AgentBusinessRoutes.getStateFlow.responseSerializer, AgentStateSnapshot.AssistantMessage,
     )
 
-    @Test fun acpCatalogReadsCurrentNonceAndTextCompletesWithoutReplayingAtEof() = runTest {
-        val nonce = BusinessSse.frame(BusinessSseEvent.Snapshot, AcpBusinessRoutes.streamCatalogNonce.responseSerializer, 42L)
-        val prefix = BusinessSse.frame(BusinessSseEvent.Snapshot, AcpBusinessRoutes.followText.responseSerializer, "héllo")
-        val delta = BusinessSse.frame(BusinessSseEvent.Snapshot, AcpBusinessRoutes.followText.responseSerializer, "!")
+    @Test fun unifiedCatalogNonceReadsCurrentNonceCleanly() = runTest {
+        val nonce = BusinessSse.frame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.unifiedSessionCatalogNonce.responseSerializer, 42L)
         val script = Script { index, request ->
-            val (path, text) = when (index) {
-                0 -> "/api/acp/catalog/changes" to nonce
-                1 -> "/api/acp/text/${output.textKey.value}/follow" to (BusinessSseKeepalive + prefix + delta)
-                2 -> "/api/acp/text/${output.textKey.value}/follow" to BusinessSseKeepalive
-                else -> error("Finite text flow reconnected after EOF")
-            }
-            assertEquals(path, request.target)
-            reply(request, text, contentType = BusinessSseContentType, split = 1)
+            assertEquals(0, index)
+            assertEquals("/api/session-catalog/changes", request.target)
+            reply(request, nonce, contentType = BusinessSseContentType, split = 1)
         }
-        val acp = httpAcpBusiness(script.http)
-        assertEquals(42L, acp.streamCatalogNonce().first())
-        assertEquals(listOf("héllo", "!"), acp.followText(output.textKey.value).toList())
-        assertEquals(emptyList(), acp.followText(output.textKey.value).toList())
+        assertEquals(42L, script.http.snapshots(GlobalBusinessRoutes.unifiedSessionCatalogNonce, Unit, Unit).first())
         assertTrue(script.replies.all { it.closed })
     }
 
@@ -99,63 +84,72 @@ class BusinessHttpClientTest {
         assertTrue(script.replies.all { it.closed })
     }
 
-    @Test fun acpAskAndCommitRangeClientUseTypedRoutesAndFiniteWait() = runTest {
-        val args = AcpAskUserArgs(listOf(AcpAskUserQuestion("choice", "Choice", "Proceed?")))
-        val answer = AcpAskUserAnswer(mapOf("choice" to AcpAskUserQuestionAnswer(listOf("Yes"))))
-        val createdAt = Instant.fromEpochMilliseconds(0)
-        val entry = AcpAskUserEntry(1, args, source = AcpAskUserSource.KodexAsk, createdAt = createdAt)
-        val types = setOf(AcpCommitType.UserMessage)
-        val page = AcpCommitPage(listOf(AcpCommitRecord(0, AcpCommitType.UserMessage, createdAt, "{}")))
+    @Test fun agentAskUsesTypedRoutesAndFiniteWait() = runTest {
+        val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("choice", "Choice", "Proceed?")))
+        val answer = RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("Yes"))))
+        val entry = AskUserEntry(
+            askId = AskId(1),
+            questions = args,
+            createdAt = Instant.fromEpochMilliseconds(0),
+            deliveryMode = AskUserDeliveryMode.SynchronousCli,
+        )
         val snapshot = BusinessSse.frame(
-            BusinessSseEvent.Snapshot, AcpBusinessRoutes.awaitAcpAskUserAnswer.responseSerializer, answer,
+            BusinessSseEvent.Snapshot, AgentBusinessRoutes.awaitAskUserAnswer.responseSerializer, answer,
         )
         val script = Script { n, request ->
-            val prefix = "/api/acp/sessions/7"
-            with(AcpBusinessRoutes) {
+            val prefix = "/api/agents/7"
+            with(AgentBusinessRoutes) {
                 when (n) {
                     0 -> {
                         assertEquals("$prefix/asks", request.target)
                         assertTrue(request.nonReplayable)
                         assertEquals(
-                            BusinessRequests.CreateAcpAsk(args, waitForAnswer = true),
-                            BusinessJson.decode(checkNotNull(createAcpAskUser.requestSerializer), checkNotNull(request.body)),
+                            BusinessRequests.CreateAsk(args, deliveryMode = AskUserDeliveryMode.SynchronousCli),
+                            BusinessJson.decode(checkNotNull(createAskUser.requestSerializer), checkNotNull(request.body)),
                         )
-                        reply(request, createAcpAskUser.encodeValue(entry))
+                        reply(request, createAskUser.encodeValue(entry))
                     }
-                    1, 4 -> {
+                    1, 2 -> {
                         assertEquals("$prefix/asks/1/await", request.target)
                         assertFalse(request.nonReplayable)
                         assertNull(request.body)
-                        // Success must close cleanly without waiting for EOF. Empty EOF is not an answer.
-                        reply(request, BusinessSseKeepalive + if (n == 1) snapshot else "",
-                            contentType = BusinessSseContentType, split = 1, stall = n == 1)
-                    }
-                    2 -> {
-                        assertEquals("$prefix/commits/count", request.target)
-                        assertFalse(request.nonReplayable)
-                        reply(request, countCommitsIn.encodeValue(1))
-                    }
-                    3 -> {
-                        assertEquals("$prefix/commits/query", request.target)
-                        assertEquals(
-                            BusinessRequests.QueryAcpCommits(0, 0, types, AcpCommitDirection.Desc, 1),
-                            BusinessJson.decode(checkNotNull(queryCommits.requestSerializer), checkNotNull(request.body)),
+                        reply(
+                            request,
+                            BusinessSseKeepalive + if (n == 1) snapshot else "",
+                            contentType = BusinessSseContentType,
+                            split = 1,
+                            stall = n == 1,
                         )
-                        reply(request, queryCommits.encodeValue(page))
                     }
-                    else -> error("Unexpected replay of an ACP operation")
+                    else -> error("Unexpected replay of an agent ask operation")
                 }
             }
         }
-        val acp = httpAcpBusiness(script.http)
-        val session = AcpSessionId(7)
-        assertEquals(entry, acp.createAcpAskUser(session, args, waitForAnswer = true))
-        assertEquals(answer, acp.awaitAcpAskUserAnswer(session, entry.askId))
-        assertEquals(1, acp.countCommitsIn(session, 0, 0, types))
-        assertEquals(page, acp.queryCommits(session, 0, 0, types, AcpCommitDirection.Desc, 1))
-        assertEquals(BusinessCallFailure.Unconfirmed, assertFailsWith<BusinessCallException> {
-            acp.awaitAcpAskUserAnswer(session, entry.askId)
-        }.failure)
+        val target = AgentId(7)
+        assertEquals(
+            entry,
+            script.http.unary(
+                AgentBusinessRoutes.createAskUser,
+                BusinessParameters.Agent(target),
+                BusinessRequests.CreateAsk(args, deliveryMode = AskUserDeliveryMode.SynchronousCli),
+            ),
+        )
+        assertEquals(
+            answer,
+            script.http.snapshots(
+                AgentBusinessRoutes.awaitAskUserAnswer,
+                BusinessParameters.Ask(target, entry.askId),
+                Unit,
+            ).first(),
+        )
+        assertEquals(
+            emptyList(),
+            script.http.snapshots(
+                AgentBusinessRoutes.awaitAskUserAnswer,
+                BusinessParameters.Ask(target, entry.askId),
+                Unit,
+            ).toList(),
+        )
         assertTrue(script.replies.all { it.closed })
     }
 

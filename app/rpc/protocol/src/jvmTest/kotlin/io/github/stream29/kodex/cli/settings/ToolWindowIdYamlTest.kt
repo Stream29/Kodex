@@ -15,4 +15,13 @@ class ToolWindowIdYamlTest {
         assertFalse("acp_sessions" in saved)
         assertEquals(ToolWindowId.Sessions, Yaml.default.decodeFromString(serializer, saved))
     }
+
+    @Test
+    fun sessionConfigPreferenceRoundTripsInYaml() {
+        val serializer = ToolWindowId.serializer()
+        val encoded = Yaml.default.encodeToString(serializer, ToolWindowId.SessionConfig)
+        assertEquals("\"session_config\"", encoded.trim())
+        assertEquals(ToolWindowId.SessionConfig, Yaml.default.decodeFromString(serializer, encoded))
+        assertEquals(ToolWindowId.SessionConfig, Yaml.default.decodeFromString(serializer, "session_config"))
+    }
 }

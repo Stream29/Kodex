@@ -12,7 +12,6 @@ import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.cli.components.TuiPopupHost
@@ -26,7 +25,7 @@ val sessionDeletePopupTest by testSuite {
             var calls = 0
             var dismissals = 0
             var visible by mutableStateOf(true)
-            val vm = createSessionDeleteViewModel(SessionRef.BuiltIn(AgentId(41)), title, SessionDeleteDependencies { calls++; true })
+            val vm = createSessionDeleteViewModel(AgentId(41), title, SessionDeleteDependencies { calls++; true })
             try {
                 runMosaicTest {
                     val snapshot = setContentAndSnapshot {
@@ -60,8 +59,8 @@ val sessionDeletePopupTest by testSuite {
     for (result in listOf(true, false)) {
         test("reports $result unchanged and leaves dismissal to the host") {
             val reported = CompletableDeferred<Boolean>()
-            val target = SessionRef.BuiltIn(AgentId(41))
-            val calls = mutableListOf<SessionRef>()
+            val target = AgentId(41)
+            val calls = mutableListOf<AgentId>()
             val vm = createSessionDeleteViewModel(target, null, SessionDeleteDependencies { calls += it; result })
             var visible by mutableStateOf(true)
             var resultMarker by mutableStateOf("pending")
@@ -84,7 +83,7 @@ val sessionDeletePopupTest by testSuite {
                     sendKeyEvent(KeyboardEvent(codepoint = 13))
                     awaitSnapshot()
                     assertEquals(result, withTimeout(1_000) { reported.await() })
-                    assertEquals(listOf<SessionRef>(target), calls)
+                    assertEquals(listOf(target), calls)
                     assertTrue(vm.isActive)
                     visible = false
                     repeat(5) { if (vm.isActive) awaitSnapshot() }
@@ -99,13 +98,13 @@ val sessionDeletePopupTest by testSuite {
         val started = CompletableDeferred<Unit>()
         val finish = CompletableDeferred<Unit>()
         val completed = CompletableDeferred<Unit>()
-        val old = createSessionDeleteViewModel(SessionRef.BuiltIn(AgentId(41)), "old", SessionDeleteDependencies {
+        val old = createSessionDeleteViewModel(AgentId(41), "old", SessionDeleteDependencies {
             started.complete(Unit)
             finish.await()
             completed.complete(Unit)
             true
         })
-        val next = createSessionDeleteViewModel(SessionRef.BuiltIn(AgentId(42)), "next", SessionDeleteDependencies { false })
+        val next = createSessionDeleteViewModel(AgentId(42), "next", SessionDeleteDependencies { false })
         var current by mutableStateOf(old)
         var drawToken by mutableStateOf(0)
         var callbacks = 0

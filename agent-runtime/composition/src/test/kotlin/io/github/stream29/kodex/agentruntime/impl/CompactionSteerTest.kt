@@ -15,10 +15,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -43,6 +44,10 @@ import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.tool.contract.typedTool
+import io.github.stream29.kodex.tool.readmedia.MediaDetail
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
+import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -284,14 +289,15 @@ val compactionSteerTest by testSuite {
                 assertEquals(listOf(user("after tool")), pendingSteer())
                 assertEquals(1, requests.size)
                 assertEquals(listOf(user("initial")), userHistory())
-                val call = assertIs<PendingFunctionToolCall>(pending.events.single())
+                val call = assertIs<PendingReadMedia>(pending.events.single())
                 state.completeToolCall(
-                    StableTextTool(
+                    StableReadMedia(
                         callId = call.callId,
                         itemId = call.itemId,
-                        name = call.name,
                         arguments = call.arguments,
-                        result = "done",
+                        result = StableReadMediaResult.Success(
+                            ReadMediaToolOutput("data:image/png;base64,AA==", MediaDetail.High),
+                        ),
                     ),
                 )
                 runtime.resume()
@@ -313,10 +319,9 @@ val compactionSteerTest by testSuite {
                     storage.commit(
                         UnstableSnapshot(
                             listOf(
-                                PendingFunctionToolCall(
-                                    name = "test_tool",
-                                    arguments = JsonObject(emptyMap()),
+                                PendingReadMedia(
                                     callId = "pending",
+                                    arguments = ReadMediaToolArguments(path = "img.png"),
                                 ),
                             ),
                         ),
@@ -497,7 +502,7 @@ val compactionSteerTest by testSuite {
             val compacting = CompletableDeferred<Unit>()
             val releaseCompact = CompletableDeferred<Unit>()
             withSteerRuntime(
-                settings = KodexAgentSettings(OpenAiModelId("test-model"), autoCompactionTokenLimit = 20),
+                settings = testResponsesSettings(model = OpenAiModelId("test-model"), autoCompactionTokenLimit = 20),
                 compact = {
                     compacting.complete(Unit)
                     releaseCompact.await()
@@ -528,7 +533,7 @@ val compactionSteerTest by testSuite {
             val compacting = CompletableDeferred<Unit>()
             val releaseCompact = CompletableDeferred<Unit>()
             withSteerRuntime(
-                settings = KodexAgentSettings(OpenAiModelId("test-model"), autoCompactionTokenLimit = 20),
+                settings = testResponsesSettings(model = OpenAiModelId("test-model"), autoCompactionTokenLimit = 20),
                 response = { count, _ ->
                     if (count == 1) flowOf(
                         ResponsesStreamEvent.Completed(
@@ -629,20 +634,22 @@ val compactionSteerTest by testSuite {
             }) {
                 val tool = typedTool(
                     spec = ResponsesApiTool(
-                        name = "test_tool",
+                        name = ReadMediaTools.Name,
                         description = "test",
                         parameters = PropertyBuilder().obj { additionalProperties = false },
                     ),
-                    select = { it as? PendingFunctionToolCall },
+                    select = { it as? PendingReadMedia },
                 ) { pending ->
                     executions += 1
                     handling.complete(Unit)
                     releaseTool.await()
-                    StableTextTool(
-                        name = pending.name,
-                        arguments = pending.arguments,
+                    StableReadMedia(
                         callId = pending.callId,
-                        result = "executed once",
+                        itemId = pending.itemId,
+                        arguments = pending.arguments,
+                        result = StableReadMediaResult.Success(
+                            ReadMediaToolOutput("data:image/png;base64,AA==", MediaDetail.High),
+                        ),
                     )
                 }
                 try {
@@ -746,7 +753,7 @@ private class SteerFixture(
 }
 
 private suspend fun CoroutineScope.withSteerRuntime(
-    settings: KodexAgentSettings = KodexAgentSettings(OpenAiModelId("test-model")),
+    settings: KodexAgentSettings = testResponsesSettings(),
     response: suspend (Int, ResponsesApiRequest) -> Flow<ResponsesStreamEvent> = { _, _ -> completedFlow() },
     compact: suspend (ResponsesApiRequest) -> RemoteCompactionV2Response = { compactResponse() },
     wrapState: (AgentState) -> AgentState = { state -> state },
@@ -805,8 +812,8 @@ private fun assistant(text: String, phase: MessagePhase): ResponseItem.Message =
         phase = phase,
     )
 
-private fun toolCall(arguments: String = "{}"): ResponseItem.FunctionCall =
-    ResponseItem.FunctionCall(name = "test_tool", callId = "test-call", arguments = arguments)
+private fun toolCall(arguments: String = """{"path":"img.png"}"""): ResponseItem.FunctionCall =
+    ResponseItem.FunctionCall(name = ReadMediaTools.Name, callId = "test-call", arguments = arguments)
 
 private fun ResponsesApiRequest.userTexts(): List<String> =
     input.filterIsInstance<ResponseItem.Message>().filter { it.role == MessageRole.User }

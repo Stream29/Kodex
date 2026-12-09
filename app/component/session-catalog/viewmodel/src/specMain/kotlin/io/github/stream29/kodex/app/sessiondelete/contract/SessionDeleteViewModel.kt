@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.sessiondelete.contract
 
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -16,7 +16,7 @@ public fun interface SessionDeleteDependencies {
      * @throws CancellationException if the caller or operation is cancelled.
      * @throws Exception if deletion fails.
      */
-    public suspend fun delete(ref: SessionRef): Boolean
+    public suspend fun delete(rootAgentId: AgentId): Boolean
 }
 
 /**
@@ -40,7 +40,7 @@ public fun interface SessionDeleteDependencies {
  */
 public interface SessionDeleteViewModel : AutoCloseable {
     /** Stable identity captured when the confirmation opened. */
-    public val ref: SessionRef
+    public val rootAgentId: AgentId
 
     /** Optional title snapshot; does not track subsequent external renames. */
     public val name: String?
@@ -49,7 +49,7 @@ public interface SessionDeleteViewModel : AutoCloseable {
     public val isActive: Boolean
 
     /**
-     * Calls the bound capability once for [ref] and returns its result.
+     * Calls the bound capability once for [rootAgentId] and returns its result.
      * Does not dismiss or close this child, change parent state or retry failures.
      *
      * @throws IllegalStateException if this child was already closed.

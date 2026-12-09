@@ -2,8 +2,6 @@ package io.github.stream29.kodex.app.sessiondelete
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -12,20 +10,20 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.*
 
 val sessionDeleteViewModelTest by testSuite {
-    val target = SessionRef.BuiltIn(AgentId(41))
+    val target = AgentId(41)
     for (result in listOf(true, false)) {
         test("captures index and title and returns $result without self-dismissal") {
-            val calls = mutableListOf<SessionRef>()
+            val calls = mutableListOf<AgentId>()
             val vm = createSessionDeleteViewModel(target, "captured", SessionDeleteDependencies {
                 calls += it
                 result
             })
             try {
                 assertTrue(calls.isEmpty())
-                assertEquals(target, vm.ref)
+                assertEquals(target, vm.rootAgentId)
                 assertEquals("captured", vm.name)
                 assertEquals(result, vm.delete())
-                assertEquals(listOf<SessionRef>(target), calls)
+                assertEquals(listOf(target), calls)
                 assertTrue(vm.isActive)
             } finally {
                 vm.close()
@@ -62,16 +60,16 @@ val sessionDeleteViewModelTest by testSuite {
     }
     test("close does not roll back an already dispatched deletion") {
         runTest {
-            val acp = SessionRef.Acp(AcpSessionId(41))
-            val started = CompletableDeferred<SessionRef>()
+            val other = AgentId(99)
+            val started = CompletableDeferred<AgentId>()
             val finish = CompletableDeferred<Boolean>()
-            val vm = createSessionDeleteViewModel(acp, null, SessionDeleteDependencies {
+            val vm = createSessionDeleteViewModel(other, null, SessionDeleteDependencies {
                 started.complete(it)
                 finish.await()
             })
             var result: Boolean? = null
             val operation = launch { result = vm.delete() }
-            assertEquals(acp, started.await())
+            assertEquals(other, started.await())
             vm.close()
             finish.complete(true)
             operation.join()

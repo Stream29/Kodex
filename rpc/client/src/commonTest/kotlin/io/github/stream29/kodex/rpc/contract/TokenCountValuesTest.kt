@@ -43,7 +43,7 @@ val tokenCountValuesTest by testSuite {
             ),
         )
         val entries = listOf(
-            0 to LlmRequestMeta.Legacy(0),
+            0 to LlmRequestMeta.Usage(0),
             2 to LlmRequestMeta.Initialization(0),
             7 to LlmRequestMeta.Compaction(10),
             11 to response,

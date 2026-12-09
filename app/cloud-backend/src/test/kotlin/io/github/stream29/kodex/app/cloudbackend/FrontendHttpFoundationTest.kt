@@ -10,7 +10,6 @@ import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepositor
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -109,7 +108,7 @@ private val submitPath = "/api/agents/${FixtureAgent.value}/messages"
 private val validatePath = "/api/directories/validate"
 private val listPath = "/api/directories/list"
 private val sqlPath = "/api/agent-sql/query"
-private val modelsPath = "/api/models/changes"
+private val modelsPath = "/api/providers/catalogs/changes"
 private val stateSerializer = AgentBusinessRoutes.getStateFlow.responseSerializer
 private fun textPath(offset: UInt = 0u, nonce: Long = FixtureNonce): String =
     "/api/agents/${FixtureAgent.value}/outputs/$nonce/parts/${FixtureTextKey.value}?offset=$offset"
@@ -139,7 +138,7 @@ val frontendHttpFoundationTest by testSuite(
                 }
                 assertError(BusinessErrorCode.FORBIDDEN, f.http(client, statePath, bearer = f.environment.plaintextToken))
                 assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, statePath))
-                assertEquals(200, f.http(client, "/api/models", bearer = f.cli.plaintextToken).status.value)
+                assertEquals(200, f.http(client, "/api/providers/catalogs", bearer = f.cli.plaintextToken).status.value)
                 assertEquals(200, f.http(client, "/api/mcp/servers", bearer = f.cli.plaintextToken).status.value)
                 assertEquals(200, f.http(client, validatePath, HttpMethod.Post, bearer = f.cli.plaintextToken, json = directory).status.value)
 
@@ -188,10 +187,10 @@ val frontendHttpFoundationTest by testSuite(
                     commandNonce = newNonce()).status.value)
                 assertEquals(source.invocationId, f.boundInvocation.get())
                 val wrongEnv = f.registry.issue(f.host.copy(environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("other")))
-                assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, "/api/models", bearer = wrongEnv.plaintextToken))
+                assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, "/api/providers/catalogs", bearer = wrongEnv.plaintextToken))
                 f.liveHost.set(f.host.copy(invocationId = "replaced"))
                 assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, statePath, bearer = cli))
-                assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, "/api/models", bearer = cli))
+                assertError(BusinessErrorCode.UNAUTHENTICATED, f.http(client, "/api/providers/catalogs", bearer = cli))
             }
         }
     }
@@ -559,7 +558,7 @@ val frontendHttpFoundationTest by testSuite(
                                     val recurring = scheduleRepository.withHandoffLock {
                                         val saved = scheduleRepository.create(recurringRootId, now, "* * * * *", "recurring", now)
                                         val due = snapshots.receive().single()
-                                        assertEquals(SessionRef.BuiltIn(recurringRootId), due.sessionRef)
+                                        assertEquals(recurringRootId, due.rootAgentId)
                                         assertEquals(saved, due.record)
                                         saved
                                     }
@@ -830,7 +829,7 @@ val frontendHttpFoundationTest by testSuite(
                     val streams = bearers.take(3).map { holdModels(f, client, it) }
                     streams.forEach { withTimeout(5.seconds) { it.second.await() } }
                     f.expectSseBusy(client, bearers.last(), BusinessSseLimitReason.InstanceFull)
-                    assertEquals(200, f.http(client, "/api/models", bearer = bearers.last()).status.value)
+                    assertEquals(200, f.http(client, "/api/providers/catalogs", bearer = bearers.last()).status.value)
                     streams.first().first.cancelAndJoin()
                     eventually { f.subscriptions.snapshot().open == 2 }
                     val replacement = holdModels(f, client, bearers.last())
@@ -871,7 +870,7 @@ val frontendHttpFoundationTest by testSuite(
                 val bearer = f.operator.plaintextToken
                 client.prepareGet(f.baseUrl + modelsPath) { bearerAuth(bearer) }.execute { good ->
                     val source = good.bodyAsChannel()
-                    source.nextFrame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.getModelsFlow.responseSerializer)
+                    source.nextFrame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.getProviderCatalogsFlow.responseSerializer)
                     assertTrue(f.control("slow-state"))
                     withContext(Dispatchers.IO) {
                         val port = URI.create(f.baseUrl).port
@@ -883,7 +882,7 @@ val frontendHttpFoundationTest by testSuite(
                             socket.getOutputStream().flush()
                             // Do not consume the 12 MiB response on this connection.
                             eventually { f.subscriptions.snapshot().inFlightBytes > 0 }
-                            assertEquals(200, f.http(client, "/api/models", bearer = bearer).status.value)
+                            assertEquals(200, f.http(client, "/api/providers/catalogs", bearer = bearer).status.value)
                             eventually(10.seconds) {
                                 f.observations.any { it.operation == "A13" && it.sseLimit == BusinessSseLimitReason.SlowWriter }
                             }
@@ -947,7 +946,7 @@ val frontendHttpFoundationTest by testSuite(
                     })
                     add(launch {
                         http.snapshots(
-                            GlobalBusinessRoutes.getModelsFlow,
+                            GlobalBusinessRoutes.getProviderCatalogsFlow,
                             Unit,
                             Unit,
                         ).collect { list ->
@@ -962,7 +961,7 @@ val frontendHttpFoundationTest by testSuite(
                         assertEquals(0, modelsReady.await())
 
                         // Unary calls still succeed immediately without deadlocking on the 3-connection pool.
-                        assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.getModels, Unit, Unit))
+                        assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.getProviderCatalogs, Unit, Unit))
                         assertIs<DirectoryValidationResult.Directory>(
                             http.unary(GlobalBusinessRoutes.validateDirectory, Unit, DirectoryQuery(".", ".", "fixture")),
                         )
@@ -1081,7 +1080,7 @@ private fun CoroutineScope.holdModels(f: FrontendHttpFixture, client: HttpClient
             client.prepareGet(f.baseUrl + modelsPath) { bearerAuth(bearer) }.execute { stream ->
                 assertEquals(200, stream.status.value)
                 assertIs<BusinessSseFrame.Value<*>>(
-                    stream.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.getModelsFlow.responseSerializer),
+                    stream.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, GlobalBusinessRoutes.getProviderCatalogsFlow.responseSerializer),
                 )
                 ready.complete(Unit)
                 awaitCancellation()

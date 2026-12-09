@@ -6,8 +6,12 @@ plugins {
 
 dependencies {
     api(project(":acp-contract"))
+    api(project(":agent-runtime-contract"))
+    api(project(":agent-state-contract"))
+    api(project(":agent-storage-clean-models"))
+    api(project(":agent-storage-core"))
+    api(project(":agent-turn-contract"))
     api(project(":env-control-protocol"))
-    api(project(":utils-redis"))
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.serialization.json)
     implementation(libs.postgresql)
@@ -15,6 +19,10 @@ dependencies {
     implementation(libs.kotlin.logging)
     implementation(project(":agent-context"))
     implementation(project(":agent-storage-postgres"))
+    implementation(project(":openai-json-codec"))
+    implementation(project(":openai-models"))
+    implementation(project(":tool-plan"))
+    implementation(project(":tool-request-user-input"))
     testImplementation(libs.kotlinx.coroutines.test)
     testRuntimeOnly(libs.slf4j.simple)
 }
@@ -24,11 +32,7 @@ tasks.withType<Test>().configureEach {
         val name = "KODEX_TEST_PG_$key"
         inputs.property(name, providers.environmentVariable(name).orElse(""))
     }
-    inputs.property("KODEX_TEST_REDIS_URI", providers.environmentVariable("KODEX_TEST_REDIS_URI").orElse(""))
     inputs.files(
-        layout.projectDirectory.file("../../scripts/maintenance/acp-control-queue-and-stopped.sql"),
-        layout.projectDirectory.file("../../scripts/maintenance/test-acp-control-queue-and-stopped.sh"),
-        layout.projectDirectory.file("../../scripts/maintenance/sessions-manually-renamed.sql"),
-        layout.projectDirectory.file("../../scripts/maintenance/test-sessions-manually-renamed.sh"),
+        layout.projectDirectory.file("../../scripts/maintenance/unify-agent-and-acp.sql"),
     ).withPathSensitivity(PathSensitivity.RELATIVE)
 }

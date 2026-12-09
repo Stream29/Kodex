@@ -21,10 +21,12 @@ import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.Constraints
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationModelOption
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
+import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -144,7 +146,7 @@ val runtimeConfigurationRendererTest by testSuite {
     test("selected model effort and tier focus bypass first descendant options and Escape never writes") {
         val vm = RuntimeFakeViewModel()
         vm.state.value = vm.state.value.copy(
-            configuration = vm.state.value.configuration.copy(tier = ServiceTier.Fast),
+            runner = vm.responsesRunner.copy(tier = ServiceTier.Fast),
             modelOptions = listOf(
                 RuntimeConfigurationModelOption(
                     OpenAiModelId("first-model"), listOf(ReasoningEffort.Low), listOf(ServiceTier.Default),
@@ -186,7 +188,12 @@ val runtimeConfigurationRendererTest by testSuite {
         val vm = RuntimeFakeViewModel()
         val custom = ReasoningEffort.Custom("unknown")
         vm.state.value = RuntimeConfigurationState(
-            configuration = RuntimeConfiguration(OpenAiModelId("missing"), custom, ServiceTier.Flex, RequestUserInputMode.AskUser),
+            runner = RuntimeRunnerConfiguration.Responses(
+                model = OpenAiModelId("missing"),
+                reasoning = custom,
+                tier = ServiceTier.Flex,
+                requestUserInputMode = RequestUserInputMode.AskUser,
+            ),
             modelOptions = listOf(
                 RuntimeConfigurationModelOption(OpenAiModelId("missing"), listOf(custom), listOf(ServiceTier.Default)),
             ),
@@ -208,7 +215,7 @@ val runtimeConfigurationRendererTest by testSuite {
             awaitSnapshotContaining("[unknown >]")
             sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[default]")
-            assertEquals(ServiceTier.Flex, vm.state.value.configuration.tier)
+            assertEquals(ServiceTier.Flex, vm.responsesRunner.tier)
             assertTrue(vm.tuples.isEmpty())
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitSnapshotContaining("[missing unknown]")
@@ -264,7 +271,7 @@ val runtimeConfigurationRendererTest by testSuite {
         val old = RuntimeFakeViewModel()
         val next = RuntimeFakeViewModel()
         next.state.value = next.state.value.copy(
-            configuration = next.state.value.configuration.copy(model = OpenAiModelId("next-model")),
+            runner = next.responsesRunner.copy(model = OpenAiModelId("next-model")),
             modelOptions = listOf(RuntimeConfigurationModelOption(
                 OpenAiModelId("next-model"), listOf(ReasoningEffort.Max), listOf(ServiceTier.Default),
             )),
@@ -369,14 +376,14 @@ val runtimeConfigurationRendererTest by testSuite {
             awaitSnapshotContaining("[fresh >]")
         }
         assertTrue(vm.tuples.isEmpty())
-        assertEquals(ReasoningEffort.Max, vm.state.value.configuration.reasoning)
+        assertEquals(ReasoningEffort.Max, vm.responsesRunner.reasoning)
     }
     for (replaceOwner in listOf(false, true)) {
     test("renderer disposal replaceOwner=$replaceOwner cancels command wait without closing borrowed child") {
         val vm = RuntimeFakeViewModel()
         val replacement = RuntimeFakeViewModel().apply {
             state.value = state.value.copy(
-                configuration = state.value.configuration.copy(model = OpenAiModelId("replacement")),
+                runner = responsesRunner.copy(model = OpenAiModelId("replacement")),
             )
         }
         vm.gate = CompletableDeferred()
@@ -447,8 +454,11 @@ private data class MenuTuple(val model: OpenAiModelId, val effort: ReasoningEffo
 private class RuntimeFakeViewModel : RuntimeConfigurationViewModel {
     override val state = MutableStateFlow(
         RuntimeConfigurationState(
-            configuration = RuntimeConfiguration(
-                OpenAiModelId("test-model"), ReasoningEffort.Max, ServiceTier.Default, RequestUserInputMode.AskUser,
+            runner = RuntimeRunnerConfiguration.Responses(
+                model = OpenAiModelId("test-model"),
+                reasoning = ReasoningEffort.Max,
+                tier = ServiceTier.Default,
+                requestUserInputMode = RequestUserInputMode.AskUser,
             ),
             modelOptions = listOf(
                 RuntimeConfigurationModelOption(
@@ -457,22 +467,36 @@ private class RuntimeFakeViewModel : RuntimeConfigurationViewModel {
             ),
         ),
     )
+    override val controls = MutableStateFlow(projectRuntimeMenuControls(state.value))
+    val responsesRunner: RuntimeRunnerConfiguration.Responses
+        get() = state.value.runner as RuntimeRunnerConfiguration.Responses
     val tuples = mutableListOf<MenuTuple>()
     val modes = mutableListOf<RequestUserInputMode>()
     var closeCount = 0
     var cancelled = 0
     var completed = 0
     var gate: CompletableDeferred<Unit>? = null
-    override suspend fun updateModelConfiguration(model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) {
+    override suspend fun select(selection: RuntimeMenuSelection) {
+        when (selection) {
+            is RuntimeMenuSelection.ResponsesModel ->
+                updateModelConfiguration(selection.providerId, selection.model, selection.effort, selection.tier)
+            is RuntimeMenuSelection.QuestionsMode -> updateRequestUserInputMode(selection.mode)
+            is RuntimeMenuSelection.AcpOption -> updateAcpConfigOption(selection.configId, selection.value)
+        }
+    }
+    override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) {
         tuples += MenuTuple(model, effort, tier)
         waitForReceipt()
-        state.value = state.value.copy(configuration = state.value.configuration.copy(model = model, reasoning = effort, tier = tier))
+        state.value = state.value.copy(runner = responsesRunner.copy(providerId = providerId, model = model, reasoning = effort, tier = tier))
+        controls.value = projectRuntimeMenuControls(state.value)
     }
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) {
         modes += mode
         waitForReceipt()
-        state.value = state.value.copy(configuration = state.value.configuration.copy(requestUserInputMode = mode))
+        state.value = state.value.copy(runner = responsesRunner.copy(requestUserInputMode = mode))
+        controls.value = projectRuntimeMenuControls(state.value)
     }
+    override suspend fun updateAcpConfigOption(configId: String, value: String) = Unit
     private suspend fun waitForReceipt() {
         try {
             gate?.await()
@@ -485,6 +509,7 @@ private class RuntimeFakeViewModel : RuntimeConfigurationViewModel {
     override fun close() {
         closeCount++
         state.value = state.value.copy(closed = true)
+        controls.value = emptyList()
     }
 }
 

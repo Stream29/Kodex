@@ -1,57 +1,41 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCustomTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableToolJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
-import io.github.stream29.kodex.openai.FunctionCallOutputPayload
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 
 /** Converts one pending local call into its matching durable failed tool event. */
 public actual fun PendingToolCall.toFailedToolEvent(message: String): AgentCommit.CompletedTool =
     when (this) {
-        is PendingFunctionToolCall ->
-            StableTextTool(
+        is PendingSetCwd ->
+            StableSetCwd(
                 callId = callId,
                 itemId = itemId,
-                name = name,
-                namespace = namespace,
-                arguments = arguments,
-                result = message,
-                success = false,
-            )
-
-        is PendingCustomToolCall ->
-            StableCustomTool(
-                callId = callId,
-                itemId = itemId,
-                name = name,
-                namespace = namespace,
-                input = input,
-                result = FunctionCallOutputPayload.fromText(message),
-                success = false,
+                target = null,
+                result = StableSetCwdResult.Failure(message = message),
             )
 
         is PendingPatch ->
@@ -87,16 +71,11 @@ public actual fun PendingToolCall.toFailedToolEvent(message: String): AgentCommi
             )
 
         is PendingPlanUpdate ->
-            StableTextTool(
+            StablePlanUpdate(
                 callId = callId,
                 itemId = itemId,
-                name = toolName,
-                arguments = StableToolJson.encodeToJsonElement(
-                    UpdatePlanArgs.serializer(),
-                    arguments,
-                ),
-                result = message,
-                success = false,
+                arguments = arguments,
+                result = StablePlanUpdateResult.Failure(message),
             )
 
         is PendingInvalidToolCall ->

@@ -12,20 +12,14 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.SubcomposeLayout
 import com.jakewharton.mosaic.ui.Text
-import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.app.acp.AcpClientDialog
-import io.github.stream29.kodex.app.acp.AcpConfigState
-import io.github.stream29.kodex.app.acp.AcpConfigViewModel
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiChoiceOption
-import io.github.stream29.kodex.app.ui.UiTextInput
 import io.github.stream29.kodex.cli.components.TextInput
 import io.github.stream29.kodex.cli.components.TextInputLayout
 import io.github.stream29.kodex.cli.components.TextInputState
 import io.github.stream29.kodex.cli.components.TextInputValue
 import io.github.stream29.kodex.cli.components.TuiCheckbox
-import io.github.stream29.kodex.cli.components.TuiDialogActionRow
 import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiDropdownState
 import io.github.stream29.kodex.cli.components.TuiDropdownTrigger
@@ -33,150 +27,6 @@ import io.github.stream29.kodex.cli.components.TuiInteractionStyle
 import io.github.stream29.kodex.cli.components.TuiPopupMenuItem
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.rememberTuiDropdownState
-import io.github.stream29.kodex.cli.history.WrappedHistoryText
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-
-@Composable
-internal fun MosaicAcpSettings(state: AcpConfigState, model: AcpConfigViewModel, fields: SettingsRenderer) {
-    fields.SectionHeader("ACP clients") {
-        SettingsActionButton("Add") {
-            val environments = model.state.value.environments
-            val suggested = environments.firstOrNull { it.status == EnvironmentStatus.Online }
-                ?: environments.singleOrNull()
-            model.add(suggested?.environmentId?.value.orEmpty())
-        }
-    }
-    for (client in state.clients) {
-        key(client.id) {
-            fields.Entry(client.name, client.launchLabel(), client.statusLabel(), enabled = true) { model.details(client.id) }
-        }
-    }
-    if (state.loading) WrappedHistoryText("Loading ACP clients…")
-    else if (state.clients.isEmpty() && state.loadError == null) WrappedHistoryText("No ACP clients configured.")
-    state.loadError?.let { WrappedHistoryText(it, color = TuiTheme.colorScheme.error) }
-    SettingsActionButton("Refresh", enabled = !state.loading, onClick = model::refresh)
-}
-
-@Composable
-internal fun BoxScope.MosaicAcpClientDialog(state: AcpConfigState, model: AcpConfigViewModel) {
-    when (val dialog = state.dialog) {
-        AcpClientDialog.Hidden -> Unit
-        is AcpClientDialog.Details -> key(dialog.token) {
-            val dismiss = { model.dismiss(dialog.token) }
-            val client = dialog.client
-            SettingsModalDialogFrame("ACP client details", 72, dismiss, scrollContent = true, content = {
-                WrappedHistoryText(client.name, textStyle = TuiTheme.typography.title)
-                WrappedHistoryText(client.launchLabel())
-                WrappedHistoryText(client.statusLabel())
-                if (client.args.isNotEmpty()) WrappedHistoryText("Args: ${client.args.joinToString(" ")}")
-                if (client.cachedConfigOptions.isNotEmpty()) {
-                    WrappedHistoryText("Options: ${client.cachedConfigOptions.joinToString(", ") { it.name }}")
-                }
-                dialog.probeError?.let { WrappedHistoryText(it, color = TuiTheme.colorScheme.error) }
-                TuiDialogActionRow(Modifier.fillMaxWidth()) {
-                    SettingsActionButton(
-                        if (dialog.probing) "Probing…" else "Probe options", enabled = client.online && !dialog.probing,
-                    ) { model.probeOptions(dialog.token) }
-                    SettingsActionButton("Edit", enabled = !dialog.probing) { model.edit(dialog.token) }
-                    SettingsDangerButton("Delete", enabled = !dialog.probing) { model.requestDelete(dialog.token) }
-                    SettingsActionButton("Close", autoFocus = true, onClick = dismiss)
-                }
-            })
-        }
-        is AcpClientDialog.Editing -> key(dialog.token) { AcpClientEditor(dialog, state.environments, model) }
-        is AcpClientDialog.Deleting -> key(dialog.token) {
-            val dismiss = { model.dismiss(dialog.token) }
-            SettingsModalDialogFrame("Delete ACP client", 56, dismiss, scrollContent = true, content = {
-                WrappedHistoryText("Delete ${dialog.client.name}?")
-                dialog.error?.let { WrappedHistoryText(it, color = TuiTheme.colorScheme.error) }
-                TuiDialogActionRow(Modifier.fillMaxWidth()) {
-                    SettingsActionButton("Cancel", enabled = !dialog.deleting, autoFocus = true, onClick = dismiss)
-                    SettingsDangerButton(if (dialog.deleting) "Deleting…" else "Delete", enabled = !dialog.deleting) {
-                        model.confirmDelete(dialog.token)
-                    }
-                }
-            })
-        }
-    }
-}
-
-@Composable
-private fun BoxScope.AcpClientEditor(
-    dialog: AcpClientDialog.Editing, environments: List<EnvironmentDescriptor>, model: AcpConfigViewModel,
-) {
-    val environment = rememberTuiDropdownState()
-    val selectable = dialog.cachedConfigOptions.filter { it.type == "select" && it.options.isNotEmpty() }
-    val dropdowns = selectable.associate { option ->
-        option.id to key(option.id) { rememberTuiDropdownState() }
-    }
-    val fields = remember(environment, dropdowns) {
-        MosaicSettingsRenderer(dropdowns.mapKeys { (id, _) -> "default:$id" } + ("environment" to environment))
-    }
-    val options = environments.map {
-        UiChoiceOption(it.environmentId.value, "${it.displayName} (${it.status})")
-    }
-    val enabled = !dialog.saving && !dialog.probing
-    val launchEditable = enabled && dialog.isNew
-    val dismiss = { model.dismiss(dialog.token) }
-    fun update(change: AcpClientDialog.Editing.() -> AcpClientDialog.Editing) {
-        val current = model.state.value.dialog as? AcpClientDialog.Editing ?: return
-        if (current.token != dialog.token) return
-        val next = current.change()
-        model.updateDraft(next.token, next.name, next.environmentId, next.command, next.argsText, next.defaults)
-    }
-    SettingsModalDialogFrame(
-        if (dialog.isNew) "Add ACP client" else "Edit ACP client", 72, dismiss, scrollContent = true, content = {
-            UiTextInput(dialog.name, { update { copy(name = it) } }, "Name", enabled = enabled, autoFocus = true)
-            fields.Choice(
-                "environment", "Environment", options, dialog.environmentId.ifBlank { "Select environment" },
-                { id -> update { copy(environmentId = id) } },
-                enabled = launchEditable,
-                supportingText = when {
-                    !dialog.isNew -> "Add a new ACP client to use a different environment, command, or arguments."
-                    options.isEmpty() -> "No environments registered."
-                    else -> null
-                },
-            )
-            UiTextInput(dialog.command, { update { copy(command = it) } }, "Command", enabled = launchEditable)
-            UiTextInput(dialog.argsText, { update { copy(argsText = it) } }, "Args", enabled = launchEditable)
-            fields.Section("Defaults") {
-                val configOptions = dialog.cachedConfigOptions.associateBy { it.id }
-                val ids = configOptions.keys + dialog.defaults.keys
-                if (ids.isEmpty()) WrappedHistoryText("Save the launch settings, then probe options to configure defaults.")
-                for (id in ids) {
-                    key(id) {
-                        val option = configOptions[id]
-                        val value = dialog.defaults[id].orEmpty()
-                        val setDefault: (String) -> Unit = { next ->
-                            update { copy(defaults = if (next.isEmpty()) defaults - id else defaults + (id to next)) }
-                        }
-                        if (id in dropdowns && option != null) {
-                            fields.Choice(
-                                "default:$id", option.name,
-                                listOf(UiChoiceOption("", "Agent default")) + option.options.map { UiChoiceOption(it.value, it.name) },
-                                value, setDefault, enabled = enabled, supportingText = null,
-                            )
-                        } else {
-                            UiTextInput(value, setDefault, option?.name ?: id, enabled = enabled)
-                        }
-                    }
-                }
-            }
-            (dialog.error ?: dialog.probeError)?.let { WrappedHistoryText(it, color = TuiTheme.colorScheme.error) }
-            TuiDialogActionRow(Modifier.fillMaxWidth()) {
-                SettingsPrimaryButton(if (dialog.saving) "Saving…" else "Save", enabled = enabled) { model.save(dialog.token) }
-                SettingsActionButton("Cancel", enabled = !dialog.saving, onClick = dismiss)
-            }
-        },
-    )
-    with(fields) { Menus() }
-}
-
-private fun AcpClientConfig.launchLabel(): String =
-    "$command on ${environmentName.ifBlank { environmentId }}"
-
-private fun AcpClientConfig.statusLabel(): String = if (online) "Online" else "Offline"
 
 /** Retains only field presentation and existing Native anchors; menus remain in the caller's BoxScope. */
 internal class MosaicSettingsRenderer(
@@ -184,6 +34,11 @@ internal class MosaicSettingsRenderer(
     private val inlineTriggerKeys: Set<String> = emptySet(),
 ) : SettingsRenderer {
     private val menus = mutableStateMapOf<String, ChoiceBinding>()
+
+    fun dismissAll() {
+        choices.values.forEach(TuiDropdownState::dismiss)
+        menus.values.forEach { it.dropdown.dismiss() }
+    }
 
     @Composable
     override fun Section(title: String, content: @Composable () -> Unit) {
@@ -351,7 +206,7 @@ internal class MosaicSettingsRenderer(
         supportingText: String?,
     ) {
         key(fieldKey) {
-            val dropdown = requireNotNull(choices[fieldKey]) { "Missing Native choice anchor: $fieldKey" }
+            val dropdown = choices[fieldKey] ?: rememberTuiDropdownState()
             val projection = rememberUpdatedState(ChoiceProjection(options, selectedKey, onSelect, enabled))
             val binding = remember(dropdown) { ChoiceBinding(dropdown, projection) }
             DisposableEffect(fieldKey, binding) {

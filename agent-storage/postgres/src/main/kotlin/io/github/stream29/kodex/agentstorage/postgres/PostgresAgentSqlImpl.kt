@@ -562,13 +562,32 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
             columns = listOf(
                 pgColumn("root_agent_id", "INTEGER"),
                 pgColumn("environment_id", "TEXT"),
+                pgColumn("runner_kind", "TEXT"),
+                pgColumn("client_config_id", "TEXT", nullable = true),
                 pgColumn("name", "TEXT", nullable = true),
                 pgColumn("cwd", "TEXT", nullable = true),
+                pgColumn("archived", "BOOLEAN"),
                 pgColumn("created_at", "TIMESTAMPTZ", nullable = true),
                 pgColumn("updated_at", "TIMESTAMPTZ", nullable = true),
             ),
             primaryKey = listOf("root_agent_id"),
             indices = emptyList(),
+        ),
+        PostgresAgentSqlRelation(
+            name = "acp_client_configs",
+            derived = false,
+            columns = listOf(
+                pgColumn("config_id", "TEXT"),
+                pgColumn("name", "TEXT"),
+                pgColumn("environment_id", "TEXT"),
+                pgColumn("command", "TEXT"),
+                pgColumn("args_json", "TEXT"),
+                pgColumn("defaults_json", "TEXT"),
+                pgColumn("cached_config_options_json", "TEXT"),
+                pgColumn("updated_at", "TIMESTAMPTZ"),
+            ),
+            primaryKey = listOf("config_id"),
+            indices = listOf("idx_acp_client_configs_env(environment_id)"),
         ),
     ),
     functions = listOf(
@@ -583,15 +602,15 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
         "sum",
     ),
     payloadPaths = mapOf(
-        "settings_snapshot" to listOf("$.name", "$.cwd"),
+        "settings_snapshot" to listOf("$.environmentId", "$.name", "$.cwd", "$.runner.type"),
         "event_terminal_exited" to listOf("$.session_id", "$.exit_code"),
         "llm_request_meta_response" to listOf("$.total_tokens", "$.latency_ms"),
     ),
     examples = listOf(
         PostgresAgentSqlExample(
-            title = "Recently updated built-in sessions",
-            sql = "SELECT root_agent_id, environment_id, name, cwd, updated_at FROM session_catalog_view " +
-                "ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
+            title = "Recently updated sessions (Responses and ACP)",
+            sql = "SELECT root_agent_id, environment_id, runner_kind, client_config_id, name, cwd, updated_at FROM session_catalog_view " +
+                "WHERE NOT archived ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Latest settings name for Agent 12",

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.cli.agent.canEditHistory
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -23,10 +24,11 @@ public actual fun AgentPageContent(
         val settings = viewModel.settings.collectAsState().value
         val workspaceSnapshot = viewModel.workspace.collectAsState().value
         val tokenCount = viewModel.tokenCount.collectAsState().value
+        val llmRequestMeta = viewModel.llmRequestMeta.collectAsState().value
         val models = viewModel.models.collectAsState().value
         val latestResponseTpsSample = viewModel.latestResponseTpsSample.collectAsState().value
-        val metrics = remember(tokenCount, settings.model, models, latestResponseTpsSample) {
-            agentPageStatusMetrics(tokenCount, settings.model, models, latestResponseTpsSample)
+        val metrics = remember(tokenCount, llmRequestMeta, settings.runner, models, latestResponseTpsSample) {
+            agentPageStatusMetrics(tokenCount, settings.runner, models, latestResponseTpsSample, llmRequestMeta)
         }
         val composer = viewModel.composer.state.collectAsState().value
         val duration = viewModel.history.activeTurnDuration.collectAsState().value
@@ -52,7 +54,8 @@ public actual fun AgentPageContent(
             coreSync = coreSync,
         )
         renderer.Frame(inputs) { slots ->
-            slots.History(viewModel.history, viewModel.shellSessions, coreReady && state.canEditHistory(running))
+            val canEditHistory = coreReady && settings.runner !is AgentRunnerSettings.Acp && state.canEditHistory(running)
+            slots.History(viewModel.history, viewModel.shellSessions, canEditHistory)
             if (coreReady) pendingRequest?.let { slots.UserInput(viewModel.requestUserInput, it) }
             if (pendingSteer.isNotEmpty()) slots.PendingSteer()
             AgentHistorySeparatorContent(duration.takeIf { coreReady }, !followsLatest, viewModel.history::requestScrollToLatest, renderer.separator)

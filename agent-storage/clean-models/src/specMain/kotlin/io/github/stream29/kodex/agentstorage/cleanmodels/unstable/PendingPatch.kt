@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlinx.serialization.SerialName
@@ -18,14 +17,4 @@ public data class PendingPatch(
 ) : PendingToolCall {
     override val toolName: String = "apply_patch"
     override val toolNamespace: String? = null
-
-    override fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
-        listOf(
-            ResponseItem.CustomToolCall(
-                id = itemId,
-                callId = callId,
-                name = "apply_patch",
-                input = diff.patch,
-            ),
-        )
 }

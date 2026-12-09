@@ -8,12 +8,10 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentschedule.contract.*
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.schedules.createSchedulesCatalogViewModel
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.ui.compose.ComposeSchedulesCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -25,13 +23,13 @@ val offscreenSchedulesTest by testSuite {
     test("Schedules uses the same four levels for one and many children and keeps commands typed") { offscreenTest {
         val daily = webSchedule(1, "Daily build", cron = "0 9 * * *").copy(sessionRunning = true, sessionHasPendingAsk = true)
         val hourly = daily.copy(record = daily.record.copy(scheduleId = 2, description = "Hourly check", cron = "0 * * * *"))
-        val single = webSchedule(3, "Friday review", cron = "0 18 * * Fri", acp = true)
+        val single = webSchedule(3, "Friday review", cron = "0 18 * * Fri", acp = true, sessionId = 18)
         val archived = webSchedule(4, "Retired reminder", acp = true, sessionId = 9).copy(sessionArchived = true)
         val port = WebSchedulesPort(listOf(daily, hourly, single, archived))
         val actions = UnifiedCatalogFixture(emptyList())
         val model = createSchedulesCatalogViewModel(CoroutineScope(currentCoroutineContext()), port, actions)
         val scene = OffscreenScene.create(width = 380, height = 660) {
-            ComposeSchedulesCatalog(model, 0.dp, { throw it }, selected = single.sessionRef)
+            ComposeSchedulesCatalog(model, 0.dp, { throw it }, selected = single.rootAgentId)
         }
         try {
             scene.settle { scene.hasText("Daily build") && scene.hasText("Hourly check") && scene.hasText("Friday review") }
@@ -54,7 +52,7 @@ val offscreenSchedulesTest by testSuite {
 
             scene.click("Review session")
             scene.click("Daily build")
-            scene.settle { actions.opened == listOf(single.sessionRef, daily.sessionRef) }
+            scene.settle { actions.opened == listOf(single.rootAgentId, daily.rootAgentId) }
             scene.clickDescription("Collapse schedules for Build session")
             scene.settle { scene.hasText("2") && !scene.hasText("Daily build") && scene.hasText("Friday review") }
             scene.contextText("Review session")
@@ -67,7 +65,7 @@ val offscreenSchedulesTest by testSuite {
             scene.contextText("Review session")
             scene.settle { scene.hasText("Rename") }
             scene.click("Rename")
-            scene.settle { actions.renamed == listOf(single.sessionRef) && !scene.hasText("Rename") }
+            scene.settle { actions.renamed == listOf(single.rootAgentId) && !scene.hasText("Rename") }
             scene.contextText("Friday review")
             scene.settle { scene.hasText("Edit…") && scene.hasText("Delete…") }
             assertFalse(scene.hasText("Rename") || scene.hasText("Archive"))
@@ -190,7 +188,7 @@ private fun OffscreenScene.saveSchedule() {
 
 private fun webSchedule(id: Long, description: String, cron: String? = null, acp: Boolean = false, sessionId: Int = 8) =
     ManagedScheduleEntry(
-        ScheduleRecord(id, if (acp) ScheduleTarget.AcpSession(AcpSessionId(sessionId)) else ScheduleTarget.BuiltInAgent(AgentId(sessionId)),
+        ScheduleRecord(id, AgentId(sessionId),
             Instant.parse("2030-01-01T09:00:00Z"), cron, description, Instant.fromEpochSeconds(0)),
         sessionName = if (acp) "Review session" else "Build session",
         cwd = "/work/project", environmentId = "mac", environmentOnline = true,

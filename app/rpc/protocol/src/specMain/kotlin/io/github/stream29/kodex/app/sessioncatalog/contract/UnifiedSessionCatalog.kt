@@ -1,21 +1,15 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
-/** Identifies a top-level session; equal numeric IDs in different runtimes are distinct. */
+/** Active runner kind materialized onto `sessions.runner_kind`. */
 @Serializable
-public sealed interface SessionRef {
-    @Serializable
-    @SerialName("built_in")
-    public data class BuiltIn(public val rootAgentId: AgentId) : SessionRef
-
-    @Serializable
-    @SerialName("acp")
-    public data class Acp(public val sessionId: AcpSessionId) : SessionRef
+public enum class SessionRunnerKind {
+    @SerialName("responses") Responses,
+    @SerialName("acp") Acp,
 }
 
 /** Declaration order is the order of the Tasks groups. */
@@ -24,7 +18,8 @@ public enum class TaskSessionStatus { AwaitingReply, Running, AwaitingEvent, Idl
 
 @Serializable
 public data class UnifiedSessionEntry(
-    public val ref: SessionRef,
+    public val rootAgentId: AgentId,
+    public val runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
     public val name: String?,
     public val cwd: String?,
     public val environmentId: String,
@@ -63,7 +58,7 @@ public data class UnifiedSessionGroupPage(
     public val hiddenCount: Int,
 )
 
-/** Ordered by status priority, then `updatedAt` (newest first, nulls last), then descending internal session ID. */
+/** Ordered by status priority, then `updatedAt` (newest first, nulls last), then descending rootAgentId. */
 @Serializable
 public data class UnifiedTasksSnapshot(public val entries: List<UnifiedSessionEntry>)
 

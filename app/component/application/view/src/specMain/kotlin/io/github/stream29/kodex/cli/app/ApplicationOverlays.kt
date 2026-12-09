@@ -1,25 +1,15 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
-import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.cli.historyindex.*
 import io.github.stream29.kodex.cli.settings.SidebarContent
 
-/** One menu opening tied to the exact ACP child and its rendered origin. */
-public class ApplicationAcpTabMenuTarget(
-    public val target: AcpSessionTabViewModel,
-    public val label: String,
-    public val placement: SessionTabMenuPlacement,
-)
-
 /** One fresh root menu opening; placement and child handles are borrowed, not command authority. */
 public sealed interface ApplicationOverlayMenu {
     public class Tab(public val opening: ApplicationTabMenuTarget) : ApplicationOverlayMenu
-    public class AcpTab(public val opening: ApplicationAcpTabMenuTarget) : ApplicationOverlayMenu
     public class History(public val opening: ApplicationHistoryMenuOpening) : ApplicationOverlayMenu
     public class StreamingHistory(public val opening: ApplicationStreamingHistoryMenuOpening) : ApplicationOverlayMenu
     public sealed interface Sidebar : ApplicationOverlayMenu { public val side: SessionSidebarSide }

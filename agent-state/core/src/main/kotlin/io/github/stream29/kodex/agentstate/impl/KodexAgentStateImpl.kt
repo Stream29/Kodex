@@ -5,19 +5,30 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver
 import io.github.stream29.kodex.agentcontext.prefix.render.render
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstate.contract.AgentStreamKind
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
+import io.github.stream29.kodex.agentstate.contract.ReconfigureExecutionResult
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
+import io.github.stream29.kodex.agentstate.contract.StreamingTurnScope
 import io.github.stream29.kodex.agentstate.contract.canAppendUserMessage
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canRequestResponseApi
+import io.github.stream29.kodex.agentstate.contract.isStableState
 import io.github.stream29.kodex.agentstate.tool.toPendingToolEvent
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
@@ -25,46 +36,46 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEve
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCustomTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommitPhase
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TokenCountDiagnostics
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.codexRequestWindowId
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
-import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
+import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -74,74 +85,56 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.openai.CodexResponsesMetadata
 import io.github.stream29.kodex.openai.CodexResponsesRequestKind
 import io.github.stream29.kodex.openai.CompactionImplementation
-import io.github.stream29.kodex.openai.CompactionStrategy
-import io.github.stream29.kodex.openai.CompactionTurnMetadata
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.ToolSpec
-import io.github.stream29.kodex.openai.OpenAiResponseStreamIncompleteException
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
+import io.github.stream29.kodex.openai.CompactionStrategy
 import io.github.stream29.kodex.openai.CompactionTrigger
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
-import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
-import io.github.stream29.kodex.openai.client.explicitModerationReason
-import io.github.stream29.kodex.openai.client.toFailureDiagnostic
+import io.github.stream29.kodex.openai.CompactionTurnMetadata
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponseStreamIncompleteException
+import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.Reasoning
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.ToolSpec
+import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
+import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
+import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
-import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
 import io.github.stream29.kodex.openai.client.contract.withReadObservations
+import io.github.stream29.kodex.openai.client.explicitModerationReason
+import io.github.stream29.kodex.openai.client.toFailureDiagnostic
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.io.files.Path
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-/**
- * Loads a state-layer implementation from [storage] as a child of this scope.
- *
- * Construction is suspend because storage reads may be asynchronous. The
- * initial phase is reconstructed from persisted history rather than assumed
- * from the newest global index, which may belong to another timeline.
- *
- * [contextSettings] is observed for every normal Responses request. This state
- * resolves the complete context prefix internally; the prefix is never
- * persisted or included in remote compaction input.
- *
- * Client and storage are borrowed. Suspending operations execute in the
- * caller's coroutine; cancelling the created child scope does not close these
- * resources or promise cancellation/rollback of unrelated caller jobs.
- *
- * @throws kotlinx.coroutines.CancellationException when loading is cancelled.
- * Storage read failures propagate after cancelling the newly created scope.
- */
 @OptIn(ExperimentalUuidApi::class)
 public suspend fun CoroutineScope.KodexAgentState(
     client: OpenAiClient,
@@ -152,6 +145,7 @@ public suspend fun CoroutineScope.KodexAgentState(
     remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
     additionalToolSpecs: List<ToolSpec> = emptyList(),
     registeredEnvironmentNames: () -> Map<String, String> = { emptyMap() },
+    providerResolver: (suspend (providerId: String?) -> ProviderExecutionTarget?)? = null,
 ): KodexAgentState {
     val stateScope = supervisorChildScope()
     try {
@@ -164,6 +158,7 @@ public suspend fun CoroutineScope.KodexAgentState(
             contextSettings = contextSettings,
             remoteContextProvider = remoteContextProvider,
             registeredEnvironmentNames = registeredEnvironmentNames,
+            providerResolver = providerResolver,
             toolSpecs = visibleToolSpecs() + additionalToolSpecs,
             clock = clock,
             fallbackThreadId = Uuid.random().toString(),
@@ -176,14 +171,6 @@ public suspend fun CoroutineScope.KodexAgentState(
     }
 }
 
-/**
- * Atomic state-layer implementation of one Codex agent thread.
- *
- * This class projects persisted history into one Responses request and writes
- * the resulting completed output items. It deliberately performs neither
- * automatic compaction nor multi-request continuation; those are AgentRuntime
- * responsibilities.
- */
 private class KodexAgentStateImpl(
     scope: CoroutineScope,
     private val client: OpenAiClient,
@@ -192,6 +179,7 @@ private class KodexAgentStateImpl(
     contextSettings: StateFlow<AgentContextSettings>,
     remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)?,
     private val registeredEnvironmentNames: () -> Map<String, String>,
+    private val providerResolver: (suspend (providerId: String?) -> ProviderExecutionTarget?)?,
     private val toolSpecs: List<ToolSpec>,
     private val clock: Clock,
     private val fallbackThreadId: String,
@@ -235,196 +223,282 @@ private class KodexAgentStateImpl(
             block(modifyStorage)
         }
 
-    override suspend fun requestResponseApi(): RequestFinish {
-        val snapshotIndex = startRequestResponse()
-        var terminalReason: RequestFinish? = null
-        var responseHeaders: OpenAiResponseHeaders? = null
-        var observedResponseId: String? = null
-        lastResponseFailure = null
-        try {
-            var streamingOutput: StreamingOutput? = null
-            var completed: PendingResponseMetadata? = null
-            val outputEstimate = ResponseOutputEstimate()
+    override suspend fun <T> withStreamingTurn(
+        allowEmpty: Boolean,
+        block: suspend StreamingTurnScope.() -> T,
+    ): T {
+        val (snapshotIndex, settings) = startStreamingTurn(allowEmpty)
+        val turnScope = object : StreamingTurnScope {
+            override val snapshotIndex: Int = snapshotIndex
+            override val settings: KodexAgentSettings = settings
 
-            suspend fun acceptResponseEvent(event: ResponsesStreamEvent) {
-                when (event) {
-                    is ResponsesStreamEvent.OutputItemAdded -> {
-                        val next = StreamingOutput(event.outputIndex, event.item)
-                        streamingOutput = next
-                        next.emit(event)
-                        state.value = next.state
-                    }
-
-                    else -> streamingOutput?.emit(event)
-                }
+            override fun startOutput(kind: AgentStreamKind): MutableSharedFlow<AgentStreamEvent> {
+                val flow = MutableSharedFlow<AgentStreamEvent>(replay = Int.MAX_VALUE)
+                state.value = kind.toRequestResponseState(flow.asSharedFlow())
+                return flow
             }
 
-            fun completeResponseOutput(outputIndex: Long) {
-                if (streamingOutput?.outputIndex == outputIndex) {
-                    streamingOutput = null
+            override fun finishOutput() {
+                if (state.value is KodexAgentStateValue.RequestResponse) {
                     state.value = KodexAgentStateValue.RequestResponse.Started
                 }
             }
 
-            val settings = storage.getSettingsAt(snapshotIndex)
-            val messageWindow = storage.activeMessageWindowAt(snapshotIndex)
-            val durableInput = modelHistory(messageWindow)
-            val contextPrefix = contextPrefixResolver.resolve(settings, storage.agentId).render()
-            val threadId = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { fallbackThreadId } }
-            val windowId = settings.codexRequestWindowId(threadId)
-            client.createResponse(
-                model = settings.model,
-                input = contextPrefix + durableInput,
-                instructions = settings.instructions,
-                store = false,
-                previousResponseId = settings.previousResponseId,
-                tools = toolSpecs,
-                toolChoice = settings.toolChoice,
-                parallelToolCalls = settings.parallelToolCalls,
-                reasoning = settings.reasoning,
-                include = settings.include,
-                serviceTier = settings.serviceTier,
-                promptCacheKey = settings.promptCacheKey ?: threadId,
-                text = settings.text,
-                installationId = settings.installationId,
-                sessionId = settings.sessionId,
-                threadId = threadId,
-                turnId = settings.turnId,
-                windowId = windowId,
-                threadSource = "user",
-                turnTrigger = "user",
-                turnState = settings.turnState,
-                onResponseHeaders = { headers ->
-                    val failure = headers.failure
-                    if (failure != null) {
-                        lastResponseFailure = failure
-                    } else {
-                        responseHeaders = headers
-                    }
-                    try {
-                        headers.turnState?.let { value ->
-                            appendTurnStateIfAbsent(settings.turnId, value)
+            override suspend fun commitInFlight(commits: List<AgentCommit>): Int =
+                writeResponseResult {
+                    val idx = storage.commit(commits, now())
+                    latestIndex.value = idx
+                    idx
+                }
+
+            override suspend fun updateSettingsInFlight(
+                transform: (KodexAgentSettings) -> KodexAgentSettings,
+            ): Int? = writeResponseResult {
+                val current = storage.getSettingsAt(storage.latestIndex())
+                val updated = transform(current)
+                if (updated == current) return@writeResponseResult null
+                val idx = storage.commit(listOf(updated), now())
+                latestIndex.value = idx
+                idx
+            }
+        }
+        return try {
+            turnScope.block()
+        } finally {
+            finishRequestResponse()
+        }
+    }
+
+    @OptIn(ExperimentalUuidApi::class)
+    override suspend fun withCompactingTurn(
+        produceCheckpoint: suspend (snapshotIndex: Int, settings: KodexAgentSettings) -> CompactionCheckpoint,
+    ): Int {
+        val snapshot = startCompaction()
+        return try {
+            val checkpoint = produceCheckpoint(snapshot.index, snapshot.settings)
+            writeMutex.withLock {
+                check(state.value == KodexAgentStateValue.Compacting) {
+                    "Compaction ownership was lost before its result was committed."
+                }
+                val currentLatest = storage.latestIndex()
+                val index = storage.appendCompaction(
+                    output = checkpoint,
+                    timestamp = now(),
+                    nextWindowId = Uuid.generateV7().toString(),
+                    previousSettings = storage.getSettingsAt(currentLatest),
+                )
+                latestIndex.value = index
+                index
+            }
+        } finally {
+            finishCompaction()
+        }
+    }
+
+    override suspend fun requestResponseApi(): RequestFinish {
+        var terminalReason: RequestFinish? = null
+        var responseHeaders: OpenAiResponseHeaders? = null
+        var observedResponseId: String? = null
+        lastResponseFailure = null
+
+        withStreamingTurn {
+            val responsesRunner = requireNotNull(settings.runner as? AgentRunnerSettings.Responses) {
+                "requestResponseApi() requires a Responses runner, got ${settings.runner::class.simpleName}."
+            }
+            try {
+                var activeOutputIndex: Long? = null
+                var activeFlow: MutableSharedFlow<AgentStreamEvent>? = null
+                var activeToolKey: String? = null
+                var completed: PendingResponseMetadata? = null
+                val outputEstimate = ResponseOutputEstimate()
+
+                suspend fun acceptResponseEvent(event: ResponsesStreamEvent) {
+                    when (event) {
+                        is ResponsesStreamEvent.OutputItemAdded -> {
+                            activeOutputIndex = event.outputIndex
+                            activeToolKey = event.item.streamingToolInputKey()
+                            val flow = startOutput(event.item.toAgentStreamKind())
+                            activeFlow = flow
+                            for (mapped in event.toAgentStreamEvents(activeToolKey)) {
+                                flow.emit(mapped)
+                            }
                         }
-                    } catch (failure: CancellationException) {
-                        throw failure
-                    } catch (failure: Throwable) {
-                        throw IllegalStateException(
-                            "Unable to persist the Responses turn state.",
-                            failure,
-                        )
-                    }
-                },
-            ).withReadObservations().collect { observed ->
-                val event = observed.event
-                if (event is ResponsesStreamEvent.Created || event is ResponsesStreamEvent.InProgress) {
-                    lastResponseFailure = event.toFailureDiagnostic()?.copy(
-                        httpStatus = responseHeaders?.httpStatus,
-                        requestId = responseHeaders?.requestId?.takeIf { it.isNotEmpty() },
-                    )
-                }
-                val responseId = when (event) {
-                    is ResponsesStreamEvent.Metadata -> event.responseId
-                    is ResponsesStreamEvent.Created -> event.response.id
-                    is ResponsesStreamEvent.InProgress -> event.response.id
-                    is ResponsesStreamEvent.Completed -> event.response.id
-                    is ResponsesStreamEvent.Failed -> event.response.id
-                    is ResponsesStreamEvent.Incomplete -> event.response.id
-                    else -> null
-                }
-                if (!responseId.isNullOrEmpty() && responseId != observedResponseId) {
-                    observedResponseId = responseId
-                }
-                val moderationReason = event.explicitModerationReason()
-                if (moderationReason != null) {
-                    lastResponseFailure = (event.toFailureDiagnostic() ?: OpenAiFailureDiagnostic(
-                        OpenAiFailureTermination.ModerationBlocked,
-                    )).copy(
-                        termination = OpenAiFailureTermination.ModerationBlocked,
-                        httpStatus = responseHeaders?.httpStatus,
-                        reason = moderationReason,
-                        requestId = responseHeaders?.requestId?.takeIf { it.isNotEmpty() },
-                        responseId = observedResponseId,
-                    )
-                    throw OpenAiModerationBlockedException(
-                        moderationReason,
-                        httpStatus = responseHeaders?.httpStatus,
-                        requestId = responseHeaders?.requestId?.takeIf { it.isNotEmpty() },
-                        responseId = observedResponseId,
-                        diagnostic = lastResponseFailure,
-                    )
-                }
-                if (event !is ResponsesStreamEvent.OutputItemDone) {
-                    acceptResponseEvent(event)
-                }
-                outputEstimate.observe(event)
-                when (event) {
-                    is ResponsesStreamEvent.OutputItemDone -> {
-                        val historyItem = event.item as? ResponseItem.HistoryItem
-                        if (historyItem != null) {
-                            writeResponseResult {
-                                appendResponseHistoryItem(historyItem, now())
+
+                        else -> {
+                            val flow = activeFlow ?: return
+                            for (mapped in event.toAgentStreamEvents(activeToolKey)) {
+                                flow.emit(mapped)
                             }
                         }
                     }
+                }
 
-                    is ResponsesStreamEvent.Completed -> {
-                        if (terminalReason != null) return@collect
-                        lastResponseFailure = null
-                        writeResponseResult { storage.requireNoPendingServerToolSearch() }
-                        val reportedOutputTokens = event.response.usage?.outputTokens ?: observed.completion?.reportedOutputTokens
-                        completed = PendingResponseMetadata(
-                            event.response,
-                            observed.completion,
-                            reportedOutputTokens ?: outputEstimate.estimatedTokens(event.response),
-                        )
-                        terminalReason = if (event.response.endTurn == false) {
-                            RequestFinish.Continue
+                fun completeResponseOutput(outputIndex: Long) {
+                    if (activeOutputIndex == outputIndex) {
+                        activeOutputIndex = null
+                        activeFlow = null
+                        activeToolKey = null
+                        finishOutput()
+                    }
+                }
+
+                val messageWindow = storage.activeMessageWindowAt(snapshotIndex)
+                val durableInput = modelHistory(messageWindow)
+                val contextPrefix = contextPrefixResolver.resolve(settings, storage.agentId).render()
+                val threadId = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { fallbackThreadId } }
+                val windowId = settings.codexRequestWindowId(threadId)
+                val resolvedTarget = resolveProviderOrNull(responsesRunner.providerId)?.target
+                client.createResponse(
+                    model = responsesRunner.model,
+                    input = contextPrefix + durableInput,
+                    instructions = settings.instructions,
+                    store = false,
+                    previousResponseId = responsesRunner.previousResponseId,
+                    tools = toolSpecs,
+                    toolChoice = responsesRunner.toolChoice,
+                    parallelToolCalls = responsesRunner.parallelToolCalls,
+                    reasoning = responsesRunner.reasoning,
+                    include = responsesRunner.include,
+                    serviceTier = responsesRunner.serviceTier,
+                    promptCacheKey = responsesRunner.promptCacheKey ?: threadId,
+                    text = responsesRunner.text,
+                    installationId = responsesRunner.installationId,
+                    sessionId = responsesRunner.sessionId,
+                    threadId = threadId,
+                    turnId = settings.turnId,
+                    windowId = windowId,
+                    threadSource = "user",
+                    turnTrigger = "user",
+                    turnState = responsesRunner.turnState,
+                    target = resolvedTarget,
+                    onResponseHeaders = { headers ->
+                        val failure = headers.failure
+                        if (failure != null) {
+                            lastResponseFailure = failure
                         } else {
-                            RequestFinish.Finish
+                            responseHeaders = headers
                         }
-                    }
-
-                    is ResponsesStreamEvent.Failed -> {
+                        try {
+                            headers.turnState?.let { value ->
+                                appendTurnStateIfAbsent(settings.turnId, value)
+                            }
+                        } catch (failure: CancellationException) {
+                            throw failure
+                        } catch (failure: Throwable) {
+                            throw IllegalStateException(
+                                "Unable to persist the Responses turn state.",
+                                failure,
+                            )
+                        }
+                    },
+                ).withReadObservations().collect { observed ->
+                    val event = observed.event
+                    if (event is ResponsesStreamEvent.Created || event is ResponsesStreamEvent.InProgress) {
                         lastResponseFailure = event.toFailureDiagnostic()?.copy(
                             httpStatus = responseHeaders?.httpStatus,
                             requestId = responseHeaders?.requestId?.takeIf { it.isNotEmpty() },
-                            responseId = observedResponseId,
                         )
-                        terminalReason = RequestFinish.Retryable
                     }
-
-                    is ResponsesStreamEvent.Incomplete -> {
-                        lastResponseFailure = event.toFailureDiagnostic()?.copy(
+                    val responseId = when (event) {
+                        is ResponsesStreamEvent.Metadata -> event.responseId
+                        is ResponsesStreamEvent.Created -> event.response.id
+                        is ResponsesStreamEvent.InProgress -> event.response.id
+                        is ResponsesStreamEvent.Completed -> event.response.id
+                        is ResponsesStreamEvent.Failed -> event.response.id
+                        is ResponsesStreamEvent.Incomplete -> event.response.id
+                        else -> null
+                    }
+                    if (!responseId.isNullOrEmpty() && responseId != observedResponseId) {
+                        observedResponseId = responseId
+                    }
+                    val moderationReason = event.explicitModerationReason()
+                    if (moderationReason != null) {
+                        lastResponseFailure = (event.toFailureDiagnostic() ?: OpenAiFailureDiagnostic(
+                            OpenAiFailureTermination.ModerationBlocked,
+                        )).copy(
+                            termination = OpenAiFailureTermination.ModerationBlocked,
                             httpStatus = responseHeaders?.httpStatus,
+                            reason = moderationReason,
                             requestId = responseHeaders?.requestId?.takeIf { it.isNotEmpty() },
                             responseId = observedResponseId,
                         )
-                        throw OpenAiResponseStreamIncompleteException(event.response.incompleteDetails)
+                        throw OpenAiModerationBlockedException(
+                            moderationReason,
+                            httpStatus = responseHeaders?.httpStatus,
+                            requestId = responseHeaders?.requestId?.takeIf { it.isNotEmpty() },
+                            responseId = observedResponseId,
+                            diagnostic = lastResponseFailure,
+                        )
                     }
+                    if (event !is ResponsesStreamEvent.OutputItemDone) {
+                        acceptResponseEvent(event)
+                    }
+                    outputEstimate.observe(event)
+                    when (event) {
+                        is ResponsesStreamEvent.OutputItemDone -> {
+                            val historyItem = event.item as? ResponseItem.HistoryItem
+                            if (historyItem != null) {
+                                writeResponseResult {
+                                    appendResponseHistoryItem(historyItem, now())
+                                }
+                            }
+                        }
 
-                    else -> Unit
+                        is ResponsesStreamEvent.Completed -> {
+                            if (terminalReason != null) return@collect
+                            lastResponseFailure = null
+                            writeResponseResult { storage.requireNoPendingServerToolSearch() }
+                            val reportedOutputTokens = event.response.usage?.outputTokens ?: observed.completion?.reportedOutputTokens
+                            completed = PendingResponseMetadata(
+                                event.response,
+                                observed.completion,
+                                reportedOutputTokens ?: outputEstimate.estimatedTokens(event.response),
+                            )
+                            terminalReason = if (event.response.endTurn == false) {
+                                RequestFinish.Continue
+                            } else {
+                                RequestFinish.Finish
+                            }
+                        }
+
+                        is ResponsesStreamEvent.Failed -> {
+                            lastResponseFailure = event.toFailureDiagnostic()?.copy(
+                                httpStatus = responseHeaders?.httpStatus,
+                                requestId = responseHeaders?.requestId?.takeIf { it.isNotEmpty() },
+                                responseId = observedResponseId,
+                            )
+                            terminalReason = RequestFinish.Retryable
+                        }
+
+                        is ResponsesStreamEvent.Incomplete -> {
+                            lastResponseFailure = event.toFailureDiagnostic()?.copy(
+                                httpStatus = responseHeaders?.httpStatus,
+                                requestId = responseHeaders?.requestId?.takeIf { it.isNotEmpty() },
+                                responseId = observedResponseId,
+                            )
+                            throw OpenAiResponseStreamIncompleteException(event.response.incompleteDetails)
+                        }
+
+                        else -> Unit
+                    }
+                    if (event is ResponsesStreamEvent.OutputItemDone) {
+                        acceptResponseEvent(event)
+                        completeResponseOutput(event.outputIndex)
+                    }
                 }
-                if (event is ResponsesStreamEvent.OutputItemDone) {
-                    acceptResponseEvent(event)
-                    completeResponseOutput(event.outputIndex)
-                }
-            }
-            if (lastResponseFailure == null && (terminalReason == RequestFinish.Finish || terminalReason == RequestFinish.Continue)) {
-                completed?.let { result ->
-                    // [C3/P1] Once a valid Completed terminal has been sealed, finish metadata commit
-                    // non-cancellably so late steer preemptions wait for the next safe point.
-                    withContext(NonCancellable) {
-                        writeResponseResult {
-                            appendResponseMetadata(result, responseHeaders, settings, windowId)
+                if (lastResponseFailure == null && (terminalReason == RequestFinish.Finish || terminalReason == RequestFinish.Continue)) {
+                    completed?.let { result ->
+                        withContext(NonCancellable) {
+                            writeResponseResult {
+                                appendResponseMetadata(result, responseHeaders, settings, responsesRunner, windowId)
+                            }
                         }
                     }
                 }
+            } catch (failure: OpenAiRetryableStreamException) {
+                lastResponseFailure = failure.diagnostic
+                terminalReason = RequestFinish.Retryable
             }
-        } catch (failure: OpenAiRetryableStreamException) {
-            lastResponseFailure = failure.diagnostic
-            terminalReason = RequestFinish.Retryable
-        } finally {
-            finishRequestResponse()
         }
 
         if (terminalReason == null && lastResponseFailure == null) {
@@ -440,49 +514,100 @@ private class KodexAgentStateImpl(
         return terminalReason ?: RequestFinish.Retryable
     }
 
+    override suspend fun isAutoCompactionEnabled(): Boolean {
+        val resolver = providerResolver ?: return true
+        val latest = latestIndex.value
+        if (latest < 0) return false
+        val settings = storage.getSettingsAt(latest)
+        return when (val runner = settings.runner) {
+            is AgentRunnerSettings.Responses -> {
+                val resolved = resolver(runner.providerId) ?: return false
+                resolved.compactionMode != ResponsesCompactionMode.Disabled
+            }
+            is AgentRunnerSettings.Acp -> settings.autoCompactionTokenLimit != null
+        }
+    }
+
+    private suspend fun resolveProviderOrNull(providerId: String?): ProviderExecutionTarget? {
+        val resolver = providerResolver ?: return null
+        return resolver(providerId) ?: throw ProviderUnavailableException(providerId)
+    }
+
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun compact(
         trigger: CompactionTrigger,
         reason: CompactionReason,
         phase: CompactionPhase,
-    ): Int {
-        val snapshot = startCompaction()
-        return try {
-            val messageWindow = storage.activeMessageWindowAt(snapshot.index)
-            val input = modelHistory(messageWindow)
-            val threadId = snapshot.settings.threadId.ifEmpty { snapshot.settings.firstWindowId.ifEmpty { fallbackThreadId } }
-            val windowId = snapshot.settings.codexRequestWindowId(threadId)
-            val metadata = CodexResponsesMetadata(
-                installationId = snapshot.settings.installationId,
-                sessionId = snapshot.settings.sessionId,
-                threadId = threadId,
-                turnId = snapshot.settings.turnId,
-                windowId = windowId,
-                threadSource = "user",
-                turnTrigger = "user",
-                requestKind = CodexResponsesRequestKind.Compaction(
-                    metadata = CompactionTurnMetadata(
-                        trigger = trigger,
-                        reason = reason,
-                        implementation = CompactionImplementation.ResponsesCompactionV2,
-                        phase = phase,
-                        strategy = CompactionStrategy.Memento,
+    ): Int = withCompactingTurn { snapshotIndex, snapshotSettings ->
+        val responsesRunner = requireNotNull(snapshotSettings.runner as? AgentRunnerSettings.Responses) {
+            "Default compact() requires a Responses runner; ACP compaction must use AcpBridgeTurnDriver."
+        }
+        val resolvedProvider = resolveProviderOrNull(responsesRunner.providerId)
+        val compactionMode = resolvedProvider?.compactionMode ?: ResponsesCompactionMode.RemoteV2
+        val retainedItems = storage.buildCompactionRetainedItems(upToIndex = storage.latestIndex())
+
+        when (compactionMode) {
+            ResponsesCompactionMode.Disabled -> {
+                throw IllegalStateException(
+                    "Context compaction is disabled for provider '${responsesRunner.providerId ?: "default"}'.",
+                )
+            }
+            is ResponsesCompactionMode.LocalSummary -> {
+                val summaryModel = compactionMode.summaryModel ?: responsesRunner.model
+                val plaintextCommits = readPlaintextCommitsForHandoff(storage, snapshotIndex)
+                val plaintextInput = projectPlaintextHistoryForCompaction(
+                    commits = plaintextCommits,
+                    environmentNames = registeredEnvironmentNames(),
+                )
+                val summary = requestLocalCompactionSummary(
+                    client = client,
+                    target = resolvedProvider?.target,
+                    model = summaryModel,
+                    historyInput = plaintextInput,
+                )
+                StableSummaryCompaction(
+                    summary = summary,
+                    retainedItems = retainedItems,
+                )
+            }
+            ResponsesCompactionMode.RemoteV2 -> {
+                val messageWindow = storage.activeMessageWindowAt(snapshotIndex)
+                val input = modelHistory(messageWindow)
+                val threadId = snapshotSettings.threadId.ifEmpty { snapshotSettings.firstWindowId.ifEmpty { fallbackThreadId } }
+                val windowId = snapshotSettings.codexRequestWindowId(threadId)
+                val metadata = CodexResponsesMetadata(
+                    installationId = responsesRunner.installationId,
+                    sessionId = responsesRunner.sessionId,
+                    threadId = threadId,
+                    turnId = snapshotSettings.turnId,
+                    windowId = windowId,
+                    threadSource = "user",
+                    turnTrigger = "user",
+                    requestKind = CodexResponsesRequestKind.Compaction(
+                        metadata = CompactionTurnMetadata(
+                            trigger = trigger,
+                            reason = reason,
+                            implementation = CompactionImplementation.ResponsesCompactionV2,
+                            phase = phase,
+                            strategy = CompactionStrategy.Memento,
+                        ),
                     ),
-                ),
-            )
-            val clientMetadata = metadata.toCodexClientMetadata()
-            val result = client.createRemoteCompactionV2Response(
-                request = snapshot.settings.toResponsesApiRequest(
-                    input = input + ResponseItem.CompactionTrigger,
-                    clientMetadata = clientMetadata,
-                    tools = toolSpecs,
-                ),
-            )
-            commitCompaction(
-                compactionOutput = result.compactionOutput,
-            )
-        } finally {
-            finishCompaction()
+                )
+                val clientMetadata = metadata.toCodexClientMetadata()
+                val result = client.createRemoteCompactionV2Response(
+                    request = snapshotSettings.toResponsesApiRequest(
+                        input = input + ResponseItem.CompactionTrigger,
+                        clientMetadata = clientMetadata,
+                        tools = toolSpecs,
+                    ),
+                    target = resolvedProvider?.target,
+                )
+                StableContextCompaction(
+                    id = result.compactionOutput.id,
+                    encryptedContent = result.compactionOutput.encryptedContent,
+                    retainedItems = retainedItems,
+                )
+            }
         }
     }
 
@@ -511,7 +636,7 @@ private class KodexAgentStateImpl(
         writeMutex.lock()
         try {
             val currentState = state.value
-            if (!currentState.isStable) {
+            if (!currentState.isStableState) {
                 throw KodexAgentStateInvalidTransitionException("start an atomic operation", currentState)
             }
             currentState.requireCanAppendUserMessage()
@@ -545,7 +670,6 @@ private class KodexAgentStateImpl(
             val validEvents = ArrayList<AgentCommit.Steerable>()
             for (envelope in leadingSteers) {
                 val steer = envelope.control as TurnControl.Steer
-                // Canonical epoch fence: drop stale steers from reverted epochs.
                 if (steer.targetEpoch != null && steer.targetEpoch != currentFrontier.epoch) {
                     continue
                 }
@@ -553,11 +677,9 @@ private class KodexAgentStateImpl(
                     if (event is StableAskUserEvent) {
                         val entry = committedAskUsers[event.askId]
                         if (entry == null || entry.answer?.response != event.response) {
-                            // Provisional/rolled-back AskUser event not matching committed AskUserSnapshot.
                             continue
                         }
                         if (!deliveredAskIds.add(event.askId)) {
-                            // Already durably committed (e.g. crash between commit and LREM).
                             continue
                         }
                     }
@@ -579,8 +701,7 @@ private class KodexAgentStateImpl(
                         event is StableAskUserEvent ||
                         event is StableScheduleEvent ||
                         event is StableSubagentCompletedEvent ||
-                        event is StableTerminalExitedEvent ||
-                        event is StableAcpSessionStoppedEvent
+                        event is StableTerminalExitedEvent
                     val startsNewTurn = isUserTurnInput && previousMessageStartsNewTurn
                     val commits = buildList<AgentCommit> {
                         if (startsNewTurn) {
@@ -598,7 +719,6 @@ private class KodexAgentStateImpl(
                         else -> previousMessageStartsNewTurn
                     }
                 }
-                // Remove consumed steer controls from TurnStore ONLY after durable commits succeed.
                 turnStore.removeControlsBatch(turnAgentId, leadingSteers.map { it.raw })
                 val index = storage.latestIndex()
                 latestIndex.value = index
@@ -653,6 +773,44 @@ private class KodexAgentStateImpl(
         }
     }
 
+    override suspend fun healOrphanedPendingRecords(
+        message: String,
+        includeAwaits: Boolean,
+        onCommitted: (Int) -> Unit,
+    ): Int =
+        mutate(
+            validate = {},
+            inFlight = KodexAgentStateValue.ExternalWrite,
+            resyncOnSuccess = true,
+        ) {
+            var currentIndex = storage.latestIndex()
+            if (currentIndex < 0) return@mutate currentIndex
+            val currentRecords = storage.unstableEventsAt(currentIndex)
+            val orphaned = if (includeAwaits) currentRecords else currentRecords.filter { it !is PendingAwait }
+            if (orphaned.isEmpty()) return@mutate currentIndex
+
+            val remaining = currentRecords.toMutableList()
+            for (record in orphaned) {
+                remaining.remove(record)
+                val commits: List<AgentCommit> = when (record) {
+                    is PendingToolCall -> listOf(
+                        record.toFailedToolEvent(message),
+                        UnstableSnapshot(remaining.toList()),
+                    )
+                    is PendingAcpToolCall -> listOf(
+                        record.toFailedStableToolCall(message),
+                        UnstableSnapshot(remaining.toList()),
+                    )
+                    is PendingServerToolSearch -> listOf(
+                        UnstableSnapshot(remaining.toList()),
+                    )
+                }
+                currentIndex = storage.commit(commits, now())
+                onCommitted(currentIndex)
+            }
+            currentIndex
+        }
+
     override suspend fun updateSettings(settings: KodexAgentSettings): Int =
         writeMutex.withLock {
             appendSettings(settings)
@@ -664,14 +822,95 @@ private class KodexAgentStateImpl(
     ): Boolean = writeMutex.withLock {
         val current = storage.getSettingsAt(storage.latestIndex())
         if (current != expect) return@withLock false
-        if (current != update) appendSettings(update)
+        if (current == update) return@withLock true
+        require(
+            expect.environmentId == update.environmentId &&
+                expect.cwd == update.cwd &&
+                expect.runner == update.runner,
+        ) {
+            "Use reconfigureAgentExecution to change environmentId, cwd, or runner."
+        }
+        appendSettings(update)
         true
+    }
+
+    @OptIn(ExperimentalUuidApi::class)
+    override suspend fun reconfigureExecution(
+        expectNonce: Long?,
+        targetEnvironmentId: String,
+        targetCwd: String,
+        targetRunner: AgentRunnerSettings,
+        advanceWindow: Boolean,
+        checkpoint: CompactionCheckpoint?,
+    ): ReconfigureExecutionResult = writeMutex.withLock {
+        val currentState = state.value
+        if (!currentState.isStableState || currentState is KodexAgentStateValue.ToolPending) {
+            throw KodexAgentStateInvalidTransitionException("reconfigure agent execution", currentState)
+        }
+        val frontier = storage.currentFrontier()
+        require(frontier.latestIndex >= 0) { "Execution reconfiguration requires an initialized agent." }
+        if (expectNonce != null && frontier.epoch != expectNonce) {
+            return@withLock ReconfigureExecutionResult(
+                matched = false,
+                committedIndex = frontier.latestIndex,
+                settings = storage.getSettingsAt(frontier.latestIndex),
+            )
+        }
+        val hasUnansweredAsk = storage.getAskUsersAt(frontier.latestIndex).any { it.answer == null }
+        require(!hasUnansweredAsk) { "Cannot reconfigure agent execution while an ask_user question is unanswered." }
+
+        val current = storage.getSettingsAt(frontier.latestIndex)
+        val normalizedRunner = if (advanceWindow) {
+            when (targetRunner) {
+                is AgentRunnerSettings.Responses -> targetRunner.copy(turnState = null, previousResponseId = null)
+                is AgentRunnerSettings.Acp -> targetRunner.copy(externalSessionId = null)
+            }
+        } else {
+            targetRunner
+        }
+        val nextSettings = if (advanceWindow) {
+            current.copy(
+                environmentId = targetEnvironmentId,
+                cwd = targetCwd,
+                runner = normalizedRunner,
+                windowNumber = current.windowNumber + 1,
+                previousWindowId = current.windowId,
+                windowId = Uuid.generateV7().toString(),
+            )
+        } else {
+            current.copy(
+                environmentId = targetEnvironmentId,
+                cwd = targetCwd,
+                runner = normalizedRunner,
+            )
+        }
+        if (nextSettings == current && checkpoint == null) {
+            return@withLock ReconfigureExecutionResult(
+                matched = true,
+                committedIndex = frontier.latestIndex,
+                settings = current,
+            )
+        }
+        val commits = buildList<AgentCommit> {
+            if (checkpoint != null) add(checkpoint)
+            add(nextSettings)
+            if (checkpoint != null || advanceWindow) add(LlmRequestMeta.Compaction(0L))
+        }
+        val committed = storage.commit(commits, now())
+        latestIndex.value = committed
+        state.value = storage.stateAt(committed)
+        ReconfigureExecutionResult(
+            matched = true,
+            committedIndex = committed,
+            settings = nextSettings,
+        )
     }
 
     override suspend fun createAskUser(
         questions: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
     ): AskUserEntry = writeMutex.withLock {
-        val created = storage.createAskUser(questions, now())
+        val created = storage.createAskUser(questions, now(), deliveryMode)
         latestIndex.value = storage.latestIndex()
         created
     }
@@ -683,8 +922,10 @@ private class KodexAgentStateImpl(
     ): AskUserEntry = writeMutex.withLock {
         val frontier = storage.currentFrontier()
         require(frontier.latestIndex >= 0) { "Answering ask_user requires an initialized timeline." }
-        val existing = storage.getAskUsersAt(frontier.latestIndex).firstOrNull { it.askId == askId }
-            ?: throw AskUserEntryNotFound(askId)
+        val existingList = storage.getAskUsersAt(frontier.latestIndex)
+        val entryIndex = existingList.indexOfFirst { it.askId == askId }
+        if (entryIndex < 0) throw AskUserEntryNotFound(askId)
+        val existing = existingList[entryIndex]
         if (existing.answer != null) {
             throw AskUserAlreadyAnswered(askId)
         }
@@ -693,21 +934,44 @@ private class KodexAgentStateImpl(
             arguments = existing.questions,
             response = response,
         )
-        // Idempotently enqueue into persistent Redis Turn.controls FIRST (if Redis fails, throws before mutating PG).
-        turnStore.enqueueControl(
-            agentId = turnAgentId,
-            control = TurnControl.Steer(
-                commandId = "ask-user:${turnAgentId.value}:${frontier.epoch}:${askId.value}",
-                targetEpoch = frontier.epoch,
-                events = listOf(askEvent),
-            ),
-        )
-        val answered = storage.answerAskUser(askId, response, now())
-        latestIndex.value = storage.latestIndex()
-        answered
+        when (existing.deliveryMode) {
+            AskUserDeliveryMode.SteerTurn -> {
+                turnStore.enqueueControl(
+                    agentId = turnAgentId,
+                    control = TurnControl.Steer(
+                        commandId = "ask-user:${turnAgentId.value}:${frontier.epoch}:${askId.value}",
+                        targetEpoch = frontier.epoch,
+                        events = listOf(askEvent),
+                    ),
+                )
+                val answered = storage.answerAskUser(askId, response, now())
+                latestIndex.value = storage.latestIndex()
+                answered
+            }
+
+            AskUserDeliveryMode.SynchronousCli -> {
+                // Persist AskUserSnapshot + StableAskUserEvent atomically without preempting the active turn.
+                val timestamp = now()
+                val answered = existing.copy(
+                    answer = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer(
+                        response = response,
+                        answeredAt = timestamp,
+                    ),
+                )
+                val updatedEntries = existingList.toMutableList().apply { set(entryIndex, answered) }
+                val index = storage.commit(
+                    listOf(
+                        io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot(updatedEntries),
+                        askEvent,
+                    ),
+                    timestamp,
+                )
+                latestIndex.value = index
+                answered
+            }
+        }
     }
 
-    /** Caller holds [writeMutex], just as for the unconditional settings write. */
     private suspend fun appendSettings(settings: KodexAgentSettings): Int {
         require(storage.latestIndex() >= 0) { "Settings updates require an existing state index." }
         val index = storage.commit(listOf(settings), now())
@@ -803,12 +1067,13 @@ private class KodexAgentStateImpl(
     ) {
         writeResponseResult {
             val latestSettings = storage.getSettingsAt(storage.latestIndex())
-            if (latestSettings.turnId != turnId || latestSettings.turnState != null) {
+            val responsesRunner = latestSettings.runner as? AgentRunnerSettings.Responses ?: return@writeResponseResult
+            if (latestSettings.turnId != turnId || responsesRunner.turnState != null) {
                 return@writeResponseResult
             }
             val index = storage.commit(
                 listOf(
-                    latestSettings.copy(turnState = turnState),
+                    latestSettings.copy(runner = responsesRunner.copy(turnState = turnState)),
                 ),
                 now(),
             )
@@ -820,6 +1085,7 @@ private class KodexAgentStateImpl(
         result: PendingResponseMetadata,
         responseHeaders: OpenAiResponseHeaders?,
         settings: KodexAgentSettings,
+        responsesRunner: AgentRunnerSettings.Responses,
         requestWindowId: String,
     ) {
         val response = result.response
@@ -827,13 +1093,11 @@ private class KodexAgentStateImpl(
         val elapsedNanoseconds = result.observation?.elapsed?.inWholeNanoseconds?.takeIf { it in 1L until Long.MAX_VALUE }
         val outputTokens = result.outputTokens?.takeIf { it >= 0 }
         if (elapsedNanoseconds == null || outputTokens == null) {
-            // Keep an independently reported context count without fabricating a response measurement.
             if (reportedTotalTokens != null) {
-                latestIndex.value = storage.commit(listOf(LlmRequestMeta.Legacy(reportedTotalTokens)), now())
+                latestIndex.value = storage.commit(listOf(LlmRequestMeta.Usage(reportedTotalTokens)), now())
             }
             return
         }
-        // If the provider reported no total, preserve the last visible context budget unchanged.
         val contextTokens = reportedTotalTokens ?: storage.getLlmRequestMetaAtOrNull(storage.latestIndex())?.totalTokens ?: 0L
         val index = storage.commit(
             listOf(
@@ -845,16 +1109,16 @@ private class KodexAgentStateImpl(
                     diagnostics = TokenCountDiagnostics(
                         turnId = settings.turnId,
                         windowId = requestWindowId,
-                        requestedModel = settings.model.value,
-                        requestedReasoningEffort = settings.reasoning.effort.wireName,
-                        requestedServiceTier = settings.serviceTier.requestValue,
+                        requestedModel = responsesRunner.model.value,
+                        requestedReasoningEffort = responsesRunner.reasoning.effort.wireName,
+                        requestedServiceTier = responsesRunner.serviceTier.requestValue,
                         responseId = response.id,
                         requestId = responseHeaders?.requestId,
                         model = response.model,
                         serviceTier = response.serviceTier,
-                        turnStateSent = settings.turnState != null,
+                        turnStateSent = responsesRunner.turnState != null,
                         turnStateReceived = responseHeaders?.turnState != null,
-                        turnStateAdopted = responseHeaders?.turnState != null && settings.turnState == null,
+                        turnStateAdopted = responseHeaders?.turnState != null && responsesRunner.turnState == null,
                     ),
                 ),
             ),
@@ -869,20 +1133,6 @@ private class KodexAgentStateImpl(
         val outputTokens: Long?,
     )
 
-    private class StreamingOutput(
-        val outputIndex: Long,
-        item: ResponseItem,
-    ) {
-        private val mutableEvents = MutableSharedFlow<ResponsesStreamEvent>(replay = Int.MAX_VALUE)
-        val events = mutableEvents.asSharedFlow()
-        val state: KodexAgentStateValue.RequestResponse = item.toRequestResponse(events)
-
-        suspend fun emit(event: ResponsesStreamEvent) {
-            mutableEvents.emit(event)
-        }
-
-    }
-
     private data class CompactionSnapshot(
         val index: Int,
         val settings: KodexAgentSettings,
@@ -891,11 +1141,8 @@ private class KodexAgentStateImpl(
     private suspend fun startCompaction(): CompactionSnapshot =
         writeMutex.withLock {
             val currentState = state.value
-            if (!currentState.isStable) {
-                throw KodexAgentStateInvalidTransitionException(
-                    "start an atomic operation",
-                    currentState,
-                )
+            if (!currentState.isStableState) {
+                throw KodexAgentStateInvalidTransitionException("start an atomic operation", currentState)
             }
             currentState.requireCanCompact()
             val index = storage.latestIndex()
@@ -907,32 +1154,6 @@ private class KodexAgentStateImpl(
             )
         }
 
-    @OptIn(ExperimentalUuidApi::class)
-    private suspend fun commitCompaction(
-        compactionOutput: ResponseItem.Compaction,
-    ): Int = writeMutex.withLock {
-        check(state.value == KodexAgentStateValue.Compacting) {
-            "Compaction ownership was lost before its result was committed."
-        }
-        val currentLatest = storage.latestIndex()
-        val retainedItems = storage.buildCompactionRetainedItems(
-            upToIndex = currentLatest,
-        )
-        val output = StableContextCompaction(
-            id = compactionOutput.id,
-            encryptedContent = compactionOutput.encryptedContent,
-            retainedItems = retainedItems,
-        )
-        val index = storage.appendCompaction(
-            output = output,
-            timestamp = now(),
-            nextWindowId = Uuid.generateV7().toString(),
-            previousSettings = storage.getSettingsAt(currentLatest),
-        )
-        latestIndex.value = index
-        index
-    }
-
     private suspend fun finishCompaction() {
         withContext(NonCancellable) {
             writeMutex.withLock {
@@ -943,17 +1164,19 @@ private class KodexAgentStateImpl(
         }
     }
 
-    private suspend fun startRequestResponse(): Int =
+    private suspend fun startStreamingTurn(allowEmpty: Boolean): Pair<Int, KodexAgentSettings> =
         writeMutex.withLock {
             val currentState = state.value
-            if (!currentState.isStable) {
+            if (!currentState.isStableState) {
                 throw KodexAgentStateInvalidTransitionException("start an atomic operation", currentState)
             }
-            currentState.requireCanRequestResponseApi()
+            if (!allowEmpty || currentState != KodexAgentStateValue.Empty) {
+                currentState.requireCanRequestResponseApi()
+            }
             val snapshotIndex = storage.latestIndex()
-            check(snapshotIndex >= 0) { "Cannot request a response without initial state." }
+            check(snapshotIndex >= 0) { "Cannot start a turn without initial state." }
             state.value = KodexAgentStateValue.RequestResponse.Started
-            snapshotIndex
+            snapshotIndex to storage.getSettingsAt(snapshotIndex)
         }
 
     private suspend inline fun <T> writeResponseResult(block: () -> T): T =
@@ -984,7 +1207,7 @@ private class KodexAgentStateImpl(
         writeMutex.lock()
         try {
             val currentState = state.value
-            if (!currentState.isStable) {
+            if (!currentState.isStableState) {
                 throw KodexAgentStateInvalidTransitionException("start an atomic operation", currentState)
             }
             validate(currentState)
@@ -1007,20 +1230,15 @@ private class KodexAgentStateImpl(
     }
 }
 
-private val KodexAgentStateValue.isStable: Boolean
-    get() = when (this) {
-        KodexAgentStateValue.Empty,
-        KodexAgentStateValue.UserMessage,
-        KodexAgentStateValue.AssistantMessage,
-        is KodexAgentStateValue.ToolPending,
-        KodexAgentStateValue.ToolCompleted,
-        -> true
-
-        KodexAgentStateValue.ExternalWrite,
-        is KodexAgentStateValue.RequestResponse,
-        KodexAgentStateValue.Compacting,
-        -> false
-    }
+private fun AgentStreamKind.toRequestResponseState(
+    events: SharedFlow<AgentStreamEvent>,
+): KodexAgentStateValue.RequestResponse = when (this) {
+    AgentStreamKind.Message -> KodexAgentStateValue.RequestResponse.Message(events)
+    AgentStreamKind.AgentMessage -> KodexAgentStateValue.RequestResponse.AgentMessage(events)
+    AgentStreamKind.Reasoning -> KodexAgentStateValue.RequestResponse.Reasoning(events)
+    AgentStreamKind.ToolCall -> KodexAgentStateValue.RequestResponse.ToolCall(events)
+    AgentStreamKind.Unknown -> KodexAgentStateValue.RequestResponse.Unknown(events)
+}
 
 private fun KodexAgentStateValue.requireCanRequestResponseApi() {
     if (!canRequestResponseApi) {
@@ -1044,24 +1262,13 @@ private fun KodexAgentStateValue.requireToolPending(): KodexAgentStateValue.Tool
     this as? KodexAgentStateValue.ToolPending
         ?: throw KodexAgentStateInvalidTransitionException("complete tool calls", this)
 
-private val StableStateByCommitType: Map<AgentCommitType, KodexAgentStateValue> = buildMap {
-    for (type in listOf(
-        AgentCommitType.UserMessage, AgentCommitType.AgentMessage, AgentCommitType.EventAskUser,
-        AgentCommitType.EventSchedule, AgentCommitType.EventSubagentCompleted, AgentCommitType.EventTerminalExited,
-        AgentCommitType.EventAcpSessionStopped,
-    )) put(type, KodexAgentStateValue.UserMessage)
-    for (type in listOf(
-        AgentCommitType.AssistantMessageCommentary, AgentCommitType.AssistantMessageFinal,
-    )) put(type, KodexAgentStateValue.AssistantMessage)
-    for (type in listOf(
-        AgentCommitType.ToolAwaitEvent, AgentCommitType.PlanUpdate, AgentCommitType.ToolCommandExecution,
-        AgentCommitType.ToolPatch, AgentCommitType.ToolReadMedia, AgentCommitType.ToolInvalidCall,
-        AgentCommitType.ToolServerSearch, AgentCommitType.ToolHostedWebSearch, AgentCommitType.ToolHostedImageGeneration,
-        AgentCommitType.ToolJson, AgentCommitType.ToolText, AgentCommitType.ToolCustom,
-    )) put(type, KodexAgentStateValue.ToolCompleted)
+private fun StableCommitPhase.toAgentStateValue(): KodexAgentStateValue = when (this) {
+    StableCommitPhase.UserMessage -> KodexAgentStateValue.UserMessage
+    StableCommitPhase.AssistantMessage -> KodexAgentStateValue.AssistantMessage
+    StableCommitPhase.ToolCompleted -> KodexAgentStateValue.ToolCompleted
 }
 
-/** Pending work takes precedence; otherwise recover the latest stable phase from history. */
+/** Pending work takes precedence; otherwise recover the latest stable phase via canonical [AgentCommitType.toStableCommitPhase]. */
 private suspend fun KodexAgentStorage.stateAt(index: Int): KodexAgentStateValue {
     if (index < 0) {
         return KodexAgentStateValue.Empty
@@ -1072,11 +1279,11 @@ private suspend fun KodexAgentStorage.stateAt(index: Int): KodexAgentStateValue 
         return KodexAgentStateValue.ToolPending(pending)
     }
 
-    val lastType = getLastCommitsIn(0..index, StableStateByCommitType.keys, limit = 1)
+    val lastType = getLastCommitsIn(0..index, AgentCommitType.StatePhaseCommitTypes, limit = 1)
         .lastOrNull()
         ?.commit
         ?.commitType
-    return lastType?.let(StableStateByCommitType::get) ?: KodexAgentStateValue.Empty
+    return lastType?.toStableCommitPhase()?.toAgentStateValue() ?: KodexAgentStateValue.Empty
 }
 
 private fun List<PendingToolCall>.requireEvent(callId: String): PendingToolCall =
@@ -1090,9 +1297,8 @@ private fun PendingToolCall.matchesCompletedTool(completed: AgentCommit.Complete
         is PendingPatch -> completed is StablePatch
         is PendingReadMedia -> completed is StableReadMedia
         is PendingAwait -> completed is StableAwait
+        is PendingSetCwd -> completed is StableSetCwd
         is PendingInvalidToolCall -> completed is StableInvalidToolCall
-        is PendingCustomToolCall -> completed is StableCustomTool
-        is PendingFunctionToolCall -> completed is StableJsonTool || completed is StableTextTool
     }
 
 private suspend fun KodexAgentStorage.unstableWithoutPendingToolCall(
@@ -1118,7 +1324,7 @@ private suspend fun KodexAgentStorage.startsNewTurnAfter(index: Int): Boolean {
         .lastOrNull()
         ?.commit
         ?.commitType
-    return last == AgentCommitType.AssistantMessageFinal
+    return last in AgentCommitType.TurnTerminalTypes
 }
 
 private suspend fun KodexAgentStorage.requireNoPendingServerToolSearch() {
@@ -1175,26 +1381,6 @@ private fun toolPendingState(events: List<PendingToolCall>): KodexAgentStateValu
         KodexAgentStateValue.ToolCompleted
     } else {
         KodexAgentStateValue.ToolPending(events)
-    }
-}
-
-private fun ResponseItem.toRequestResponse(
-    events: SharedFlow<ResponsesStreamEvent>,
-): KodexAgentStateValue.RequestResponse {
-    return when (this) {
-        is ResponseItem.Message -> KodexAgentStateValue.RequestResponse.Message(events)
-        is ResponseItem.AgentMessage -> KodexAgentStateValue.RequestResponse.AgentMessage(events)
-        is ResponseItem.Reasoning -> KodexAgentStateValue.RequestResponse.Reasoning(events)
-        is ResponseItem.ToolCall,
-        is ResponseItem.ToolCallOutput,
-        is ResponseItem.LocalShellCall,
-        is ResponseItem.ServerToolSearchCall,
-        is ResponseItem.ServerToolSearchOutput,
-        is ResponseItem.WebSearchCall,
-        is ResponseItem.ImageGenerationCall,
-        -> KodexAgentStateValue.RequestResponse.ToolCall(events)
-
-        else -> KodexAgentStateValue.RequestResponse.Unknown(events)
     }
 }
 

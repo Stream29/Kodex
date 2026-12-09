@@ -1,8 +1,12 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
@@ -17,12 +21,16 @@ import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDependencies
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
+import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceSyncState
-import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.cli.agent.createHistoryIndexViewModel
 import io.github.stream29.kodex.cli.agent.createRequestUserInputViewModel
 import io.github.stream29.kodex.cli.history.AgentHistorySource
@@ -35,12 +43,13 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
@@ -59,11 +68,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.io.files.Path
+
+private val unloadedAcpClients: StateFlow<List<AcpClientConfig>?> = MutableStateFlow<List<AcpClientConfig>?>(null).asStateFlow()
 
 internal fun createRpcAgentViewModel(
     binding: RpcSessionBinding,
@@ -72,6 +84,8 @@ internal fun createRpcAgentViewModel(
     reportUnhandledError: (Throwable) -> Unit,
     environmentId: StateFlow<String> = defaultAgentEnvironmentIdState(),
     environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
+    providerCatalog: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
+    acpClients: StateFlow<List<AcpClientConfig>?> = unloadedAcpClients,
     initialWorkspace: AgentWorkspaceSnapshot? = null,
     onWorkspaceUpdated: (AgentWorkspaceSnapshot) -> Unit = {},
     workspaceSyncState: StateFlow<AgentWorkspaceSyncState> = defaultAgentWorkspaceSyncState(),
@@ -85,6 +99,8 @@ internal fun createRpcAgentViewModel(
     reportUnhandledError = reportUnhandledError,
     environmentId = environmentId,
     environments = environments,
+    providerCatalog = providerCatalog,
+    acpClients = acpClients,
     initialWorkspace = initialWorkspace,
     onWorkspaceUpdated = onWorkspaceUpdated,
     workspaceSyncState = workspaceSyncState,
@@ -101,6 +117,8 @@ internal class RpcAgentViewModel(
     private val reportUnhandledError: (Throwable) -> Unit,
     override val environmentId: StateFlow<String> = defaultAgentEnvironmentIdState(),
     private val environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
+    override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
+    internal val acpClients: StateFlow<List<AcpClientConfig>?> = unloadedAcpClients,
     initialWorkspace: AgentWorkspaceSnapshot? = null,
     private val onWorkspaceUpdated: (AgentWorkspaceSnapshot) -> Unit = {},
     override val workspaceSyncState: StateFlow<AgentWorkspaceSyncState> = defaultAgentWorkspaceSyncState(),
@@ -158,15 +176,29 @@ internal class RpcAgentViewModel(
         }
         onWorkspaceUpdated(snapshot)
     }
+
     override val settings = binding.settings
     override val state = binding.state
     override val running = binding.running
     override val latestIndex = binding.latestIndex
     override val pendingSteer = binding.pendingSteer
     override val coreSync = binding.coreSync
-    override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local)
+    override val llmRequestMeta: StateFlow<LlmRequestMeta?> = binding.llmRequestMeta
+    override val acpConfigOptions: StateFlow<List<AcpConfigOption>> = binding.acpConfigOptions
+    override val executionUnavailable: StateFlow<ExecutionUnavailableReason?> =
+        combine(settings, providerCatalog, acpClients) { current, catalogs, clients ->
+            computeExecutionUnavailable(current.runner, catalogs, clients)
+        }.stateIn(
+            local,
+            SharingStarted.Eagerly,
+            computeExecutionUnavailable(settings.value.runner, providerCatalog.value, acpClients.value),
+        )
+    override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local, acpClients)
     override val tokenCount: StateFlow<Long?> = binding.tokenCount.projectState { it?.totalTokens }
     override val latestResponseTpsSample = binding.latestResponseTpsSample
+    private val canRevertAndFork: StateFlow<Boolean> = binding.settings.projectState {
+        it.runner !is AgentRunnerSettings.Acp
+    }
     private val mutableLifecycle = MutableStateFlow<AgentLifecycleState>(AgentLifecycleState.Open)
     override val lifecycle = mutableLifecycle.asStateFlow()
     override val composer: ComposerViewModel = createRpcComposerViewModel(
@@ -193,6 +225,7 @@ internal class RpcAgentViewModel(
         CoroutineScope(local.coroutineContext + Job(owner)),
         binding.running,
         environmentNames,
+        canRevertAndFork = canRevertAndFork,
     )
     override val historyIndex: HistoryIndexViewModel = createHistoryIndexViewModel(
         dependencies = object : HistoryIndexDependencies {
@@ -202,6 +235,7 @@ internal class RpcAgentViewModel(
             override val externalWrite = binding.displayState.projectState {
                 it == io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue.ExternalWrite
             }
+            override val canRevertAndFork: StateFlow<Boolean> = this@RpcAgentViewModel.canRevertAndFork
             override fun requestScrollToStorageIndex(index: Int) {
                 binding.ensureActive()
                 history.requestScrollToStorageIndex(index)
@@ -289,6 +323,9 @@ internal class RpcAgentViewModel(
         owner.ensureActive()
         binding.ensureActive()
         binding.commandEpoch()
+        check(binding.settings.value.runner !is AgentRunnerSettings.Acp) {
+            "History revert and fork are unavailable for ACP sessions."
+        }
         check(!binding.running.value) { "The Agent is running." }
         check(binding.state.value !is AgentStateValue.RequestResponse &&
             binding.state.value != AgentStateValue.Compacting &&
@@ -340,13 +377,105 @@ internal class RpcAgentViewModel(
         }) { "The edited field changed. Review the latest value." }
     }
 
+    private suspend fun reconfigureResponses(
+        transform: (AgentRunnerSettings.Responses) -> AgentRunnerSettings.Responses,
+    ) {
+        owner.ensureActive()
+        binding.ensureActive()
+        val current = settings.value
+        val currentResponses = current.runner as? AgentRunnerSettings.Responses
+            ?: error("Model settings are only available for Responses sessions.")
+        val targetEnvId = workspace.value?.environmentId?.takeIf(String::isNotBlank)
+            ?: environmentId.value.takeIf(String::isNotBlank)
+            ?: current.environmentId
+        val targetCwd = workspace.value?.workingDirectory?.takeIf(String::isNotBlank) ?: current.cwd
+        reconfigureExecution(
+            targetEnvironmentId = targetEnvId,
+            targetCwd = targetCwd,
+            targetRunner = transform(currentResponses),
+        )
+    }
+
     override suspend fun updateModel(model: OpenAiModelId): Unit =
-        edit({ it.model }, { it.copy(model = model) })
+        reconfigureResponses { it.copy(model = model) }
+
     override suspend fun updateWorkingDirectory(workingDirectory: String) {
         check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
             "Workspace is unsynced. Retry workspace sync before changing the working directory."
         }
-        edit({ it.cwd }, { it.copy(cwd = workingDirectory) })
+        owner.ensureActive()
+        binding.ensureActive()
+        val current = settings.value
+        val targetEnvId = workspace.value?.environmentId?.takeIf(String::isNotBlank)
+            ?: environmentId.value.takeIf(String::isNotBlank)
+            ?: current.environmentId
+        reconfigureExecution(
+            targetEnvironmentId = targetEnvId,
+            targetCwd = workingDirectory,
+            targetRunner = current.runner,
+        )
+    }
+
+    override suspend fun reconfigureExecution(
+        targetEnvironmentId: String,
+        targetCwd: String,
+        targetRunner: AgentRunnerSettings,
+    ): KodexAgentSettings {
+        owner.ensureActive()
+        binding.ensureActive()
+        val request = ReconfigureAgentExecutionRequest(
+            expectNonce = binding.storage.cacheNonce.value.toString(),
+            targetEnvironmentId = targetEnvironmentId,
+            targetCwd = targetCwd,
+            targetRunner = targetRunner,
+        )
+        val result = try {
+            binding.reconfigureExecution(request)
+        } catch (failure: BusinessCallException) {
+            if (failure.failure is BusinessCallFailure.Unconfirmed && binding.hasWorkspaceApi) {
+                refreshWorkspaceAfterAmbiguousWrite()
+                error("Could not confirm the execution reconfiguration; refreshed the current workspace.")
+            }
+            throw failure
+        }
+        return when (result) {
+            is ReconfigureAgentExecutionResult.Updated -> {
+                applyConfirmedWorkspaceUpdate(result.workspace)
+                if (binding.latestIndex.value < result.commitIndex) {
+                    binding.latestIndex.first { it >= result.commitIndex }
+                }
+                val observed = binding.settings.value
+                if (observed.environmentId == result.workspace.environmentId &&
+                    observed.cwd == result.workspace.workingDirectory &&
+                    observed.runner == result.runner
+                ) {
+                    observed
+                } else {
+                    observed.copy(
+                        environmentId = result.workspace.environmentId,
+                        cwd = result.workspace.workingDirectory,
+                        runner = result.runner,
+                    )
+                }
+            }
+            is ReconfigureAgentExecutionResult.Rejected -> {
+                if (result.reason == ReconfigureAgentExecutionRejection.BaselineMismatch && binding.hasWorkspaceApi) {
+                    refreshWorkspaceAfterAmbiguousWrite()
+                }
+                val displayName = environments.value
+                    .firstOrNull { it.environmentId.value == targetEnvironmentId }
+                    ?.displayName
+                    ?.takeIf(String::isNotBlank)
+                val targetLabel = displayName?.let { "$it:$targetCwd" } ?: targetCwd
+                error(result.message?.takeIf(String::isNotBlank) ?: result.reason.toUserMessage(targetLabel))
+            }
+        }
+    }
+
+    override suspend fun setAcpConfigOption(configId: String, value: String) {
+        owner.ensureActive()
+        binding.ensureActive()
+        binding.setAcpConfigOption(configId, value)
     }
 
     override suspend fun updateWorkspace(
@@ -358,45 +487,24 @@ internal class RpcAgentViewModel(
         check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
             "Workspace is unsynced. Retry workspace sync before changing the working directory."
         }
-        if (!binding.hasWorkspaceApi) {
-            return super.updateWorkspace(
-                expectedEnvironmentId,
-                expectedWorkingDirectory,
-                targetEnvironmentId,
-                targetWorkingDirectory,
-            )
-        }
         owner.ensureActive()
         binding.ensureActive()
-        val result = try {
-            binding.compareAndSetWorkspace(
-                expect = AgentWorkspaceSnapshot(expectedEnvironmentId, expectedWorkingDirectory),
-                update = AgentWorkspaceSnapshot(targetEnvironmentId, targetWorkingDirectory),
-            )
-        } catch (failure: BusinessCallException) {
-            if (failure.failure is BusinessCallFailure.Unconfirmed) {
-                refreshWorkspaceAfterAmbiguousWrite()
-                error("Could not confirm the working directory change; refreshed the current workspace.")
-            }
-            throw failure
+        val current = settings.value
+        val observedEnv = workspace.value?.environmentId?.takeIf(String::isNotBlank)
+            ?: environmentId.value.takeIf(String::isNotBlank)
+            ?: current.environmentId
+        val observedCwd = workspace.value?.workingDirectory?.takeIf(String::isNotBlank)
+            ?: current.cwd
+        if (observedEnv != expectedEnvironmentId || observedCwd != expectedWorkingDirectory) {
+            if (binding.hasWorkspaceApi) refreshWorkspaceAfterAmbiguousWrite()
+            error("The working directory changed. Open the picker again.")
         }
-        return when (result) {
-            is AgentWorkspaceUpdateResult.Updated -> {
-                applyConfirmedWorkspaceUpdate(result.workspace)
-                result.workspace
-            }
-            is AgentWorkspaceUpdateResult.Rejected -> {
-                if (result.reason == AgentWorkspaceRejection.BaselineMismatch) {
-                    refreshWorkspaceAfterAmbiguousWrite()
-                }
-                val displayName = environments.value
-                    .firstOrNull { it.environmentId.value == targetEnvironmentId }
-                    ?.displayName
-                    ?.takeIf(String::isNotBlank)
-                val targetLabel = displayName?.let { "$it:$targetWorkingDirectory" } ?: targetWorkingDirectory
-                error(result.reason.toUserMessage(targetLabel))
-            }
-        }
+        val updated = reconfigureExecution(
+            targetEnvironmentId = targetEnvironmentId,
+            targetCwd = targetWorkingDirectory,
+            targetRunner = current.runner,
+        )
+        return AgentWorkspaceSnapshot(updated.environmentId, updated.cwd)
     }
 
     private suspend fun refreshWorkspaceAfterAmbiguousWrite() {
@@ -412,23 +520,50 @@ internal class RpcAgentViewModel(
             onWorkspaceReadFailure(refreshFailure, startedGeneration)
         }
     }
+
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
-        edit({ it.reasoning.effort }, { it.copy(reasoning = it.reasoning.copy(effort = reasoningEffort)) })
+        reconfigureResponses { it.copy(reasoning = it.reasoning.copy(effort = reasoningEffort)) }
+
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
-        edit({ it.serviceTier }, { it.copy(serviceTier = serviceTier) })
+        reconfigureResponses { it.copy(serviceTier = serviceTier) }
+
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit =
         edit({ it.requestUserInputMode }, { it.copy(requestUserInputMode = mode) })
+
     override suspend fun updateModelConfiguration(
         model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier,
-    ): Unit = edit({ Triple(it.model, it.reasoning.effort, it.serviceTier) }, {
+    ): Unit = reconfigureResponses {
         it.copy(model = model, reasoning = it.reasoning.copy(effort = reasoningEffort), serviceTier = serviceTier)
-    })
-    override suspend fun rename(name: String) {
-        require(name.isNotBlank())
-        edit({ it.name }, { it.copy(name = name) })
     }
+
+    override suspend fun updateModelConfiguration(
+        providerId: String?,
+        model: OpenAiModelId,
+        reasoningEffort: ReasoningEffort,
+        serviceTier: ServiceTier,
+    ): Unit = reconfigureResponses {
+        it.copy(
+            providerId = providerId,
+            model = model,
+            reasoning = it.reasoning.copy(effort = reasoningEffort),
+            serviceTier = serviceTier,
+        )
+    }
+
+    override suspend fun rename(name: String) {
+        val trimmed = name.trim()
+        require(trimmed.isNotBlank()) { "Session name must not be blank." }
+        owner.ensureActive()
+        binding.ensureActive()
+        binding.renameSession(trimmed)
+    }
+
     override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long) {
         owner.ensureActive()
+        binding.ensureActive()
+        check(binding.settings.value.runner !is AgentRunnerSettings.Acp) {
+            "History revert and fork are unavailable for ACP sessions."
+        }
         binding.revertHistory(untilExclusive, expectedGeneration)
     }
 
@@ -494,6 +629,29 @@ internal class RpcAgentViewModel(
     }
 }
 
+private fun computeExecutionUnavailable(
+    runner: AgentRunnerSettings,
+    catalogs: List<ProviderCatalogEntry>,
+    acpClients: List<AcpClientConfig>?,
+): ExecutionUnavailableReason? = when (runner) {
+    is AgentRunnerSettings.Responses -> {
+        val providerId = runner.providerId ?: return null
+        val provider = catalogs.firstOrNull { it.provider.id == providerId }?.provider
+        if (provider == null || ProviderCapability.Llm !in provider.capabilities) {
+            ExecutionUnavailableReason.ProviderUnavailable(providerId)
+        } else {
+            null
+        }
+    }
+    is AgentRunnerSettings.Acp -> {
+        if (acpClients != null && acpClients.none { it.id == runner.clientConfigId }) {
+            ExecutionUnavailableReason.AcpClientUnavailable(runner.clientConfigId)
+        } else {
+            null
+        }
+    }
+}
+
 private fun EnvironmentTerminalSummary.toExecCommandArguments(): ExecCommandArguments {
     val cleanName = buildString {
         for (ch in name.ifBlank { command }) {
@@ -511,20 +669,20 @@ private fun EnvironmentTerminalSummary.toExecCommandArguments(): ExecCommandArgu
     )
 }
 
-private fun AgentWorkspaceRejection.toUserMessage(targetLabel: String): String = when (this) {
-    AgentWorkspaceRejection.NotDirectory -> "Not a directory: $targetLabel"
-    AgentWorkspaceRejection.InvalidPath -> "Invalid directory: $targetLabel"
-    AgentWorkspaceRejection.InvalidCrossEnvironmentPath ->
-        "Cross-environment switches require an absolute path or ~ on the target daemon."
-    AgentWorkspaceRejection.InvalidRelativeBase ->
-        "The current working directory cannot be used to resolve a relative path."
-    AgentWorkspaceRejection.DirectoryUnavailable -> "Could not validate directory: $targetLabel"
-    AgentWorkspaceRejection.UnknownEnvironment -> "The selected environment is unknown."
-    AgentWorkspaceRejection.EnvironmentOffline -> "The selected environment is offline."
-    AgentWorkspaceRejection.EnvironmentRevoked -> "The selected environment has been revoked."
-    AgentWorkspaceRejection.ConnectionChanged ->
-        "The selected environment reconnected during validation. Try again."
-    AgentWorkspaceRejection.BaselineMismatch -> "The working directory changed. Open the picker again."
-    AgentWorkspaceRejection.ChildEnvironmentChangeForbidden -> "Subagents cannot switch environments."
-    AgentWorkspaceRejection.Unsupported -> "Workspace changes are not supported for this Agent."
+private fun ReconfigureAgentExecutionRejection.toUserMessage(targetLabel: String): String = when (this) {
+    ReconfigureAgentExecutionRejection.BaselineMismatch -> "Session state changed before reconfiguration. Try again."
+    ReconfigureAgentExecutionRejection.AgentBusy -> "Cannot reconfigure execution while a turn or tool is active."
+    ReconfigureAgentExecutionRejection.PendingAskUnanswered -> "Answer pending user questions before reconfiguring execution."
+    ReconfigureAgentExecutionRejection.ChildEnvironmentChangeForbidden -> "Subagents cannot switch environments."
+    ReconfigureAgentExecutionRejection.InvalidPath -> "Invalid directory: $targetLabel"
+    ReconfigureAgentExecutionRejection.NotDirectory -> "Not a directory: $targetLabel"
+    ReconfigureAgentExecutionRejection.DirectoryUnavailable -> "Could not validate directory: $targetLabel"
+    ReconfigureAgentExecutionRejection.UnknownEnvironment -> "The selected environment is unknown."
+    ReconfigureAgentExecutionRejection.EnvironmentOffline -> "The selected environment is offline."
+    ReconfigureAgentExecutionRejection.EnvironmentRevoked -> "The selected environment has been revoked."
+    ReconfigureAgentExecutionRejection.ProviderUnavailable -> "The selected LLM provider is unavailable."
+    ReconfigureAgentExecutionRejection.AcpClientUnavailable -> "The selected ACP client profile is unavailable."
+    ReconfigureAgentExecutionRejection.AcpEnvironmentMismatch -> "The selected ACP client belongs to a different environment."
+    ReconfigureAgentExecutionRejection.CompactionFailed -> "Could not compact session history for reconfiguration."
+    ReconfigureAgentExecutionRejection.Unsupported -> "Execution reconfiguration is not supported for this Agent."
 }

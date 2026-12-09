@@ -114,7 +114,7 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
             }
             assertFalse(fs.exists(defaultAuthYml))
 
-            // 3. Verified login calls getAuthentication() against real RPC service, normalizes URL, and saves auth.yml.
+            // 3. Verified login calls listProviders() against real RPC service, normalizes URL, and saves auth.yml.
             val backendRoot = Path(sandbox, "fake-backend")
             fs.createDirectories(backendRoot)
             var verifiedCalls = 0
@@ -132,7 +132,7 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                         verify = { url, tok ->
                             assertEquals("https://kodex.example.com:8443/sub", url)
                             assertEquals(secretToken, tok)
-                            RpcServices(RestoringRpcClient(raw)).asFrontendBusiness().global.getAuthentication()
+                            RpcServices(RestoringRpcClient(raw)).asFrontendBusiness().global.listProviders()
                             verifiedCalls++
                         },
                     )

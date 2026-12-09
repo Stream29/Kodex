@@ -603,4 +603,5 @@ private fun expectedIndexKindName(kind: HistoryIndexEntryKind): String = when (k
     HistoryIndexEntryKind.AgentMessage -> "Agent message"
     HistoryIndexEntryKind.RequestUserInput -> "Request user input"
     HistoryIndexEntryKind.PlanUpdate -> "Plan update"
+    HistoryIndexEntryKind.TurnAborted -> "Turn aborted"
 }

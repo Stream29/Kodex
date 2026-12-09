@@ -43,7 +43,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             )) {
                 val spawner = BackendSubagentSpawner(
                     repository = repository,
-                    models = { error("Availability must be checked first") },
+                    models = { _ -> error("Availability must be checked first") },
                     allocate = { _, _ -> error("Must not allocate a child") },
                     discardUninitialized = { error("No child was allocated") },
                     record = { _, _ -> error("No child was allocated") },
@@ -65,7 +65,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             val repo = repository as InMemoryKodexSessionRepository
             val bus = AgentEventBus(repo)
             val rpc = BackendAgentRuntimeRpc(repo, bus, subagentSpawner = BackendSubagentSpawner(
-                repo, { emptyList() }, repo::createChild, repo::discardUninitializedChild,
+                repo, { _ -> emptyList() }, repo::createChild, repo::discardUninitializedChild,
                 bus::recordSubagentCreation, bus::submitUserMessage,
                 validateEnvironmentDirectory = ::validateFixtureDirectory,
             ))
@@ -134,7 +134,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             for (stage in SubagentSpawnStage.entries) {
                 var submitCalled = false
                 val rpc = BackendAgentRuntimeRpc(repo, bus, subagentSpawner = BackendSubagentSpawner(
-                    repo, { emptyList() }, repo::createChild, repo::discardUninitializedChild,
+                    repo, { _ -> emptyList() }, repo::createChild, repo::discardUninitializedChild,
                     { parent, event ->
                         if (stage == SubagentSpawnStage.Record) error("Fixture record failure")
                         bus.recordSubagentCreation(parent, event)
@@ -172,7 +172,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             val root = checkNotNull(repo.openAgent(rootId))
             var moveDuringValidation = false
             val spawner = BackendSubagentSpawner(
-                repo, { emptyList() },
+                repo, { _ -> emptyList() },
                 allocate = { parentId, expected -> repo.createChild(parentId, expected) },
                 discardUninitialized = repo::discardUninitializedChild,
                 record = bus::recordSubagentCreation,

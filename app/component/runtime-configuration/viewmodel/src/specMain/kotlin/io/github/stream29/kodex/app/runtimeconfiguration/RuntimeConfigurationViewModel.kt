@@ -1,6 +1,10 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
-import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderHealth
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
@@ -8,7 +12,7 @@ import io.github.stream29.kodex.openai.ServiceTier
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Four runtime-editable values, not a complete settings snapshot or a writable settings store.
+ * Runtime-editable Responses values, not a complete settings snapshot or a writable settings store.
  *
  * [tier] is the owner's requested configuration, not the provider-reported
  * tier or proof that the current account can use it.
@@ -18,35 +22,61 @@ public data class RuntimeConfiguration(
     public val reasoning: ReasoningEffort,
     public val tier: ServiceTier,
     public val requestUserInputMode: RequestUserInputMode,
+    public val providerId: String? = null,
 )
+
+/**
+ * Polymorphic runtime-editable configuration bound to ONE exact Agent binding or New Session draft.
+ */
+public sealed interface RuntimeRunnerConfiguration {
+    /** Built-in OpenAI/Responses runner configuration. */
+    public data class Responses(
+        public val providerId: String? = null,
+        public val model: OpenAiModelId,
+        public val reasoning: ReasoningEffort,
+        public val tier: ServiceTier,
+        public val requestUserInputMode: RequestUserInputMode,
+        public val unavailableReason: ExecutionUnavailableReason.ProviderUnavailable? = null,
+    ) : RuntimeRunnerConfiguration
+
+    /** External ACP client runner configuration with dynamic config options. */
+    public data class Acp(
+        public val clientConfigId: String,
+        public val clientName: String? = null,
+        public val configOverrides: Map<String, String> = emptyMap(),
+        public val configOptions: List<AcpConfigOption> = emptyList(),
+        public val unavailableReason: ExecutionUnavailableReason.AcpClientUnavailable? = null,
+    ) : RuntimeRunnerConfiguration
+}
 
 /**
  * Read-only inputs and writes bound to ONE exact Agent binding or New Session draft.
  *
- * [configuration] must read through that owner's current settings, never a child-maintained copy.
- * [models] preserves catalog order. Neither observation transfers ownership of either source.
- * The adapter must reject an invalidated target using its existing identity/revision safeguards;
- * it must never look up the currently selected owner to redirect a delayed command.
+ * [runner] reads through that owner's current settings, never a child-maintained copy.
+ * [providerCatalog] preserves provider and per-provider model order. Neither observation transfers
+ * ownership of either source. The adapter must reject an invalidated target using its existing
+ * identity/revision safeguards; it must never look up the currently selected owner to redirect a
+ * delayed command.
  *
  * Writes transform the owner's latest complete settings, preserving cwd, thread and all unrelated
- * fields. Model configuration is one atomic three-field update, not three field commands/CAS calls.
- * Mode is a separate field update. These suspend operations run in the caller, not a durable
- * application/owner queue. An RPC already accepted remotely need not be rolled back on cancellation.
- * Failure reporting remains with the existing host/adapter; ports do not expose raw RPC or stores.
+ * fields. Model configuration is one atomic 4-field update (`providerId`, `model`, `effort`, `tier`),
+ * routing cross-provider switches through `reconfigureAgentExecution` in the host adapter when
+ * needed. Mode and ACP config options are independent field updates. These suspend operations run
+ * in the caller, not a durable application/owner queue. Failure reporting remains with the existing
+ * host/adapter; ports do not expose raw RPC or stores.
  */
 public interface RuntimeConfigurationDependencies {
-    public val configuration: StateFlow<RuntimeConfiguration>
-    public val models: StateFlow<List<ModelInfo>>
+    public val runner: StateFlow<RuntimeRunnerConfiguration>
+    public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
 
     /**
-     * Updates the explicit tuple once, without capability correction or a new running-state lock.
-     * Returns when the existing owner command completes; does not imply an additional persistence
-     * transaction beyond that command.
+     * Updates the explicit Responses tuple once, without capability correction or a new running-state lock.
      * @throws IllegalStateException The bound owner is stale, closed or unavailable.
      * @throws kotlinx.coroutines.CancellationException The caller or target wait was cancelled.
      * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
      */
     public suspend fun updateModelConfiguration(
+        providerId: String?,
         model: OpenAiModelId,
         effort: ReasoningEffort,
         tier: ServiceTier,
@@ -59,6 +89,14 @@ public interface RuntimeConfigurationDependencies {
      * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
      */
     public suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit
+
+    /**
+     * Updates one dynamic ACP session config option (`configId -> value`).
+     * @throws IllegalStateException The bound owner is stale, closed or unavailable.
+     * @throws kotlinx.coroutines.CancellationException The caller or target wait was cancelled.
+     * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
+     */
+    public suspend fun updateAcpConfigOption(configId: String, value: String): Unit
 }
 
 /**
@@ -76,29 +114,48 @@ public data class RuntimeConfigurationModelOption(
 )
 
 /**
- * Pure projection of configuration and catalog, plus local lifecycle.
+ * One LLM-capable provider's menu branch (`Provider -> Model -> Effort -> Tier`).
+ */
+public data class RuntimeConfigurationProviderOption(
+    public val providerId: String,
+    public val label: String,
+    public val protocol: ProviderProtocol,
+    public val models: List<RuntimeConfigurationModelOption>,
+    public val health: ProviderHealth = ProviderHealth.Active,
+)
+
+/**
+ * Pure projection of runner configuration and multi-provider catalog, plus local lifecycle.
  *
- * [modelOptions] is catalog slugs followed by the current model, distinct in first-occurrence order.
- * Duplicate catalog slugs use the FIRST entry's capabilities. Independently emitted configuration
- * and catalog values are not promised an atomic source transaction. No optimistic edits, loading,
- * business failure copy, running lock, full Agent, RPC or global settings appear in this state.
+ * For [RuntimeRunnerConfiguration.Responses]:
+ * - [providerOptions] lists LLM-capable providers in catalog order (distinct by provider ID, first wins).
+ * - Each provider's [RuntimeConfigurationProviderOption.models] is distinct by slug in first-occurrence order;
+ *   for the currently bound provider, the current model is always included if missing from its catalog.
+ * - [modelOptions] reflects the active provider's models (or the current model alone when no providers exist).
+ * For [RuntimeRunnerConfiguration.Acp]:
+ * - [providerOptions] and [modelOptions] are empty; dynamic controls project directly from
+ *   [RuntimeRunnerConfiguration.Acp.configOptions] and [RuntimeRunnerConfiguration.Acp.configOverrides].
  *
- * Active rendering shows two triggers: model + effort + non-Default tier, then questions mode.
- * The model menu has model -> effort -> tier levels and initially focuses the current model.
- * Model/effort only navigate; a tier leaf sends ONE explicit tuple.
- * Initial effort focus is the saved effort for the current model if available,
- * otherwise the first effort; initial tier focus is the saved tier for the current model/effort if
- * available, otherwise Default. Questions uses enum order and sends only mode. Focus, anchors and
- * open menus belong to the renderer; Escape dismisses a menu level without any write.
- * Tier leaves display only their names, including Ultrafast; the trigger displays the requested
- * configuration rather than claiming actual execution.
- * [closed] freezes the last projection and renders nothing, including no host-level menus.
+ * [closed] freezes the last projection and emits no menu controls.
  */
 public data class RuntimeConfigurationState(
-    public val configuration: RuntimeConfiguration,
-    public val modelOptions: List<RuntimeConfigurationModelOption>,
+    public val runner: RuntimeRunnerConfiguration,
+    public val providerOptions: List<RuntimeConfigurationProviderOption> = emptyList(),
+    public val modelOptions: List<RuntimeConfigurationModelOption> = emptyList(),
     public val closed: Boolean = false,
-)
+) {
+    /** Active Responses tuple when [runner] is [RuntimeRunnerConfiguration.Responses], otherwise null. */
+    public val responsesConfiguration: RuntimeConfiguration?
+        get() = (runner as? RuntimeRunnerConfiguration.Responses)?.let {
+            RuntimeConfiguration(
+                model = it.model,
+                reasoning = it.reasoning,
+                tier = it.tier,
+                requestUserInputMode = it.requestUserInputMode,
+                providerId = it.providerId,
+            )
+        }
+}
 
 /**
  * Stable child of one exact settings owner. Commands/close are confined to the owner's dispatcher;
@@ -113,14 +170,24 @@ public data class RuntimeConfigurationState(
 public interface RuntimeConfigurationViewModel : AutoCloseable {
     public val state: StateFlow<RuntimeConfigurationState>
 
+    /** Polymorphic bottom-bar and config-panel controls projected from [state]; empty when closed. */
+    public val controls: StateFlow<List<RuntimeMenuControl>>
+
     /**
-     * Submits the model/effort/tier leaf tuple once; model/effort navigation does not call this.
+     * Dispatches any typed leaf [selection] from [controls] once through the bound owner port.
+     * After close, returns without invoking the port.
+     */
+    public suspend fun select(selection: RuntimeMenuSelection): Unit
+
+    /**
+     * Submits the provider/model/effort/tier leaf tuple once; branch navigation does not call this.
      * After close, returns without invoking the port.
      * @throws IllegalStateException The bound owner rejects a stale, closed or unavailable target.
      * @throws kotlinx.coroutines.CancellationException An active call's caller or local wait is cancelled.
      * @throws Exception The dependency update fails; propagated unchanged without retry/reporting.
      */
     public suspend fun updateModelConfiguration(
+        providerId: String?,
         model: OpenAiModelId,
         effort: ReasoningEffort,
         tier: ServiceTier,
@@ -135,12 +202,17 @@ public interface RuntimeConfigurationViewModel : AutoCloseable {
     public suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit
 
     /**
-     * Idempotently freezes projection, stops local observation and cancels local command waits.
+     * Submits one ACP config option change once. After close, returns without invoking the port.
+     * @throws IllegalStateException The bound owner rejects a stale, closed or unavailable target.
+     * @throws kotlinx.coroutines.CancellationException An active call's caller or local wait is cancelled.
+     * @throws Exception The dependency update fails; propagated unchanged without retry/reporting.
+     */
+    public suspend fun updateAcpConfigOption(configId: String, value: String): Unit
+
+    /**
+     * Idempotently freezes projection, clears [controls], stops local observation and cancels local command waits.
      * Does not close borrowed ports, Agent/Draft/binding or parent scope, and does not undo accepted
-     * backend work. Owner-scope completion has the same effect. Hiding menus/unmounting a renderer
-     * does not close this child; the renderer composition scope owns its suspend-call waits.
-     * Replacing the exact rendered child disposes those old waits and menu/focus handles without
-     * closing the borrowed child or redirecting its commands to the replacement.
+     * backend work. Owner-scope completion has the same effect.
      */
     public override fun close(): Unit
 }

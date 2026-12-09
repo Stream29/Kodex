@@ -7,13 +7,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.time.Instant
 
@@ -64,34 +61,15 @@ val awaitEventCompatibilityTest by testSuite {
         assertEquals("Wait for input", stable.arguments.name)
     }
 
-    test("persisted deadline and arming round-trip without reaching model arguments") {
+    test("persisted deadline and arming round-trip cleanly") {
         val encoded = """[{"type":"await_event","call_id":"fixture","arguments":{"name":"Wait for deadline","events":[{"type":"timeout","duration_ms":1000}]},"timeout_at":"2026-11-17T00:00:01Z","armed_for_agent_id":4}]"""
         val snapshot = assertIs<UnstableSnapshot>(AgentCommitType.UnstableSnapshot.decodePayloadJson(encoded))
         val pending = assertIs<PendingAwait>(snapshot.events.single())
         assertEquals(Instant.parse("2026-11-17T00:00:01Z"), pending.timeoutAt)
         assertEquals(AgentId(4), pending.armedForAgentId)
-        val providerArgs = assertIs<ResponseItem.FunctionCall>(pending.toResponseHistoryItems().single()).arguments
-        assertEquals(setOf("name", "events"), OpenAiJsonCodec.parseToJsonElement(providerArgs).jsonObject.keys)
-        assertFalse("timeout_at" in providerArgs)
-        assertFalse("armed_for_agent_id" in providerArgs)
+        assertEquals(snapshot, AgentCommitType.UnstableSnapshot.decodePayloadJson(snapshot.encodePayloadJson()))
         assertFailsWith<IllegalArgumentException> {
             AgentCommitType.UnstableSnapshot.decodePayloadJson(encoded.replace(""","timeout_at":"2026-11-17T00:00:01Z","armed_for_agent_id":4""", ""))
         }
-    }
-
-    test("ACP turn anchors are optional in storage and never forwarded to model arguments") {
-        val payload = """[{"type":"await_event","call_id":"fixture","arguments":{"name":"Wait for ACP","events":[{"type":"acp_session_stopped","acp_session_id":5}]}}]"""
-        val type = AgentCommitType.UnstableSnapshot
-        val snapshot = assertIs<UnstableSnapshot>(type.decodePayloadJson(payload))
-        val pending = assertIs<PendingAwait>(snapshot.events.single())
-        assertEquals(emptyMap(), pending.acpTargets)
-        assertFalse("acp_targets" in snapshot.encodePayloadJson())
-
-        val anchored = pending.copy(acpTargets = mapOf(5 to "turn-1"))
-        val anchoredSnapshot = UnstableSnapshot(listOf(anchored))
-        assertEquals(anchoredSnapshot, type.decodePayloadJson(anchoredSnapshot.encodePayloadJson()))
-        val providerArgs = assertIs<ResponseItem.FunctionCall>(anchored.toResponseHistoryItems().single()).arguments
-        assertEquals(setOf("name", "events"), OpenAiJsonCodec.parseToJsonElement(providerArgs).jsonObject.keys)
-        assertFalse("turn-1" in providerArgs)
     }
 }

@@ -15,16 +15,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCustomTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
@@ -95,11 +94,11 @@ val cleanEventViewTest by testSuite {
 
     test("stableHeadersRenderElapsedWithoutAllowingLongTitlesToDisplaceIt") {
         val elapsed = 1_500.milliseconds
-        val tool = StableTextTool(
+        val tool = StableFallbackJsonTool(
             callId = "call",
             name = "very-long-tool-name",
             arguments = JsonObject(emptyMap()),
-            result = "done",
+            result = JsonPrimitive("done"),
             success = true,
         )
         val plan = io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate(
@@ -229,11 +228,11 @@ val cleanEventViewTest by testSuite {
     }
 
     test("unknownToolUsesItsRawNameAndDefersPayloadDetails") {
-        val event = StableTextTool(
+        val event = StableFallbackJsonTool(
             callId = "call",
             name = "demo",
             arguments = JsonObject(emptyMap()),
-            result = "done",
+            result = JsonPrimitive("done"),
             success = true,
         )
 
@@ -259,26 +258,24 @@ val cleanEventViewTest by testSuite {
         }
     }
 
-    test("customWebToolKeepsItsQuerySummaryBeforeAndAfterCompletion") {
-        val input = """{"search_query":[{"q":"Kotlin Duration"}]}"""
-        val stable = StableCustomTool(
-            callId = "stable-web",
-            name = "run",
-            namespace = "web",
-            input = input,
-            result = FunctionCallOutputPayload.fromText("done"),
-            success = true,
+    test("acpToolCallRendersTitleBeforeAndAfterCompletion") {
+        val pending = PendingAcpToolCall(
+            toolCallId = "pending-acp",
+            title = "Searching repository",
+            kind = "search",
+            status = "in_progress",
         )
-        val pending = PendingCustomToolCall(
-            callId = "pending-web",
-            name = "run",
-            namespace = "web",
-            input = input,
+        val stable = StableAcpToolCall(
+            toolCallId = "stable-acp",
+            title = "Search repository",
+            kind = "search",
+            status = "completed",
+            summary = "Found 3 matches",
         )
 
         runMosaicTest {
             assertEquals(
-                "> Searching the web: Kotlin Duration",
+                "> Searching repository",
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Box(Modifier.width(60)) { pending.render() }
@@ -286,7 +283,7 @@ val cleanEventViewTest by testSuite {
                 },
             )
             assertEquals(
-                "> Search the web: Kotlin Duration",
+                "> Search repository",
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Box(Modifier.width(60)) { stable.render() }
@@ -622,10 +619,10 @@ val cleanEventViewTest by testSuite {
     }
 
     test("unstableEventsRenderFromTheirOwnRoot") {
-        val event = PendingFunctionToolCall(
-            callId = "call",
-            name = "demo",
-            arguments = JsonObject(emptyMap()),
+        val event = PendingAcpToolCall(
+            toolCallId = "call",
+            title = "Running demo",
+            status = "in_progress",
         )
 
         runMosaicTest {
@@ -674,23 +671,23 @@ val cleanEventViewTest by testSuite {
     }
 
     test("toolHeadersUseColorInsteadOfTextualStatus") {
-        val running = PendingFunctionToolCall(
-            callId = "running",
-            name = "demo",
-            arguments = JsonObject(emptyMap()),
+        val running = PendingAcpToolCall(
+            toolCallId = "running",
+            title = "demo",
+            status = "in_progress",
         )
-        val succeeded = StableTextTool(
+        val succeeded = StableFallbackJsonTool(
             callId = "succeeded",
             name = "demo",
             arguments = JsonObject(emptyMap()),
-            result = "done",
+            result = JsonPrimitive("done"),
             success = true,
         )
-        val failed = StableTextTool(
+        val failed = StableFallbackJsonTool(
             callId = "failed",
             name = "demo",
             arguments = JsonObject(emptyMap()),
-            result = "error",
+            result = JsonPrimitive("error"),
             success = false,
         )
 

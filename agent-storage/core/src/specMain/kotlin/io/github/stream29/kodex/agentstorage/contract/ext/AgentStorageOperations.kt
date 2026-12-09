@@ -2,10 +2,11 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -29,7 +30,7 @@ public expect suspend fun KodexAgentStorage.activeMessageWindowAt(index: Int): L
 
 /** Appends one self-contained compaction output and its updated settings at a single index. */
 public expect suspend fun MutableKodexAgentStorage.appendCompaction(
-    output: StableContextCompaction,
+    output: CompactionCheckpoint,
     timestamp: Instant,
     nextWindowId: String,
     previousSettings: KodexAgentSettings,
@@ -50,6 +51,7 @@ public expect suspend fun KodexAgentStorage.buildCompactionRetainedItems(
 public expect suspend fun MutableKodexAgentStorage.createAskUser(
     questions: RequestUserInputArgs,
     timestamp: Instant = Clock.System.now(),
+    deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
 ): AskUserEntry
 
 /**

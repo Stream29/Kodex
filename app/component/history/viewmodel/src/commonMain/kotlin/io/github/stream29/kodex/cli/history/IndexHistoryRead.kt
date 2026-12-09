@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrAfter
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -88,12 +90,16 @@ internal suspend fun KodexAgentStorage.readHistoryChunk(
 
     if (current == null) return LoadedHistoryChunk(emptyList(), null)
     val older = current.previous(this)
+    val anchorsAscending = listOfNotNull(older, current)
+    val anchorPosition = if (older != null) 1 else 0
+    val sealedWork = summarizeSealedWorkByPosition(anchorsAscending, listOf(anchorPosition))[anchorPosition]
     val result = ArrayList<HistoryProjectionItem>(2)
     projectAnchoredInterval(
         current = current,
         older = older,
-        anchorsAscending = listOfNotNull(older, current),
-        anchorPosition = if (older != null) 1 else 0,
+        sealedWork = sealedWork,
+        anchorsAscending = anchorsAscending,
+        anchorPosition = anchorPosition,
         turnDurationResolver = HistoryTurnDurationResolver(this),
         destination = result,
     )
@@ -177,6 +183,16 @@ internal suspend fun KodexAgentStorage.readHistoryPage(
     val turnDurationResolver = HistoryTurnDurationResolver(this)
     var position = anchorsAscending.indexOfLast { it.index <= cursor }
     val minPosition = if (predecessorBeforeRange != null) 1 else 0
+    val maxCandidateAnchors = (size - items.size).coerceAtLeast(0)
+    val candidatePositions = buildList(maxCandidateAnchors) {
+        var pos = position
+        while (pos >= minPosition && this.size < maxCandidateAnchors) {
+            if (newerThan != null && anchorsAscending[pos].index <= newerThan) break
+            add(pos)
+            pos -= 1
+        }
+    }
+    val sealedWorkByPosition = summarizeSealedWorkByPosition(anchorsAscending, candidatePositions)
     while (position >= minPosition && items.size < size) {
         val current = anchorsAscending[position]
         if (newerThan != null && current.index <= newerThan) break
@@ -184,6 +200,7 @@ internal suspend fun KodexAgentStorage.readHistoryPage(
         projectAnchoredInterval(
             current = current,
             older = older,
+            sealedWork = sealedWorkByPosition[position],
             anchorsAscending = anchorsAscending,
             anchorPosition = position,
             turnDurationResolver = turnDurationResolver,
@@ -272,6 +289,8 @@ internal suspend fun KodexAgentStorage.readNewerHistoryPage(
     val chunksChronological = ArrayList<List<HistoryProjectionItem>>(forwardAnchors.size + 1)
     var totalItems = 0
     val startPosition = if (predecessor != null) 1 else 0
+    val candidatePositions = (startPosition..anchorsAscending.lastIndex).take(HistoryPaging.PageSize)
+    val sealedWorkByPosition = summarizeSealedWorkByPosition(anchorsAscending, candidatePositions)
     var lastConsumedPosition = startPosition - 1
     for (position in startPosition..anchorsAscending.lastIndex) {
         if (totalItems >= HistoryPaging.PageSize) break
@@ -281,6 +300,7 @@ internal suspend fun KodexAgentStorage.readNewerHistoryPage(
         projectAnchoredInterval(
             current = current,
             older = older,
+            sealedWork = sealedWorkByPosition[position],
             anchorsAscending = anchorsAscending,
             anchorPosition = position,
             turnDurationResolver = turnDurationResolver,
@@ -360,18 +380,15 @@ private suspend fun KodexAgentStorage.readNewerOpenWorkChunk(
     )
 }
 
-private suspend fun KodexAgentStorage.projectAnchoredInterval(
+private suspend fun projectAnchoredInterval(
     current: IndexedEntry,
     older: IndexedEntry?,
+    sealedWork: SealedWorkSummary?,
     anchorsAscending: List<IndexedEntry>,
     anchorPosition: Int,
     turnDurationResolver: HistoryTurnDurationResolver,
     destination: MutableList<HistoryProjectionItem>,
 ) {
-    val sealedWork = sealedWorkSummary(
-        older = older,
-        newerIndex = current.index,
-    )
     val predecessorTimestamp = sealedWork?.lastTimestamp ?: older?.createdAt
     val turnDuration = (current.entry as? StableAssistantMessage)
         ?.takeIf(StableAssistantMessage::isFinal)
@@ -414,7 +431,7 @@ private suspend fun resolveTurnDurationInMemoryOrStorage(
     for (pos in (finalPosition - 1) downTo 0) {
         val entry = anchorsAscending[pos]
         val event = entry.entry
-        if (event is StableAssistantMessage && event.isFinal()) {
+        if (event.commitType in AgentCommitType.TurnTerminalTypes) {
             return firstUserInTurn?.let { elapsedBetween(it.createdAt, finalEntry.createdAt) }
         }
         if (event is StableUserMessage) {
@@ -461,7 +478,7 @@ internal class HistoryTurnDurationResolver(
         if (upperInclusive < 0) return null
         val prevFinalIndex = storage.getLastCommitsIn(
             range = 0..upperInclusive,
-            types = setOf(AgentCommitType.AssistantMessageFinal),
+            types = AgentCommitType.TurnTerminalTypes,
             limit = 1,
         ).lastOrNull()?.index
         val lowerBound = (prevFinalIndex ?: -1) + 1
@@ -499,26 +516,38 @@ private data class SealedWorkSummary(
     val lastTimestamp: Instant,
 )
 
-private suspend fun KodexAgentStorage.sealedWorkSummary(
-    older: IndexedEntry?,
-    newerIndex: Int,
-): SealedWorkSummary? {
-    val firstIndex = older?.normalWorkLowerBound() ?: 0
-    val lastIndex = newerIndex - 1
-    if (firstIndex > lastIndex) return null
-    val count = countCommitsIn(firstIndex..lastIndex, AgentCommitType.WorkTypes)
-    if (count <= 0) return null
-    val firstWork = getFirstCommitsIn(firstIndex..lastIndex, AgentCommitType.WorkTypes, limit = 1).firstOrNull()
-        ?: return null
-    val lastWork = if (count == 1) {
-        firstWork
-    } else {
-        getLastCommitsIn(firstIndex..lastIndex, AgentCommitType.WorkTypes, limit = 1).lastOrNull() ?: return null
+private suspend fun KodexAgentStorage.summarizeSealedWorkByPosition(
+    anchorsAscending: List<IndexedEntry>,
+    positions: List<Int>,
+): Map<Int, SealedWorkSummary> {
+    if (positions.isEmpty()) return emptyMap()
+    val pendingIntervals = ArrayList<Pair<Int, WorkIntervalRange>>(positions.size)
+    for (pos in positions) {
+        val older = if (pos > 0) anchorsAscending[pos - 1] else null
+        val firstIndex = older?.normalWorkLowerBound() ?: 0
+        val lastIndex = anchorsAscending[pos].index - 1
+        if (firstIndex <= lastIndex) {
+            pendingIntervals += pos to WorkIntervalRange(firstIndex, lastIndex)
+        }
     }
+    if (pendingIntervals.isEmpty()) return emptyMap()
+    val summaries = summarizeWorkIntervals(pendingIntervals.map { it.second })
+    val result = HashMap<Int, SealedWorkSummary>(pendingIntervals.size)
+    for (index in pendingIntervals.indices) {
+        val summary = summaries.getOrNull(index)?.toSealedWorkSummaryOrNull() ?: continue
+        result[pendingIntervals[index].first] = summary
+    }
+    return result
+}
+
+private fun WorkIntervalSummary.toSealedWorkSummaryOrNull(): SealedWorkSummary? {
+    val first = firstIndex ?: return null
+    val last = lastIndex ?: return null
+    if (itemCount <= 0 || first > last) return null
     return SealedWorkSummary(
-        indexRange = firstWork.index..lastWork.index,
-        itemCount = count,
-        lastTimestamp = lastWork.createdAt,
+        indexRange = first..last,
+        itemCount = itemCount,
+        lastTimestamp = lastCreatedAt ?: Instant.DISTANT_PAST,
     )
 }
 

@@ -1,0 +1,134 @@
+package io.github.stream29.kodex.acp.backend
+
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
+import io.github.stream29.kodex.acp.contract.AcpTransport
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
+
+public data class AcpEnvironmentDescriptor(
+    public val environmentId: String,
+    public val displayName: String,
+    public val online: Boolean,
+    public val agyAcp: Boolean,
+    public val generation: Long? = null,
+)
+
+/** Environment lookup and transport factory injected by Cloud Backend's `EnvironmentConnectionHub`. */
+public interface AcpEnvironmentBridgeProvider {
+    public fun listAcpEnvironments(): List<AcpEnvironmentDescriptor>
+    public fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor?
+    public fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor?
+    public suspend fun openTransport(
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        agentId: AgentId? = null,
+    ): Pair<Long, AcpTransport>
+}
+
+/**
+ * Operator-facing service for ACP client profiles (`acp_client_configs`), environment discovery,
+ * and option probing.
+ */
+public class AcpClientConfigService(
+    private val scope: CoroutineScope,
+    private val store: AcpClientConfigStore,
+    private val envProvider: AcpEnvironmentBridgeProvider,
+) {
+    private val catalogNonce = MutableStateFlow(1L)
+
+    public fun streamCatalogNonce(): Flow<Long> = catalogNonce.asStateFlow()
+
+    public fun notifyCatalogChanged() {
+        catalogNonce.update { it + 1L }
+    }
+
+    public fun listEnvironments(): List<AcpEnvironmentSummary> =
+        envProvider.listAcpEnvironments().map { AcpEnvironmentSummary(it.displayName, it.online) }
+
+    public suspend fun listClientConfigs(): List<AcpClientConfig> {
+        val environments = envProvider.listAcpEnvironments().associateBy { it.environmentId }
+        return store.listClientConfigs().map { it.withEnvironment(environments[it.environmentId]) }
+    }
+
+    public suspend fun getClientConfig(id: String): AcpClientConfig? {
+        val stored = store.getClientConfig(id) ?: return null
+        return stored.withEnvironment(envProvider.resolveEnvironmentById(stored.environmentId))
+    }
+
+    public suspend fun upsertClientConfig(
+        id: String?,
+        name: String,
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        defaults: Map<String, String>,
+    ): AcpClientConfig {
+        require(name.isNotBlank() && command.isNotBlank()) { "ACP client name and command must not be blank." }
+        require('\u0000' !in command && args.none { '\u0000' in it }) { "ACP command and args must not contain NUL." }
+        val env = envProvider.resolveEnvironmentById(environmentId)
+            ?: throw IllegalArgumentException("Unknown environment '$environmentId'.")
+        return store.upsertClientConfig(id, name.trim(), environmentId, command, args, defaults)
+            .withEnvironment(env)
+            .also { notifyCatalogChanged() }
+    }
+
+    public suspend fun deleteClientConfig(id: String): Boolean =
+        store.deleteClientConfig(id).also { if (it) notifyCatalogChanged() }
+
+    public suspend fun probeClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig {
+        require(cwd == null || cwd.isNotBlank()) { "ACP probe cwd must not be blank." }
+        val config = requireNotNull(store.getClientConfig(id)) { "ACP client profile '$id' was not found." }
+        check(envProvider.resolveEnvironmentById(config.environmentId)?.online == true) {
+            "ACP client environment is offline."
+        }
+        val rawOptions = withTimeoutOrNull(25_000L) {
+            val (_, transport) = envProvider.openTransport(config.environmentId, config.command, config.args)
+            AcpV1Bridge(scope, transport).use { bridge ->
+                val opened = bridge.newSession(cwd ?: "/tmp")
+                bridge.closeSession(opened.externalSessionId, timeoutMs = 2_000L)
+                opened.configOptions
+            }
+        } ?: error("ACP client probe timed out.")
+        val options = filterVisibleAcpConfigOptions(rawOptions, isAgyCommand(config.command))
+        val cached = store.cacheClientConfigOptions(config, options)
+            ?: error("ACP client launch settings changed during probing.")
+        notifyCatalogChanged()
+        return cached.withEnvironment(envProvider.resolveEnvironmentById(cached.environmentId))
+    }
+
+    public suspend fun cacheClientConfigOptions(
+        observed: AcpClientConfig,
+        options: List<AcpConfigOption>,
+    ): AcpClientConfig? {
+        val visible = filterVisibleAcpConfigOptions(options, isAgyCommand(observed.command))
+        val updated = store.cacheClientConfigOptions(observed, visible)
+        if (updated != null) notifyCatalogChanged()
+        return updated?.withEnvironment(envProvider.resolveEnvironmentById(updated.environmentId))
+    }
+
+    private fun AcpClientConfig.withEnvironment(env: AcpEnvironmentDescriptor?): AcpClientConfig =
+        copy(
+            environmentName = env?.displayName.orEmpty(),
+            online = env?.online == true,
+            cachedConfigOptions = filterVisibleAcpConfigOptions(cachedConfigOptions, isAgyCommand(command)),
+        )
+}
+
+public fun isAgyCommand(command: String): Boolean {
+    val base = command.trim().substringAfterLast('/').substringAfterLast('\\').lowercase()
+    return base == "agy" || base == "agy.exe"
+}
+
+public fun filterVisibleAcpConfigOptions(
+    options: List<AcpConfigOption>,
+    isAgy: Boolean,
+): List<AcpConfigOption> =
+    if (isAgy) options.filterNot { it.id == "mode" } else options

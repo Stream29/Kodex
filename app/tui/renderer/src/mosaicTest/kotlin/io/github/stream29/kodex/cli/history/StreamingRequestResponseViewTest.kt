@@ -6,14 +6,9 @@ import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -25,20 +20,8 @@ import kotlin.test.assertTrue
 val streamingRequestResponseViewTest by testSuite {
     test("messageReplaysTextAndContinuesIncrementally") {
         val events = replayingEvents(
-            ResponsesStreamEvent.OutputItemAdded(
-                outputIndex = 0,
-                item = ResponseItem.Message(
-                    id = ResponseItemId("message"),
-                    role = MessageRole.Assistant,
-                    content = emptyList(),
-                ),
-            ),
-            ResponsesStreamEvent.OutputTextDelta(
-                itemId = "message",
-                outputIndex = 0,
-                contentIndex = 0,
-                delta = "hello",
-            ),
+            AgentStreamEvent.MessageStarted("assistant"),
+            AgentStreamEvent.TextDelta(slot = "0", delta = "hello"),
         )
 
         runMosaicTest {
@@ -54,37 +37,17 @@ val streamingRequestResponseViewTest by testSuite {
             }
             assertEquals("Assistant responding\nhello", awaitSnapshot())
 
-            events.emit(
-                ResponsesStreamEvent.OutputTextDelta(
-                    itemId = "message",
-                    outputIndex = 0,
-                    contentIndex = 0,
-                    delta = " world",
-                ),
-            )
+            events.emit(AgentStreamEvent.TextDelta(slot = "0", delta = " world"))
             assertEquals("Assistant responding\nhello world", awaitSnapshot())
         }
     }
 
     test("messageItemPrefixUsesContentIndexWhenDeltaArrives") {
         val events = replayingEvents(
-            ResponsesStreamEvent.OutputItemAdded(
-                outputIndex = 0,
-                item = ResponseItem.Message(
-                    id = ResponseItemId("message"),
-                    role = MessageRole.Assistant,
-                    content = listOf(
-                        ContentItem.OutputText("first"),
-                        ContentItem.OutputText("second"),
-                    ),
-                ),
-            ),
-            ResponsesStreamEvent.OutputTextDelta(
-                itemId = "message",
-                outputIndex = 0,
-                contentIndex = 1,
-                delta = " part",
-            ),
+            AgentStreamEvent.MessageStarted("assistant"),
+            AgentStreamEvent.TextReplace(slot = "0", text = "first"),
+            AgentStreamEvent.TextReplace(slot = "1", text = "second"),
+            AgentStreamEvent.TextDelta(slot = "1", delta = " part"),
         )
 
         runMosaicTest {
@@ -107,19 +70,9 @@ val streamingRequestResponseViewTest by testSuite {
 
     test("reasoningShowsOnlySummaryReplay") {
         val events = replayingEvents(
-            ResponsesStreamEvent.ReasoningSummaryTextDelta(
-                itemId = "reasoning",
-                outputIndex = 0,
-                summaryIndex = 0,
-                delta = "brief summary",
-            ),
-            ResponsesStreamEvent.ReasoningTextDelta(
-                itemId = "reasoning",
-                outputIndex = 0,
-                contentIndex = 0,
-                delta = "private reasoning",
-            ),
-            ResponsesStreamEvent.Other(JsonPrimitive("opaque provider data")),
+            AgentStreamEvent.ReasoningStarted(),
+            AgentStreamEvent.ReasoningDelta(slot = "0", delta = "brief summary"),
+            AgentStreamEvent.UnknownItem(diagnostic = "opaque provider data"),
         )
 
         runMosaicTest {
@@ -136,29 +89,16 @@ val streamingRequestResponseViewTest by testSuite {
             val snapshot = awaitSnapshot()
             assertTrue("Thinking" in snapshot)
             assertTrue("brief summary" in snapshot)
-            assertFalse("private reasoning" in snapshot)
             assertFalse("opaque provider data" in snapshot)
         }
     }
 
     test("reasoningItemPrefixUsesSummaryIndexWhenDeltaArrives") {
         val events = replayingEvents(
-            ResponsesStreamEvent.OutputItemAdded(
-                outputIndex = 0,
-                item = ResponseItem.Reasoning(
-                    id = ResponseItemId("reasoning"),
-                    summary = listOf(
-                        ReasoningItemReasoningSummary.SummaryText("first"),
-                        ReasoningItemReasoningSummary.SummaryText("second"),
-                    ),
-                ),
-            ),
-            ResponsesStreamEvent.ReasoningSummaryTextDelta(
-                itemId = "reasoning",
-                outputIndex = 0,
-                summaryIndex = 1,
-                delta = " part",
-            ),
+            AgentStreamEvent.ReasoningStarted(),
+            AgentStreamEvent.ReasoningReplace(slot = "0", text = "first"),
+            AgentStreamEvent.ReasoningReplace(slot = "1", text = "second"),
+            AgentStreamEvent.ReasoningDelta(slot = "1", delta = " part"),
         )
 
         runMosaicTest {
@@ -181,14 +121,8 @@ val streamingRequestResponseViewTest by testSuite {
 
     test("messageNeverRendersInlineImageData") {
         val events = replayingEvents(
-            ResponsesStreamEvent.OutputItemAdded(
-                outputIndex = 0,
-                item = ResponseItem.Message(
-                    id = ResponseItemId("image"),
-                    role = MessageRole.Assistant,
-                    content = listOf(ContentItem.InputImage("data:image/png;base64,private-image-data")),
-                ),
-            ),
+            AgentStreamEvent.MessageStarted("assistant"),
+            AgentStreamEvent.TextReplace(slot = "0", text = "[image]", isText = false),
         )
 
         runMosaicTest {
@@ -210,23 +144,17 @@ val streamingRequestResponseViewTest by testSuite {
 
     test("functionCallMergesItsArgumentsAndInputDeltas") {
         val events = replayingEvents(
-            ResponsesStreamEvent.OutputItemAdded(
-                outputIndex = 0,
-                item = ResponseItem.FunctionCall(
-                    id = ResponseItemId("tool"),
-                    name = "run",
-                    namespace = "shell",
-                    arguments = "{",
-                    callId = "call",
-                ),
-            ),
-            ResponsesStreamEvent.ToolCallInputDelta(
-                itemId = "tool",
+            AgentStreamEvent.ToolCallStarted(
                 callId = "call",
+                name = "shell.run",
+                initialInput = "{",
+            ),
+            AgentStreamEvent.ToolInputDelta(
+                slot = "call",
                 delta = "\"command\":\"pwd\"",
             ),
-            ResponsesStreamEvent.ToolCallInputDelta(
-                callId = "call",
+            AgentStreamEvent.ToolInputDelta(
+                slot = "call",
                 delta = ",\"tty\":true}",
             ),
         )
@@ -258,18 +186,14 @@ val streamingRequestResponseViewTest by testSuite {
 
     test("customToolCallMergesItsInputAndDeltas") {
         val events = replayingEvents(
-            ResponsesStreamEvent.OutputItemAdded(
-                outputIndex = 0,
-                item = ResponseItem.CustomToolCall(
-                    id = ResponseItemId("custom-tool"),
-                    status = "in_progress",
-                    callId = "custom-call",
-                    name = "apply_patch",
-                    input = "*** Begin Patch",
-                ),
+            AgentStreamEvent.ToolCallStarted(
+                callId = "custom-call",
+                name = "apply_patch",
+                status = "in_progress",
+                initialInput = "*** Begin Patch",
             ),
-            ResponsesStreamEvent.ToolCallInputDelta(
-                itemId = "custom-tool",
+            AgentStreamEvent.ToolInputDelta(
+                slot = "custom-call",
                 delta = " + tail",
             ),
         )
@@ -333,7 +257,7 @@ val streamingRequestResponseViewTest by testSuite {
                 "detail" to JsonPrimitive("opaque"),
             ),
         )
-        val events = replayingEvents(ResponsesStreamEvent.Other(payload))
+        val events = replayingEvents(AgentStreamEvent.UnknownItem(diagnostic = payload.toString()))
 
         runMosaicTest {
             val collapsed = setContentAndSnapshot {
@@ -360,9 +284,9 @@ val streamingRequestResponseViewTest by testSuite {
 }
 
 private fun replayingEvents(
-    vararg initial: ResponsesStreamEvent,
-): MutableSharedFlow<ResponsesStreamEvent> =
-    MutableSharedFlow<ResponsesStreamEvent>(replay = Int.MAX_VALUE).also { events ->
+    vararg initial: AgentStreamEvent,
+): MutableSharedFlow<AgentStreamEvent> =
+    MutableSharedFlow<AgentStreamEvent>(replay = Int.MAX_VALUE).also { events ->
         initial.forEach { event -> check(events.tryEmit(event)) }
     }
 

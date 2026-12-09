@@ -18,74 +18,26 @@ import kotlin.test.assertTrue
 private val toolEventJson = Json
 
 val stableToolEventSerializationTest by testSuite {
-    test("function fallbacks reconstruct calls and typed outputs") {
+    test("fallback json tool reconstructs calls and typed outputs as read-only archive") {
         val arguments = buildJsonObject { put("query", "design context") }
-        val events: List<WorkCommit> = listOf(
-            StableJsonTool(
-                callId = "call_json",
-                itemId = ResponseItemId("item_json"),
-                name = "search",
-                namespace = "google_drive",
-                arguments = arguments,
-                result = buildJsonObject { put("matches", 1) },
-                success = true,
-            ),
-            StableTextTool(
-                callId = "call_text",
-                itemId = ResponseItemId("item_text"),
-                name = "search",
-                namespace = "google_drive",
-                arguments = arguments,
-                result = "one match",
-                success = true,
-            ),
-        )
-
-        events.forEach(::assertToolEventRoundTripWithoutRawItems)
-        assertEquals(
-            """{"matches":1}""",
-            events[0].toResponseHistoryItems()
-                .filterIsInstance<ResponseItem.FunctionCallOutput>()
-                .single()
-                .output
-                .text(),
-        )
-        assertEquals(
-            "one match",
-            events[1].toResponseHistoryItems()
-                .filterIsInstance<ResponseItem.FunctionCallOutput>()
-                .single()
-                .output
-                .text(),
-        )
-    }
-
-    test("custom fallback retains only irreducible payloads") {
-        val customResult = FunctionCallOutputPayload.fromText("done")
-        val event = StableCustomTool(
-            callId = "call_custom",
-            itemId = ResponseItemId("item_custom"),
-            name = "custom_tool",
-            input = "freeform input",
-            result = customResult,
+        val event = StableFallbackJsonTool(
+            callId = "call_json",
+            itemId = ResponseItemId("item_json"),
+            name = "search",
+            namespace = "google_drive",
+            arguments = arguments,
+            result = buildJsonObject { put("matches", 1) },
             success = true,
         )
 
         assertToolEventRoundTripWithoutRawItems(event)
         assertEquals(
-            listOf(
-                ResponseItem.CustomToolCall(
-                    id = ResponseItemId("item_custom"),
-                    callId = "call_custom",
-                    name = "custom_tool",
-                    input = "freeform input",
-                ),
-                ResponseItem.CustomToolCallOutput(
-                    callId = "call_custom",
-                    output = customResult.copy(success = true),
-                ),
-            ),
-            event.toResponseHistoryItems(),
+            """{"matches":1}""",
+            event.toResponseHistoryItems()
+                .filterIsInstance<ResponseItem.FunctionCallOutput>()
+                .single()
+                .output
+                .text(),
         )
     }
 

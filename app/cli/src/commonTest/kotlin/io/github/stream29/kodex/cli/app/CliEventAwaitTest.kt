@@ -65,7 +65,7 @@ val cliEventAwaitTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
         ) { fail("Help must not execute the command") })
         val help = output.single()
         val fields = listOf(
-            "--json", "--stdin", "terminal_id", "acp_session_id", "expected_turn_id",
+            "--json", "--stdin", "terminal_id",
             "agent_id", "expected_cache_nonce", "ask_id", "duration_ms",
         )
         fields.forEach { assertContains(help, it) }
@@ -73,7 +73,6 @@ val cliEventAwaitTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
 
     test("inline input parses all sources with no implicit timeout") {
         val payload = """{"events":[$terminalEvent,
-            {"type":"acp_session_stopped","acp_session_id":12,"expected_turn_id":"turn-3"},
             {"type":"agent_stopped","agent_id":42,"expected_cache_nonce":9007199254740997},
             {"type":"ask_user_answered","agent_id":42,"ask_id":1}]}"""
         assertEquals(0, dispatchCli(listOf("event", "await", "--json", payload), { message, _ -> fail(message) }) {
@@ -82,7 +81,6 @@ val cliEventAwaitTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
             assertEquals(
                 listOf(
                     CliAwaitEventInput.TerminalExited(terminalId),
-                    CliAwaitEventInput.AcpSessionStopped(12, "turn-3"),
                     CliAwaitEventInput.AgentStopped(42, 9007199254740997L),
                     CliAwaitEventInput.AskUserAnswered(42, 1),
                 ),

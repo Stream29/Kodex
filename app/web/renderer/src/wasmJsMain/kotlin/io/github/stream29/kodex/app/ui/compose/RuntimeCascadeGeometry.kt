@@ -39,14 +39,29 @@ internal object RuntimeCascadeGeometry {
         return IntOffset(x, y)
     }
 
-    fun child(parentMenu: IntRect, parentRow: IntRect, menu: IntSize, window: IntSize): IntOffset {
+    fun child(
+        parentMenu: IntRect,
+        parentRow: IntRect,
+        menu: IntSize,
+        window: IntSize,
+        preferLeft: Boolean = false,
+    ): IntOffset {
         val right = parentMenu.right
         val left = parentMenu.left - menu.width
-        val x = when {
-            right + menu.width <= window.width -> right
-            left >= 0 -> left
-            window.width - right >= parentMenu.left -> right
-            else -> left
+        val x = if (preferLeft) {
+            when {
+                left >= 0 -> left
+                right + menu.width <= window.width -> right
+                parentMenu.left >= window.width - right -> left
+                else -> right
+            }
+        } else {
+            when {
+                right + menu.width <= window.width -> right
+                left >= 0 -> left
+                window.width - right >= parentMenu.left -> right
+                else -> left
+            }
         }
         return IntOffset(x, clampToWindow(parentRow.top, menu.height, window.height))
     }

@@ -2,12 +2,12 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryUnifiedSessionCatalog
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryAcpScheduleSession
+import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -90,7 +90,7 @@ internal class InMemoryBackendPersistence(
     override val scheduleRepository: InMemoryScheduleRepository = InMemoryScheduleRepository(),
     sessionTtl: Duration = DefaultKodexSessionTtl,
     override val agentSql: BackendAgentSqlService? = null,
-    private val acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession> = emptyMap(),
+    override val acpClientConfigService: AcpClientConfigService? = null,
 ) : BackendPersistence {
     private val persistenceScope: CoroutineScope =
         CoroutineScope(owner.coroutineContext.minusKey(Job) + SupervisorJob())
@@ -157,9 +157,9 @@ internal class InMemoryBackendPersistence(
             return sessions.create()
         }
 
-        override suspend fun create(environmentId: String?): AgentId {
+        override suspend fun create(environmentId: String?, clientConfigId: String?): AgentId {
             ensureAdmission()
-            return sessions.create(environmentId)
+            return sessions.create(environmentId, clientConfigId)
         }
 
         override suspend fun createAgentFork(
@@ -203,7 +203,7 @@ internal class InMemoryBackendPersistence(
         sessions.markChildCompleted(agentId)
 
     override val sessionGroupsNonce: Flow<Long> = groupsNonceFlow.asStateFlow()
-    private val unifiedCatalog = InMemoryUnifiedSessionCatalog(sessions, scheduleRepository, acpSessions, ::getEnvironments)
+    private val unifiedCatalog = InMemoryUnifiedSessionCatalog(sessions, scheduleRepository, ::getEnvironments)
     override val unifiedSessionCatalogNonce: Flow<Long> get() = unifiedCatalog.changes(sessionGroupsNonce, getEnvironmentsFlow())
     override suspend fun listSessionGroupHeads() = unifiedCatalog.heads()
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
@@ -253,7 +253,7 @@ internal class InMemoryBackendPersistence(
     override suspend fun listManagedSchedules(): List<ManagedScheduleEntry> {
         ensureAdmission()
         return sessions.listManagedSchedules(
-            scheduleRepository, acpSessions,
+            scheduleRepository,
             getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet(),
         )
     }
@@ -393,7 +393,7 @@ internal class InMemoryBackendPersistence(
                 }
                 var hadDeliveryFailure = false
                 for (record in due) {
-                    val agentId = checkNotNull(record.agentId) { "This fixture only delivers built-in schedules." }
+                    val agentId = record.agentId
                     ensureOpen()
                     if (!scheduleAdmissionOpen()) {
                         hadDeliveryFailure = true
@@ -542,9 +542,10 @@ internal suspend fun <R> withInMemoryBackendServices(
     defaults: BackendSettings = defaultBackendSettings(),
     createLoginClient: () -> LoginClient = { OpenAiLoginClient() },
     createClient: (OpenAiAuthStore) -> Client = { OpenAiClient(it) },
-    createTitleGenerator: (Client) -> SessionTitleGenerator = { OpenAiSessionTitleGenerator(it) },
+    createTitleGenerator: ((Client) -> SessionTitleGenerator)? = null,
     checkAdmission: () -> Unit = {},
     clock: Clock = Clock.System,
+    providerRepository: ProviderRepository? = null,
     openOAuthListener: suspend (CoroutineScope, io.github.stream29.kodex.rpc.models.OAuthTarget, List<String>) -> OAuthLoopbackListener = { _, _, _ ->
         error("OAuth listener not configured in test.")
     },
@@ -559,9 +560,10 @@ internal suspend fun <R> withInMemoryBackendServices(
     defaults = defaults,
     createLoginClient = createLoginClient,
     createClient = createClient,
-    createTitleGenerator = createTitleGenerator,
+    createTitleGenerator = createTitleGenerator?.let { factory -> { client, _ -> factory(client) } },
     checkAdmission = checkAdmission,
     clock = clock,
+    providerRepository = providerRepository,
     openOAuthListener = openOAuthListener,
     createPersistence = { owner, dependencies, admission ->
         InMemoryBackendPersistence(

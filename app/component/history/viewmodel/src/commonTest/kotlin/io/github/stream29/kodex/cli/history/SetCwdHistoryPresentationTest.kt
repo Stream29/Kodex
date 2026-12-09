@@ -1,115 +1,97 @@
 package io.github.stream29.kodex.cli.history
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdFailure
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.milliseconds
 
 val setCwdHistoryPresentationTest by testSuite {
-    test("same path on different environments uses the recorded public label on each side") {
-        val event = setCwdEvent(buildJsonObject {
-            put("previous_cwd", "/repo")
-            put("previous_environment_id", "private-old")
-            put("previous_environment_name", "ThinkPad Ubuntu")
-            put("cwd", "/repo")
-            put("environment_id", "private-new")
-            put("environment_name", "host-b")
-        })
+    test("same path on different environments uses the registered public label on each side") {
+        val event = StableSetCwd(
+            callId = "cwd-1",
+            result = StableSetCwdResult.Success(
+                previous = SetCwdWorkspace("private-old", "/repo"),
+                updated = SetCwdWorkspace("private-new", "/repo"),
+            ),
+        )
+        val names = mapOf("private-old" to "ThinkPad Ubuntu", "private-new" to "host-b")
 
-        val presentation = assertNotNull(event.setCwdHistoryPresentation())
+        val presentation = event.setCwdHistoryPresentation(names)
         assertEquals("Changed working directory to host-b:/repo", presentation.summary)
         assertEquals("ThinkPad Ubuntu:/repo", presentation.from)
         assertEquals("host-b:/repo", presentation.to)
-        assertEquals(ToolHistoryItemHeader.Summary(presentation.summary, "completed", 12.milliseconds),
-            event.toHistoryHeader(12.milliseconds))
+        assertEquals(
+            ToolHistoryItemHeader.Summary(presentation.summary, "completed", 12.milliseconds),
+            event.toHistoryHeader(12.milliseconds, names),
+        )
     }
 
-    test("a same-environment change retains both labels and the full Windows path") {
+    test("same-environment change retains both labels and full Windows path") {
         val path = "C:\\Some Project\\" + "nested\\".repeat(50) + "repo"
-        val event = setCwdEvent(buildJsonObject {
-            put("previous_cwd", "C:\\")
-            put("previous_environment_name", "win11")
-            put("cwd", path)
-            put("environment_name", "win11")
-        })
+        val event = StableSetCwd(
+            callId = "cwd-2",
+            result = StableSetCwdResult.Success(
+                previous = SetCwdWorkspace("win-id", "C:\\"),
+                updated = SetCwdWorkspace("win-id", path),
+            ),
+        )
+        val names = mapOf("win-id" to "win11")
 
-        val presentation = assertNotNull(event.setCwdHistoryPresentation())
+        val presentation = event.setCwdHistoryPresentation(names)
         assertEquals("win11:C:\\", presentation.from)
         assertEquals("win11:$path", presentation.to)
         assertEquals("Changed working directory to win11:$path", presentation.summary)
     }
 
-    test("legacy and invalid names show only recorded paths without copying the other side's label") {
-        val event = setCwdEvent(buildJsonObject {
-            put("previous_cwd", "/old")
-            put("previous_environment_id", "private-old")
-            put("cwd", "/new")
-            put("environment_id", "private-new")
-        }, arguments = buildJsonObject {
-            put("path", "~/unresolved")
-            put("environment_id", "private-input")
-            put("environment_name", "unverified input")
-        })
-        val expected = SetCwdHistoryPresentation("Changed working directory to /new", "/old", "/new")
-        assertEquals(expected, event.setCwdHistoryPresentation())
-
-        val partial = event.copy(result = buildJsonObject {
-            put("previous_cwd", "/old")
-            put("previous_environment_name", "   ")
-            put("cwd", "/new")
-            put("environment_name", 42)
-        })
-        assertEquals(expected, partial.setCwdHistoryPresentation())
-        val onlyNewLabel = partial.copy(result = buildJsonObject {
-            put("previous_cwd", "/old")
-            put("cwd", "/new")
-            put("environment_name", "host-b")
-        })
-        assertEquals(SetCwdHistoryPresentation("Changed working directory to host-b:/new", "/old", "host-b:/new"),
-            onlyNewLabel.setCwdHistoryPresentation())
-    }
-
-    test("missing or non-string cwd fields are not replaced with invocation arguments or raw JSON") {
-        val args = buildJsonObject {
-            put("path", "~/not-the-committed-path")
-            put("environment_id", "private-input")
-        }
-        val malformedFields = buildJsonObject {
-            put("previous_cwd", JsonNull)
-            put("cwd", buildJsonObject { put("environment_id", "private-nested") })
-            put("environment_name", "host-b")
-        }
-        for (result in listOf(JsonNull, malformedFields)) {
-            assertEquals(SetCwdHistoryPresentation("Changed working directory"),
-                setCwdEvent(result, args).setCwdHistoryPresentation())
-        }
-    }
-
-    test("failure title and reason replace the normal transition and raw payload") {
-        val event = setCwdEvent(buildJsonObject {
-            put("error", "Only a root Agent can change its Session environment.")
-            put("cwd", "/not-committed")
-        }, success = false)
-        val expected = SetCwdHistoryPresentation(
-            summary = "Failed to change working directory: Only a root Agent can change its Session environment.",
-            failureReason = "Only a root Agent can change its Session environment.",
+    test("missing environment names show bare paths without leaking internal IDs") {
+        val event = StableSetCwd(
+            callId = "cwd-3",
+            result = StableSetCwdResult.Success(
+                previous = SetCwdWorkspace("private-old", "/old"),
+                updated = SetCwdWorkspace("private-new", "/new"),
+            ),
         )
-        assertEquals(expected, event.setCwdHistoryPresentation())
-        assertEquals(ToolHistoryItemHeader.Summary(expected.summary, "failed", 12.milliseconds),
-            event.toHistoryHeader(12.milliseconds))
-        assertEquals(SetCwdHistoryPresentation("Failed to change working directory"),
-            event.copy(result = JsonNull).setCwdHistoryPresentation())
+        assertEquals(
+            SetCwdHistoryPresentation("Changed working directory to /new", "/old", "/new"),
+            event.setCwdHistoryPresentation(emptyMap()),
+        )
+        assertEquals(
+            SetCwdHistoryPresentation("Changed working directory to host-b:/new", "/old", "host-b:/new"),
+            event.setCwdHistoryPresentation(mapOf("private-new" to "host-b")),
+        )
     }
 
-    test("legacy errors preserve the actionable reason without quoting private IDs") {
+    test("missing workspaces fall back to generic changed summary") {
+        val event = StableSetCwd(
+            callId = "cwd-4",
+            result = StableSetCwdResult.Success(previous = null, updated = null),
+        )
+        assertEquals(SetCwdHistoryPresentation("Changed working directory"), event.setCwdHistoryPresentation())
+    }
+
+    test("structured and fallback failures format reason cleanly without quoting private IDs") {
+        val structured = StableSetCwd(
+            callId = "cwd-5",
+            result = StableSetCwdResult.Failure(failure = SetCwdFailure.UnknownEnvironment),
+        )
+        val structuredPresentation = structured.setCwdHistoryPresentation()
+        assertEquals("No environment is registered with that exact name.", structuredPresentation.failureReason)
+        assertEquals(
+            ToolHistoryItemHeader.Summary(structuredPresentation.summary, "failed", 12.milliseconds),
+            structured.toHistoryHeader(12.milliseconds),
+        )
+
+        val emptyFailure = StableSetCwd(
+            callId = "cwd-6",
+            result = StableSetCwdResult.Failure(),
+        )
+        assertEquals(SetCwdHistoryPresentation("Failed to change working directory"), emptyFailure.setCwdHistoryPresentation())
+
         for ((raw, safe) in listOf(
             "Environment 'implicit-private' is offline." to "Environment is offline.",
             "Environment 'implicit-private' has been revoked." to "Environment has been revoked.",
@@ -119,76 +101,34 @@ val setCwdHistoryPresentationTest by testSuite {
                 "Cannot use the requested directory: the path does not exist or is not a directory.",
             "Workspace change rejected on explicit-private." to "Workspace change rejected on [environment].",
         )) {
-            val event = setCwdEvent(
-                result = buildJsonObject { put("error", raw) },
-                arguments = buildJsonObject { put("environment_id", " explicit-private ") },
-                success = false,
+            val event = StableSetCwd(
+                callId = "cwd-legacy",
+                target = SetCwdWorkspace("explicit-private", "/tmp"),
+                result = StableSetCwdResult.Failure(message = raw),
+                legacy = true,
             )
-            assertEquals(safe, event.setCwdHistoryPresentation()?.failureReason)
+            assertEquals(safe, event.setCwdHistoryPresentation().failureReason)
         }
     }
 
-    test("external tools with the same unqualified name keep their generic presentation") {
-        val event = setCwdEvent(buildJsonObject { put("cwd", "/repo") }).copy(namespace = "fs")
-        assertNull(event.setCwdHistoryPresentation())
-        assertEquals(ToolHistoryItemHeader.Summary("fs.set_cwd", "completed", 12.milliseconds),
-            event.toHistoryHeader(12.milliseconds))
-    }
-
-    test("structured SetCwdRecord projects environment names by recorded ID and omits IDs when missing") {
-        val structured = setCwdEvent(
-            arguments = buildJsonObject {
-                put("target", buildJsonObject {
-                    put("environment_id", "private-new")
-                    put("path", "/new")
-                })
-            },
-            result = buildJsonObject {
-                put("previous_workspace", buildJsonObject {
-                    put("environment_id", "private-old")
-                    put("path", "/old")
-                })
-                put("workspace", buildJsonObject {
-                    put("environment_id", "private-new")
-                    put("path", "/new")
-                })
-            },
+    test("renaming an environment updates projection without rewriting stored commit") {
+        val event = StableSetCwd(
+            callId = "cwd-rename",
+            result = StableSetCwdResult.Success(
+                previous = SetCwdWorkspace("private-old", "/old"),
+                updated = SetCwdWorkspace("private-new", "/new"),
+            ),
         )
         val initialNames = mapOf("private-old" to "ThinkPad", "private-new" to "macbook")
         assertEquals(
             SetCwdHistoryPresentation("Changed working directory to macbook:/new", "ThinkPad:/old", "macbook:/new"),
-            structured.setCwdHistoryPresentation(initialNames),
+            event.setCwdHistoryPresentation(initialNames),
         )
-        // Renaming in the catalog updates projection without rewriting the stored binding/record.
         val renamedNames = mapOf("private-old" to "ThinkPad", "private-new" to "macbook-pro")
         assertEquals(
             SetCwdHistoryPresentation("Changed working directory to macbook-pro:/new", "ThinkPad:/old", "macbook-pro:/new"),
-            structured.setCwdHistoryPresentation(renamedNames),
+            event.setCwdHistoryPresentation(renamedNames),
         )
-        // Missing catalog names show bare paths and never leak internal IDs.
-        val missingPresentation = assertNotNull(structured.setCwdHistoryPresentation(emptyMap()))
-        assertEquals(SetCwdHistoryPresentation("Changed working directory to /new", "/old", "/new"), missingPresentation)
-        assertNull(missingPresentation.failureReason)
-        assertEquals(ToolHistoryItemHeader.Summary("Changed working directory to macbook:/new", "completed", 5.milliseconds),
-            structured.toHistoryHeader(5.milliseconds, initialNames))
-
-        val failed = setCwdEvent(
-            result = buildJsonObject { put("error_code", "UnknownEnvironment") },
-            success = false,
-        )
-        val failedPresentation = assertNotNull(failed.setCwdHistoryPresentation(initialNames))
-        assertEquals("No environment is registered with that exact name.", failedPresentation.failureReason)
+        assertNull(event.setCwdHistoryPresentation(emptyMap()).failureReason)
     }
 }
-
-private fun setCwdEvent(
-    result: JsonElement,
-    arguments: JsonElement = JsonObject(emptyMap()),
-    success: Boolean = true,
-): StableJsonTool = StableJsonTool(
-    callId = "cwd-fixture",
-    name = "set_cwd",
-    arguments = arguments,
-    result = result,
-    success = success,
-)

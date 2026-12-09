@@ -23,14 +23,10 @@ import com.github.ajalt.clikt.parameters.options.multiple
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.required
 import com.github.ajalt.clikt.parameters.options.switch
-import com.github.ajalt.clikt.parameters.types.choice
 import com.github.ajalt.clikt.parameters.types.int
 import com.github.ajalt.clikt.parameters.types.long
 import com.github.ajalt.clikt.parameters.types.uint
 import com.github.ajalt.clikt.parameters.types.ulong
-import io.github.stream29.kodex.acp.contract.AcpReadView
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.isAcpSubmitCommandId
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -167,7 +163,7 @@ public class TerminalKillCommand : KodexToolLeafCommand(
 
 public class EventCommand : KodexGroupCommand(
     "event",
-    "Wait for events across terminals, ACP sessions, Agents, and user questions.",
+    "Wait for events across terminals, Agents, and user questions.",
     EventAwaitCommand(),
     isToolGroup = true,
 )
@@ -187,11 +183,10 @@ public class EventAwaitCommand : KodexToolLeafCommand(
     override fun helpEpilog(context: Context): String = """
         Each event has a type and the following fields:
           terminal_exited: terminal_id (opaque 128-bit base64url string)
-          acp_session_stopped: acp_session_id, optional expected_turn_id
           agent_stopped: agent_id, optional expected_cache_nonce (require an advanced cache epoch)
           ask_user_answered: agent_id, ask_id
           timeout: duration_ms (positive JSON integer); the shortest timeout wins
-        IDs other than terminal_id and expected_turn_id are JSON integers. Unknown fields are rejected.
+        IDs other than terminal_id are JSON integers. Unknown fields are rejected.
         Omit timeout to wait without a deadline. The command prints one JSON result, including on timeout.
 
         Example:
@@ -200,13 +195,6 @@ public class EventAwaitCommand : KodexToolLeafCommand(
           kodex event await --stdin < events.json
     """.trimIndent()
 }
-
-internal fun ParameterHolder.acpSessionOption(
-    name: String = "--session",
-    help: String = "Positive ACP session ID (defaults to KODEX_ACP_SESSION_ID).",
-) =
-    option(name, metavar = "ID", help = help)
-        .int().convert { if (it > 0) AcpSessionId(it) else fail("Session ID must be positive.") }
 
 private fun ParameterHolder.acpClientIdOption(name: String, help: String) =
     option(name, metavar = "ID", help = help).convert {
@@ -227,29 +215,10 @@ private fun ParameterHolder.acpConfigOption(name: String, help: String) =
         it.substring(0, separator) to it.substring(separator + 1)
     }
 
-private fun ParameterHolder.acpMessageOptions(help: String) = mutuallyExclusiveOptions(
-    option("--message", metavar = "TEXT", help = help).convert {
-        if (it.isBlank()) fail("Message must not be blank.")
-        CliPayloadInput.Inline(it)
-    },
-    option(help = "Read raw UTF-8 message text from standard input.").switch("--stdin" to CliPayloadInput.Stdin),
-).single()
-
 public class AcpCommand : KodexGroupCommand(
     "acp",
-    "Manage ACP client profiles and Kodex-tracked sessions.",
+    "Manage ACP client profiles and discover ACP-capable environments. Use `kodex session` / `kodex agent` for sessions.",
     AcpEnvsCommand(),
-    AcpListCommand(),
-    AcpSpawnCommand(),
-    AcpStatusCommand(),
-    AcpReadCommand(),
-    AcpSubmitCommand(),
-    AcpStopCommand(),
-    AcpConfigCommand(),
-    AcpRenameCommand(),
-    AcpArchiveCommand(),
-    AcpDeleteCommand(),
-    AcpSqlCommand(),
     AcpClientCommand(),
     isToolGroup = true,
 )
@@ -291,85 +260,11 @@ public class AcpClientDeleteCommand : AcpToolCommand("delete", "Delete an ACP cl
     public val id: String by acpClientIdOption("--id", "ACP client profile ID.").required()
 }
 
-public sealed class AcpSessionTargetCommand(name: String, summary: String) : AcpToolCommand(name, summary) {
-    public val sessionId: AcpSessionId? by acpSessionOption()
-}
-
 public class AcpEnvsCommand : AcpToolCommand("envs", "Discover online environments for ACP client profiles.")
-
-public class AcpListCommand : AcpToolCommand("list", "List ACP sessions created through Kodex.") {
-    public val environmentName: String? by option("--env", metavar = "NAME", help = "Filter by environment name.")
-    public val includeArchived: Boolean by option("--include-archived", help = "Include archived sessions.").flag()
-}
-
-public class AcpSpawnCommand : AcpToolCommand("spawn", "Create an ACP session without waiting for its first turn.") {
-    public val clientConfigId: String by acpClientIdOption("--client", "Client profile ID from `kodex acp client list`.").required()
-    public val cwd: String by acpCwdOption().required()
-    public val configOverrides: List<Pair<String, String>> by acpConfigOption("--config", "Override an initial config option (repeatable).").multiple()
-    public val message: CliPayloadInput<String>? by acpMessageOptions("Initial prompt text.")
-}
-
-public class AcpStatusCommand : AcpSessionTargetCommand("status", "Show session state and whether it is awaiting recovery.")
-
-public class AcpReadCommand : AcpSessionTargetCommand("read", "Read one page of persisted ACP commits.") {
-    public val afterSeq: Int? by option("--after", metavar = "SEQ", help = "Exclusive lower commit index; -1 starts at the first commit.")
-        .int().check("After sequence must be at least -1.") { it >= -1 }
-    public val beforeSeq: Int? by option("--before", metavar = "SEQ", help = "Exclusive upper commit index.")
-        .int().check("Before sequence must be non-negative.") { it >= 0 }
-    public val limit: Int by option("--limit", metavar = "N", help = "Maximum records to request (default 100; server caps pages at 500).")
-        .int().default(100).check("Limit must be positive.") { it > 0 }
-    public val view: AcpReadView by option("--view", help = "Event detail (default full).")
-        .choice("summary" to AcpReadView.Summary, "messages" to AcpReadView.Messages, "full" to AcpReadView.Full)
-        .default(AcpReadView.Full)
-}
-
-public class AcpSubmitCommand : AcpSessionTargetCommand("submit", "Queue a prompt, even when the environment is offline.") {
-    public val message: CliPayloadInput<String> by acpMessageOptions("Prompt text.").required()
-    public val commandId: String? by acpSubmitCommandIdOption(
-        "Set a command ID before sending. Reuse it only to retry the same prompt within 24 hours.",
-    )
-}
-
-private fun ParameterHolder.acpSubmitCommandIdOption(help: String) =
-    option("--command-id", metavar = "ID", help = help)
-        .check("Invalid command ID; use 1–128 letters, digits, hyphens, underscores, or dots.", ::isAcpSubmitCommandId)
-
-public class AcpStopCommand : AcpSessionTargetCommand("stop", "Stop the session, clear pending input, and prevent automatic recovery.")
-
-public class AcpConfigCommand : AcpSessionTargetCommand("config", "Set one option on an existing ACP session.") {
-    public val settings: List<Pair<String, String>> by acpConfigOption("--set", "Set one session option.").multiple()
-
-    public override fun validate() {
-        if (settings.size != 1) throw UsageError("Session config requires exactly one --set KEY=VALUE.", paramName = "--set")
-    }
-}
-
-public class AcpRenameCommand : AcpSessionTargetCommand("rename", "Change the title of a tracked ACP session.") {
-    public val title: String by option("--title", metavar = "TITLE", help = "New session title.")
-        .required().check("Title must not be blank.") { it.isNotBlank() }
-}
-
-public class AcpArchiveCommand : AcpSessionTargetCommand("archive", "Archive or unarchive a tracked ACP session.") {
-    public val unarchive: Boolean by option("--unarchive", help = "Restore the session to the active catalog.").flag()
-}
-
-public class AcpDeleteCommand : AcpToolCommand("delete", "Permanently delete Kodex's session record and history without deleting remote files.") {
-    public val sessionId: AcpSessionId by acpSessionOption(help = "Positive ACP session ID returned by Kodex.").required()
-}
-
-public class AcpSqlCommand : AcpToolCommand("sql", "Query the ACP tables with read-only SQL, or describe their schema.") {
-    public val schema: Boolean by option("--schema", help = "Show the ACP SQL schema without running a query.").flag()
-    public val query: String? by argument("query", help = "One quoted SQL statement (ACP tables only).")
-        .optional().check("SQL query must not be blank.") { it.isNotBlank() }
-
-    public override fun validate() {
-        if (schema == (query != null)) throw UsageError("Provide either --schema or a quoted SQL query.")
-    }
-}
 
 public class AskCommand : KodexGroupCommand(
     "ask",
-    "Create, inspect, or answer structured user-input questions for an Agent or ACP session.",
+    "Create, inspect, or answer structured user-input questions for an Agent.",
     AskCreateCommand(),
     AskListCommand(),
     AskGetCommand(),
@@ -377,20 +272,11 @@ public class AskCommand : KodexGroupCommand(
     isToolGroup = true,
 )
 
-public sealed class AskTargetCommand(name: String, summary: String) : KodexAgentToolCommand(name, summary) {
-    public val acpSessionId: AcpSessionId? by acpSessionOption(
-        "--acp-session",
-        "Target ACP session ID. Without either option, KODEX_ACP_SESSION_ID takes precedence over KODEX_AGENT_ID.",
-    )
-
-    public override fun validate() {
-        if (agent.agentId != null && acpSessionId != null) throw UsageError("--agent and --acp-session cannot be used together.")
-    }
-}
+public sealed class AskTargetCommand(name: String, summary: String) : KodexAgentToolCommand(name, summary)
 
 public class AskCreateCommand : AskTargetCommand(
     "create",
-    "Create a user-input prompt and return its receipt, or wait for an ACP answer.",
+    "Create a user-input prompt and return its receipt, or wait synchronously for the user's answer with --wait.",
 ) {
     public val arguments: CliPayloadInput<JsonObject> by jsonPayloadOptions(
         JsonObject.serializer(),
@@ -399,13 +285,13 @@ public class AskCreateCommand : AskTargetCommand(
 
     public val waitForAnswer: Boolean by option(
         "--wait",
-        help = "For ACP only, wait for the user and print just the structured answer JSON instead of a creation receipt.",
+        help = "Wait synchronously for the user's answer and print the structured answer JSON instead of a creation receipt.",
     ).flag()
 }
 
 public class AskListCommand : AskTargetCommand(
     "list",
-    "List all AskUserSnapshot entries for the target Agent or ACP session.",
+    "List all AskUserSnapshot entries for the target Agent.",
 )
 
 public class AskGetCommand : AskTargetCommand(
@@ -426,13 +312,7 @@ public class ScheduleCommand : KodexGroupCommand(
     isToolGroup = true,
 )
 
-public sealed class ScheduleTargetCommand(name: String, summary: String) : KodexAgentToolCommand(name, summary) {
-    public val acpSessionId: AcpSessionId? by acpSessionOption("--acp-session")
-
-    public override fun validate() {
-        if (agent.agentId != null && acpSessionId != null) throw UsageError("--agent and --acp-session cannot be used together.")
-    }
-}
+public sealed class ScheduleTargetCommand(name: String, summary: String) : KodexAgentToolCommand(name, summary)
 
 public class ScheduleCreateCommand : ScheduleTargetCommand(
     "create",
@@ -454,14 +334,13 @@ private fun ParameterHolder.scheduleTriggerOptions(): MutuallyExclusiveOptions<C
 
 public class ScheduleListCommand : ScheduleTargetCommand(
     "list",
-    "List active persisted schedules for an Agent or ACP session.",
+    "List active persisted schedules for an Agent.",
 ) {
     public val all: Boolean by option("--all", help = "List the active schedule catalog.").flag()
 
     public override fun validate() {
         super.validate()
         if (all && agent.agentId != null) throw UsageError("--all and --agent cannot be used together.")
-        if (all && acpSessionId != null) throw UsageError("--all and --acp-session cannot be used together.")
     }
 }
 

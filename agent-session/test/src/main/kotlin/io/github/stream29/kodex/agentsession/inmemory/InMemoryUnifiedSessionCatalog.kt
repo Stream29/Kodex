@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentsession.inmemory
 
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
@@ -17,7 +16,6 @@ import kotlinx.coroutines.flow.flow
 public class InMemoryUnifiedSessionCatalog(
     private val sessions: InMemoryKodexSessionRepository,
     private val schedules: ScheduleRepository,
-    private val acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession>,
     private val environments: suspend () -> List<EnvironmentDescriptor>,
 ) {
     public fun changes(groups: Flow<Long>, environments: Flow<List<EnvironmentDescriptor>>): Flow<Long> = flow {
@@ -27,7 +25,8 @@ public class InMemoryUnifiedSessionCatalog(
     }
 
     private suspend fun entries(): List<UnifiedSessionEntry> = sessions.unifiedEntries(
-        schedules, acpSessions, environments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet(),
+        schedules,
+        environments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet(),
     )
 
     public suspend fun heads(): List<UnifiedSessionGroupSummary> = entries().groupBy { it.environmentId to it.cwd }
@@ -48,8 +47,9 @@ public class InMemoryUnifiedSessionCatalog(
         return UnifiedSessionGroupPage(env, page, rows.size - page.size)
     }
 
-    public suspend fun tasks(query: UnifiedTasksQuery): UnifiedTasksSnapshot = UnifiedTasksSnapshot(entries()
-        .filter { it.visible(query.includeArchived, query.includeScheduled) }.sortedBy { it.taskStatus })
+    public suspend fun tasks(query: UnifiedTasksQuery): UnifiedTasksSnapshot = UnifiedTasksSnapshot(
+        entries().filter { it.visible(query.includeArchived, query.includeScheduled) }.sortedBy { it.taskStatus },
+    )
 }
 
 private fun UnifiedSessionEntry.visible(archived: Boolean, scheduled: Boolean): Boolean =

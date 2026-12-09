@@ -7,7 +7,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -97,7 +97,7 @@ val oauthDomainTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
-    test("device code commit before observe, multiple observers, zero secrets in Redis, CreateNew preserves null activeCredentialId, and operator-only enforcement") {
+    test("device code commit before observe, multiple observers, zero secrets in Redis, CreateNew auto-binds defaults, and operator-only enforcement") {
         withTimeout(60.seconds) {
             withOAuthDomainFixture { fix ->
                 val target = OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew("work"))
@@ -116,13 +116,12 @@ val oauthDomainTest by testSuite(
                         ),
                     )
                     withTimeout(10.seconds) {
-                        while (g.listOpenAiCredentials().isEmpty()) delay(20)
+                        while (g.listProviders().isEmpty()) delay(20)
                     }
-                    // Completing CreateNew must NOT mutate BackendSettings.activeCredentialId.
-                    assertNull(g.getSettings().activeCredentialId)
-                    val created = g.listOpenAiCredentials().single()
+                    val created = g.listProviders().single()
                     createdId = created.id
                     assertEquals("work", created.label)
+                    assertEquals(createdId, g.getSettings().newSession.providerId)
 
                     // Multiple independent observers read the same non-consumed Committed state.
                     val firstRead = g.getOAuthAttempt(started.ref)
@@ -171,13 +170,11 @@ val oauthDomainTest by testSuite(
                         ),
                     )
                     assertEquals(OAuthAttemptState.Committed, observed.await().last())
-                    val renamed = g.renameOpenAiCredential(createdId, "work-primary")
+                    val renamed = g.updateProvider(UpdateProviderRequest(id = createdId, label = "work-primary"))
                     assertEquals(createdId, renamed.id)
                     assertEquals("work-primary", renamed.label)
 
-                    val currentSettings = g.getSettings()
-                    assertTrue(g.compareAndSetSettings(currentSettings, currentSettings.copy(activeCredentialId = createdId)))
-                    g.getAuthenticationFlow().first { it is SettingsAuthenticationState.Authenticated }
+                    g.getProvidersFlow().first { providers -> providers.any { it.id == createdId && it.label == "work-primary" } }
                 }
 
                 fix.business(fix.fixture.cli.plaintextToken) { cli ->
@@ -188,8 +185,8 @@ val oauthDomainTest by testSuite(
                     fix.assertReported(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) {
                         cli.observeOAuthAttempt(missing).first()
                     }
-                    assertEquals("work-primary", cli.listOpenAiCredentials().single { it.id == createdId }.label)
-                    assertEquals("cli-renamed", cli.renameOpenAiCredential(createdId, "cli-renamed").label)
+                    assertEquals("work-primary", cli.listProviders().single { it.id == createdId }.label)
+                    assertEquals("cli-renamed", cli.updateProvider(UpdateProviderRequest(id = createdId, label = "cli-renamed")).label)
                 }
             }
         }
@@ -244,9 +241,9 @@ val oauthDomainTest by testSuite(
                     assertEquals(1, fix.login.exchangeCalls.get())
                     fix.login.exchangeGate!!.complete(Unit)
 
-                    // Wait until credential is committed in Postgres despite Redis outage on Committed publish.
+                    // Wait until provider is committed in Postgres despite Redis outage on Committed publish.
                     withTimeout(10.seconds) {
-                        while (g.listOpenAiCredentials().isEmpty()) delay(20)
+                        while (g.listProviders().isEmpty()) delay(20)
                     }
                     assertEquals(1, fix.login.exchangeCalls.get())
 
@@ -320,7 +317,7 @@ val oauthDomainTest by testSuite(
                     withTimeout(10.seconds) {
                         while (g.getOAuthAttempt(createStart.ref) != OAuthAttemptState.Committed) delay(15)
                     }
-                    val targetCred = g.listOpenAiCredentials().single()
+                    val targetCred = g.listProviders().single()
                     val reloginTarget = OAuthTarget.OpenAi(OpenAiOAuthTarget.Relogin(targetCred.id))
 
                     fix.login.reset()
@@ -338,17 +335,17 @@ val oauthDomainTest by testSuite(
                     )
                     fix.login.exchangeEntered.await()
 
-                    // Delete the credential (G28) while relogin exchange is still running and ignoring cancellation!
-                    val removal = async { g.removeAuthentication(targetCred.id) }
+                    // Delete the provider (G92) while relogin exchange is still running and ignoring cancellation!
+                    val removal = async { g.deleteProvider(targetCred.id) }
                     fix.login.exchangeGate!!.complete(Unit)
 
                     // While cleanup is blocked in finally, retrying the same relogin target MUST get OAUTH_BUSY (409).
                     fix.assertReported(BusinessErrorCode.OAUTH_BUSY) { g.startOAuthAttempt(reloginTarget) }
 
-                    // Release cleanup gate: late commitRelogin finds zero rows and MUST NOT resurrect deleted credential!
+                    // Release cleanup gate: late commitRelogin finds zero rows and MUST NOT resurrect deleted provider!
                     cleanupGate.complete(Unit)
                     removal.await()
-                    assertTrue(g.listOpenAiCredentials().isEmpty())
+                    assertTrue(g.listProviders().isEmpty())
 
                     // Wait for target slot retirement -> relogin to deleted ID now fails with CREDENTIAL_NOT_FOUND.
                     withTimeout(5.seconds) {
@@ -474,7 +471,7 @@ val oauthDomainTest by testSuite(
                     withTimeout(5.seconds) {
                         while (g.getOAuthAttempt(raceStart.ref) != OAuthAttemptState.Committed) delay(15)
                     }
-                    assertEquals(1, g.listOpenAiCredentials().size)
+                    assertEquals(1, g.listProviders().size)
 
                     // 4. Explicit cancel during Processing before persistence -> Cancelled.
                     fix.login.reset()
@@ -670,7 +667,7 @@ private suspend fun withOAuthServerOnFixture(
             oauthCandidates = { target -> oauthHub.candidateRedirectUris(liveBaseUrl, target) },
             openOAuthListener = { scope, target, candidates -> oauthHub.openListener(scope, target, candidates) },
             oauthTiming = timing,
-            credentialRepository = PostgresOpenAiCredentialRepository(fixture.database),
+            providerRepository = PostgresProviderRepository(fixture.database),
             createPersistence = { owner, deps, adm ->
                 createPostgresBackendPersistence(owner, fixture.database, deps, adm, environmentBridge = bridge)
             },
@@ -719,7 +716,7 @@ private suspend fun withOAuthServerOnFixture(
                             )
                         },
                     ) {
-                        registerGlobalDomains(services, acpSessions = null)
+                        registerGlobalDomains(services)
                         registerOAuthDomains(services, store)
                     }
                 }

@@ -196,6 +196,13 @@ val cliCommandsTest by testSuite {
             listOf("agent"), listOf("agent", "status"), listOf("agent", "submit"), listOf("agent", "resume"), listOf("agent", "stop"),
             listOf("agent", "fork"), listOf("agent", "compact"), listOf("agent", "clear-pending"),
             listOf("agent", "sql"),
+            listOf("acp"), listOf("acp", "envs"), listOf("acp", "client"),
+            listOf("acp", "client", "list"), listOf("acp", "client", "add"),
+            listOf("acp", "client", "probe"), listOf("acp", "client", "delete"),
+            listOf("provider"), listOf("provider", "list"), listOf("provider", "add-codex-api"),
+            listOf("provider", "update"), listOf("provider", "delete"), listOf("provider", "test"),
+            listOf("provider", "login"), listOf("provider", "routing"),
+            listOf("provider", "models"), listOf("provider", "models", "refresh"),
             listOf("search"), listOf("image"),
             listOf("mcp"), listOf("mcp", "list"), listOf("mcp", "status"),
             listOf("mcp", "add"), listOf("mcp", "remove"),
@@ -215,6 +222,10 @@ val cliCommandsTest by testSuite {
             listOf("schedule"),
             listOf("session"),
             listOf("agent"),
+            listOf("acp"),
+            listOf("acp", "client"),
+            listOf("provider"),
+            listOf("provider", "models"),
             listOf("mcp"),
             listOf("settings"),
             listOf("tool"),
@@ -374,6 +385,10 @@ val cliCommandsTest by testSuite {
             listOf("session", "spawn", "--cwd", "env:   "),
             listOf("session", "spawn", "--message", "text", "--stdin"),
             listOf("session", "spawn", "--message", ""),
+            listOf("session", "spawn", "--provider", "prov-1", "--acp-client", "acp-1"),
+            listOf("session", "spawn", "--provider", "   "),
+            listOf("session", "spawn", "--acp-client", "   "),
+            listOf("session", "spawn", "--acp-client", "acp-1", "--acp-config", "=value"),
             listOf("agent", "spawn", "--message", "text"),
             listOf("agent", "spawn", "--name", "child"),
             listOf("agent", "spawn", "--name", " ", "--message", "text"),
@@ -381,6 +396,10 @@ val cliCommandsTest by testSuite {
             listOf("agent", "spawn", "--name", "child", "--message", "text", "--stdin"),
             listOf("agent", "spawn", "--name", "child", "--message", "text", "--cwd", "/bare/path"),
             listOf("agent", "spawn", "--name", "child", "--message", "text", "--agent", "0"),
+            listOf("agent", "spawn", "--name", "child", "--message", "text", "--provider", "prov-1", "--acp-client", "acp-1"),
+            listOf("agent", "spawn", "--name", "child", "--message", "text", "--provider", "   "),
+            listOf("agent", "spawn", "--name", "child", "--message", "text", "--acp-client", "   "),
+            listOf("agent", "spawn", "--name", "child", "--message", "text", "--acp-client", "acp-1", "--acp-config", "=value"),
             listOf("agent", "submit", "--agent", "0"),
             listOf("agent", "submit", "--agent", "0", "--message", "text", "--stdin"),
             listOf("agent", "resume"), listOf("agent", "stop"),
@@ -706,6 +725,62 @@ val cliCommandsTest by testSuite {
         })
         assertEquals(0, dispatchCli(listOf("mcp", "logout", "notion"), { msg, _ -> fail(msg) }) { leaf ->
             assertEquals("notion", assertIs<McpLogoutCommand>(leaf).serverName)
+            0
+        })
+    }
+
+    test("session spawn and agent spawn parse --provider, --acp-client, and repeatable --acp-config") {
+        assertEquals(0, dispatchCli(
+            listOf("session", "spawn", "--cwd", "macbook:/repo", "--provider", " prov-codex-1 "),
+            { msg, _ -> fail(msg) },
+        ) { leaf ->
+            val spawn = assertIs<SessionSpawnCommand>(leaf)
+            assertEquals("prov-codex-1", spawn.providerId)
+            assertNull(spawn.acpClientConfigId)
+            assertTrue(spawn.acpConfigOverrides.isEmpty())
+            0
+        })
+
+        assertEquals(0, dispatchCli(
+            listOf(
+                "session", "spawn", "--cwd", "macbook:/repo",
+                "--acp-client", " claude-code ",
+                "--acp-config", "model=claude-opus=v2",
+                "--acp-config", "mode=review",
+            ),
+            { msg, _ -> fail(msg) },
+        ) { leaf ->
+            val spawn = assertIs<SessionSpawnCommand>(leaf)
+            assertNull(spawn.providerId)
+            assertEquals("claude-code", spawn.acpClientConfigId)
+            assertEquals(listOf("model" to "claude-opus=v2", "mode" to "review"), spawn.acpConfigOverrides)
+            0
+        })
+
+        assertEquals(0, dispatchCli(
+            listOf("agent", "spawn", "--name", "worker", "--provider", " prov-oauth ", "--message", "check tests"),
+            { msg, _ -> fail(msg) },
+        ) { leaf ->
+            val spawn = assertIs<AgentSpawnCommand>(leaf)
+            assertEquals("prov-oauth", spawn.providerId)
+            assertNull(spawn.acpClientConfigId)
+            0
+        })
+
+        assertEquals(0, dispatchCli(
+            listOf(
+                "agent", "spawn", "--name", "acp-worker",
+                "--acp-client", " codex-acp ",
+                "--acp-config", "mode=fast",
+                "--acp-config", "effort=high",
+                "--message", "run review",
+            ),
+            { msg, _ -> fail(msg) },
+        ) { leaf ->
+            val spawn = assertIs<AgentSpawnCommand>(leaf)
+            assertNull(spawn.providerId)
+            assertEquals("codex-acp", spawn.acpClientConfigId)
+            assertEquals(listOf("mode" to "fast", "effort" to "high"), spawn.acpConfigOverrides)
             0
         })
     }

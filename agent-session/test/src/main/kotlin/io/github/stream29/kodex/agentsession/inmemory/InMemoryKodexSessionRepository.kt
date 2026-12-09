@@ -7,10 +7,8 @@ import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentsession.contract.AgentForkCacheNonceMismatch
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionRenewalInterval
@@ -29,6 +27,7 @@ import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -44,7 +43,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -162,14 +161,13 @@ public class InMemoryKodexSessionRepository internal constructor(
     /** Joins schedules with fixture session metadata without opening agents. */
     public suspend fun listManagedSchedules(
         schedules: ScheduleRepository,
-        acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession> = emptyMap(),
         online: Set<String> = emptySet(),
     ): List<ManagedScheduleEntry> {
         val records = schedules.listAll()
-        val catalog = unifiedEntries(schedules, acpSessions, online).associateBy { it.ref }
+        val catalog = unifiedEntries(schedules, online).associateBy { it.rootAgentId }
         return records.map { record ->
             val entry = ManagedScheduleEntry(record)
-            val session = catalog.getValue(entry.sessionRef)
+            val session = catalog.getValue(entry.rootAgentId)
             entry.copy(
                 sessionName = session.name, cwd = session.cwd, environmentId = session.environmentId,
                 sessionArchived = session.archived, sessionRunning = session.running,
@@ -180,43 +178,49 @@ public class InMemoryKodexSessionRepository internal constructor(
 
     internal suspend fun unifiedEntries(
         schedules: ScheduleRepository,
-        acpSessions: Map<AcpSessionId, InMemoryAcpScheduleSession>,
         online: Set<String>,
     ): List<UnifiedSessionEntry> {
-        val targets = schedules.listAll().mapTo(hashSetOf()) { it.target }
+        val targets = schedules.listAll().mapTo(hashSetOf()) { it.agentId }
         val running = effectiveTurnStore.listActiveAgentIds()
         return entriesMutex.withLock {
             requireOpen()
-            val builtIn = store.entries.value.asReversed().map { id ->
+            store.entries.value.asReversed().map { id ->
                 val root = requireRootSession(id)
                 val storage = root.storage
                 val latest = storage.latestIndex()
                 val settings = if (latest >= 0) storage.getSettingsAtOrNull(latest) else null
+                val runner = settings?.runner
+                val runnerKind = if (runner is AgentRunnerSettings.Acp) SessionRunnerKind.Acp else SessionRunnerKind.Responses
+                val clientConfigId = (runner as? AgentRunnerSettings.Acp)?.clientConfigId ?: root.clientConfigId
+                val effectiveEnvId = settings?.environmentId?.takeIf(String::isNotBlank) ?: root.environmentId
                 val active = id in running || openSessions.value[id]?.runtime?.runningTurn?.value != null
                 val ask = (storage.getCommitAtOrBefore(latest, AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot)
                     ?.entries?.any { it.answer == null } == true
                 val wait = (storage.getCommitAtOrBefore(latest, setOf(AgentCommitType.UnstableSnapshot))?.commit as? UnstableSnapshot)
                     ?.events?.any { it is PendingAwait } == true
                 UnifiedSessionEntry(
-                    SessionRef.BuiltIn(id), settings?.name, settings?.cwd, root.environmentId, root.archived,
-                    ScheduleTarget.BuiltInAgent(id) in targets, active, ask, wait,
-                    when {
+                    rootAgentId = id,
+                    runnerKind = runnerKind,
+                    name = settings?.name,
+                    cwd = settings?.cwd,
+                    environmentId = effectiveEnvId,
+                    archived = root.archived,
+                    hasSchedule = id in targets,
+                    running = active,
+                    hasPendingAsk = ask,
+                    awaitingEvent = wait,
+                    taskStatus = when {
                         ask -> TaskSessionStatus.AwaitingReply
                         active -> TaskSessionStatus.Running
                         wait -> TaskSessionStatus.AwaitingEvent
                         else -> TaskSessionStatus.Idle
                     },
-                    root.environmentId in online, if (latest >= 0) storage.getCommitExact(0)?.createdAt else null,
-                    storage.getCommitAtOrBefore(latest)?.createdAt,
+                    environmentOnline = effectiveEnvId in online,
+                    createdAt = if (latest >= 0) storage.getCommitExact(0)?.createdAt else null,
+                    updatedAt = storage.getCommitAtOrBefore(latest)?.createdAt,
+                    clientConfigId = clientConfigId,
                 )
-            }
-            (builtIn + acpSessions.map { (id, session) ->
-                UnifiedSessionEntry(
-                    SessionRef.Acp(id), session.title, session.cwd, session.environmentId, false,
-                    ScheduleTarget.AcpSession(id) in targets, false, false, false, TaskSessionStatus.Idle,
-                    session.environmentId in online, null, null,
-                )
-            }).sortedByDescending { it.updatedAt }
+            }.sortedByDescending { it.updatedAt }
         }
     }
 
@@ -248,15 +252,16 @@ public class InMemoryKodexSessionRepository internal constructor(
         }
     }
 
-    override suspend fun create(): AgentId = create(environmentId = null)
+    override suspend fun create(): AgentId = create(environmentId = null, clientConfigId = null)
 
-    override suspend fun create(environmentId: String?): AgentId {
+    override suspend fun create(environmentId: String?, clientConfigId: String?): AgentId {
         val resolvedEnvId = environmentId?.trim()?.takeIf(String::isNotEmpty) ?: TestDaemonId
         val rootAgentId = entriesMutex.withLock {
             requireOpen()
             val id = nextAgentId()
             val node = SessionNode(id, id, null, InMemoryKodexAgentStorage.empty(id)).also {
                 it.environmentId = resolvedEnvId
+                it.clientConfigId = clientConfigId
             }
             check(sessions.put(id, node) == null)
             store.entries.value = (store.entries.value + id).sorted()
@@ -395,6 +400,8 @@ public class InMemoryKodexSessionRepository internal constructor(
                     { id, cwd, sources -> provider(id, boundEnvironmentId, cwd, sources) }
                 },
                 additionalToolSpecs = dependencies.additionalToolSpecs,
+                registeredEnvironmentNames = dependencies.registeredEnvironmentNames,
+                providerResolver = dependencies.providerResolver,
             ).buildMasterAgentRuntime(
                 dependencies = dependencies.withTestToolSet(),
                 turnStore = effectiveTurnStore,
@@ -703,6 +710,7 @@ internal class SessionNode(
     var manuallyRenamed: Boolean = false
     var completed: Boolean = false
     var environmentId: String = TestDaemonId
+    var clientConfigId: String? = null
 
     fun toStoredAgent(): StoredAgent = StoredAgent(agentId, rootAgentId, parentAgentId, completed)
 
@@ -730,6 +738,8 @@ private suspend fun SessionNode.toEntry(
         override val isActive: Boolean = owner != null
         override val running: Boolean = (owner?.runtime?.runningTurn?.value != null) || remoteRunning
         override val environmentId: String? = this@toEntry.environmentId
+        override val runnerKind: String = if (this@toEntry.clientConfigId != null) "acp" else "responses"
+        override val clientConfigId: String? = this@toEntry.clientConfigId
         override suspend fun archive(): Unit = updateArchived(true)
         override suspend fun unarchive(): Unit = updateArchived(false)
     }

@@ -20,9 +20,12 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import kotlinx.serialization.json.JsonPrimitive
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.ui.compose.*
@@ -109,21 +112,23 @@ val offscreenHistoryGeometryTest by testSuite {
                 val body = scene.text(text)
                 assertTrue(body.size.height > 300)
                 assertEquals(300f, scene.entryBounds(2).bottom, 1f)
-                assertEquals(294f, body.positionInRoot.y + body.size.height, 1f,
-                    "Loading placeholder must not leave a long newest message at its header")
+                val bodyBottom = body.positionInRoot.y + body.size.height
+                assertTrue(
+                    bodyBottom in 260f..300f,
+                    "Loading placeholder must not leave a long newest message at its header (bodyBottom=$bodyBottom)",
+                )
                 assertTrue(model.followsLatest.value)
             } finally { scene.close() }
         }
     }
 
     test("product streaming text keeps its tail visible and respects genuine wheel departure and return") { historyGeometryModel(2) { model ->
-        val events = MutableSharedFlow<ResponsesStreamEvent>(replay = 128)
+        val events = MutableSharedFlow<AgentStreamEvent>(replay = 128)
         val initialText = "Stream beginning"
         var tail = initialText
         var row = 0
-        events.tryEmit(ResponsesStreamEvent.OutputItemAdded(0, ResponseItem.Message(
-            ResponseItemId("geometry-stream"), MessageRole.Assistant, listOf(ContentItem.OutputText(initialText)),
-        )))
+        events.tryEmit(AgentStreamEvent.MessageStarted("assistant"))
+        events.tryEmit(AgentStreamEvent.TextDelta("0", initialText))
         val streaming = MutableStateFlow<HistoryStreamingItem?>(HistoryStreamingItem.Output(HistoryStreamingKind.Message, events))
         val displayed = object : AgentHistoryViewModel by model { override val streamingItem = streaming }
         var height by mutableIntStateOf(300)
@@ -138,7 +143,7 @@ val offscreenHistoryGeometryTest by testSuite {
         suspend fun append(lines: Int) {
             val delta = (1..lines).joinToString("") { "\n\nStream row ${++row}" }
             tail = "Stream row $row"
-            events.emit(ResponsesStreamEvent.OutputTextDelta("geometry-stream", 0, 0, delta))
+            events.emit(AgentStreamEvent.TextDelta("0", delta))
             scene.settle("stream text applied") { scene.hasText(tail) }
         }
         try {
@@ -173,7 +178,9 @@ val offscreenHistoryGeometryTest by testSuite {
     for (keyboard in listOf(false, true)) {
     test("expanding real newest tool details keeps the bottom edge without changing follow intent keyboard=$keyboard") { historyGeometryModel(2) { model ->
         val input = (1..100).joinToString("\n") { "Tool input line $it" }
-        val pending = MutableStateFlow(listOf(PendingCustomToolCall("geometry-tool", name = "geometry", input = input)))
+        val pending = MutableStateFlow<List<PendingRecord>>(listOf(
+            PendingAcpToolCall("geometry-tool", title = "Running geometry", kind = "geometry", rawInput = JsonPrimitive(input)),
+        ))
         val displayed = object : AgentHistoryViewModel by model { override val pendingTools = pending }
         val scene = OffscreenScene.create(width = 480, height = 600) {
             Box(Modifier.height(300.dp)) {

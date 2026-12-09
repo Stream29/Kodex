@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CancellationException
@@ -31,7 +32,7 @@ public actual fun SessionGroupsContent(
         onToggleLimit = viewModel::toggleLimit,
         current = { row -> viewModel.state.value.let {
             it.isEnvironmentExpanded(row.environmentId, focused.value) && it.isDirectoryExpanded(row.key, focused.value) &&
-                it.visibleEntries(row.key).any { entry -> entry.ref == row.entry.ref }
+                it.visibleEntries(row.key).any { entry -> entry.rootAgentId == row.entry.rootAgentId }
         } },
     )
 }
@@ -51,6 +52,7 @@ internal fun SessionCatalogPanel(
     onToggleGroup: (SessionGroupKey) -> Unit = {},
     onToggleEnvironment: (String) -> Unit = {},
     onToggleLimit: (SessionGroupKey) -> Unit = {},
+    onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit = {},
     current: (SessionGroupRow.Entry) -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
@@ -69,20 +71,21 @@ internal fun SessionCatalogPanel(
         newSession?.let { action -> { runCommand { action(null, null) } } },
         onToggleGroup, { key -> runCommand { newSession?.invoke(key.environmentId, key.cwd) } },
         onToggleLimit,
-        { row -> runCommand { if (isCurrent(row)) { menu = null; actions.open(row.entry.ref) } } },
+        { row -> runCommand { if (isCurrent(row)) { menu = null; actions.open(row.entry.rootAgentId) } } },
         { row, origin -> if (origin.isPlaced && isCurrent(row)) menu = SessionGroupMenu(row, origin) },
         onToggleEnvironment, { id -> runCommand { newSession?.invoke(id, null) } },
+        onToggleTaskEnvironment,
     )
     menu?.let { captured ->
-        val row = rows.filterIsInstance<SessionGroupRow.Entry>().firstOrNull { it.entry.ref == captured.row.entry.ref }
+        val row = rows.filterIsInstance<SessionGroupRow.Entry>().firstOrNull { it.entry.rootAgentId == captured.row.entry.rootAgentId }
         val valid = row != null && captured.origin.isPlaced
         fun dismiss() { if (menu === captured) menu = null }
         LaunchedEffect(captured, valid) { if (!valid) dismiss() }
         if (row != null && valid) {
-            fun consume(command: suspend (SessionRef) -> Unit) {
+            fun consume(command: suspend (AgentId) -> Unit) {
                 if (menu !== captured || !captured.origin.isPlaced || !isCurrent(row)) return
                 dismiss()
-                runCommand { if (isCurrent(row)) command(row.entry.ref) }
+                runCommand { if (isCurrent(row)) command(row.entry.rootAgentId) }
             }
             renderer.ContextMenu(row, captured.origin, ::dismiss,
                 onRename = { consume(actions::rename) },

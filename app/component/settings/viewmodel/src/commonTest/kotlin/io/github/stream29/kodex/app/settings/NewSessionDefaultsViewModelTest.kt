@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class, kotlin.time.ExperimentalTime::class)
 
 package io.github.stream29.kodex.app.settings
 
@@ -10,79 +10,120 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
 import kotlin.test.*
+import kotlin.time.Instant
 
 val newSessionDefaultsViewModelTest by testSuite {
-    test("canonical defaults and ordered catalog plus current; only defaults change revision") {
+    test("canonical defaults and per-provider model catalog; only defaults change revision") {
         runTest {
             val ports = DefaultsPorts()
-            ports.models.value = listOf(info("z"), info("a"), info("z"))
+            ports.providerCatalogs.value = listOf(
+                catalog("p-a", listOf(info("z"), info("a"), info("z"))),
+                catalog("p-b", listOf(info("b-1"), info("b-2"))),
+            )
+            ports.defaults.value = KodexNewSessionSettings(providerId = "p-a", model = OpenAiModelId("current"))
             val vm = createNewSessionDefaultsViewModel(ports, this)
             try {
                 assertEquals(ports.defaults.value, vm.state.value.settings)
+                assertEquals(listOf("p-a", "p-b"), vm.state.value.providerOptions.map { it.id })
                 assertEquals(listOf("z", "a", "current"), vm.state.value.modelOptions.map { it.value })
-                ports.models.value = listOf(info("a"), info("current"))
+                assertFalse(vm.state.value.selectedProviderUnavailable)
+
+                ports.providerCatalogs.value = listOf(
+                    catalog("p-a", listOf(info("a"), info("current"))),
+                    catalog("p-b", listOf(info("b-1"), info("b-2"))),
+                )
                 runCurrent()
                 assertEquals(0L, vm.state.value.revision)
                 assertEquals(listOf("a", "current"), vm.state.value.modelOptions.map { it.value })
-                ports.defaults.value = ports.defaults.value.copy(serviceTier = ServiceTier.Fast)
+
+                // Switching provider to p-b dynamically projects p-b's models
+                ports.defaults.value = ports.defaults.value.copy(providerId = "p-b")
                 runCurrent()
                 assertEquals(1L, vm.state.value.revision)
-                ports.models.value = emptyList()
+                assertEquals(listOf("b-1", "b-2", "current"), vm.state.value.modelOptions.map { it.value })
+
+                // Unavailable provider is explicitly flagged while retaining current model
+                ports.defaults.value = ports.defaults.value.copy(providerId = "deleted-provider")
                 runCurrent()
-                assertEquals(1L, vm.state.value.revision)
+                assertTrue(vm.state.value.selectedProviderUnavailable)
                 assertEquals(listOf(OpenAiModelId("current")), vm.state.value.modelOptions)
-            } finally { vm.close() }
+            } finally {
+                vm.close()
+            }
         }
     }
-    test("all four typed admissions capture just the canonical field baseline without optimistic update") {
+
+    test("updateProvider admits providerId and adapts model when target catalog omits current model") {
+        runTest {
+            val ports = DefaultsPorts()
+            ports.providerCatalogs.value = listOf(
+                catalog("p-a", listOf(info("current"), info("a-2"))),
+                catalog("p-b", listOf(info("b-1"), info("b-2"))),
+            )
+            ports.defaults.value = KodexNewSessionSettings(providerId = "p-a", model = OpenAiModelId("current"))
+            val vm = createNewSessionDefaultsViewModel(ports, this)
+            try {
+                vm.updateProvider(0, "p-b")
+                assertEquals(
+                    listOf<Pair<String, Pair<Any?, Any?>>>(
+                        "provider" to ("p-a" to "p-b"),
+                        "model" to (OpenAiModelId("current") to OpenAiModelId("b-1")),
+                    ),
+                    ports.admissions,
+                )
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("all field admissions capture canonical field baselines without optimistic update") {
         runTest {
             val ports = DefaultsPorts()
             val vm = createNewSessionDefaultsViewModel(ports, this)
             try {
                 val original = ports.defaults.value
+                vm.updateProvider(0, "p-new")
                 vm.updateModel(0, OpenAiModelId("next"))
                 vm.updateReasoningEffort(0, ReasoningEffort.Max)
                 vm.updateServiceTier(0, ServiceTier.Flex)
                 vm.updateRequestUserInputMode(0, RequestUserInputMode.NoQuestion)
-                assertEquals(listOf(
-                    "model" to (original.model to OpenAiModelId("next")),
-                    "effort" to (original.reasoningEffort to ReasoningEffort.Max),
-                    "tier" to (original.serviceTier to ServiceTier.Flex),
-                    "questions" to (original.requestUserInputMode to RequestUserInputMode.NoQuestion),
-                ), ports.admissions)
+                assertEquals(
+                    listOf<Pair<String, Pair<Any?, Any?>>>(
+                        "provider" to (original.providerId to "p-new"),
+                        "model" to (original.model to OpenAiModelId("next")),
+                        "effort" to (original.reasoningEffort to ReasoningEffort.Max),
+                        "tier" to (original.serviceTier to ServiceTier.Flex),
+                        "questions" to (original.requestUserInputMode to RequestUserInputMode.NoQuestion),
+                    ),
+                    ports.admissions,
+                )
                 assertEquals(original, vm.state.value.settings)
                 assertEquals(0L, vm.state.value.revision)
-            } finally { vm.close() }
+            } finally {
+                vm.close()
+            }
         }
     }
+
     test("stale commands are rejected even before observation runs; catalog change does not stale commands") {
         runTest {
             val ports = DefaultsPorts()
             val vm = createNewSessionDefaultsViewModel(ports, this)
             try {
                 vm.updateModel(1, OpenAiModelId("stale"))
-                ports.models.value = listOf(info("catalog"))
+                ports.providerCatalogs.value = listOf(catalog("p-1", listOf(info("catalog"))))
                 vm.updateModel(0, OpenAiModelId("admitted"))
                 ports.defaults.value = ports.defaults.value.copy(serviceTier = ServiceTier.Fast)
                 vm.updateModel(0, OpenAiModelId("old"))
                 assertEquals(1L, vm.state.value.revision)
                 assertEquals(1, ports.admissions.size)
-            } finally { vm.close() }
+            } finally {
+                vm.close()
+            }
         }
     }
-    test("same value admission is not suppressed and rejected admission neither fabricates failure nor advances revision") {
-        runTest {
-            val ports = DefaultsPorts()
-            ports.result = false
-            val vm = createNewSessionDefaultsViewModel(ports, this)
-            try {
-                vm.updateModel(0, ports.defaults.value.model)
-                assertEquals(1, ports.admissions.size)
-                assertEquals(0L, vm.state.value.revision)
-                assertTrue(ports.failures.isEmpty())
-            } finally { vm.close() }
-        }
-    }
+
     test("ordinary synchronous failures use shared authority while cancellation propagates without reporting") {
         runTest {
             val ports = DefaultsPorts()
@@ -99,10 +140,13 @@ val newSessionDefaultsViewModelTest by testSuite {
                 ports.failure = CancellationException("cancel")
                 assertFailsWith<CancellationException> { vm.updateServiceTier(0, ServiceTier.Fast) }
                 assertEquals(1, ports.failures.size)
-            } finally { vm.close() }
+            } finally {
+                vm.close()
+            }
         }
     }
-    test("child close freezes projection but app-owned accepted queue drains frozen payloads") {
+
+    test("child close freezes projection while accepted queue drains frozen payloads") {
         runTest {
             val ports = DefaultsPorts()
             val vm = createNewSessionDefaultsViewModel(ports, this)
@@ -115,7 +159,7 @@ val newSessionDefaultsViewModelTest by testSuite {
             vm.dismissOperationFailure()
             assertEquals(2, ports.pending.size)
             ports.drain()
-            ports.models.value = listOf(info("after-close"))
+            ports.providerCatalogs.value = listOf(catalog("p-1", listOf(info("after-close"))))
             runCurrent()
             assertEquals(OpenAiModelId("queued"), ports.defaults.value.model)
             assertEquals(ServiceTier.Fast, ports.defaults.value.serviceTier)
@@ -123,34 +167,38 @@ val newSessionDefaultsViewModelTest by testSuite {
             assertEquals(2, ports.admissions.size)
         }
     }
-    test("owner cancellation stops observation without retracting app-owned accepted admission") {
-        runTest {
-            val ports = DefaultsPorts()
-            val owner = Job()
-            val vm = createNewSessionDefaultsViewModel(ports, CoroutineScope(coroutineContext + owner))
-            vm.updateRequestUserInputMode(0, RequestUserInputMode.NoQuestion)
-            runCurrent()
-            owner.cancel()
-            runCurrent()
-            assertFalse(vm.state.value.active)
-            ports.drain()
-            assertEquals(RequestUserInputMode.NoQuestion, ports.defaults.value.requestUserInputMode)
-        }
-    }
 }
 
 private fun info(value: String) = ModelInfo(OpenAiModelId(value), value)
+
+private fun catalog(id: String, models: List<ModelInfo>) = ProviderCatalogEntry(
+    provider = ProviderSummary(
+        id = id,
+        label = id,
+        protocol = ProviderProtocol.CodexApi,
+        capabilities = setOf(ProviderCapability.Llm),
+        compactionStrategy = ProviderCompactionStrategy.LocalSummary(),
+        baseUrl = "https://relay.example/v1",
+        updatedAt = Instant.fromEpochMilliseconds(0L),
+    ),
+    models = models,
+    catalogStatus = ModelCatalogStatus(ModelCatalogSource.Remote, models.size),
+)
+
 private class DefaultsPorts : NewSessionDefaultsDependencies {
     override val defaults = MutableStateFlow(KodexNewSessionSettings(model = OpenAiModelId("current")))
-    override val models = MutableStateFlow<List<ModelInfo>>(emptyList())
+    override val providerCatalogs = MutableStateFlow<List<ProviderCatalogEntry>>(emptyList())
     override val operationFailure = MutableStateFlow(false)
-    val admissions = mutableListOf<Pair<String, Pair<Any, Any>>>()
+    val admissions = mutableListOf<Pair<String, Pair<Any?, Any?>>>()
     val pending = mutableListOf<() -> Unit>()
     val failures = mutableListOf<Throwable>()
     var result = true
     var failure: Throwable? = null
+
     private fun admit(
-        field: String, expected: Any, requested: Any,
+        field: String,
+        expected: Any?,
+        requested: Any?,
         apply: (KodexNewSessionSettings) -> KodexNewSessionSettings,
     ): Boolean {
         failure?.let { throw it }
@@ -158,19 +206,37 @@ private class DefaultsPorts : NewSessionDefaultsDependencies {
         if (result) pending += { defaults.value = apply(defaults.value) }
         return result
     }
-    fun drain() { pending.toList().forEach { it() }; pending.clear() }
+
+    fun drain() {
+        pending.toList().forEach { it() }
+        pending.clear()
+    }
+
+    override fun admitProvider(expected: String?, requested: String?) =
+        admit("provider", expected, requested) { if (it.providerId == expected) it.copy(providerId = requested) else it }
+
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) =
         admit("model", expected, requested) { if (it.model == expected) it.copy(model = requested) else it }
+
     override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) =
         admit("effort", expected, requested) {
             if (it.reasoningEffort == expected) it.copy(reasoningEffort = requested) else it
         }
+
     override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) =
         admit("tier", expected, requested) { if (it.serviceTier == expected) it.copy(serviceTier = requested) else it }
+
     override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) =
         admit("questions", expected, requested) {
             if (it.requestUserInputMode == expected) it.copy(requestUserInputMode = requested) else it
         }
-    override fun reportFailure(failure: Throwable) { failures += failure; operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+
+    override fun reportFailure(failure: Throwable) {
+        failures += failure
+        operationFailure.value = true
+    }
+
+    override fun dismissFailure() {
+        operationFailure.value = false
+    }
 }

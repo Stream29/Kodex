@@ -1,15 +1,14 @@
 package io.github.stream29.kodex.agentstate.tool
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.UpdatePlanArgs
@@ -79,17 +78,19 @@ private fun ResponseItem.FunctionCall.toPendingToolEvent(timestamp: Instant): Pe
                 )
             }
 
-        else ->
-            parsedJson()?.let { arguments ->
-                PendingFunctionToolCall(
-                    callId = callId,
-                    itemId = id,
-                    name = name,
-                    namespace = namespace,
-                    arguments = arguments,
-                )
-            } ?: invalid("Invalid JSON arguments for ${qualifiedName()}.")
+        namespace == null && name == "set_cwd" -> toPendingSetCwd()
+
+        else -> invalid("Unknown or unsupported tool call: ${qualifiedName()}.")
     }
+}
+
+private fun ResponseItem.FunctionCall.toPendingSetCwd(): PendingToolCall {
+    val input = parsedJson() as? JsonObject ?: return invalid("Invalid JSON arguments for set_cwd.")
+    val rawCwd = (input["cwd"] as? JsonPrimitive)
+        ?.takeIf { input.keys == setOf("cwd") && it.isString }
+        ?.content
+        ?: return invalid("Expected exactly one string argument, cwd, in the form <env_name>:<path>.")
+    return PendingSetCwd(callId = callId, itemId = id, rawCwd = rawCwd)
 }
 
 private fun ResponseItem.FunctionCall.toPendingExecCommand(): PendingToolCall {
@@ -127,12 +128,15 @@ private fun ResponseItem.CustomToolCall.toPendingToolEvent(): PendingToolCall =
             )
         }
     } else {
-        PendingCustomToolCall(
+        PendingInvalidToolCall(
             callId = callId,
             itemId = id,
-            name = name,
-            namespace = namespace,
-            input = input,
+            invocation = PendingInvalidToolInvocation.Custom(
+                name = name,
+                namespace = namespace,
+                input = input,
+            ),
+            message = "Unknown or unsupported custom tool call: ${namespace?.let { "$it.$name" } ?: name}.",
         )
     }
 

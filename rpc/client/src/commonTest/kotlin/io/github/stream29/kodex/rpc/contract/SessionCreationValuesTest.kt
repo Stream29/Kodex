@@ -19,7 +19,7 @@ val sessionCreationValuesTest by testSuite {
     test("generated GlobalRpc creation requires both cwd and an environmentId") {
         val descriptor = serviceDescriptorOf<GlobalRpc>()
         val creation = assertNotNull(descriptor.getCallable("createSession"))
-        assertEquals(2, creation.parameters.size)
+        assertEquals(5, creation.parameters.size)
         val cwd = creation.parameters[0]
         assertEquals("cwd", cwd.name)
         assertFalse(cwd.isOptional)
@@ -28,6 +28,9 @@ val sessionCreationValuesTest by testSuite {
         assertEquals("environmentId", environmentId.name)
         assertFalse(environmentId.isOptional)
         assertEquals(String::class, environmentId.type.kType.classifier)
+        assertEquals("providerId", creation.parameters[2].name)
+        assertEquals("acpClientConfigId", creation.parameters[3].name)
+        assertEquals("acpConfigOverrides", creation.parameters[4].name)
 
         assertNotNull(descriptor.getCallable("getEnvironments"))
         assertNotNull(descriptor.getCallable("getEnvironmentsFlow"))

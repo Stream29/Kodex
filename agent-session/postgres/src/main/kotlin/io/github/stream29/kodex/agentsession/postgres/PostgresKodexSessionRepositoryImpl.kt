@@ -213,11 +213,14 @@ public class PostgresKodexSessionRepository internal constructor(
         dbTransaction { markRootManuallyRenamed(rootAgentId) }
     }
 
-    public override suspend fun create(): AgentId = create(environmentId = null)
+    public override suspend fun create(): AgentId = create(environmentId = null, clientConfigId = null)
 
-    public override suspend fun create(environmentId: String?): AgentId = projections.withLockOnDispatcher {
+    public override suspend fun create(
+        environmentId: String?,
+        clientConfigId: String?,
+    ): AgentId = projections.withLockOnDispatcher {
         requireOpen()
-        createRootLocked(environmentIdOverride = environmentId)
+        createRootLocked(environmentIdOverride = environmentId, clientConfigIdOverride = clientConfigId)
     }
 
     public override suspend fun createAgentFork(
@@ -256,12 +259,14 @@ public class PostgresKodexSessionRepository internal constructor(
 
     private fun createRootLocked(
         environmentIdOverride: String? = null,
+        clientConfigIdOverride: String? = null,
     ): AgentId {
         val (targetAgent, groups) = database.transaction {
             createCopyInTransaction(
                 sourceAgent = null,
                 window = null,
                 environmentIdOverride = environmentIdOverride,
+                clientConfigIdOverride = clientConfigIdOverride,
             )
         }
         projections.publishGroupsCommitted(groups)
@@ -342,6 +347,7 @@ public class PostgresKodexSessionRepository internal constructor(
                 turnStore = turnStore,
                 additionalToolSpecs = dependencies.additionalToolSpecs,
                 registeredEnvironmentNames = dependencies.registeredEnvironmentNames,
+                providerResolver = dependencies.providerResolver,
                 remoteContextProvider = dependencies.remoteContextProvider?.let { provider ->
                     { id, _, sources ->
                         val workspace = storage.getWorkspace()

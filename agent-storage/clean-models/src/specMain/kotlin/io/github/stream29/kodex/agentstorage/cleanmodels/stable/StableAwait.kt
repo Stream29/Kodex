@@ -17,7 +17,7 @@ public data class StableAwait(
     public val itemId: ResponseItemId? = null,
     public val arguments: AwaitEventArguments,
     public val result: StableAwaitEventResult,
-) : WorkCommit, AgentCommit.CompletedTool {
+) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             stableFunctionCall(

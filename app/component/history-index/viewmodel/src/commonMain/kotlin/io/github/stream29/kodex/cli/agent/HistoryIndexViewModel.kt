@@ -1,19 +1,22 @@
 package io.github.stream29.kodex.cli.agent
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryDetail
@@ -67,6 +70,7 @@ internal class HistoryIndexViewModelImpl(
     )
 
     override val window: StateFlow<HistoryIndexWindow> = mutableWindow.asStateFlow()
+    override val canRevertAndFork: StateFlow<Boolean> = dependencies.canRevertAndFork
     override val isActive: Boolean get() = job.isActive
 
     init {
@@ -255,7 +259,6 @@ internal class HistoryIndexViewModelImpl(
 }
 
 private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
-    // ACP stops belong to conversation work groups, not to the history index.
     val event = commit as? IndexCommit ?: return null
     val kind = event.toHistoryIndexEntryKind()
     val summary = event.toHistoryIndexSummary()
@@ -263,7 +266,7 @@ private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
         kind = kind,
         content = event.toHistoryIndexDetail(),
         requestUserInput = event as? StableAskUserEvent,
-        plan = event as? StablePlanUpdate,
+        plan = event as? PlanCommit,
     )
     return HistoryIndexEntry(
         index = index,
@@ -277,7 +280,7 @@ private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
 }
 
 private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when (this) {
-    is StableContextCompaction -> HistoryIndexEntryKind.CompactionPoint
+    is CompactionCheckpoint -> HistoryIndexEntryKind.CompactionPoint
     is StableUserMessage,
     is StableScheduleEvent,
         -> HistoryIndexEntryKind.UserMessage
@@ -288,11 +291,12 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
     is StableDeveloperMessage -> HistoryIndexEntryKind.DeveloperMessage
     is StableAgentMessage, is StableSubagentCreatedEvent, is StableSubagentCompletedEvent -> HistoryIndexEntryKind.AgentMessage
     is StableAskUserEvent -> HistoryIndexEntryKind.RequestUserInput
-    is StablePlanUpdate -> HistoryIndexEntryKind.PlanUpdate
+    is PlanCommit -> HistoryIndexEntryKind.PlanUpdate
+    is StableTurnAborted -> HistoryIndexEntryKind.TurnAborted
 }
 
 private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
-    is StableContextCompaction -> "Context compacted"
+    is CompactionCheckpoint -> "Context compacted"
     is StableUserMessage -> content.toDisplayContent().toSummary()
     is StableAssistantMessage -> content.toDisplayContent().toSummary()
     is StableDeveloperMessage -> content.toDisplayContent().toSummary()
@@ -302,14 +306,22 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
     is StableScheduleEvent -> "schedule #$scheduleId: $description".toSummary()
     is StableSubagentCreatedEvent -> if (childName.isEmpty()) notice.toSummary() else "$childName · Spawned".toSummary()
     is StableSubagentCompletedEvent -> notice.toSummary()
-    is StablePlanUpdate -> {
+    is PlanCommit -> {
         val selected = arguments.plan.lastOrNull { it.status != StepStatus.Pending } ?: arguments.plan.firstOrNull()
         selected?.step.orEmpty().toSummary()
     }
+    is StableTurnAborted -> buildString {
+        append(turnAbortTitle())
+        message?.takeIf(String::isNotBlank)?.let {
+            append(": ")
+            append(it)
+        }
+    }.toSummary()
 }
 
 private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
     is StableContextCompaction -> "Context compacted"
+    is StableSummaryCompaction -> summary.takeIf(String::isNotBlank)?.toDetail() ?: "Context compacted"
     is StableUserMessage -> content.toDisplayContent().toDetail()
     is StableAssistantMessage -> content.toDisplayContent().toDetail()
     is StableDeveloperMessage -> content.toDisplayContent().toDetail()
@@ -323,7 +335,23 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
     is StableScheduleEvent -> "Schedule #$scheduleId\n\n$description".toDetail()
     is StableSubagentCreatedEvent -> notice.toDetail()
     is StableSubagentCompletedEvent -> notice.toDetail()
-    is StablePlanUpdate -> toPlanDetail()
+    is PlanCommit -> toPlanDetail()
+    is StableTurnAborted -> buildList {
+        add(turnAbortTitle())
+        message?.takeIf(String::isNotBlank)?.let {
+            add("")
+            add(it)
+        }
+    }.joinToString("\n").toDetail()
+}
+
+private fun StableTurnAborted.turnAbortTitle(): String = when (reason) {
+    TurnAbortReason.Cancelled -> "Turn cancelled"
+    TurnAbortReason.Interrupted -> "Turn interrupted"
+    TurnAbortReason.Failed -> "Turn failed"
+    TurnAbortReason.NonMessageStop -> rawStopReason?.takeIf(String::isNotBlank)
+        ?.let { "Turn stopped ($it)" }
+        ?: "Turn stopped"
 }
 
 private fun List<ContentItem>.toDisplayContent(): String = joinToString("") {
@@ -366,7 +394,7 @@ private fun StableAskUserEvent.toRequestUserInputDetail(): String {
     return questions.joinToString("\n\n").toDetail()
 }
 
-private fun StablePlanUpdate.toPlanDetail(): String = buildList {
+private fun PlanCommit.toPlanDetail(): String = buildList {
     arguments.explanation?.takeIf { it.isNotBlank() }?.let(::add)
     if (arguments.plan.isNotEmpty()) {
         if (isNotEmpty()) add("")

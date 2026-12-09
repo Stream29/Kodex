@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
@@ -36,6 +37,7 @@ import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SidebarSettings
 import io.github.stream29.kodex.cli.settings.SubmitKey
+import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -91,7 +93,9 @@ val offscreenWorkspaceSyncTest by testSuite {
             }
             app.selectTab(session)
             val failures = mutableListOf<Throwable>()
-            val sidebars = TestSidebarPreferences(SidebarSettings(leftWidth = 12, rightWidth = 12))
+            val sidebars = TestSidebarPreferences(
+                SidebarSettings(leftWidth = 12, rightWidth = 30, activeRight = ToolWindowId.SessionConfig),
+            )
             val newLineKey = MutableStateFlow(NewLineKey.Enter)
             val editorState = WorkspaceSyncEditorProbe()
             val scene = OffscreenScene.create(width = 1040, height = 720) {
@@ -227,7 +231,13 @@ val offscreenWorkspaceSyncTest by testSuite {
                                 viewModel = agent,
                                 state = AgentStateValue.AssistantMessage,
                                 running = false,
-                                settings = KodexAgentSettings(model = child.state.value.configuration.model, cwd = "/repo/kodex"),
+                                settings = KodexAgentSettings(
+                                    environmentId = "linux-box",
+                                    cwd = "/repo/kodex",
+                                    runner = AgentRunnerSettings.Responses(
+                                        model = checkNotNull(child.state.value.responsesConfiguration).model,
+                                    ),
+                                ),
                                 metrics = AgentStatusMetrics(12L, null, null),
                                 renderer = rememberComposeAgentStatusRenderer(
                                     workspaceSyncState = syncState,

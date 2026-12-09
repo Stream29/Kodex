@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
@@ -91,6 +92,7 @@ private class ComposeSessionGroupsRenderer(
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
         onToggleEnvironment: (String) -> Unit,
         onNewInEnvironment: (String) -> Unit,
+        onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
     ) {
         val fallback = remember { FocusRequester() }
         val colors = MaterialTheme.colorScheme
@@ -117,9 +119,12 @@ private class ComposeSessionGroupsRenderer(
                     when (row) {
                         SessionGroupRow.Loading -> CatalogListNotice(if (title == "Tasks") "Loading tasks…" else "Loading sessions…")
                         SessionGroupRow.Empty -> CatalogListNotice(if (title == "Tasks") "No tasks" else "No persisted sessions")
-                        is SessionGroupRow.TaskHeader -> TaskGroupHeading(row.title)
+                        is SessionGroupRow.TaskHeader -> TaskGroupHeading(row.title, row.count, endControlInset.value)
                         is SessionGroupRow.EnvironmentHeader -> SessionEnvironmentHeader(
                             row, onToggleEnvironment, onNewInEnvironment, endControlInset.value,
+                        )
+                        is SessionGroupRow.TaskEnvironmentHeader -> TaskEnvironmentHeaderRow(
+                            row, onToggleTaskEnvironment, endControlInset.value,
                         )
                         is SessionGroupRow.LoadingEntries -> Box(
                             Modifier.fillMaxWidth()
@@ -133,11 +138,18 @@ private class ComposeSessionGroupsRenderer(
                         )
                         is SessionGroupRow.Entry -> Box(
                             Modifier.fillMaxWidth()
-                                .then(if (row.taskStatus == null) Modifier.sidebarTreeGuides(depth = 2, color = colors.outline)
-                                    .padding(start = SidebarLevel3Indent) else Modifier)
+                                .then(
+                                    if (row.taskStatus == null) {
+                                        Modifier.sidebarTreeGuides(depth = 2, color = colors.outline)
+                                            .padding(start = SidebarLevel3Indent)
+                                    } else {
+                                        Modifier.sidebarTreeGuides(depth = 1, color = colors.outline)
+                                            .padding(start = SidebarLevel2Indent)
+                                    },
+                                )
                                 .padding(end = endControlInset.value),
                         ) {
-                            CatalogRow(row.entry, fallback, { onOpen(row) }, row.selected, row.taskStatus, row.environmentLabel) {
+                            CatalogRow(row.entry, fallback, { onOpen(row) }, row.selected, row.taskStatus) {
                                 groupHover.value = null
                                 onContextMenu(row, it)
                             }
@@ -403,7 +415,7 @@ private fun SessionGroupPathPopup(path: String, bounds: Rect) {
 internal fun SidebarCatalogHeader(title: String, endInset: Dp, controls: @Composable RowScope.() -> Unit) {
     val colors = MaterialTheme.colorScheme
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 4.dp).padding(end = endInset),
+        Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp).padding(end = endInset),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -413,7 +425,7 @@ internal fun SidebarCatalogHeader(title: String, endInset: Dp, controls: @Compos
         )
         controls()
     }
-    HorizontalDivider(color = colors.outlineVariant)
+    HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.65f))
 }
 
 internal class SidebarFilter(val label: String, val checked: Boolean, val setChecked: (Boolean) -> Unit)
@@ -482,10 +494,11 @@ private fun SessionGroupRow.lazyKey(): String {
         SessionGroupRow.Loading -> "loading"
         SessionGroupRow.Empty -> "empty"
         is SessionGroupRow.EnvironmentHeader -> "env:$environmentId"
+        is SessionGroupRow.TaskEnvironmentHeader -> "taskEnv:${status.name}:${environmentId.length}:$environmentId"
         is SessionGroupRow.Header -> "header:${groupKey(key)}"
         is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(key)}"
         is SessionGroupRow.Limit -> "limit:${groupKey(key)}"
-        is SessionGroupRow.Entry -> "entry:${entry.ref}:${groupKey(key)}"
+        is SessionGroupRow.Entry -> "entry:${entry.rootAgentId}:${groupKey(key)}"
         is SessionGroupRow.TaskHeader -> "task:${status.name}"
     }
 }

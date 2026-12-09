@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.client
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
@@ -109,7 +110,11 @@ val rpcWireSerializersTest by testSuite {
     test("runtime settings wire exposes name without historical storage aliases") {
         val json = Json { serializersModule = RpcWireSerializers }
         val runtime = RpcWireSerializers.serializer(typeOf<KodexAgentSettings>())
-        val settings = KodexAgentSettings(model = OpenAiModelId("fixture"), name = "Explicit name")
+        val settings = KodexAgentSettings(
+            environmentId = "env-test",
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("fixture")),
+            name = "Explicit name",
+        )
         val encoded = json.encodeToJsonElement(runtime, settings).jsonObject
         assertEquals(settings.name, encoded.getValue("name").jsonPrimitive.content)
         assertEquals(settings, json.decodeFromJsonElement(runtime, encoded))

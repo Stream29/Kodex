@@ -5,16 +5,19 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
+import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -53,6 +56,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.CancellationException
@@ -171,7 +176,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 root.openWorkingDirectoryPopup(agent)
             }
             assertEquals(ApplicationPopupState.Closed, root.popup.value)
-            assertEquals(0, http.count("A36"))
+            assertEquals(0, http.count("A38"))
             assertEquals(0, http.count("A11"))
 
             // Recovery Path 1: Subsequent normal G39 change notification syncs the new workspace and returns to Synced.
@@ -186,7 +191,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertSame(agent, tab.rootAgent.value)
             assertEquals(initialDraft, agent.composer.state.value.text)
             assertEquals(initialHistory.size, agent.history.historyItems.value.size)
-            assertEquals(0, http.count("A36"))
+            assertEquals(0, http.count("A38"))
 
             // Recovery Path 2: Fail A35 with Unconfirmed, verify no background retry loop, then recover via retryWorkspaceSync().
             http.backendWorkspace = AgentWorkspaceSnapshot("local", "/workspace-3")
@@ -223,7 +228,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(initialDraft, agent.composer.state.value.text)
             // Healthy G39 was not needlessly reopened; zero A36 writes emitted.
             assertEquals(1, http.g39Opens)
-            assertEquals(0, http.count("A36"))
+            assertEquals(0, http.count("A38"))
         }
     }
 
@@ -370,7 +375,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(AgentWorkspaceSnapshot("remote", "/w4-coalesced-a"), agent.workspace.value)
             assertEquals(g39BeforeA + 1, http.g39Opens)
             assertEquals(a35BeforeA + 1, http.count("A35"))
-            assertEquals(0, http.count("A36"))
+            assertEquals(0, http.count("A38"))
 
             // 6. Coalescing test (Ordering B: A35 finishes BEFORE G39 emits SAME nonce 10L).
             stream4.fail(
@@ -414,7 +419,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(AgentWorkspaceSnapshot("local", "/w5-coalesced-b"), agent.workspace.value)
             assertEquals(g39BeforeB + 1, http.g39Opens)
             assertEquals(a35BeforeB + 1, http.count("A35"))
-            assertEquals(0, http.count("A36"))
+            assertEquals(0, http.count("A38"))
             assertSame(agent, tab.rootAgent.value)
             assertEquals("keep-me-g39", agent.composer.state.value.text)
         }
@@ -589,7 +594,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(AgentWorkspaceSnapshot("remote", "/w2-confirmed"), confirmed2)
             assertEquals(AgentWorkspaceSnapshot("remote", "/w2-confirmed"), agent1.workspace.value)
             assertEquals("remote", tab1.environmentId.value)
-            assertEquals(1, http.count("A36"))
+            assertEquals(1, http.count("A38"))
 
             // Release the stale A35 response -> MUST NOT overwrite /w2-confirmed!
             staleSuccessGate.release.complete(Unit)
@@ -615,7 +620,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
             val confirmed3 = agent1.updateWorkspace("remote", "/w2-confirmed", "local", "/w3-confirmed")
             assertEquals(AgentWorkspaceSnapshot("local", "/w3-confirmed"), confirmed3)
-            assertEquals(2, http.count("A36"))
+            assertEquals(2, http.count("A38"))
 
             staleFailGate.release.complete(Unit)
             delay(60)
@@ -625,7 +630,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             // 3. Open directory popup while Synced, then become Unsynced BEFORE confirming -> confirm is rejected cleanly & ZERO A36!
             val pageTarget = AgentPageActionTarget(tab1, agent1) { root.navigation.value.selectedTab === tab1 }
             val popup = assertNotNull(root.openAgentWorkingDirectoryPopup(pageTarget))
-            val workspacePopup = assertIs<WorkspaceDirectoryViewModel>(popup.viewModel)
+            val workspacePopup = assertIs<TargetDirectoryViewModel>(popup.viewModel)
             withTimeout(5.seconds) {
                 workspacePopup.picker.state.first { it.loadState is DirectoryPickerLoadState.Ready }
             }
@@ -634,13 +639,13 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) {
                 agent1.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced }
             }
-            assertEquals(false, workspacePopup.select(workspacePopup.picker, "/w3-edited"))
+            assertEquals(false, workspacePopup.select(workspacePopup.draft.value, "/w3-edited"))
             assertTrue(workspacePopup.isActive)
             assertEquals(
                 "Workspace is unsynced. Retry workspace sync before changing the working directory.",
                 workspacePopup.draft.value.error,
             )
-            assertEquals(2, http.count("A36"))
+            assertEquals(2, http.count("A38"))
             root.dismissPopup(popup)
 
             // Recover sync back to Synced before closing tab1 (zero A36 replay during retry!).
@@ -649,7 +654,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) {
                 agent1.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
-            assertEquals(2, http.count("A36"))
+            assertEquals(2, http.count("A38"))
 
             // 4. Closing tab cancels in-flight A35 AND G39 cleanly.
             val cancelGate = SimpleGate()
@@ -683,7 +688,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             delay(50)
             assertEquals(a35BeforeClosedRetry, http.count("A35"))
             assertEquals(g39BeforeClosedRetry, http.g39Opens)
-            assertEquals(2, http.count("A36"))
+            assertEquals(2, http.count("A38"))
 
             // 5. Reopen tab -> fresh binding with newer workspace, clean G39, and manual retry emits zero A36 replays.
             http.a35Handler = null
@@ -737,7 +742,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) {
                 agent3.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
-            assertEquals(2, http.count("A36"))
+            assertEquals(2, http.count("A38"))
 
             // Clean close of reopened tab releases all subscriptions.
             assertTrue(root.closeTab(tab2))
@@ -814,9 +819,10 @@ private class WorkspaceFaultHttpClient(
     private val settingsCommit = IndexedAgentCommit(
         0,
         KodexAgentSettings(
-            model = OpenAiModelId("gpt-6.2-sol"),
-            name = "Workspace Session",
+            environmentId = initialWorkspace.environmentId,
             cwd = initialWorkspace.workingDirectory,
+            name = "Workspace Session",
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("gpt-6.2-sol")),
         ),
         ts,
     )
@@ -832,7 +838,7 @@ private class WorkspaceFaultHttpClient(
     )
     private val tokenCommit = IndexedAgentCommit(
         3,
-        LlmRequestMeta.Legacy(totalTokens = 1_234L),
+        LlmRequestMeta.Usage(totalTokens = 1_234L),
         ts,
     )
     private val allCommits = listOf(settingsCommit, userCommit, assistantCommit, tokenCommit)
@@ -883,16 +889,13 @@ private class WorkspaceFaultHttpClient(
         val result: Any = when (route) {
             G.getFrontendSettings -> CliFrontendSettings()
             G.getSettings -> BackendSettings(
-                activeCredentialId = null,
                 shell = Shell(ShellType.Bash, Path("/bin/bash")),
                 contextSources = AgentContextSourceSettings(),
                 newSession = KodexNewSessionSettings(),
                 sessionTitle = SessionTitleSettings(enabled = false),
                 mcpServers = emptyMap(),
             )
-            G.getAuthentication -> SettingsAuthenticationState.Authenticated()
-            G.getAccountUsage -> SettingsAccountUsageState.Unavailable
-            G.getModels, G.listOpenAiCredentials, G.getMcpServers -> emptyList<Nothing>()
+            G.listProviders, G.getProviderCatalogs, G.listAcpClientConfigs, G.getMcpServers -> emptyList<Nothing>()
             G.getEnvironments -> listOf(localEnv, remoteEnv)
             G.unarchiveSession -> Unit
             G.listEnvironmentTerminals -> emptyList<EnvironmentTerminalSummary>()
@@ -918,6 +921,16 @@ private class WorkspaceFaultHttpClient(
                 val handler = a35Handler
                 if (handler != null) handler() else backendWorkspace
             }
+            A.reconfigureAgentExecution -> {
+                val req = body as ReconfigureAgentExecutionRequest
+                backendWorkspace = AgentWorkspaceSnapshot(req.targetEnvironmentId, req.targetCwd)
+                ReconfigureAgentExecutionResult.Updated(
+                    commitIndex = latestIndexFlow.value,
+                    workspace = backendWorkspace,
+                    runner = req.targetRunner,
+                    compacted = false,
+                )
+            }
             A.compareAndSetWorkspace -> {
                 val req = body as BusinessRequests.CompareAndSet<AgentWorkspaceSnapshot>
                 if (req.expect == backendWorkspace) {
@@ -929,6 +942,7 @@ private class WorkspaceFaultHttpClient(
                     )
                 }
             }
+            A.summarizeWorkIntervals -> emptyList<WorkIntervalSummary>()
             A.countCommitsIn -> {
                 val req = body as BusinessRequests.HistoryCount
                 allCommits.count { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }

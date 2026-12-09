@@ -88,6 +88,9 @@ internal val cloudBrowserApplicationTest by testSuite {
                 scene.await { scene.has("Test workspace") }
                 host.toasts.value = listOf(FrontendToast(7, "HTTP 429 BUSY; reconnecting", FrontendToastSeverity.Warning, false))
                 scene.await { scene.has("HTTP 429 BUSY; reconnecting") && scene.has("Test workspace") }
+                val toastBounds = scene.bounds("HTTP 429 BUSY; reconnecting")
+                assertTrue(toastBounds.top >= 48f, "Toast must clear top workspace bar: $toastBounds")
+                assertTrue(toastBounds.right <= 752f, "Toast must clear right tool rail and settings button: $toastBounds")
                 scene.click("Dismiss")
                 scene.await { !scene.has("HTTP 429 BUSY; reconnecting") }
                 assertEquals(listOf("open"), host.lifecycle)
@@ -239,6 +242,7 @@ private class HostScene(private val scene: ImageComposeScene) {
         it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == label } == true
     }
     fun has(label: String) = textNodes(label).isNotEmpty()
+    fun bounds(label: String) = textNodes(label).single().boundsInWindow
     fun click(label: String) {
         val action = textNodes(label).single().let { node ->
             generateSequence(node) { it.parent }.firstNotNullOfOrNull { it.config.getOrNull(SemanticsActions.OnClick)?.action }

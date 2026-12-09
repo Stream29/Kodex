@@ -4,12 +4,12 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
@@ -24,6 +24,7 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventTools
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
 import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
@@ -53,7 +54,10 @@ val pendingToolEventProjectionTest by testSuite {
             plan = listOf(PlanItemArg("Verify tools.", StepStatus.InProgress)),
         )
         val awaitEvent = AwaitEventArguments(
-            listOf(AwaitEventInput.TerminalExited(3), AwaitEventInput.Timeout(3000)),
+            listOf(
+                AwaitEventInput.TerminalExited(terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")),
+                AwaitEventInput.Timeout(3000),
+            ),
             name = "Wait for terminal results",
         )
         val cases: List<Pair<ResponseItem.FunctionCall, PendingToolCall>> = listOf(
@@ -94,18 +98,20 @@ val pendingToolEventProjectionTest by testSuite {
                 itemId = ItemId,
                 arguments = planArgs,
             ),
+            ResponseItem.FunctionCall(
+                id = ItemId,
+                callId = "call_set_cwd",
+                name = "set_cwd",
+                arguments = """{"cwd":"dev:/repo"}""",
+            ) to PendingSetCwd(
+                callId = "call_set_cwd",
+                itemId = ItemId,
+                rawCwd = "dev:/repo",
+            ),
         )
 
         cases.forEach { (call, expected) ->
             assertEquals(expected, call.toPendingToolEvent(CallTimestamp))
-            val projected = assertIs<ResponseItem.FunctionCall>(
-                expected.toResponseHistoryItems().single(),
-            )
-            assertEquals(call.id, projected.id)
-            assertEquals(call.callId, projected.callId)
-            assertEquals(call.name, projected.name)
-            assertEquals(call.namespace, projected.namespace)
-            assertEquals(expected, projected.toPendingToolEvent(CallTimestamp))
         }
     }
 
@@ -198,7 +204,6 @@ val pendingToolEventProjectionTest by testSuite {
                 ),
                 event.invocation,
             )
-            assertEquals(listOf(call), event.toResponseHistoryItems())
         }
     }
 
@@ -208,7 +213,6 @@ val pendingToolEventProjectionTest by testSuite {
             val call = ResponseItem.FunctionCall(name = AwaitEventTools.Name, callId = "invalid-await", arguments = "{$events$name}")
             val rejected = assertIs<PendingInvalidToolCall>(call.toPendingToolEvent(CallTimestamp))
             assertEquals("`name` must be nonblank, single-line text.", rejected.message)
-            assertEquals(listOf(call), rejected.toResponseHistoryItems())
         }
     }
 
@@ -226,7 +230,7 @@ val pendingToolEventProjectionTest by testSuite {
         assertEquals("  检查结果 🧪  ", assertIs<PendingCommandExecutionAction.ExecCommand>(pending.action).arguments.name)
     }
 
-    test("round trips explicit exec_command yield_time_ms and projects legacy write_stdin as generic function call") {
+    test("projects explicit exec_command yield_time_ms and rejects legacy write_stdin as invalid") {
         listOf(10_000L, 250L, 600_000L).forEach { yieldMillis ->
             val exec = ExecCommandArguments(command = "echo wait", name = "Check wait output", yieldTimeMillis = yieldMillis)
             val execCall = functionCall(
@@ -237,36 +241,31 @@ val pendingToolEventProjectionTest by testSuite {
             assertTrue(""""yield_time_ms":$yieldMillis""" in execCall.arguments)
             val execPending = assertIs<PendingCommandExecution>(execCall.toPendingToolEvent(CallTimestamp))
             assertEquals(PendingCommandExecutionAction.ExecCommand(exec), execPending.action)
-            val execProjected = assertIs<ResponseItem.FunctionCall>(
-                execPending.toResponseHistoryItems().single(),
-            )
-            assertTrue(""""yield_time_ms":$yieldMillis""" in execProjected.arguments)
-            assertEquals(execPending, execProjected.toPendingToolEvent(CallTimestamp))
 
             val write = WriteStdinArguments(sessionId = 9, chars = "", yieldTimeMillis = yieldMillis)
-            val persistedWritePending = PendingCommandExecution(
-                callId = "call_$LegacyWriteStdinName",
-                itemId = ItemId,
-                action = PendingCommandExecutionAction.WriteStdin(write),
+            val writeCall = functionCall(
+                LegacyWriteStdinName,
+                WriteStdinArguments.serializer(),
+                write,
             )
-            val writeProjected = assertIs<ResponseItem.FunctionCall>(
-                persistedWritePending.toResponseHistoryItems().single(),
-            )
-            assertTrue(""""yield_time_ms":$yieldMillis""" in writeProjected.arguments)
+            assertTrue(""""yield_time_ms":$yieldMillis""" in writeCall.arguments)
             assertEquals(
-                PendingFunctionToolCall(
-                    callId = "call_$LegacyWriteStdinName",
+                PendingInvalidToolCall(
+                    callId = writeCall.callId,
                     itemId = ItemId,
-                    name = LegacyWriteStdinName,
-                    namespace = null,
-                    arguments = OpenAiJsonCodec.parseToJsonElement(writeProjected.arguments),
+                    invocation = PendingInvalidToolInvocation.Function(
+                        name = LegacyWriteStdinName,
+                        namespace = null,
+                        arguments = writeCall.arguments,
+                    ),
+                    message = "Unknown or unsupported tool call: $LegacyWriteStdinName.",
                 ),
-                writeProjected.toPendingToolEvent(CallTimestamp),
+                writeCall.toPendingToolEvent(CallTimestamp),
             )
         }
     }
 
-    test("routes unknown namespaced function calls to generic pending function events") {
+    test("routes unknown namespaced function calls to pending invalid tool calls") {
         val arguments = buildJsonObject { put("query", "design context") }
         val function = ResponseItem.FunctionCall(
             id = ItemId,
@@ -277,12 +276,15 @@ val pendingToolEventProjectionTest by testSuite {
         )
 
         assertEquals(
-            PendingFunctionToolCall(
+            PendingInvalidToolCall(
                 callId = function.callId,
                 itemId = function.id,
-                name = function.name,
-                namespace = function.namespace,
-                arguments = arguments,
+                invocation = PendingInvalidToolInvocation.Function(
+                    name = function.name,
+                    namespace = function.namespace,
+                    arguments = arguments.toString(),
+                ),
+                message = "Unknown or unsupported tool call: google_drive.search.",
             ),
             function.toPendingToolEvent(CallTimestamp),
         )

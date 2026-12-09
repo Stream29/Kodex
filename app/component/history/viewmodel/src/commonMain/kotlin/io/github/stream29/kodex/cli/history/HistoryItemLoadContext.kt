@@ -1,30 +1,21 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCustomTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.defaultHistoryEnvironmentNamesState
@@ -63,6 +54,7 @@ internal enum class HistoryItemKind {
     RequestUserInput,
     PlanUpdate,
     ContextCompaction,
+    TurnStatus,
 }
 
 internal fun AgentCommit.toHistoryItemDescriptor(
@@ -85,26 +77,17 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is StableAgentMessage,
         is StableScheduleEvent,
         is StableTerminalExitedEvent,
-        is StableAcpSessionStoppedEvent,
         is StableSubagentCreatedEvent,
         is StableSubagentCompletedEvent,
             -> HistoryItemKind.Message
 
         is StableAskUserEvent -> HistoryItemKind.RequestUserInput
         is StableReasoning -> HistoryItemKind.Reasoning
-        is StableContextCompaction -> HistoryItemKind.ContextCompaction
+        is CompactionCheckpoint -> HistoryItemKind.ContextCompaction
+        is StableTurnAborted -> HistoryItemKind.TurnStatus
         is StablePatch -> HistoryItemKind.Patch
-        is StablePlanUpdate -> HistoryItemKind.PlanUpdate
-        is StableAwait,
-        is StableCommandExecution,
-        is StableCustomTool,
-        is StableImageGenerationCall,
-        is StableInvalidToolCall,
-        is StableJsonTool,
-        is StableReadMedia,
-        is StableServerToolSearch,
-        is StableTextTool,
-        is StableWebSearchCall -> HistoryItemKind.Tool
+        is PlanCommit -> HistoryItemKind.PlanUpdate
+        is ExpandableToolCommit -> HistoryItemKind.Tool
 
         else -> throw IllegalArgumentException("Commit ${commitType.wireName} is not a conversation record.")
     },

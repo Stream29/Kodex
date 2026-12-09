@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.ComposerDependencies
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
@@ -14,6 +15,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerRuntimePort
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmitPort
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.agent.createComposerViewModel
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
@@ -34,8 +36,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -69,23 +71,29 @@ public actual class RpcSessionDraft actual constructor(
         "A draft requires an explicit coroutine owner."
     })
     private val composerScope = CoroutineScope(ownerScope.coroutineContext + owner)
+    actual override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
     actual override val environmentId: StateFlow<String> = location.projectState { it.environmentId }
     actual override val workspace: StateFlow<NewSessionWorkspace> = location.projectState {
         NewSessionWorkspace(it.target, it.path)
     }
     actual override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
     actual override val settings: StateFlow<KodexAgentSettings> =
-        combine(global.settings.projectState { it.newSession }, location) { defaults, loc -> project(defaults, loc.path) }
-            .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, location.value.path))
+        combine(global.settings.projectState { it.newSession }, location) { defaults, loc -> project(defaults, loc) }
+            .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, location.value))
 
-    private fun project(defaults: KodexNewSessionSettings, cwd: String): KodexAgentSettings =
+    private fun project(defaults: KodexNewSessionSettings, loc: DraftLocation): KodexAgentSettings =
         KodexAgentSettings(
-            model = defaults.model,
-            reasoning = Reasoning(effort = defaults.reasoningEffort),
-            serviceTier = defaults.serviceTier,
+            environmentId = loc.environmentId,
+            cwd = loc.path,
+            runner = AgentRunnerSettings.Responses(
+                providerId = defaults.providerId,
+                model = defaults.model,
+                reasoning = Reasoning(effort = defaults.reasoningEffort),
+                serviceTier = defaults.serviceTier,
+            ),
             requestUserInputMode = defaults.requestUserInputMode,
-            cwd = cwd,
         )
+
     actual override val composer: ComposerViewModel = createComposerViewModel(
         ownerId = ComposerOwnerId("session-draft"),
         dependencies = object : ComposerDependencies {
@@ -223,7 +231,11 @@ public actual class RpcSessionDraft actual constructor(
                 capturedLocation.environmentId !in environments.value.onlineIds() || capturedLocation.path.isBlank()) {
                 return null
             }
-            val index = views.createSession(capturedLocation.path, capturedLocation.environmentId)
+            val index = views.createSession(
+                cwd = capturedLocation.path,
+                environmentId = capturedLocation.environmentId,
+                providerId = global.settings.value.newSession.providerId,
+            )
             checkOpen()
             val persisted = open(index)
             checkOpen()
@@ -239,6 +251,50 @@ public actual class RpcSessionDraft actual constructor(
                 val next = current.next(current.target, defaultPath(current.environmentId))
                 if (location.compareAndSet(current, next)) composerScope.launch { resolveHome(next) }
             }
+            return persisted
+        } finally {
+            submission.unlock()
+        }
+    }
+
+    actual override suspend fun <T> submitAcp(
+        expectedRevision: Long,
+        clientConfigId: String,
+        configOverrides: Map<String, String>,
+        open: suspend (AgentId) -> T,
+    ): T? {
+        checkOpen()
+        if (!submission.tryLock()) return null
+        try {
+            currentCoroutineContext().ensureActive()
+            checkOpen()
+            val captured = composer.state.value
+            if (captured.lifecycle != ComposerLifecycle.Open ||
+                captured.revision != expectedRevision || captured.text.length == 0
+            ) return null
+            val capturedLocation = location.value
+            val target = capturedLocation.target as? WorkspaceTarget.AcpClient ?: return null
+            if (target.clientConfigId != clientConfigId ||
+                capturedLocation.environmentId !in environments.value.onlineIds() ||
+                capturedLocation.path.isBlank()
+            ) {
+                return null
+            }
+            val index = views.createSession(
+                cwd = capturedLocation.path,
+                environmentId = capturedLocation.environmentId,
+                acpClientConfigId = clientConfigId,
+                acpConfigOverrides = configOverrides,
+            )
+            checkOpen()
+            val persisted = open(index)
+            checkOpen()
+            val view = views.open(index)
+            val binding = view.current()
+            binding.submit(listOf(ContentItem.InputText(captured.text)))
+            currentCoroutineContext().ensureActive()
+            checkOpen()
+            composer.clear(captured.revision)
             return persisted
         } finally {
             submission.unlock()

@@ -1,23 +1,23 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCustomTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryResult
@@ -44,7 +44,7 @@ internal fun StablePatch.toHistoryHeader(elapsed: Duration): PatchHistoryItemHea
 }
 
 /** Produces only the lightweight presentation retained before a tool is expanded. */
-internal fun AgentCommit.CompletedTool.toHistoryHeader(
+internal fun ExpandableToolCommit.toHistoryHeader(
     elapsed: Duration,
     environmentNames: Map<String, String> = emptyMap(),
 ): ToolHistoryItemHeader = when (this) {
@@ -77,10 +77,9 @@ internal fun AgentCommit.CompletedTool.toHistoryHeader(
     is StableWebSearchCall,
     is StableImageGenerationCall,
     is StablePatch,
-    is StableJsonTool,
-    is StableTextTool,
-    is StableCustomTool,
-    is StablePlanUpdate,
+    is StableSetCwd,
+    is StableFallbackJsonTool,
+    is StableAcpToolCall,
     is StableReadMedia -> {
         val status = historyToolStatus()
         ToolHistoryItemHeader.Summary(
@@ -91,7 +90,7 @@ internal fun AgentCommit.CompletedTool.toHistoryHeader(
     }
 }
 
-private fun AgentCommit.CompletedTool.historyToolSummary(
+private fun ExpandableToolCommit.historyToolSummary(
     failed: Boolean,
     environmentNames: Map<String, String> = emptyMap(),
 ): String = when (this) {
@@ -113,14 +112,13 @@ private fun AgentCommit.CompletedTool.historyToolSummary(
         error("Command execution uses a specialized history header.")
 
     is StablePatch -> "Apply patch"
-    is StableJsonTool -> setCwdHistoryPresentation(environmentNames)?.summary ?: functionToolSummary(name, namespace, failed)
-    is StableTextTool -> functionToolSummary(name, namespace, failed)
-    is StableCustomTool -> customToolSummary(name, namespace, input, failed)
-    is StablePlanUpdate -> if (failed) "Failed to update the plan" else "Update the plan"
+    is StableSetCwd -> setCwdHistoryPresentation(environmentNames).summary
+    is StableFallbackJsonTool -> functionToolSummary(name, namespace, failed)
+    is StableAcpToolCall -> title.ifBlank { kind?.takeIf(String::isNotBlank) ?: "External tool" }
     is StableReadMedia -> arguments.historySummary(failed)
 }
 
-private fun AgentCommit.CompletedTool.historyToolStatus(): String = when (this) {
+private fun ExpandableToolCommit.historyToolStatus(): String = when (this) {
     is StableAwait -> when (result) {
         is StableAwaitEventResult.Output -> "completed"
         is StableAwaitEventResult.Failure -> "failed"
@@ -137,10 +135,13 @@ private fun AgentCommit.CompletedTool.historyToolStatus(): String = when (this) 
         is StablePatchToolExecutionResult.Failure -> "failed"
     }
 
-    is StableJsonTool -> success.successHistoryStatus()
-    is StableTextTool -> success.successHistoryStatus()
-    is StableCustomTool -> success.successHistoryStatus()
-    is StablePlanUpdate -> "completed"
+    is StableSetCwd -> when (result) {
+        is StableSetCwdResult.Success -> "completed"
+        is StableSetCwdResult.Failure -> "failed"
+    }
+
+    is StableFallbackJsonTool -> success.successHistoryStatus()
+    is StableAcpToolCall -> status.ifBlank { "completed" }
     is StableReadMedia -> when (result) {
         is StableReadMediaResult.Success -> "completed"
         is StableReadMediaResult.Failure -> "failed"

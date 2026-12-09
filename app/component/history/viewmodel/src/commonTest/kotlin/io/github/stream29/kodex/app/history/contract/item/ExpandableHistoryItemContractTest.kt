@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.app.history.contract.item
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
+import io.github.stream29.kodex.utils.applypatch.Patch
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -49,7 +52,7 @@ val expandableHistoryItemContractTest by testSuite {
 
     test("ordinaryToolStateRejectsSpecializedBreakerEvents") {
         val header = ToolHistoryItemHeader.Summary(
-            summary = "Update the plan",
+            summary = "Apply patch",
             status = "completed",
             elapsed = Duration.ZERO,
         )
@@ -57,9 +60,10 @@ val expandableHistoryItemContractTest by testSuite {
         assertFailsWith<IllegalArgumentException> {
             ToolHistoryItemState.Expanded(
                 header = header,
-                event = StablePlanUpdate(
+                event = StablePatch(
                     callId = "call",
-                    arguments = UpdatePlanArgs(plan = emptyList()),
+                    diff = Patch(patch = "", hunks = emptyList()),
+                    result = StablePatchToolExecutionResult.Failure("not applied"),
                 ),
             )
         }
@@ -75,6 +79,13 @@ val expandableHistoryItemContractTest by testSuite {
         assertFailsWith<IllegalArgumentException> {
             ContextCompactionHistoryItemViewModel(
                 index = 1,
+                elapsed = Duration.INFINITE,
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            TurnStatusHistoryItemViewModel(
+                index = 1,
+                event = StableTurnAborted(TurnAbortReason.Cancelled),
                 elapsed = Duration.INFINITE,
             )
         }

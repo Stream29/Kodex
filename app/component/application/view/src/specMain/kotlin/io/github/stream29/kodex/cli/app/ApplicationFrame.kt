@@ -23,7 +23,7 @@ public interface ApplicationFrame {
 @Composable
 public expect fun collectApplicationFrame(viewModel: ApplicationViewModel): ApplicationFrame
 
-/** Focus by typed root/ACP identity, with a group key when the current workspace is known. */
+/** Focus by typed root Agent identity, with a group key when the current workspace is known. */
 @Composable
 public expect fun collectSessionGroupFocus(viewModel: ApplicationViewModel, frame: ApplicationFrame): SessionGroupFocus?
 

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.test.deleteTestDirectory
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.ToolWindowId
@@ -81,14 +82,19 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     assertTrue(Fs.exists(Path(home, "settings.yml")))
                     assertFalse(Fs.exists(Path(home, "settings.backend.yml")))
                     assertFalse(Fs.exists(Path(home, "settings.frontend.cli.yml")))
-                    assertEquals("configured-model", it.viewModel.newSession.settings.value.model.value)
+                    assertEquals(
+                        "configured-model",
+                        assertIs<AgentRunnerSettings.Responses>(it.viewModel.newSession.settings.value.runner).model.value,
+                    )
                     assertEquals(NewLineKey.Enter, it.newLineKey.value)
                     assertEquals(null, it.sidebarSettings.state.value.activeLeft)
                     assertEquals(ToolWindowId.HistoryIndex, it.sidebarSettings.state.value.activeRight)
                     assertEquals(30, it.sidebarSettings.state.value.leftWidth)
                     // Select the mock catalog's model before starting the first real backend turn.
                     it.viewModel.newSession.updateModel(OpenAiModelId("test-model"))
-                    it.viewModel.newSession.settings.first { value -> value.model == OpenAiModelId("test-model") }
+                    it.viewModel.newSession.settings.first { value ->
+                        (value.runner as? AgentRunnerSettings.Responses)?.model == OpenAiModelId("test-model")
+                    }
                     val session = it.viewModel.submitTestSession()
                     assertTrue(session.rootAgentId.value >= 0)
                 }

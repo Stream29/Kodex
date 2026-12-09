@@ -11,6 +11,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJso
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.coroutines.CoroutineDispatcher
@@ -267,13 +269,14 @@ public class PostgresAgentStorage private constructor(
                 .single()
             val tail = tailUnsafe()
             val settings = checkNotNull(latestSettings()) { "Agent has no settings." }
-            matched = group[SessionsTable.environmentId] == expected.environmentId && settings.cwd == expected.cwd
+            val currentEnv = settings.environmentId.ifBlank { group[SessionsTable.environmentId] }
+            matched = currentEnv == expected.environmentId && settings.cwd == expected.cwd
             if (!matched || updated == expected) {
                 return@writeTimeline WriteOutcome(TimelineState(tail, locked.cacheNonce), false, false)
             }
             check(tail < Int.MAX_VALUE) { "Agent storage index is exhausted." }
             val index = tail + 1
-            val nextSettings = settings.copy(cwd = updated.cwd)
+            val nextSettings = settings.copy(environmentId = updated.environmentId, cwd = updated.cwd)
             insertEncodedCommits(
                 index,
                 timestamp,
@@ -380,6 +383,60 @@ public class PostgresAgentStorage private constructor(
                 }
         }
         return decodeIndexedRows(rawRows).takeLast(limit)
+    }
+
+    public override suspend fun summarizeWorkIntervals(
+        ranges: List<WorkIntervalRange>,
+    ): List<WorkIntervalSummary> {
+        if (ranges.isEmpty()) return emptyList()
+        return read {
+            val jdbc = connection.connection as java.sql.Connection
+            val starts = jdbc.createArrayOf("int4", ranges.map { it.startIndex }.toTypedArray())
+            val ends = jdbc.createArrayOf("int4", ranges.map { it.endIndex }.toTypedArray())
+            val workTypes = jdbc.createArrayOf("text", AgentCommitType.WorkTypes.map { it.wireName }.toTypedArray())
+            val sql = """
+                SELECT r.ord, agg.first_idx, agg.last_idx, COALESCE(agg.item_count, 0) AS item_count, agg.last_created_at
+                FROM unnest(?::int4[], ?::int4[]) WITH ORDINALITY AS r(start_idx, end_idx, ord)
+                LEFT JOIN LATERAL (
+                    SELECT
+                        MIN(c.commit_index) AS first_idx,
+                        MAX(c.commit_index) AS last_idx,
+                        COUNT(*) AS item_count,
+                        MAX(c.created_at) AS last_created_at
+                    FROM agent_commits c
+                    WHERE c.agent_id = ?
+                      AND c.commit_index BETWEEN r.start_idx AND r.end_idx
+                      AND c.type = ANY(?::text[])
+                ) agg ON TRUE
+                ORDER BY r.ord ASC
+            """.trimIndent()
+            jdbc.prepareStatement(sql).use { stmt ->
+                stmt.setArray(1, starts)
+                stmt.setArray(2, ends)
+                stmt.setInt(3, sqlAgentId)
+                stmt.setArray(4, workTypes)
+                stmt.executeQuery().use { rs ->
+                    buildList(ranges.size) {
+                        while (rs.next()) {
+                            val count = rs.getInt("item_count")
+                            if (count <= 0) {
+                                add(WorkIntervalSummary())
+                            } else {
+                                val ts = rs.getTimestamp("last_created_at")?.toInstant()
+                                add(
+                                    WorkIntervalSummary(
+                                        firstIndex = rs.getInt("first_idx"),
+                                        lastIndex = rs.getInt("last_idx"),
+                                        itemCount = count,
+                                        lastCreatedAt = ts?.let { Instant.fromEpochSeconds(it.epochSecond, it.nano) },
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     public override suspend fun commit(commits: List<AgentCommit>): Int =
@@ -546,13 +603,17 @@ public class PostgresAgentStorage private constructor(
 }
 
 private fun JdbcTransaction.readAgentWorkspaceUnsafe(sqlAgentId: Int): PostgresAgentWorkspace? {
+    val latest = latestSettingsFor(sqlAgentId)
+    if (latest != null && latest.environmentId.isNotBlank()) {
+        return PostgresAgentWorkspace(latest.environmentId, latest.cwd)
+    }
     val row = AgentsTable
         .innerJoin(SessionsTable, { rootAgentId }, { rootAgentId })
         .select(AgentsTable.parentAgentId, SessionsTable.environmentId, SessionsTable.cwd)
         .where { AgentsTable.agentId eq sqlAgentId }
         .singleOrNull() ?: return null
-    val cwd = if (row[AgentsTable.parentAgentId] == null) row[SessionsTable.cwd] else latestSettingsFor(sqlAgentId)?.cwd
-    return cwd?.let { PostgresAgentWorkspace(checkNotNull(row[SessionsTable.environmentId]), it) }
+    val cwd = latest?.cwd ?: row[SessionsTable.cwd]
+    return cwd?.let { PostgresAgentWorkspace(row[SessionsTable.environmentId], it) }
 }
 
 private fun JdbcTransaction.latestSettingsFor(sqlAgentId: Int): KodexAgentSettings? =

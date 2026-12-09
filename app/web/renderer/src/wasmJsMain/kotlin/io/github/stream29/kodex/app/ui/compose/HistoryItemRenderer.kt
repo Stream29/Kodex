@@ -2,30 +2,32 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.focusable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -37,9 +39,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
+import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
@@ -148,21 +152,10 @@ private class ComposeHistoryItemRenderer(
         }
     }
     @Composable override fun TurnMarker(duration: Duration) {
-        Column(
-            Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                "Worked for ${duration.formatWebDuration()}",
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            HorizontalDivider(
-                Modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag("history-turn-divider"),
-                color = MaterialTheme.colorScheme.outlineVariant,
-            )
-        }
+        ComposeTurnDivider(
+            labels = listOf("Worked for ${duration.formatWebDuration()}"),
+            dividerTag = "history-turn-divider",
+        )
     }
     @Composable override fun Entry(item: HistoryItemViewModel, storageIndex: Int, content: @Composable () -> Unit) {
         val origin = remember(HistoryOriginKey(item)) { ComposeMenuOrigin() }
@@ -194,23 +187,12 @@ private class ComposeHistoryItemRenderer(
             onDispose { if (entryFocus?.get(item) === disclosure.requester) entryFocus.remove(item) }
         }
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
+        val inWorkGroup = LocalHistoryFrameState.current?.kind == HistoryFrameKind.WorkGroup
         val msgState = (item as? MessageHistoryItemViewModel)?.state?.collectAsState()?.value
-        val isUserMessage = (msgState as? MessageHistoryItemState.Ready)?.event is StableUserMessage
+        val readyUser = (msgState as? MessageHistoryItemState.Ready)?.takeIf { it.event is StableUserMessage }
         val colors = MaterialTheme.colorScheme
-        val userShape = RoundedCornerShape(8.dp)
         Box(
             Modifier.fillMaxWidth().semantics { contentDescription = "History entry $storageIndex" }
-                .then(
-                    if (isUserMessage) {
-                        Modifier
-                            .clip(userShape)
-                            .background(colors.surfaceContainerLow)
-                            .border(1.dp, colors.outlineVariant.copy(alpha = 0.65f), userShape)
-                            .padding(vertical = 6.dp)
-                    } else {
-                        Modifier
-                    },
-                )
                 .onGloballyPositioned { origin.bounds = it.boundsInWindow() }
                 .onPointerEvent(PointerEventType.Press, pass = PointerEventPass.Initial) { event ->
                     val open = contextMenu.value
@@ -262,13 +244,41 @@ private class ComposeHistoryItemRenderer(
                 LocalDisclosureFocusOwner provides disclosure,
                 LocalHistoryPatchTitle provides (item is PatchHistoryItemViewModel),
                 LocalCollapsedCommand provides collapsedCommand,
-            ) { content() }
+                LocalHistoryFrameState provides null,
+            ) {
+                if (readyUser != null) {
+                    val userMessage = readyUser.event as StableUserMessage
+                    Column(Modifier.fillMaxWidth()) {
+                        UserMessageBubble(
+                            parts = userMessage.toUserBubbleParts(),
+                            elapsed = readyUser.elapsed,
+                        )
+                        readyUser.turnDuration?.let { TurnMarker(it) }
+                    }
+                } else if (inWorkGroup) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .historyVerticalGuideLine(
+                                color = colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
+                                xOffset = 13.5.dp,
+                            )
+                            .padding(start = 16.dp)
+                            .testTag("history-workgroup-guide"),
+                    ) {
+                        content()
+                    }
+                } else {
+                    content()
+                }
+            }
         }
     }
     @Composable override fun GroupHeading(
         group: WorkGroupHistoryItemViewModel, value: String, elapsed: Duration,
         disclosure: HistoryDisclosureState, onClick: () -> Unit,
     ) {
+        LocalHistoryFrameState.current?.kind = HistoryFrameKind.WorkGroup
         val colors = MaterialTheme.colorScheme
         CompactTextButton(
             onClick,
@@ -289,12 +299,12 @@ private class ComposeHistoryItemRenderer(
     ) {
         val colors = MaterialTheme.colorScheme
         val color = when (status) {
-            "failed" -> colors.error
+            "failed", "error" -> colors.error
             "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
             else -> colors.onSurface
         }
         val elapsedColor = when (status) {
-            "failed" -> colors.error
+            "failed", "error" -> colors.error
             "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
             else -> colors.onSurfaceVariant
         }
@@ -342,4 +352,156 @@ private class ComposeHistoryItemRenderer(
 private class HistoryOriginKey(private val item: HistoryItemViewModel) {
     override fun equals(other: Any?): Boolean = other is HistoryOriginKey && other.item === item
     override fun hashCode(): Int = 0
+}
+
+internal sealed interface UserBubblePart {
+    data class Text(val value: String) : UserBubblePart
+    data class Metadata(val value: String) : UserBubblePart
+}
+
+private val UserBubbleShape = RoundedCornerShape(
+    topStart = 16.dp,
+    topEnd = 16.dp,
+    bottomStart = 16.dp,
+    bottomEnd = 4.dp,
+)
+
+private fun StableUserMessage.toUserBubbleParts(): List<UserBubblePart> =
+    content.mapNotNull { part ->
+        when (part) {
+            is ContentItem.InputText -> part.text.takeIf(String::isNotBlank)?.let(UserBubblePart::Text)
+            is ContentItem.OutputText -> part.text.takeIf(String::isNotBlank)?.let(UserBubblePart::Text)
+            is ContentItem.InputImage -> UserBubblePart.Metadata(
+                "Image: ${part.imageUrl.safeUserMediaReference()} ${part.detail?.name?.lowercase() ?: "auto"}",
+            )
+        }
+    }
+
+private fun String.safeUserMediaReference(): String = when {
+    startsWith("data:", ignoreCase = true) -> "[inline data, $length characters]"
+    length > 160 -> take(157) + "..."
+    else -> this
+}
+
+@Composable
+internal fun UserMessageBubble(
+    parts: List<UserBubblePart>,
+    elapsed: Duration? = null,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MaterialTheme.colorScheme
+    val elapsedLabel = elapsed?.takeIf { it > Duration.ZERO }?.formatWebElapsedSuffix()?.trim()
+    val roleDescription = if (elapsedLabel != null) "User message, $elapsedLabel" else "User message"
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .semantics { contentDescription = roleDescription },
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        val maxBubbleWidth = minOf(maxWidth * 0.82f, 680.dp)
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            if (parts.isNotEmpty()) {
+                Surface(
+                    shape = UserBubbleShape,
+                    color = colors.secondaryContainer,
+                    contentColor = colors.onSecondaryContainer,
+                    modifier = Modifier
+                        .widthIn(max = maxBubbleWidth)
+                        .testTag("history-user-bubble"),
+                ) {
+                    SelectionContainer {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            parts.forEach { part ->
+                                when (part) {
+                                    is UserBubblePart.Text -> Text(
+                                        text = part.value,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = colors.onSecondaryContainer,
+                                    )
+                                    is UserBubblePart.Metadata -> Text(
+                                        text = part.value,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.onSecondaryContainer.copy(alpha = 0.82f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (elapsedLabel != null) {
+                Text(
+                    text = elapsedLabel,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = colors.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ComposeTurnDivider(
+    labels: List<String>,
+    modifier: Modifier = Modifier,
+    dividerTag: String? = null,
+) {
+    val colors = MaterialTheme.colorScheme
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        val maxLabelWidth = (maxWidth - 22.dp).coerceAtLeast(1.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (labels.size == 1) {
+                Text(
+                    text = labels.single(),
+                    modifier = Modifier.widthIn(max = maxLabelWidth).avoidSkikoTightTextOverflow(),
+                    style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.sp, fontFeatureSettings = "tnum"),
+                    color = colors.onSurfaceVariant,
+                )
+            } else {
+                Column(
+                    modifier = Modifier.widthIn(max = maxLabelWidth),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    for (label in labels) {
+                        Text(
+                            text = label,
+                            modifier = Modifier.avoidSkikoTightTextOverflow(),
+                            style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.sp, fontFeatureSettings = "tnum"),
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(
+                modifier = Modifier
+                    .weight(1f)
+                    .then(if (dividerTag != null) Modifier.testTag(dividerTag) else Modifier),
+                thickness = 1.dp,
+                color = colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
+            )
+        }
+    }
+}
+
+internal fun Modifier.avoidSkikoTightTextOverflow(): Modifier = layout { measurable, constraints ->
+    val targetWidth = (measurable.maxIntrinsicWidth(constraints.maxHeight) + 2)
+        .coerceIn(constraints.minWidth, constraints.maxWidth)
+    val placeable = measurable.measure(constraints.copy(minWidth = targetWidth, maxWidth = targetWidth))
+    layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
 }

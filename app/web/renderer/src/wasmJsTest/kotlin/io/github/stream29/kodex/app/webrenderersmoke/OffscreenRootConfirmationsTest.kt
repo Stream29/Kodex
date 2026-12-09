@@ -23,7 +23,6 @@ import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.SessionDeleteContent
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.ui.compose.rememberComposeApplicationMenuRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeApplicationPopupRenderer
 import io.github.stream29.kodex.cli.app.ApplicationPopupContent
@@ -36,7 +35,7 @@ val offscreenRootConfirmationsTest by testSuite {
     for (revert in listOf(false, true)) {
         test("root confirmation is strictly shorter than original revert=$revert") { offscreenTest {
             suspend fun height(compact: Boolean): Float {
-                val child = createSessionDeleteViewModel(SessionRef.BuiltIn(AgentId(3)), "Target", SessionDeleteDependencies { false })
+                val child = createSessionDeleteViewModel(AgentId(3), "Target", SessionDeleteDependencies { false })
                 val title = if (revert) "Revert history" else "Delete Session"
                 val scene = OffscreenScene.create(width = 1024, height = 900) {
                     if (compact) {
@@ -75,8 +74,8 @@ val offscreenRootConfirmationsTest by testSuite {
     for ((width, height) in listOf(1024 to 768, 360 to 640, 320 to 240)) {
         for (scale in listOf(1f, 1.5f)) {
             test("root Delete safe focus and exact child ${width}x$height font=$scale") { offscreenTest {
-                val deletions = mutableListOf<SessionRef>()
-                val child = createSessionDeleteViewModel(SessionRef.BuiltIn(AgentId(72)), "A very long session 名称 ".repeat(15),
+                val deletions = mutableListOf<AgentId>()
+                val child = createSessionDeleteViewModel(AgentId(72), "A very long session 名称 ".repeat(15),
                     SessionDeleteDependencies { deletions += it; true })
                 var closes = 0
                 val scene = OffscreenScene.create(width = width, height = height) {
@@ -127,8 +126,8 @@ val offscreenRootConfirmationsTest by testSuite {
     }
     for (result in listOf(false, true)) {
         test("root Delete preserves exact confirmation ownership after result=$result") { offscreenTest {
-            val ref: SessionRef = SessionRef.BuiltIn(AgentId(91))
-            val deleted = mutableListOf<SessionRef>()
+            val ref = AgentId(91)
+            val deleted = mutableListOf<AgentId>()
             val child = createSessionDeleteViewModel(ref, "Original target", SessionDeleteDependencies { deleted += it; result })
             val opening = ApplicationPopupState.DeleteSession(child)
             val app = RootDeleteApplication(opening)

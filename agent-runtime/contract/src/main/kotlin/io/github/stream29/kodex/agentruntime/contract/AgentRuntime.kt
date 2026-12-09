@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentruntime.contract
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -173,6 +174,24 @@ public interface AgentRuntime : KodexAgentState {
 
     public val unifiedExecToolClient: UnifiedExecClient
 
+    /** Live visible ACP config options for this session when running an ACP runner. */
+    public val acpConfigOptions: StateFlow<List<AcpConfigOption>>
+        get() = EmptyAcpConfigOptions
+
+    /** Updates an ACP session config option and persists the override into settings. */
+    public suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption> {
+        error("ACP turn driver is not configured for this runtime.")
+    }
+
+    /** Requests a handoff summary from the active ACP driver, if any, without committing. */
+    public suspend fun produceAcpHandoffSummary(snapshotIndex: Int): String? = null
+
+    /** Releases any resident ACP bridge attached to this runtime. */
+    public suspend fun closeAcpBridge() {}
+
+    /** Notifies the runtime that an environment daemon generation disconnected. */
+    public suspend fun onEnvironmentDisconnected(environmentId: String, generation: Long) {}
+
     /**
      * `true` when the owning session must remain resident (active turn, in-flight terminal start,
      * alive managed terminal, parked lifecycle observer, or in-flight legacy terminal handoff).
@@ -181,6 +200,9 @@ public interface AgentRuntime : KodexAgentState {
     public fun shouldHoldResidency(): Boolean =
         runningTurn.value != null || unifiedExecToolClient.hasActiveResidencyClaim
 }
+
+private val EmptyAcpConfigOptions: StateFlow<List<AcpConfigOption>> =
+    kotlinx.coroutines.flow.MutableStateFlow(emptyList())
 
 public class AgentResumeNotAdmittedException : IllegalStateException("The Agent cannot resume in its current state.")
 

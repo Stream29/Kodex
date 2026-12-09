@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.sessioncatalog
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
@@ -15,7 +16,11 @@ public interface SessionCatalogMenuOrigin {
 public sealed interface SessionGroupRow {
     public data object Loading : SessionGroupRow
     public data object Empty : SessionGroupRow
-    public data class TaskHeader(public val status: TaskSessionStatus, public val title: String) : SessionGroupRow
+    public data class TaskHeader(
+        public val status: TaskSessionStatus,
+        public val title: String,
+        public val count: Int = 0,
+    ) : SessionGroupRow
 
     public data class EnvironmentHeader(
         public val environmentId: String,
@@ -25,6 +30,19 @@ public sealed interface SessionGroupRow {
         public val hasRunning: Boolean,
         public val directoryCount: Int,
     ) : SessionGroupRow
+
+    public data class TaskEnvironmentHeader(
+        public val status: TaskSessionStatus,
+        public val environmentId: String,
+        public val title: String,
+        public val environmentStatus: EnvironmentStatus?,
+        public val expanded: Boolean,
+        public val hasRunning: Boolean,
+        public val taskCount: Int,
+    ) : SessionGroupRow {
+        public val key: TaskEnvironmentKey
+            get() = TaskEnvironmentKey(status = status, environmentId = environmentId)
+    }
 
     public data class Header(
         public val cwd: String?,
@@ -88,6 +106,43 @@ public interface SessionGroupsRenderer {
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
         onToggleEnvironment: (String) -> Unit,
         onNewInEnvironment: (String) -> Unit,
+    ) {
+        Panel(
+            rows = rows,
+            title = title,
+            showArchived = showArchived,
+            showScheduled = showScheduled,
+            onShowArchived = onShowArchived,
+            onShowScheduled = onShowScheduled,
+            onNewSession = onNewSession,
+            onToggleGroup = onToggleGroup,
+            onNewInGroup = onNewInGroup,
+            onToggleLimit = onToggleLimit,
+            onOpen = onOpen,
+            onContextMenu = onContextMenu,
+            onToggleEnvironment = onToggleEnvironment,
+            onNewInEnvironment = onNewInEnvironment,
+            onToggleTaskEnvironment = {},
+        )
+    }
+
+    @Composable
+    public fun Panel(
+        rows: List<SessionGroupRow>,
+        title: String,
+        showArchived: Boolean,
+        showScheduled: Boolean,
+        onShowArchived: (Boolean) -> Unit,
+        onShowScheduled: (Boolean) -> Unit,
+        onNewSession: (() -> Unit)?,
+        onToggleGroup: (SessionGroupKey) -> Unit,
+        onNewInGroup: (SessionGroupKey) -> Unit,
+        onToggleLimit: (SessionGroupKey) -> Unit,
+        onOpen: (SessionGroupRow.Entry) -> Unit,
+        onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
+        onToggleEnvironment: (String) -> Unit,
+        onNewInEnvironment: (String) -> Unit,
+        onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
     )
 
     @Composable

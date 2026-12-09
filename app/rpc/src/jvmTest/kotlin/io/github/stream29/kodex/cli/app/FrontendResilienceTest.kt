@@ -99,9 +99,7 @@ class FrontendResilienceTest {
                 if (failStartup) throw rejection(route.id, BusinessErrorCode.UNAVAILABLE, "initial")
                 defaultBackendSettings()
             }
-            Global.getAuthentication -> SettingsAuthenticationState.Authenticated()
-            Global.getAccountUsage -> SettingsAccountUsageState.Unavailable
-            Global.getModels, Global.listOpenAiCredentials, Global.getMcpServers, Global.getEnvironments -> emptyList<Nothing>()
+            Global.listProviders, Global.getProviderCatalogs, Global.listAcpClientConfigs, Global.getMcpServers, Global.getEnvironments -> emptyList<Nothing>()
             Global.reportFrontendError -> { hookReports++; FrontendErrorAdmission.Admitted }
             else -> error("Unexpected fixture route ${route.id}")
         } as R
@@ -115,7 +113,7 @@ class FrontendResilienceTest {
                     emit(CliFrontendSettings(newLineKey = NewLineKey.Enter) as R)
                     try { awaitCancellation() } finally { preferencesClosed = true }
                 }
-                Global.getModelsFlow -> {
+                Global.getProviderCatalogsFlow -> {
                     val attempt = ++modelAttempts
                     if (attempt <= 6) throw rejection(route.id, BusinessErrorCode.INTERNAL, "models-$attempt")
                     emit(emptyList<Nothing>() as R)

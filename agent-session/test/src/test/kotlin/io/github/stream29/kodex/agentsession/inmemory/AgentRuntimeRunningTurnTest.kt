@@ -12,18 +12,22 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
 import io.github.stream29.kodex.agentstate.impl.KodexAgentStateInvalidTransitionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentsession.test.TestDaemonId
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
@@ -96,14 +100,22 @@ val agentRuntimeRunningTurnTest by testSuite {
             root.runtime.appendUserMessage(listOf(ContentItem.InputText("Ask the host")))
             val cancellation = CancellationException("Cancelled after pending publication")
             val cleanup = IOException("Pending completion write failed")
+            var requestExecuted = false
             val faultingState = object : KodexAgentState by root.runtime {
                 override suspend fun requestResponseApi(): RequestFinish {
                     root.runtime.requestResponseApi()
+                    requestExecuted = true
                     throw cancellation
                 }
 
-                override suspend fun completeToolCall(completed: AgentCommit.CompletedTool): Int =
-                    throw cleanup
+                override suspend fun healOrphanedPendingRecords(
+                    message: String,
+                    includeAwaits: Boolean,
+                    onCommitted: (Int) -> Unit,
+                ): Int {
+                    if (requestExecuted) throw cleanup
+                    return root.runtime.healOrphanedPendingRecords(message, includeAwaits, onCommitted)
+                }
             }
             val runtime = faultingState.buildMasterAgentRuntime(
                 testKodexAgentDependencies(client),
@@ -196,9 +208,8 @@ val agentRuntimeRunningTurnTest by testSuite {
             assertEquals(2, requests)
             val workEvents = root.storage.getCommitsIn(0..runtime.latestIndex.value, AgentCommitType.WorkTypes)
                 .map { it.commit }
-            val failedRetired = workEvents.filterIsInstance<StableTextTool>().single { it.callId == "retired-call" }
-            assertFalse(failedRetired.success ?: true)
-            assertTrue("unsupported tool call" in failedRetired.result)
+            val failedRetired = workEvents.filterIsInstance<StableInvalidToolCall>().single { it.callId == "retired-call" }
+            assertTrue("unsupported tool call" in failedRetired.message)
             val beforeIndex = runtime.latestIndex.value
             val pending = runtime.state.value as KodexAgentStateValue.ToolPending
             assertEquals(listOf("await-1"), pending.events.map { it.callId })
@@ -440,7 +451,11 @@ val agentRuntimeRunningTurnTest by testSuite {
                             )
                         }
                     },
-                    KodexAgentSettings(OpenAiModelId("test-model"), autoCompactionTokenLimit = 20),
+                    KodexAgentSettings(
+                        environmentId = TestDaemonId,
+                        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                        autoCompactionTokenLimit = 20,
+                    ),
                 )
                 val runtime = root.runtime
                 runtime.appendUserMessage(listOf(ContentItem.InputText("Continue.")))
@@ -544,10 +559,11 @@ val agentRuntimeRunningTurnTest by testSuite {
                 storage.commit(
                     UnstableSnapshot(
                         listOf(
-                            PendingFunctionToolCall(
-                                name = "exec_command",
-                                arguments = JsonObject(emptyMap()),
+                            PendingCommandExecution(
                                 callId = "crash_leftover_call",
+                                action = PendingCommandExecutionAction.ExecCommand(
+                                    ExecCommandArguments(command = "echo hi", name = "Crash leftover", yieldTimeMillis = 1000),
+                                ),
                             ),
                         ),
                     ),
@@ -568,7 +584,10 @@ val agentRuntimeRunningTurnTest by testSuite {
 
 private suspend fun CoroutineScope.openTurnTestSession(
     client: OpenAiClient,
-    settings: KodexAgentSettings = KodexAgentSettings(OpenAiModelId("test-model")),
+    settings: KodexAgentSettings = KodexAgentSettings(
+        environmentId = TestDaemonId,
+        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+    ),
 ): KodexAgentSession {
     val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
     return repository.open(repository.create()).also { session ->

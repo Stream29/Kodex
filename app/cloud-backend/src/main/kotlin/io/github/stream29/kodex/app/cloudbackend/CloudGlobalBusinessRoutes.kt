@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.acp.backend.AcpSessionService
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentsession.postgres.InvalidSessionGroupQuery
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.InvalidFrontendSettings
@@ -19,10 +17,9 @@ import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 
 /**
- * Ordinary calls use the caller's legacy service. ACP schedules use the owning services directly
- * after HTTP route authorization, as do G50 and G74 after checking the stored target.
+ * Registers all Global business HTTP/SSE routes (G1–G105) onto [CloudBusinessRoutes].
  */
-internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices, acpSessions: AcpSessionService?) {
+internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices) {
     // Selection never waits for the independently cancellable enumeration request.
     unary(G.validateDirectory) { _, query -> daemon { legacy.global.validateDirectory(query) } }
     unary(G.listDirectories) { _, query -> daemon { legacy.global.listDirectories(query) } }
@@ -67,25 +64,40 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.getSettings) { _, _ -> legacy.global.getSettings() }
     stream(G.getSettingsFlow) { _, _ -> legacy.global.getSettingsFlow() }
     unary(G.compareAndSetSettings) { _, b -> globalOutcome { legacy.global.compareAndSetSettings(b.expect, b.update) } }
-    unary(G.getModels) { _, _ -> legacy.global.getModels() }
-    stream(G.getModelsFlow) { _, _ -> legacy.global.getModelsFlow() }
-    unary(G.getModelCatalogStatus) { _, _ -> legacy.global.getModelCatalogStatus() }
-    unary(G.refreshModelCatalog) { _, _ -> legacy.global.refreshModelCatalog() }
-
-    unary(G.getAuthentication) { _, _ -> legacy.global.getAuthentication() }
-    stream(G.getAuthenticationFlow) { _, _ -> legacy.global.getAuthenticationFlow() }
-    unary(G.getAccountUsage) { _, _ -> legacy.global.getAccountUsage() }
-    stream(G.getAccountUsageFlow) { _, _ -> legacy.global.getAccountUsageFlow() }
-    unary(G.refreshAccountUsage) { _, _ -> legacy.global.refreshAccountUsage() }
-    unary(G.consumeUsageReset) { _, b -> globalOutcome { legacy.global.consumeUsageReset(b.creditId) } }
     unary(G.reportFrontendError) { _, b -> legacy.global.reportFrontendError(b.message) }
-    // G28/G33 share the existing provider owner with the FHP-06 attempt routes. Do not add
-    // a second attempt registry or cancel-by-target here.
-    unary(G.removeAuthentication) { _, b -> legacy.global.removeAuthentication(b.credentialId) }
-    unary(G.listOpenAiCredentials) { _, _ -> legacy.global.listOpenAiCredentials() }
-    stream(G.getOpenAiCredentialsFlow) { _, _ -> legacy.global.getOpenAiCredentialsFlow() }
-    unary(G.renameOpenAiCredential) { _, b ->
-        globalOutcome { legacy.global.renameOpenAiCredential(b.id, b.label) }
+
+    // G88–G100: Providers Registry, Per-Provider Catalogs & Per-Provider Usage
+    unary(G.listProviders) { _, _ -> legacy.global.listProviders() }
+    stream(G.getProvidersFlow) { _, _ -> legacy.global.getProvidersFlow() }
+    unary(G.upsertCodexApiProvider) { _, b -> globalOutcome { legacy.global.upsertCodexApiProvider(b) } }
+    unary(G.updateProvider) { _, b -> globalOutcome { legacy.global.updateProvider(b) } }
+    unary(G.deleteProvider) { _, b -> globalOutcome { legacy.global.deleteProvider(b.providerId) } }
+    unary(G.testProviderConnection) { _, b -> globalOutcome { legacy.global.testProviderConnection(b.providerId) } }
+    unary(G.getProviderCatalogs) { _, _ -> legacy.global.getProviderCatalogs() }
+    stream(G.getProviderCatalogsFlow) { _, _ -> legacy.global.getProviderCatalogsFlow() }
+    unary(G.refreshProviderModelCatalog) { _, b ->
+        if (b.providerId.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        globalOutcome { legacy.global.refreshProviderModelCatalog(b.providerId) }
+    }
+    unary(G.getProviderAccountUsage) { p, _ -> globalOutcome { legacy.global.getProviderAccountUsage(p.providerId) } }
+    stream(G.getProviderAccountUsageFlow) { p, _ -> legacy.global.getProviderAccountUsageFlow(p.providerId) }
+    unary(G.refreshProviderAccountUsage) { p, _ -> globalOutcome { legacy.global.refreshProviderAccountUsage(p.providerId) } }
+    unary(G.consumeProviderUsageReset) { p, b ->
+        if (b.creditId.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        globalOutcome { legacy.global.consumeProviderUsageReset(p.providerId, b.creditId) }
+    }
+
+    // G101–G105: ACP Client Profiles
+    unary(G.listAcpEnvironments) { _, _ -> legacy.global.listAcpEnvironments() }
+    unary(G.listAcpClientConfigs) { _, _ -> legacy.global.listAcpClientConfigs() }
+    unary(G.upsertAcpClientConfig) { _, b ->
+        globalOutcome {
+            legacy.global.upsertAcpClientConfig(b.id, b.name, b.environmentId, b.command, b.args, b.defaults)
+        }
+    }
+    unary(G.deleteAcpClientConfig) { _, b -> globalOutcome { legacy.global.deleteAcpClientConfig(b.id) } }
+    unary(G.probeAcpClientConfigOptions) { _, b ->
+        globalOutcome { legacy.global.probeAcpClientConfigOptions(b.id, b.cwd) }
     }
 
     unary(G.getMcpServers) { _, _ -> legacy.global.getMcpServers() }
@@ -104,7 +116,11 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.createEnvironmentConnectCommand) { _, b -> globalOutcome { legacy.global.createEnvironmentConnectCommand(b) } }
     unary(G.getSessionEnvironmentId) { p, _ -> globalOutcome { legacy.global.getSessionEnvironmentId(p.agentId) } }
     unary(G.isRootAgent) { p, _ -> legacy.global.isRootAgent(p.agentId) }
-    unary(G.createSession) { _, b -> globalOutcome { legacy.global.createSession(b.cwd, b.environmentId) } }
+    unary(G.createSession) { _, b ->
+        globalOutcome {
+            legacy.global.createSession(b.cwd, b.environmentId, b.providerId, b.acpClientConfigId, b.acpConfigOverrides)
+        }
+    }
     unary(G.spawnSession) { _, b -> legacy.global.spawnSession(b) }
 
     unary(G.queryAgentSql) { _, b -> legacy.global.queryAgentSql(b.sql) }
@@ -117,20 +133,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.updateSchedule) { _, b ->
         globalOutcome { legacy.global.updateSchedule(b.scheduleId, b.trigger, b.description) }
     }
-    if (acpSessions != null) {
-        unary(G.createAcpSessionSchedule) { p, b ->
-            val target = ScheduleTarget.AcpSession(p.acpSessionId)
-            globalOutcome {
-                services.createAcpSessionSchedule(target, b.trigger, b.description) { create ->
-                    acpSessions.withExistingSession(p.acpSessionId, create)
-                }
-            }
-        }
-        unary(G.listAcpSessionSchedules) { p, _ ->
-            acpSessions.getSessionSummary(p.acpSessionId) ?: rejectBusiness(BusinessErrorCode.SESSION_NOT_FOUND)
-            services.listAcpSessionSchedules(ScheduleTarget.AcpSession(p.acpSessionId))
-        }
-    }
 
     unary(G.archiveSession) { p, _ -> globalOutcome { legacy.global.archiveSession(p.rootAgentId) } }
     unary(G.unarchiveSession) { p, _ -> globalOutcome { legacy.global.unarchiveSession(p.rootAgentId) } }
@@ -142,7 +144,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     registerGlobalProviderTools(services.providerTools)
 }
 
-// G87 uses this same handler for direct SSE and G82/G83 subscriptions.
 private fun CloudBusinessCall.requireCatalogOperator() {
     if (identity.caller != BusinessCaller.OperatorBearer && identity.caller != BusinessCaller.OperatorCookie) {
         rejectBusiness(BusinessErrorCode.FORBIDDEN)
@@ -150,7 +151,7 @@ private fun CloudBusinessCall.requireCatalogOperator() {
 }
 
 internal fun CloudBusinessRoutes.registerGlobalProviderTools(providerTools: GlobalProviderTools) {
-    providerTool(G.runGlobalWebSearch) { body -> providerTools.runGlobalWebSearch(body.commands, body.model) }
+    providerTool(G.runGlobalWebSearch) { body -> providerTools.runGlobalWebSearch(body.commands) }
     providerTool(G.generateGlobalImage) { body -> providerTools.generateGlobalImage(body.arguments) }
 }
 
@@ -180,8 +181,6 @@ private suspend inline fun <T> globalOutcome(call: () -> T): T = try {
 } catch (_: NonRootScheduleTargetException) {
     rejectBusiness(BusinessErrorCode.INVALID_SCHEDULE)
 } catch (failure: IllegalArgumentException) {
-    // JVM coroutine stack recovery can copy the exact legacy exception around the original.
-    // Follow only this typed chain; do not inspect the diagnostic or classify other failures.
     val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.last()
     when (val classified = original.cause) {
         is InvalidFrontendSettings -> rejectBusiness(BusinessErrorCode.INVALID_SETTINGS)

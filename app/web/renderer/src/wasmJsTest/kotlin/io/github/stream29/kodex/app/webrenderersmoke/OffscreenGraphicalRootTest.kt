@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -42,10 +43,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.serialization.json.Json
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import kotlin.test.*
 
 val offscreenGraphicalRootTest by testSuite {
@@ -125,11 +122,9 @@ val offscreenGraphicalRootTest by testSuite {
             app.selectTab(first)
             scene.settle("first choice retained") { scene.hasText("# Alpha heading\n\n**Alpha result**") }
 
-            val events = MutableSharedFlow<ResponsesStreamEvent>(replay = 8)
-            events.emit(ResponsesStreamEvent.OutputItemAdded(0, ResponseItem.Message(
-                ResponseItemId("stream-fixture"), MessageRole.Assistant,
-                listOf(ContentItem.OutputText("# Streaming heading\n\n**Streaming result**")),
-            )))
+            val events = MutableSharedFlow<AgentStreamEvent>(replay = 8)
+            events.emit(AgentStreamEvent.MessageStarted("assistant"))
+            events.emit(AgentStreamEvent.TextDelta("0", "# Streaming heading\n\n**Streaming result**"))
             streaming.value = HistoryStreamingItem.Output(HistoryStreamingKind.Message, events)
             scene.settle("stream rendered") { scene.hasText("Streaming heading") && scene.hasText("Streaming result") }
             openStreamingMenu()
@@ -143,11 +138,9 @@ val offscreenGraphicalRootTest by testSuite {
             scene.settle("stream choice survives remount") { scene.hasText("# Streaming heading\n\n**Streaming result**") }
             openStreamingMenu()
             scene.settle { scene.hasText("Show rendered") }
-            val nonAssistant = MutableSharedFlow<ResponsesStreamEvent>(replay = 4)
-            nonAssistant.emit(ResponsesStreamEvent.OutputItemAdded(0, ResponseItem.Message(
-                ResponseItemId("user-fixture"), MessageRole.User,
-                listOf(ContentItem.InputText("# User **raw**")),
-            )))
+            val nonAssistant = MutableSharedFlow<AgentStreamEvent>(replay = 4)
+            nonAssistant.emit(AgentStreamEvent.MessageStarted("user"))
+            nonAssistant.emit(AgentStreamEvent.TextDelta("0", "# User **raw**"))
             streaming.value = HistoryStreamingItem.Output(HistoryStreamingKind.Message, nonAssistant)
             scene.settle("non-assistant stream remains raw") {
                 scene.hasText("# User **raw**") && !scene.hasDescription("Streaming assistant message")

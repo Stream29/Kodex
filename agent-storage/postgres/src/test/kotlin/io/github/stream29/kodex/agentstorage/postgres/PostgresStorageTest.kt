@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -53,6 +54,12 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
+private fun pgSettings(model: String): KodexAgentSettings =
+    KodexAgentSettings(
+        environmentId = StorageTestDaemonId,
+        runner = AgentRunnerSettings.Responses(model = OpenAiModelId(model)),
+    )
+
 private fun PostgresDatabase.seedRootZero() {
     transaction {
         AgentsTable.insert {
@@ -60,9 +67,9 @@ private fun PostgresDatabase.seedRootZero() {
             it[rootAgentId] = 0
         }
         SessionsTable.insert {
-            it[kind] = BuiltInKind
             it[rootAgentId] = 0
             it[environmentId] = StorageTestDaemonId
+            it[runnerKind] = SessionsTable.ResponsesKind
         }
     }
 }
@@ -137,9 +144,9 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
                 for (root in listOf(12, 90)) {
                     SessionsTable.insert {
-                        it[kind] = BuiltInKind
                         it[rootAgentId] = root
                         it[environmentId] = StorageTestDaemonId
+                        it[runnerKind] = SessionsTable.ResponsesKind
                     }
                 }
             }
@@ -258,8 +265,8 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             checkSparseFamily(
                 storage,
                 AgentCommitType.SettingsTypes,
-                KodexAgentSettings(model = OpenAiModelId("a")),
-                KodexAgentSettings(model = OpenAiModelId("b")),
+                pgSettings("a"),
+                pgSettings("b"),
                 askSpacer,
             )
             checkSparseFamily(
@@ -277,7 +284,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 askSpacer,
             )
 
-            storage.commit(LlmRequestMeta.Legacy(1))
+            storage.commit(LlmRequestMeta.Usage(1))
             storage.commit(StableUserMessage(listOf(ContentItem.InputText("u"))))
             storage.commit(LlmRequestMeta.Initialization(2))
             storage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("c")), phase = MessagePhase.Commentary))
@@ -298,7 +305,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             }
             assertEquals(
                 listOf(
-                    listOf(0, "llm_request_meta_legacy"),
+                    listOf(0, "llm_request_meta_usage"),
                     listOf(1, "user_message"),
                     listOf(2, "llm_request_meta_initialization"),
                     listOf(3, "assistant_message_commentary"),
@@ -332,7 +339,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 exec("CREATE TRIGGER reject_init BEFORE INSERT ON agent_commits FOR EACH ROW EXECUTE FUNCTION reject_init_fn()")
             }
             assertFailsWith<PostgresFailure> {
-                storage.initialize(KodexAgentSettings(model = OpenAiModelId("test")))
+                storage.initialize(pgSettings("test"))
             }
             assertEquals(-1, storage.latestIndex())
             assertTrue(
@@ -342,7 +349,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             )
 
             db.transaction { exec("DROP TRIGGER reject_init ON agent_commits") }
-            storage.initialize(KodexAgentSettings(model = OpenAiModelId("test")))
+            storage.initialize(pgSettings("test"))
             assertEquals(0, storage.latestIndex())
 
             db.transaction {
@@ -370,7 +377,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             db.seedRootZero()
             val storage = PostgresAgentStorage(db, AgentId(0))
             val message = StableUserMessage(listOf(ContentItem.InputText("hello")))
-            val settings = KodexAgentSettings(model = OpenAiModelId("test"))
+            val settings = pgSettings("test")
             val t10 = Instant.fromEpochSeconds(10)
             val index = storage.commit(listOf(settings, message), t10)
             assertEquals(0, index)
@@ -513,7 +520,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val storage = PostgresAgentStorage(db, AgentId(0))
-            storage.initialize(KodexAgentSettings(model = OpenAiModelId("pg-await")))
+            storage.initialize(pgSettings("pg-await"))
 
             assertNull(db.transaction { queryAgentAwaitDeadline(AgentId(0)) })
 

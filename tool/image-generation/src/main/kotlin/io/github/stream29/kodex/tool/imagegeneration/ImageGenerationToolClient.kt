@@ -7,6 +7,7 @@ import io.github.stream29.kodex.openai.ImageQuality
 import io.github.stream29.kodex.openai.ImageUrl
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponseResultException
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.getOrThrow
 import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
@@ -41,6 +42,7 @@ public class ImageGenerationToolClient(
     private val fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
     private val transformer: PromptImageTransformer = HostPromptImageTransformer,
     private val model: OpenAiModelId = ImageGenDefaultModel,
+    private val target: ProviderTarget? = null,
 ) {
     /**
      * Generates or edits a PNG image purely in memory from client-supplied [arguments],
@@ -55,8 +57,8 @@ public class ImageGenerationToolClient(
             )
         }
         val response = when (val request = inMemoryRequestFor(arguments)) {
-            is ImageToolRequest.Generate -> client.generateImage(request.value)
-            is ImageToolRequest.Edit -> client.editImage(request.value)
+            is ImageToolRequest.Generate -> client.generateImage(request.value, target = target)
+            is ImageToolRequest.Edit -> client.editImage(request.value, target = target)
         }
         val b64Json = try {
             response.getOrThrow()

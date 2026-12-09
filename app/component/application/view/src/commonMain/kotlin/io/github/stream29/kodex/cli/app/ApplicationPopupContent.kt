@@ -51,7 +51,7 @@ public actual fun ApplicationPopupContent(
                 onManageAcpClients = if (popup.viewModel is TargetDirectoryViewModel && viewModel.newSession.supportsAcp) ({
                     scope.launch {
                         if (viewModel.popup.value === popup) {
-                            try { viewModel.openSettingsPopup(null, SettingsPage.Acp) }
+                            try { viewModel.openSettingsPopup(null, SettingsPage.Providers) }
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (failure: Exception) { report(failure) }
                         }

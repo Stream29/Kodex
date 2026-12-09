@@ -5,11 +5,14 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpPromptPart
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.application.contract.*
+import io.github.stream29.kodex.app.pathpicker.contract.*
+import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.BrowserUiRenderer
@@ -19,13 +22,16 @@ import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.app.workingdirectory.createTargetDirectoryViewModel
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
+import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SidebarSettings
 import io.github.stream29.kodex.cli.settings.SubmitKey
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.*
+import io.github.stream29.kodex.openai.ModelInfo
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
@@ -39,20 +45,33 @@ val offscreenNewSessionTest by testSuite {
             val builtInResult = object : NavigationSession(42, "Created locally", NavigationAgent()) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
             }.also { it.rootAgent.value = null }
-            val acpResult = AcpTabProbe()
+            val acpResult = object : NavigationSession(43, "Created via ACP", NavigationAgent()) {
+                override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
+            }.also { it.rootAgent.value = null }
             val commits = mutableListOf<NewSessionWorkspace>()
             val nativePrompts = mutableListOf<String>()
+            val acpSubmissions = mutableListOf<Triple<String, Map<String, String>, String>>()
             val submittedRevisions = mutableListOf<Long>()
             val probe = CompletableDeferred<List<AcpConfigOption>>()
-            val business = AcpWebBusiness().apply {
-                clients["same-host"] = acpClient("same-host", "Local client")
-                clients["remote"] = acpClient("remote", "Remote client", defaults = mapOf("model" to "fast"))
-                    .copy(environmentId = "laptop-id")
-                clients["spare"] = acpClient("spare", "Spare").copy(online = false)
-                probedOptions = { probe.await() }
+            val acpClients = linkedMapOf(
+                "same-host" to newSessionAcpClient("same-host", "Local client", "desktop-id"),
+                "remote" to newSessionAcpClient("remote", "Remote client", "laptop-id", defaults = mapOf("model" to "fast")),
+                "spare" to newSessionAcpClient("spare", "Spare", "desktop-id", online = false),
+            )
+            val acpPort = object : NewSessionAcpClientsPort {
+                override suspend fun listClientConfigs(): List<AcpClientConfig> = acpClients.values.toList()
+                override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String): AcpClientConfig {
+                    val existing = checkNotNull(acpClients[clientConfigId])
+                    val probed = probe.await()
+                    return existing.copy(cachedConfigOptions = probed).also { acpClients[clientConfigId] = it }
+                }
             }
             val registry = object : PersistedSessionViewModelRegistry {
-                override suspend fun open(rootAgentId: AgentId) = builtInResult.also { assertEquals(it.agentId, rootAgentId) }
+                override suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel = when (rootAgentId) {
+                    builtInResult.agentId -> builtInResult
+                    acpResult.agentId -> acpResult
+                    else -> error("Unexpected agentId $rootAgentId")
+                }
                 override suspend fun openAgent(agentId: AgentId): Nothing = error("Unexpected openAgent")
                 override suspend fun releaseAgent(target: AgentTabViewModel) = error("Unexpected releaseAgent")
                 override suspend fun release(rootAgentId: AgentId) = error("Unexpected release")
@@ -66,9 +85,9 @@ val offscreenNewSessionTest by testSuite {
                 override val composer = agent.composer
                 override val workspace = location
                 override val environments = MutableStateFlow(listOf(
-                    acpEnvironment("desktop-id", EnvironmentStatus.Online).copy(displayName = "Desktop"),
-                    acpEnvironment("laptop-id", EnvironmentStatus.Online).copy(displayName = "Laptop"),
-                    acpEnvironment("offline", EnvironmentStatus.Offline).copy(displayName = "Offline host"),
+                    newSessionEnvironment("desktop-id", EnvironmentStatus.Online, "Desktop"),
+                    newSessionEnvironment("laptop-id", EnvironmentStatus.Online, "Laptop"),
+                    newSessionEnvironment("offline", EnvironmentStatus.Offline, "Offline host"),
                 ))
                 override suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?) {
                     val pair = NewSessionWorkspace(target, assertNotNull(directory))
@@ -85,10 +104,28 @@ val offscreenNewSessionTest by testSuite {
                     composer.clear(expectedRevision)
                     return open(builtInResult.agentId)
                 }
+                override suspend fun <T> submitAcp(
+                    expectedRevision: Long,
+                    clientConfigId: String,
+                    configOverrides: Map<String, String>,
+                    open: suspend (AgentId) -> T,
+                ): T? {
+                    val input = composer.state.value
+                    if (input.revision != expectedRevision || input.text.isEmpty()) return null
+                    acpSubmissions += Triple(clientConfigId, configOverrides, input.text)
+                    composer.clear(expectedRevision)
+                    return open(acpResult.agentId)
+                }
                 override fun close() = Unit
             }
-            val model = DefaultNewSessionViewModelFactory({ _, _ -> draft }, ports.models, registry,
-                { _, _ -> runtime }, owner, business).create(NewSessionViewModelArguments())
+            val model = DefaultNewSessionViewModelFactory(
+                { _, _ -> draft },
+                MutableStateFlow(ports.providerCatalog.value.flatMap { it.models }),
+                registry,
+                { _, _ -> runtime },
+                owner,
+                acpPort,
+            ).create(NewSessionViewModelArguments())
             model.composer.update("", 0)
             val settings = RootSettingsFixture(owner)
             val settingsRequests = mutableListOf<SettingsPage>()
@@ -110,11 +147,8 @@ val offscreenNewSessionTest by testSuite {
                 override fun dismissPopup(expected: ApplicationPopupState.Open) = popup.compareAndSet(expected, ApplicationPopupState.Closed)
                 override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? {
                     submittedRevisions += expectedRevision
-                    val tab = when (val result = model.submit(expectedRevision)) {
-                        is CreatedSession.BuiltIn -> ApplicationTab.BuiltInAgent(result.session)
-                        is CreatedSession.Acp -> ApplicationTab.AcpSession(acpResult.also { assertEquals(it.sessionId, result.sessionId) })
-                        null -> return null
-                    }
+                    val created = model.submit(expectedRevision) ?: return null
+                    val tab = ApplicationTab.BuiltInAgent(created)
                     val tabs = navigation.value.tabs + tab
                     navigation.value = navigation.value.copy(tabs = tabs, selection = ApplicationTabSelection.SelectedTab(tabs.lastIndex))
                     return tab
@@ -139,7 +173,9 @@ val offscreenNewSessionTest by testSuite {
             }
             try {
                 scene.settle { scene.hasDescription(localTrigger) && scene.hasText("Start a new session") && hasBuiltInOptions() }
-                assertTrue(scene.descriptionNode("Session settings").boundsInWindow.right <= scene.text("Send").boundsInWindow.left)
+                assertTrue(scene.hasDescription("New session configuration"))
+                assertTrue(scene.descriptionNode("Session settings").boundsInWindow.top >= scene.text("Send").boundsInWindow.bottom)
+                assertTrue(scene.descriptionNode(localTrigger).boundsInWindow.top >= scene.text("Send").boundsInWindow.bottom)
                 scene.click("Send")
                 assertTrue(submittedRevisions.isEmpty())
                 val builtInRev = model.composer.update("First built-in task", 19)
@@ -168,7 +204,7 @@ val offscreenNewSessionTest by testSuite {
 
                 openLocalChoices()
                 scene.click("Manage ACP clients in Settings…")
-                scene.settle { settingsRequests == listOf(SettingsPage.Acp) && !scene.hasText("Select directory") }
+                scene.settle { settingsRequests == listOf(SettingsPage.Providers) && !scene.hasText("Select directory") }
                 app.dismissPopup(assertIs<ApplicationPopupState.Settings>(app.popup.value))
                 scene.settle { scene.hasText("Draft: $input") && scene.semanticsOwnerCount() == 1 }
                 openLocalChoices()
@@ -186,16 +222,15 @@ val offscreenNewSessionTest by testSuite {
                 assertTrue(scene.hasText("Draft: $input"))
                 assertFalse(hasBuiltInOptions())
                 assertEquals("Online", scene.descriptionNode(remoteTrigger).config.getOrNull(SemanticsProperties.StateDescription))
-                probe.complete(acpOptions)
+                probe.complete(newSessionAcpOptions)
                 scene.settle { scene.hasDescription("Model: Fast") && scene.hasDescription("Style: Brief") }
                 scene.clickDescription("Style: Brief")
                 scene.settle { scene.hasDescription("Style: Full") }
                 scene.clickDescription("Style: Full")
                 scene.settle { model.acpConfiguration.value?.configOverrides == mapOf("style" to "full") }
                 scene.click("Send")
-                scene.settle { scene.hasText("ACP: Example") && !scene.hasText("Start a new session") }
-                assertEquals(AcpWebBusiness.Spawn("remote", "/laptop-id/home/review", mapOf("style" to "full"),
-                    listOf(AcpPromptPart.Text(input))), business.spawn)
+                scene.settle { scene.hasText("Created via ACP") && !scene.hasText("Start a new session") }
+                assertEquals(listOf(Triple("remote", mapOf("style" to "full"), input)), acpSubmissions)
                 assertEquals(listOf(builtInRev, acpRev), submittedRevisions)
             } finally {
                 scene.close()
@@ -218,4 +253,75 @@ private object DraftRasterEditor : UiRenderer by BrowserUiRenderer {
         assertEquals(6, maximumLines)
         androidx.compose.material3.Text("Draft: $text")
     }
+}
+
+private val newSessionAcpOptions = listOf(
+    AcpConfigOption(
+        id = "model",
+        name = "Model",
+        type = "select",
+        currentValue = "default",
+        options = listOf(AcpConfigChoice("default", "Default"), AcpConfigChoice("fast", "Fast")),
+    ),
+    AcpConfigOption(
+        id = "style",
+        name = "Style",
+        type = "select",
+        currentValue = "brief",
+        options = listOf(AcpConfigChoice("brief", "Brief"), AcpConfigChoice("full", "Full")),
+    ),
+)
+
+private fun newSessionAcpClient(
+    id: String,
+    name: String,
+    environmentId: String,
+    defaults: Map<String, String> = emptyMap(),
+    online: Boolean = true,
+) = AcpClientConfig(
+    id = id,
+    name = name,
+    environmentId = environmentId,
+    environmentName = environmentId,
+    command = "agy",
+    args = emptyList(),
+    defaults = defaults,
+    online = online,
+    updatedAt = kotlin.time.Instant.fromEpochMilliseconds(0),
+)
+
+private fun newSessionEnvironment(id: String, status: EnvironmentStatus, displayName: String) =
+    EnvironmentDescriptor(
+        environmentId = EnvironmentId(id),
+        displayName = displayName,
+        osPlatform = OsPlatform.Linux,
+        hostname = "$id.local",
+        capabilities = EnvironmentCapabilities(),
+        status = status,
+    )
+
+private fun newSessionWebPicker(owner: CoroutineScope, path: String?, envId: String): DirectoryPickerViewModel {
+    val home = "/$envId/home"
+    val initial = path?.takeIf(String::isNotBlank) ?: home
+    val browser = object : DirectoryPickerBrowser {
+        override suspend fun load(directory: String): DirectoryPickerLoadResult {
+            val review = "$home/review"
+            return when (directory) {
+                home -> DirectoryPickerLoadResult.Success(
+                    DirectoryPickerListing(home, listOf(review), "/$envId", mapOf(review to "review")),
+                )
+                review -> DirectoryPickerLoadResult.Success(
+                    DirectoryPickerListing(review, emptyList(), home, emptyMap()),
+                )
+                else -> DirectoryPickerLoadResult.Success(
+                    DirectoryPickerListing(directory, emptyList(), home, emptyMap()),
+                )
+            }
+        }
+        override suspend fun validate(directory: String): DirectoryPickerValidationResult =
+            DirectoryPickerValidationResult.Success(directory)
+    }
+    return createDirectoryPickerViewModel(initial, object : DirectoryPickerDependencies {
+        override val browser: DirectoryPickerBrowser = browser
+    }, owner)
 }

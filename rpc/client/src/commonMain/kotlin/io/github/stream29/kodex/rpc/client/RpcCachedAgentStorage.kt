@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
@@ -60,6 +62,7 @@ internal suspend fun CoroutineScope.rpcCachedAgentStorage(
         { nonce, from, to, types -> rpc.countCommitsIn(agentId, nonce, from, to, types) },
         { nonce, from, to, types, limit -> rpc.getFirstCommitsIn(agentId, nonce, from, to, types, limit) },
         { nonce, from, to, types, limit -> rpc.getLastCommitsIn(agentId, nonce, from, to, types, limit) },
+        { nonce, ranges -> rpc.summarizeWorkIntervals(agentId, nonce, ranges) },
     ),
     valueCacheSize,
     timeSource,
@@ -73,6 +76,7 @@ internal class AgentHistoryReads(
     val countCommitsIn: suspend (Long, Int, Int, Set<AgentCommitType>) -> Int,
     val getFirstCommitsIn: suspend (Long, Int, Int, Set<AgentCommitType>, Int) -> List<IndexedAgentCommit>,
     val getLastCommitsIn: suspend (Long, Int, Int, Set<AgentCommitType>, Int) -> List<IndexedAgentCommit>,
+    val summarizeWorkIntervals: (suspend (Long, List<WorkIntervalRange>) -> List<WorkIntervalSummary>)? = null,
 )
 
 internal suspend fun CoroutineScope.cachedAgentStorage(
@@ -248,6 +252,18 @@ private class RpcCachedAgentStorage(
             cacheResult(result, types, limit)
             result
         }
+    }
+
+    override suspend fun summarizeWorkIntervals(
+        ranges: List<WorkIntervalRange>,
+    ): List<WorkIntervalSummary> {
+        val batchRead = reads.summarizeWorkIntervals
+            ?: return super.summarizeWorkIntervals(ranges)
+        if (ranges.isEmpty()) return emptyList()
+        val epoch = readableEpoch()
+        val nonce = cached { it }
+        val result = remote { batchRead(nonce, ranges) }
+        return cached(nonce, epoch) { result }
     }
 
     private fun cacheResult(

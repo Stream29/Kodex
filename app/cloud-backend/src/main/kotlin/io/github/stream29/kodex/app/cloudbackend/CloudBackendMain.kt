@@ -410,6 +410,7 @@ internal open class ServeCommand(
         try {
             openPostgresDatabase().use { database ->
                 ensureKodexCloudPostgresSchema(database)
+                runBlocking { migrateCloudProvidersAndSettingsBeforeLoad(database) }
                 pgRoUser?.takeIf { it.isNotBlank() }?.let { roUser ->
                     grantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)
                 }
@@ -443,7 +444,7 @@ internal open class ServeCommand(
                                     checkAdmission = { check(!shutdownSignal.isCompleted) { "Backend is stopping." } },
                                     turnStore = turnStore,
                                     mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
-                                    credentialRepository = PostgresOpenAiCredentialRepository(database),
+                                    providerRepository = PostgresProviderRepository(database),
                                     executeFrontendErrorHook = environmentBridge::invokeEnvironmentHook,
                                     settingsPersistence = PostgresUnifiedSettingsPersistence(database),
                                     oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },

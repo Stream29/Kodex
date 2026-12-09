@@ -2,8 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
@@ -84,7 +84,6 @@ public suspend fun createPostgresBackendPersistence(
     )
     val persistenceScope = CoroutineScope(
         owner.coroutineContext.minusKey(Job) + SupervisorJob() +
-            AcpAwaitRegistrarContext(CloudAcpAwaitRegistrar { activeBridge.currentHub()?.acpSessions }) +
             AwaitLifecycleObserverContext(lifecycle),
     )
     val effectiveDependencies = activeBridge.wrapDependencies(dependencies)
@@ -102,6 +101,7 @@ public suspend fun createPostgresBackendPersistence(
         withContext(NonCancellable) { persistenceScope.cancelAndJoin() }
         throw failure
     }
+    activeBridge.isSessionManuallyRenamed = { id -> sessions.isManuallyRenamed(id) }
     try {
         schedules = persistenceScope.PostgresScheduleRepository(
             database = database,
@@ -188,6 +188,21 @@ internal class PostgresBackendPersistence(
         database = database,
         dispatcher = dispatcher,
     )
+    override val acpClientConfigService: AcpClientConfigService?
+        get() = environmentBridge.currentHub()?.acpClientConfigService
+
+    override suspend fun onAgentEnvironmentChanged(
+        agentId: AgentId,
+        previousEnvironmentId: String,
+        nextEnvironmentId: String,
+    ) {
+        val open = sessions.openSessions.value[agentId] ?: return
+        runCatching {
+            (open.runtime.unifiedExecToolClient as? RemoteUnifiedExecClient)
+                ?.retireEnvironment(EnvironmentId(previousEnvironmentId))
+        }
+    }
+
     private val catalog = PostgresUnifiedSessionCatalog(database, dispatcher, sessions, environmentBridge)
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -195,7 +210,7 @@ internal class PostgresBackendPersistence(
         var nonce = 0L
         combine(
             sessions.sessionCatalogNonce,
-            environmentBridge.hubs.flatMapLatest { it?.acpSessionServices ?: flowOf(null) }
+            environmentBridge.hubs.flatMapLatest { it?.acpClientConfigServices ?: flowOf(null) }
                 .flatMapLatest { it?.streamCatalogNonce() ?: flowOf(0L) },
             schedules.changesNonce,
             environmentBridge.getEnvironmentsFlow().map { environments ->
@@ -323,7 +338,6 @@ internal class PostgresBackendPersistence(
             scope = persistenceScope,
             schedules = schedules,
             sessions = sessions,
-            acpSessions = { environmentBridge.currentHub()?.acpSessions },
             clock = dependencies.clock,
             isStopping = { stopping },
             ensureOpen = ::ensureOpen,

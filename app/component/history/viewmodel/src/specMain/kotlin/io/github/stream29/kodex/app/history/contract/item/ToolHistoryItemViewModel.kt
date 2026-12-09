@@ -1,17 +1,16 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCustomTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
@@ -47,7 +46,7 @@ public sealed interface ToolHistoryItemState {
      */
     public data class Expanded(
         public val header: ToolHistoryItemHeader,
-        public val event: AgentCommit.CompletedTool,
+        public val event: ExpandableToolCommit,
     ) : ToolHistoryItemState {
         init {
             require(event.isOrdinaryHistoryToolEvent) {
@@ -141,20 +140,18 @@ public sealed interface CommandExecutionHistoryResult {
 }
 
 /** Exhaustive classification shared by the loader and its expanded-state invariant. */
-public val AgentCommit.CompletedTool.isOrdinaryHistoryToolEvent: Boolean
+public val ExpandableToolCommit.isOrdinaryHistoryToolEvent: Boolean
     get() = when (this) {
-        is StablePatch,
-        is StablePlanUpdate,
-            -> false
+        is StablePatch -> false
 
+        is StableAcpToolCall,
         is StableAwait,
         is StableCommandExecution,
-        is StableCustomTool,
+        is StableFallbackJsonTool,
         is StableImageGenerationCall,
         is StableInvalidToolCall,
-        is StableJsonTool,
         is StableReadMedia,
         is StableServerToolSearch,
-        is StableTextTool,
+        is StableSetCwd,
         is StableWebSearchCall -> true
     }

@@ -11,6 +11,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -36,7 +37,8 @@ import kotlin.time.Instant
 val offscreenAgentPageTest by testSuite {
     test("model selection and compaction update usage without replacing the latest response speed") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("usage", runtime, owner)
-        val first = ModelInfo(agent.settings.value.model, "First", contextWindow = 320_000, effectiveContextWindowPercent = 80)
+        val initialRunner = agent.settings.value.runner as AgentRunnerSettings.Responses
+        val first = ModelInfo(initialRunner.model, "First", contextWindow = 320_000, effectiveContextWindowPercent = 80)
         val second = first.copy(slug = OpenAiModelId("second"), contextWindow = 160_000)
         agent.models.value = listOf(first, second)
         agent.tokenCount.value = 64_000
@@ -44,12 +46,12 @@ val offscreenAgentPageTest by testSuite {
         val scene = OffscreenScene.create { ProbedAgentPage(agent, AgentPageProbe()) }
         try {
             scene.settle { scene.hasText("64000t/256000t(25%) 20tps") }
-            agent.settings.value = agent.settings.value.copy(model = second.slug)
+            agent.settings.value = agent.settings.value.copy(runner = initialRunner.copy(model = second.slug))
             scene.settle { scene.hasText("64000t/128000t(50%) 20tps") }
             agent.running.value = true
             agent.state.value = AgentStateValue.Compacting
             agent.tokenCount.value = 32_000
-            scene.settle { scene.hasText("32000t/128000t(25%) 20tps") && scene.hasText("Stop") }
+            scene.settle { scene.hasText("32000t/128000t(25%) 20tps") }
             agent.latestResponseTpsSample.value = ResponseTpsSample(0, 1_000_000_000)
             scene.settle { scene.hasText("32000t/128000t(25%) 0tps") }
             agent.latestResponseTpsSample.value = null
@@ -62,19 +64,20 @@ val offscreenAgentPageTest by testSuite {
     } }
     test("reconnecting Agent keeps history and composer mounted and hides stale controls") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("recovery", runtime, owner)
+        agent.tokenCount.value = 120L
         val probe = AgentPageProbe()
         val scene = OffscreenScene.create { ProbedAgentPage(agent, probe) }
         try {
-            scene.settle { scene.hasText("History recovery") && scene.hasText("Resume") }
+            scene.settle { scene.hasText("History recovery") && scene.hasText("120t") && probe.canEdit }
             agent.coreSync.value = AgentCoreSyncState.Reconnecting
-            scene.settle { scene.hasText("Reconnecting…") && !scene.hasText("Resume") && !probe.canEdit }
+            scene.settle { scene.hasText("Reconnecting…") && !scene.hasText("120t") && !probe.canEdit }
             assertTrue(scene.hasText("History recovery"))
             assertSame(agent.composer, probe.composer)
             agent.composer.update("edited while disconnected")
             agent.coreSync.value = AgentCoreSyncState.Busy
             scene.settle { scene.hasText("Backend busy; reconnecting…") }
             agent.coreSync.value = AgentCoreSyncState.Ready
-            scene.settle { scene.hasText("Resume") && probe.canEdit }
+            scene.settle { scene.hasText("120t") && probe.canEdit }
             assertEquals("edited while disconnected", agent.composer.state.value.text)
             assertSame(agent.history, probe.history)
             assertPageBorrowed(agent)
@@ -114,7 +117,7 @@ val offscreenAgentPageTest by testSuite {
     } }
     for (height in listOf(160, 240)) {
       for (scale in listOf(1f, 1.5f)) {
-        test("short Agent page can reveal Settings after all auxiliary content height=$height font=$scale") { runtimeScene { _, runtime, owner ->
+        test("short Agent page keeps Composer accessible without bottom Settings clutter height=$height font=$scale") { runtimeScene { _, runtime, owner ->
             val agent = pageAgent("short", runtime, owner)
             agent.inputPorts.pending.value = inputEvent(io.github.stream29.kodex.agentstorage.cleanmodels.AskId(10))
             agent.pendingSteer.value = List(6) { StableUserMessage(listOf(ContentItem.InputText("Queued $it"))) }
@@ -124,17 +127,8 @@ val offscreenAgentPageTest by testSuite {
                 }
             }
             try {
-                scene.settle { scene.hasText("Settings") }
-                val settings = scene.nodes().single { node ->
-                    node.config.getOrNull(SemanticsActions.RequestFocus) != null &&
-                        node.children.any { it.config.getOrNull(SemanticsProperties.Text)?.any {
-                            it.text == "Settings"
-                        } == true }
-                }
-                assertTrue(settings.config[SemanticsActions.RequestFocus].action!!.invoke())
-                scene.settle { scene.text("Settings").boundsInWindow.height > 0 }
-                val bounds = scene.text("Settings").boundsInWindow
-                assertTrue(bounds.top >= 0 && bounds.bottom <= height, "$bounds in height=$height")
+                scene.settle { scene.hasDescription("Session header") && scene.hasText("Composer autoFocus=false") }
+                assertFalse(scene.hasDescription("Session settings"))
                 assertEquals("retained short", agent.composer.state.value.text)
                 assertPageBorrowed(agent)
             } finally {
@@ -164,7 +158,9 @@ val offscreenAgentPageTest by testSuite {
                     it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) != null
             }
             assertEquals(0f, outer.config[SemanticsProperties.VerticalScrollAxisRange].maxValue())
-            assertTrue(scene.text("Settings").boundsInWindow.bottom <= 900)
+            assertTrue(scene.hasDescription("Session header"))
+            assertTrue(scene.text("Composer autoFocus=true").boundsInWindow.bottom <= 900)
+            assertFalse(scene.hasDescription("Session settings"))
         } finally {
             try { scene.close(); assertPageBorrowed(agent) } finally { agent.closeFixture() }
         }
@@ -184,10 +180,10 @@ val offscreenAgentPageTest by testSuite {
             assertEquals(listOf("history", "pending", "composer"), probe.calls)
             assertTrue(scene.text("  ↳ Queued once").boundsInWindow.top < scene.text("Composer autoFocus=true").boundsInWindow.top)
             agent.running.value = true
-            scene.settle { !probe.canEdit && scene.hasText("Stop") }
+            scene.settle { !probe.canEdit }
             agent.running.value = false
             agent.state.value = AgentStateValue.ExternalWrite
-            scene.settle { !probe.canEdit && scene.hasText("Resume") }
+            scene.settle { !probe.canEdit }
             agent.state.value = AgentStateValue.ToolCompleted
             scene.settle { probe.canEdit }
             scene.frame()
@@ -295,7 +291,12 @@ private class AgentPageProbe {
 }
 
 internal fun initializedTestStorage(): InMemoryKodexAgentStorage =
-    InMemoryKodexAgentStorage(KodexAgentSettings(model = OpenAiModelId("fixture")))
+    InMemoryKodexAgentStorage(
+        KodexAgentSettings(
+            environmentId = "local",
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("fixture")),
+        ),
+    )
 
 internal suspend fun pageAgent(name: String, runtime: RuntimeConfigurationViewModel, owner: CoroutineScope): PageTestAgent {
     val stored = initializedTestStorage()
@@ -325,7 +326,14 @@ internal class PageTestAgent(
     override val tokenCount = MutableStateFlow<Long?>(null)
     override val latestResponseTpsSample = MutableStateFlow<ResponseTpsSample?>(null)
     override val models = MutableStateFlow<List<ModelInfo>>(emptyList())
-    override val settings = MutableStateFlow(KodexAgentSettings(OpenAiModelId("test-model"), cwd = "/opaque/$name"))
+    override val settings = MutableStateFlow(
+        KodexAgentSettings(
+            environmentId = "local",
+            cwd = "/opaque/$name",
+            name = name,
+            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+        ),
+    )
     val inputPorts = InputPorts().also { it.pending.value = null }
     var inputCloses = 0
     var historyCloses = 0

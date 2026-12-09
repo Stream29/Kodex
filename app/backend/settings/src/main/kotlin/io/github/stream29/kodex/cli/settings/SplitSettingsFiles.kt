@@ -8,6 +8,7 @@ import com.charleskorn.kaml.YamlMap
 import com.charleskorn.kaml.YamlNode
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -29,7 +30,13 @@ import kotlinx.serialization.Serializable
  */
 internal fun decodeBackendSettingsFile(root: YamlMap, defaults: BackendSettings): BackendSettings {
     return BackendSettings(
-        activeCredentialId = root.value("active_credential_id", defaults.activeCredentialId),
+        toolRouting = root.get<YamlMap>("tool_routing")?.let { routing ->
+            val base = defaults.toolRouting
+            ToolRoutingSettings(
+                webSearchProviderId = routing.value("web_search_provider_id", base.webSearchProviderId),
+                imageProviderId = routing.value("image_provider_id", base.imageProviderId),
+            )
+        } ?: defaults.toolRouting,
         shell = root.value("shell", defaults.shell),
         contextSources = root.get<YamlMap>("context_sources")?.let { sources ->
             val base = defaults.contextSources
@@ -45,6 +52,7 @@ internal fun decodeBackendSettingsFile(root: YamlMap, defaults: BackendSettings)
         newSession = root.get<YamlMap>("new_session")?.let { session ->
             val base = defaults.newSession
             KodexNewSessionSettings(
+                providerId = session.value("provider_id", base.providerId),
                 model = OpenAiModelId(session.value("model", base.model.value)),
                 reasoningEffort = session.reasoningEffort(base.reasoningEffort),
                 serviceTier = decodeServiceTier(session.value("service_tier", base.serviceTier.requestValue)),
@@ -55,6 +63,7 @@ internal fun decodeBackendSettingsFile(root: YamlMap, defaults: BackendSettings)
             val base = defaults.sessionTitle
             SessionTitleSettings(
                 enabled = title.value("enabled", base.enabled),
+                providerId = title.value("provider_id", base.providerId),
                 model = title.value("model", base.model?.value)?.let(::OpenAiModelId),
                 reasoningEffort = title.reasoningEffort(base.reasoningEffort),
             )
@@ -81,7 +90,10 @@ internal fun encodeBackendSettingsFile(value: BackendSettings): String =
     SplitSettingsYaml.encodeToString(
         BackendFile.serializer(),
         BackendFile(
-            activeCredentialId = value.activeCredentialId,
+            toolRouting = ToolRoutingFile(
+                webSearchProviderId = value.toolRouting.webSearchProviderId,
+                imageProviderId = value.toolRouting.imageProviderId,
+            ),
             shell = value.shell,
             contextSources = ContextSourcesFile(
                 agentsHome = value.contextSources.agentsHomeEnabled,
@@ -92,6 +104,7 @@ internal fun encodeBackendSettingsFile(value: BackendSettings): String =
                 customSources = value.contextSources.customSources,
             ),
             newSession = NewSessionDefaultsFile(
+                providerId = value.newSession.providerId,
                 model = value.newSession.model.value,
                 reasoningEffort = value.newSession.reasoningEffort,
                 serviceTier = value.newSession.serviceTier.requestValue,
@@ -99,6 +112,7 @@ internal fun encodeBackendSettingsFile(value: BackendSettings): String =
             ),
             sessionTitle = TitleDefaultsFile(
                 enabled = value.sessionTitle.enabled,
+                providerId = value.sessionTitle.providerId,
                 model = value.sessionTitle.model?.value,
                 reasoningEffort = value.sessionTitle.reasoningEffort,
             ),
@@ -155,13 +169,19 @@ private fun decodeServiceTier(value: String): ServiceTier = when (value) {
 
 @Serializable
 private data class BackendFile(
-    @SerialName("active_credential_id") val activeCredentialId: String?,
+    @SerialName("tool_routing") val toolRouting: ToolRoutingFile = ToolRoutingFile(),
     val shell: Shell,
     @SerialName("context_sources") val contextSources: ContextSourcesFile,
     @SerialName("new_session") val newSession: NewSessionDefaultsFile,
     @SerialName("session_title") val sessionTitle: TitleDefaultsFile,
     @SerialName("mcp_servers") val mcpServers: Map<String, McpServerConfiguration>,
     val hooks: List<NotificationHook> = emptyList(),
+)
+
+@Serializable
+private data class ToolRoutingFile(
+    @SerialName("web_search_provider_id") val webSearchProviderId: String? = null,
+    @SerialName("image_provider_id") val imageProviderId: String? = null,
 )
 
 @Serializable
@@ -176,6 +196,7 @@ private data class ContextSourcesFile(
 
 @Serializable
 private data class NewSessionDefaultsFile(
+    @SerialName("provider_id") val providerId: String? = null,
     val model: String,
     @SerialName("reasoning_effort") val reasoningEffort: ReasoningEffort,
     @SerialName("service_tier") val serviceTier: String,
@@ -186,6 +207,7 @@ private data class NewSessionDefaultsFile(
 @Serializable
 private data class TitleDefaultsFile(
     val enabled: Boolean,
+    @SerialName("provider_id") val providerId: String? = null,
     val model: String?,
     @SerialName("reasoning_effort") val reasoningEffort: ReasoningEffort,
 )

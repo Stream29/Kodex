@@ -1,9 +1,10 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -34,10 +35,10 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
 
     val previousPoint = getLastCommitsIn(
         range = 0..upToIndex,
-        types = setOf(AgentCommitType.CompactionReplay),
+        types = AgentCommitType.CompactionCheckpointTypes,
         limit = 1,
     ).lastOrNull()
-    val previousCompaction = previousPoint?.commit as? StableContextCompaction
+    val previousCompaction = previousPoint?.commit as? CompactionCheckpoint
     val lowerBound = (previousPoint?.index ?: -1) + 1
 
     var usedTokens = 0L
@@ -102,6 +103,9 @@ private fun CompactionRetainedItem.approximateTokenCount(): Int =
                     response.approximateTokenCount()
                 ).toApproximateTokenCount()
         is StablePlanUpdate ->
+            arguments.approximateTokenCount() +
+                PlanUpdatedOutput.approximateTokenCount()
+        is StableAcpPlanUpdate ->
             arguments.approximateTokenCount() +
                 PlanUpdatedOutput.approximateTokenCount()
     }

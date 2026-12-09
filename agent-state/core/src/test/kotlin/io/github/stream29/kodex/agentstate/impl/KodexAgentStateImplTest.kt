@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState as KodexAgentStateContract
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.clearPending
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -21,14 +21,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.codexRequestWindowId
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -70,6 +72,10 @@ import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.client.test.withFixtureResponseReadTiming
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.tool.readmedia.MediaDetail
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
+import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -124,7 +130,7 @@ val kodexAgentStateImplTest by testSuite {
                             }
                         },
                     )
-                    agent.updateSettings(settings().copy(reasoning = Reasoning(effort), promptCacheKey = override))
+                    agent.updateSettings(settings().withResponses { copy(reasoning = Reasoning(effort), promptCacheKey = override) })
                     agent.appendUserMessage(userMessage("Request controls.").content)
                     assertEquals(RequestFinish.Retryable, agent.requestResponseApi())
                     assertEquals(RequestFinish.Continue, agent.requestResponseApi())
@@ -465,7 +471,7 @@ val kodexAgentStateImplTest by testSuite {
 
         test("provider tool call enters unstable and completion moves it to stable") {
             val storage = storage()
-            val call = functionCall("echo", "call_1", """{"value":"hello"}""")
+            val call = functionCall("echo", "call_1", """{"path":"hello.png"}""")
             val agent = KodexAgentState(
                 client = mockOpenAiClient {
                     createResponse {
@@ -482,14 +488,7 @@ val kodexAgentStateImplTest by testSuite {
             val finishReason = agent.requestResponseApi()
 
             assertEquals(
-                listOf(
-                    PendingFunctionToolCall(
-                        callId = call.callId,
-                        itemId = call.id,
-                        name = call.name,
-                        arguments = OpenAiJsonCodec.parseToJsonElement(call.arguments),
-                    ),
-                ),
+                listOf(pendingTool(call)),
                 storage.getUnstableExact(2),
             )
             assertEquals(
@@ -1080,16 +1079,19 @@ val kodexAgentStateImplTest by testSuite {
             assertTrue(storage.getSettingsExact(4) == null)
         }
 
-        test("an ACP stop steer opens one new turn and restores user state on reload") {
+        test("a terminal exited steer opens one new turn and restores user state on reload") {
             val storage = storage()
             val agent = KodexAgentState(client = mockOpenAiClient(), storage = storage)
             agent.appendUserMessage(userMessage("Start.").content)
             agent.modify { it.commit(assistantEvent("Final.")) }
             val oldTurn = storage.getSettingsAt(agent.latestIndex.value).turnId
-            val stop = StableAcpSessionStoppedEvent(
-                acpSessionId = 7, turnId = "acp-turn", stopReason = "end_turn", timestamp = Instant.DISTANT_PAST,
+            val stop = StableTerminalExitedEvent(
+                sessionId = 7,
+                name = "build",
+                command = "make",
+                exitCode = 0,
             )
-            val secondStop = stop.copy(turnId = "another-acp-turn")
+            val secondStop = stop.copy(sessionId = 8)
 
             agent.steer(listOf(stop, secondStop))
             assertEquals(listOf(stop, secondStop), agent.consumeSteer())
@@ -1141,7 +1143,7 @@ val kodexAgentStateImplTest by testSuite {
                 value is KodexAgentStateValue.RequestResponse.Message
             }
             val message = assertIs<KodexAgentStateValue.RequestResponse.Message>(active)
-            assertEquals(listOf(added), message.events.replayCache)
+            assertEquals(listOf(AgentStreamEvent.MessageStarted(role = "assistant")), message.events.replayCache)
 
             release.complete(Unit)
             running.await()
@@ -1181,10 +1183,10 @@ val kodexAgentStateImplTest by testSuite {
             }
             requestStarted.await()
 
-            val settingsAt = agent.updateSettings(settings().copy(model = updatedModel))
+            val settingsAt = agent.updateSettings(settings().withResponses { copy(model = updatedModel) })
 
             assertEquals(2, settingsAt)
-            assertEquals(updatedModel, storage.getSettingsAt(settingsAt).model)
+            assertEquals(updatedModel, storage.getSettingsAt(settingsAt).responsesRunner.model)
             assertIs<KodexAgentStateValue.RequestResponse>(agent.state.value)
             assertFalse(first.isCompleted)
 
@@ -1303,9 +1305,7 @@ val kodexAgentStateImplTest by testSuite {
 }
 
 private fun settings(): KodexAgentSettings =
-    KodexAgentSettings(
-        model = OpenAiModelId("test-model"),
-    )
+    testResponsesSettings(model = OpenAiModelId("test-model"))
 
 private fun storage(): InMemoryKodexAgentStorage =
     InMemoryKodexAgentStorage(settings())
@@ -1331,11 +1331,11 @@ private fun assistantEvent(text: String): StableAssistantMessage =
 private fun functionCall(
     name: String,
     callId: String,
-    arguments: String = "{}",
+    arguments: String = """{"path":"$name.png"}""",
 ): ResponseItem.FunctionCall =
     ResponseItem.FunctionCall(
         id = ResponseItemId("item_$callId"),
-        name = name,
+        name = ReadMediaTools.Name,
         arguments = arguments,
         callId = callId,
     )
@@ -1343,30 +1343,35 @@ private fun functionCall(
 private fun completedTool(
     call: ResponseItem.FunctionCall,
     result: String,
-): StableTextTool =
-    StableTextTool(
+): StableReadMedia =
+    StableReadMedia(
         callId = call.callId,
         itemId = call.id,
-        name = call.name,
-        namespace = call.namespace,
-        arguments = OpenAiJsonCodec.parseToJsonElement(call.arguments),
-        result = result,
-        success = true,
+        arguments = OpenAiJsonCodec.decodeFromString(ReadMediaToolArguments.serializer(), call.arguments),
+        result = StableReadMediaResult.Success(
+            ReadMediaToolOutput(
+                imageUrl = "data:image/png;base64,$result",
+                detail = MediaDetail.High,
+            ),
+        ),
     )
 
 private fun failedTool(
     call: ResponseItem.FunctionCall,
     result: String,
-): StableTextTool =
-    completedTool(call, result).copy(success = false)
-
-private fun pendingTool(call: ResponseItem.FunctionCall): PendingFunctionToolCall =
-    PendingFunctionToolCall(
+): StableReadMedia =
+    StableReadMedia(
         callId = call.callId,
         itemId = call.id,
-        name = call.name,
-        namespace = call.namespace,
-        arguments = OpenAiJsonCodec.parseToJsonElement(call.arguments),
+        arguments = OpenAiJsonCodec.decodeFromString(ReadMediaToolArguments.serializer(), call.arguments),
+        result = StableReadMediaResult.Failure(result),
+    )
+
+private fun pendingTool(call: ResponseItem.FunctionCall): PendingReadMedia =
+    PendingReadMedia(
+        callId = call.callId,
+        itemId = call.id,
+        arguments = OpenAiJsonCodec.decodeFromString(ReadMediaToolArguments.serializer(), call.arguments),
     )
 
 private suspend fun KodexAgentStateContract.appendUserMessage(

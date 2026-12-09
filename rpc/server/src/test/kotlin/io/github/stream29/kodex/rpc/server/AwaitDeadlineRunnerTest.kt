@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.clearPending
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -102,7 +103,14 @@ val awaitDeadlineRunnerTest by testSuite(
                         val rootId = repository.create()
                         val id = repository.createChild(rootId).agentId
                         val runtime = checkNotNull(repository.openAgent(id)).runtime
-                        runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
+                        runtime.modify {
+                            it.initialize(
+                                KodexAgentSettings(
+                                    environmentId = FixtureDaemonId,
+                                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                                ),
+                            )
+                        }
                         runtime.appendUserMessage(listOf(ContentItem.InputText("wait")))
                         runtime.resume()
                         val deadline = repository.pendingAwaitDeadlines.value.getValue(id)
@@ -185,7 +193,14 @@ val awaitDeadlineRunnerTest by testSuite(
                         val ids = List(2) { repository.create() }
                         val sessions = ids.map { id ->
                             repository.open(id).also { session ->
-                                session.runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
+                                session.runtime.modify {
+                                    it.initialize(
+                                        KodexAgentSettings(
+                                            environmentId = FixtureDaemonId,
+                                            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                                        ),
+                                    )
+                                }
                                 session.runtime.appendUserMessage(listOf(ContentItem.InputText("wait")))
                                 session.runtime.resume()
                             }

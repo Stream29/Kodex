@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -29,30 +31,56 @@ private class DefaultRuntimeConfigurationViewModel(
 ) : RuntimeConfigurationViewModel {
     private val owner = Job(ownerScope.coroutineContext[Job])
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
-    private val mutable = MutableStateFlow(project(dependencies.configuration.value, dependencies.models.value))
-    override val state: StateFlow<RuntimeConfigurationState> = mutable.asStateFlow()
+    private val initial = project(dependencies.runner.value, dependencies.providerCatalog.value)
+    private val mutableState = MutableStateFlow(initial)
+    private val mutableControls = MutableStateFlow(projectRuntimeMenuControls(initial))
+    override val state: StateFlow<RuntimeConfigurationState> = mutableState.asStateFlow()
+    override val controls: StateFlow<List<RuntimeMenuControl>> = mutableControls.asStateFlow()
     private val waits = mutableSetOf<Job>()
-    private val active: Boolean get() = owner.isActive && !mutable.value.closed
+    private val active: Boolean get() = owner.isActive && !mutableState.value.closed
 
     init {
         scope.launch {
-            combine(dependencies.configuration, dependencies.models, ::project)
-                .collect { if (active) mutable.value = it }
+            combine(dependencies.runner, dependencies.providerCatalog, ::project)
+                .collect { projected ->
+                    if (active) {
+                        mutableState.value = projected
+                        mutableControls.value = projectRuntimeMenuControls(projected)
+                    }
+                }
         }
         owner.invokeOnCompletion { close() }
         if (!owner.isActive) close()
     }
 
+    override suspend fun select(selection: RuntimeMenuSelection) {
+        when (selection) {
+            is RuntimeMenuSelection.ResponsesModel -> updateModelConfiguration(
+                providerId = selection.providerId,
+                model = selection.model,
+                effort = selection.effort,
+                tier = selection.tier,
+            )
+            is RuntimeMenuSelection.QuestionsMode -> updateRequestUserInputMode(selection.mode)
+            is RuntimeMenuSelection.AcpOption -> updateAcpConfigOption(selection.configId, selection.value)
+        }
+    }
+
     override suspend fun updateModelConfiguration(
+        providerId: String?,
         model: OpenAiModelId,
         effort: ReasoningEffort,
         tier: ServiceTier,
     ) {
-        submit { dependencies.updateModelConfiguration(model, effort, tier) }
+        submit { dependencies.updateModelConfiguration(providerId, model, effort, tier) }
     }
 
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) {
         submit { dependencies.updateRequestUserInputMode(mode) }
+    }
+
+    override suspend fun updateAcpConfigOption(configId: String, value: String) {
+        submit { dependencies.updateAcpConfigOption(configId, value) }
     }
 
     // This scope is a child of the CALLER, not the observation owner. Tracking its job lets close
@@ -72,25 +100,85 @@ private class DefaultRuntimeConfigurationViewModel(
     }
 
     override fun close() {
-        if (mutable.value.closed) return
-        mutable.value = mutable.value.copy(closed = true)
+        if (mutableState.value.closed) return
+        mutableState.value = mutableState.value.copy(closed = true)
+        mutableControls.value = emptyList()
         waits.toList().forEach { it.cancel() }
         owner.cancel()
     }
 }
 
 private fun project(
-    configuration: RuntimeConfiguration,
+    runner: RuntimeRunnerConfiguration,
+    providerCatalog: List<ProviderCatalogEntry>,
+): RuntimeConfigurationState = when (runner) {
+    is RuntimeRunnerConfiguration.Acp -> RuntimeConfigurationState(
+        runner = runner,
+        providerOptions = emptyList(),
+        modelOptions = emptyList(),
+    )
+    is RuntimeRunnerConfiguration.Responses -> {
+        val llmProviders = providerCatalog
+            .filter { ProviderCapability.Llm in it.provider.capabilities }
+            .distinctBy { it.provider.id }
+        val providerOptions = llmProviders.map { entry ->
+            val includeCurrentModel = entry.provider.id == runner.providerId
+            RuntimeConfigurationProviderOption(
+                providerId = entry.provider.id,
+                label = entry.provider.label,
+                protocol = entry.provider.protocol,
+                models = projectModelOptions(
+                    models = entry.models,
+                    currentModel = runner.model,
+                    currentReasoning = runner.reasoning,
+                    includeCurrentModel = includeCurrentModel,
+                ),
+                health = entry.provider.health,
+            )
+        }
+        val activeModelOptions = providerOptions.firstOrNull { it.providerId == runner.providerId }?.models
+            ?: if (runner.providerId == null && llmProviders.isNotEmpty()) {
+                projectModelOptions(
+                    models = llmProviders.first().models,
+                    currentModel = runner.model,
+                    currentReasoning = runner.reasoning,
+                    includeCurrentModel = true,
+                )
+            } else {
+                listOf(
+                    RuntimeConfigurationModelOption(
+                        model = runner.model,
+                        efforts = listOf(runner.reasoning),
+                        tiers = listOf(ServiceTier.Default),
+                    ),
+                )
+            }
+        RuntimeConfigurationState(
+            runner = runner,
+            providerOptions = providerOptions,
+            modelOptions = activeModelOptions,
+        )
+    }
+}
+
+private fun projectModelOptions(
     models: List<ModelInfo>,
-): RuntimeConfigurationState = RuntimeConfigurationState(
-    configuration = configuration,
-    modelOptions = (models.map(ModelInfo::slug) + configuration.model).distinct().map { model ->
-        val info = models.firstOrNull { it.slug == model }
+    currentModel: OpenAiModelId,
+    currentReasoning: ReasoningEffort,
+    includeCurrentModel: Boolean,
+): List<RuntimeConfigurationModelOption> {
+    val slugs = if (includeCurrentModel) {
+        (models.map(ModelInfo::slug) + currentModel).distinct()
+    } else {
+        models.map(ModelInfo::slug).distinct()
+    }
+    return slugs.map { slug ->
+        val info = models.firstOrNull { it.slug == slug }
         RuntimeConfigurationModelOption(
-            model = model,
+            model = slug,
             efforts = info?.supportedReasoningLevels?.map { it.effort }.orEmpty()
-                .ifEmpty { listOf(configuration.reasoning) },
+                .ifEmpty { listOf(currentReasoning) },
             tiers = info?.availableServiceTiers().orEmpty().ifEmpty { listOf(ServiceTier.Default) },
         )
-    },
-)
+    }
+}

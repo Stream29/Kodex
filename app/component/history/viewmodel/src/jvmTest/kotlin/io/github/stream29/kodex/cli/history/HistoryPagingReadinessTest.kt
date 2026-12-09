@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.history
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -31,7 +32,12 @@ val historyPagingReadinessTest by testSuite {
                 val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
                 val runtime = repository.open(repository.create()).runtime
                 runtime.modify { storage ->
-                    storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model")))
+                    storage.initialize(
+                        KodexAgentSettings(
+                            environmentId = "env-test",
+                            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                        ),
+                    )
                     repeat(itemCount) { position ->
                         storage.commit(
                             StableUserMessage(

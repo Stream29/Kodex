@@ -2,14 +2,12 @@
 
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
-
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
@@ -17,9 +15,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -30,7 +35,6 @@ import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -39,18 +43,16 @@ import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
-import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.io.files.Path
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -75,8 +77,8 @@ internal class BackendGlobalRpc(
     override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken = cloudAccessUnavailable()
     override suspend fun revokeDeviceToken(id: String): Boolean = cloudAccessUnavailable()
     override suspend fun createEnvironmentConnectCommand(
-        request: io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest,
-    ): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand = cloudAccessUnavailable()
+        request: EnvironmentConnectRequest,
+    ): EnvironmentConnectCommand = cloudAccessUnavailable()
     override suspend fun listPasskeys(): List<AccessPasskey> = cloudAccessUnavailable()
     override suspend fun deletePasskey(id: String): Boolean = cloudAccessUnavailable()
     override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult = cloudAccessUnavailable()
@@ -140,12 +142,31 @@ internal class BackendGlobalRpc(
 
     override suspend fun getSettings(): BackendSettings = observation { settings.settings.value }
 
-    override suspend fun runGlobalWebSearch(commands: SearchCommands, model: String?): SearchResponse = inBackend {
-        client.searchForCli(commands, sessionId = "global", model = model?.let(::OpenAiModelId) ?: settings.settings.value.newSession.model)
+    override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse = inBackend {
+        val target = account.providerStore.resolveWebSearchTarget()
+            ?: throw globalRejection(
+                BusinessErrorCode.UNAVAILABLE,
+                "No Web Search provider is configured in Settings > Providers > Tool routing.",
+            )
+        client.searchForCli(
+            commands = commands,
+            sessionId = "global",
+            model = DefaultWebSearchModel,
+            target = target,
+        )
     }
 
     override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload = inBackend {
-        client.generateImageForCli(arguments)
+        val (target, imageModel) = account.providerStore.resolveImageTarget()
+            ?: throw globalRejection(
+                BusinessErrorCode.UNAVAILABLE,
+                "No Image Generation provider is configured in Settings > Providers > Tool routing.",
+            )
+        client.generateImageForCli(
+            arguments = arguments,
+            imageModel = imageModel,
+            target = target,
+        )
     }
 
     override suspend fun getFrontendSettings(): CliFrontendSettings = observation { settings.unified.current.frontend }
@@ -194,6 +215,85 @@ internal class BackendGlobalRpc(
     override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
         inBackend { account.renameOpenAiCredential(id, label) }
 
+    // --- Providers Registry, Per-Provider Catalogs & Usage ---
+
+    override suspend fun listProviders(): List<ProviderSummary> = observation { account.providers.value }
+    override fun getProvidersFlow(): Flow<List<ProviderSummary>> = observation { account.providers }
+    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+        inBackend { account.upsertCodexApiProvider(request) }
+    override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
+        inBackend { account.updateProvider(request) }
+    override suspend fun deleteProvider(providerId: String): Boolean =
+        inBackend { account.deleteProvider(providerId) }
+    override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
+        inBackend { account.testProviderConnection(providerId) }
+    override suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> =
+        observation { account.providerCatalogs.value }
+    override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> =
+        observation { account.providerCatalogs }
+    override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
+        inBackend { account.refreshProviderModelCatalog(providerId) }
+    override suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
+        inBackend { account.getProviderAccountUsage(providerId) }
+    override fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
+        observation { account.getProviderAccountUsageFlow(providerId) }
+    override suspend fun refreshProviderAccountUsage(providerId: String) =
+        inBackend { account.refreshProviderAccountUsage(providerId) }
+    override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
+        inBackend {
+            require(creditId.isNotBlank()) { "Reset credit ID must not be blank." }
+            account.consumeProviderUsageReset(providerId, creditId)
+        }
+
+    // --- ACP Client Profiles ---
+
+    override suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary> = observation {
+        persistence.acpClientConfigService?.listEnvironments().orEmpty()
+    }
+
+    override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = inBackend {
+        persistence.acpClientConfigService?.listClientConfigs().orEmpty()
+    }
+
+    override suspend fun upsertAcpClientConfig(
+        id: String?,
+        name: String,
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        defaults: Map<String, String>,
+    ): AcpClientConfig = inBackend {
+        val service = persistence.acpClientConfigService
+            ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "ACP client profiles are not available.")
+        try {
+            service.upsertClientConfig(id, name, environmentId, command, args, defaults)
+        } catch (failure: IllegalArgumentException) {
+            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "Invalid ACP client profile.")
+        }
+    }
+
+    override suspend fun deleteAcpClientConfig(id: String): Boolean = inBackend {
+        val service = persistence.acpClientConfigService
+            ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "ACP client profiles are not available.")
+        try {
+            service.deleteClientConfig(id)
+        } catch (failure: IllegalStateException) {
+            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "ACP client profile cannot be deleted.")
+        }
+    }
+
+    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig = inBackend {
+        val service = persistence.acpClientConfigService
+            ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "ACP client profiles are not available.")
+        try {
+            service.probeClientConfigOptions(id, cwd)
+        } catch (failure: IllegalArgumentException) {
+            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "Invalid ACP probe request.")
+        } catch (failure: IllegalStateException) {
+            throw globalRejection(BusinessErrorCode.UNAVAILABLE, failure.message ?: "ACP client probe failed.")
+        }
+    }
+
     override suspend fun getMcpServers(): List<McpManagedServerState> = observation { settings.projectedMcpServers() }
     override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = observation { settings.projectedMcpServersFlow }
     override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState =
@@ -222,13 +322,13 @@ internal class BackendGlobalRpc(
         val trimmed = displayName.trim()
         if (trimmed.isEmpty() || trimmed.length > 128) {
             throw globalRejection(
-                io.github.stream29.kodex.backend.http.BusinessErrorCode.INVALID_REQUEST,
+                BusinessErrorCode.INVALID_REQUEST,
                 "Environment displayName must be 1..128 characters.",
             )
         }
         persistence.renameEnvironment(environmentId, trimmed)
             ?: throw globalRejection(
-                io.github.stream29.kodex.backend.http.BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
+                BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
                 "Environment '${environmentId.value}' does not exist or has been revoked.",
             )
     }
@@ -296,15 +396,25 @@ internal class BackendGlobalRpc(
         )
     }
 
-    override suspend fun createSession(cwd: String, environmentId: String): AgentId =
-        sessions.createSession(cwd, environmentId)
+    override suspend fun createSession(
+        cwd: String,
+        environmentId: String,
+        providerId: String?,
+        acpClientConfigId: String?,
+        acpConfigOverrides: Map<String, String>,
+    ): AgentId = sessions.createSession(
+        cwd = cwd,
+        environmentId = environmentId,
+        providerId = providerId,
+        acpClientConfigId = acpClientConfigId,
+        acpConfigOverrides = acpConfigOverrides,
+    )
 
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult =
-        sessions.spawnSession(request) { settings.models.value }
+        sessions.spawnSession(request) { providerId -> account.providerStore.modelsForProvider(providerId) }
 
     override suspend fun queryAgentSql(sql: String): AgentSqlQueryResult {
         ensureAdmission()
-        // Unlike accepted writes, this read is owned by the calling RPC job.
         return checkNotNull(persistence.agentSql) { "Agent SQL is not configured on BackendPersistence." }.query(sql)
     }
 
@@ -321,29 +431,11 @@ internal class BackendGlobalRpc(
         sessions.withPersistedAgent(agentId) { agent ->
             rejectNonRootSchedule {
                 if (agent.parentAgentId != null) throw NonRootScheduleTargetException(agentId)
-                createScheduleForTarget(ScheduleTarget.BuiltInAgent(agentId), trigger, description)
+                val now = clock.now()
+                val (triggerAt, cron) = resolveScheduleTrigger(trigger, now)
+                persistence.scheduleRepository.create(agentId, triggerAt, cron, description, now)
             }
         }
-    }
-
-    // ACP owns the existence check and holds its session lifecycle lock through persistence.
-    internal suspend fun createAcpSessionSchedule(
-        target: ScheduleTarget.AcpSession,
-        trigger: ScheduleTriggerSpec,
-        description: String,
-        withExistingSession: suspend (suspend () -> ScheduleRecord) -> ScheduleRecord?,
-    ): ScheduleRecord = inBackend {
-        withExistingSession { createScheduleForTarget(target, trigger, description) } ?: throw SessionNotFound()
-    }
-
-    private suspend fun createScheduleForTarget(
-        target: ScheduleTarget,
-        trigger: ScheduleTriggerSpec,
-        description: String,
-    ): ScheduleRecord {
-        val now = clock.now()
-        val (triggerAt, cron) = resolveScheduleTrigger(trigger, now)
-        return persistence.scheduleRepository.create(target, triggerAt, cron, description, now)
     }
 
     override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {
@@ -430,7 +522,6 @@ internal class BackendGlobalRpc(
         toolName: String,
         arguments: JsonObject,
     ): CallToolResult = inBackend(cancelWithCaller = true) {
-        // Unlike accepted settings writes, a tool invocation honors cancellation of its RPC.
         val client = settings.mcpService.clients.value[serverName]
             ?: run {
                 val code = when (settings.settings.value.mcpServers[serverName]?.enabled) {

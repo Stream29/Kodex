@@ -12,7 +12,10 @@ import kotlin.test.assertTrue
 val agentCommitProjectionTest by testSuite {
     test("root projection rejects metadata and runtime snapshots") {
         val records: List<AgentCommit> = listOf(
-            KodexAgentSettings(OpenAiModelId("fixture")),
+            KodexAgentSettings(
+                environmentId = "env-1",
+                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("fixture")),
+            ),
             LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0),
             UnstableSnapshot(emptyList()),
             AskUserSnapshot(emptyList()),

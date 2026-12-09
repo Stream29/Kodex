@@ -10,6 +10,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -31,6 +32,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.*
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.microseconds
@@ -273,7 +275,7 @@ val offscreenHistoryItemsTest by testSuite {
             } }
         }
     for (width in listOf(120, 360)) for (scale in listOf(1f, 1.5f)) {
-        test("turn marker preserves duration and body text size width=$width scale=$scale") { offscreenTest {
+        test("turn marker preserves duration and compact secondary text size width=$width scale=$scale") { offscreenTest {
             val scene = OffscreenScene.create(width = width) {
                 CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
                     val renderer = rememberComposeHistoryItemRenderer()
@@ -301,7 +303,8 @@ val offscreenHistoryItemsTest by testSuite {
                 }
                 val body = layout("Body reference")
                 val marker = layout("Worked for 2ms")
-                assertEquals(body.layoutInput.style.fontSize, marker.layoutInput.style.fontSize)
+                assertEquals(12.sp, marker.layoutInput.style.fontSize)
+                assertTrue(marker.layoutInput.style.fontSize < body.layoutInput.style.fontSize)
                 assertFalse(marker.hasVisualOverflow, "Marker overflow: ${marker.size}, lines=${marker.lineCount}")
             } finally { scene.close() }
         } }
@@ -407,7 +410,7 @@ val offscreenHistoryItemsTest by testSuite {
             timestamp = Instant.fromEpochMilliseconds(1_000L),
         )
         stored.commit(
-            StableTextTool("demo", name = "demo", arguments = JsonObject(emptyMap()), result = "Full tool output"),
+            StableFallbackJsonTool("demo", name = "demo", arguments = JsonObject(emptyMap()), result = JsonPrimitive("Full tool output")),
             timestamp = Instant.fromEpochMilliseconds(2_000L),
         )
         stored.commit(
@@ -588,7 +591,7 @@ val offscreenHistoryItemsTest by testSuite {
             override val state = states
             override fun expand() {
                 states.value = ToolHistoryItemState.Expanded(
-                    header, StableTextTool("demo", name = "demo", arguments = JsonObject(emptyMap()), result = "Done"),
+                    header, StableFallbackJsonTool("demo", name = "demo", arguments = JsonObject(emptyMap()), result = JsonPrimitive("Done")),
                 )
             }
             override fun collapse() { states.value = ToolHistoryItemState.Collapsed(header) }

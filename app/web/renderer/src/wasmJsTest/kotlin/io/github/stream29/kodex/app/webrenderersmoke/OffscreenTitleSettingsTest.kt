@@ -5,15 +5,19 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.state.ToggleableState
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.sessiontitlesettings.*
+import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettingsContent
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
+import kotlin.time.Instant
 
 val offscreenTitleSettingsTest by testSuite {
     test("controlled title toggle waits for source and disabled menus do not reject programmatic commands") {
@@ -90,14 +94,32 @@ private suspend fun titleScene(block: suspend (TitlePorts, SessionTitleSettingsV
 internal class TitlePorts : SessionTitleSettingsDependencies {
     override val settings = MutableStateFlow(SessionTitleSettings(reasoningEffort = ReasoningEffort.Custom("provider-effort")))
     override val defaultModel = OpenAiModelId("compiled-title")
-    override val models = MutableStateFlow(listOf(ModelInfo(OpenAiModelId("first"), "First")))
+    override val providerCatalogs = MutableStateFlow(listOf(
+        ProviderCatalogEntry(
+            provider = ProviderSummary(
+                id = "default-provider",
+                label = "Default",
+                protocol = ProviderProtocol.ChatGptOAuth,
+                capabilities = setOf(ProviderCapability.Llm),
+                compactionStrategy = ProviderCompactionStrategy.RemoteV2,
+                updatedAt = Instant.fromEpochMilliseconds(0),
+            ),
+            models = listOf(ModelInfo(OpenAiModelId("first"), "First")),
+            catalogStatus = ModelCatalogStatus(ModelCatalogSource.BuiltIn, 1),
+        ),
+    ))
     override val operationFailure = MutableStateFlow(false)
     val enabledWrites = mutableListOf<Pair<Boolean, Boolean>>()
+    val providerWrites = mutableListOf<Pair<String?, String?>>()
     val modelWrites = mutableListOf<Pair<OpenAiModelId?, OpenAiModelId?>>()
     val reasoningWrites = mutableListOf<Pair<ReasoningEffort, ReasoningEffort>>()
     var dismissals = 0
     override fun setEnabled(expected: Boolean, enabled: Boolean): Boolean {
         enabledWrites += expected to enabled
+        return true
+    }
+    override fun setProviderId(expected: String?, providerId: String?): Boolean {
+        providerWrites += expected to providerId
         return true
     }
     override fun setModel(expected: OpenAiModelId?, model: OpenAiModelId?): Boolean {

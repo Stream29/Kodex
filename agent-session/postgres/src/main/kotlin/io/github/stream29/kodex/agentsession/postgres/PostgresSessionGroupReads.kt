@@ -28,6 +28,8 @@ internal data class CatalogEntryRow(
     val createdAt: Instant?,
     val updatedAt: Instant?,
     val environmentId: String,
+    val runnerKind: String,
+    val clientConfigId: String?,
 )
 
 internal data class PostgresSessionGroupHead(
@@ -50,16 +52,20 @@ internal val RootCatalogColumns = listOf(
     SessionsTable.createdAt,
     SessionsTable.updatedAt,
     SessionsTable.environmentId,
+    SessionsTable.runnerKind,
+    SessionsTable.clientConfigId,
 )
 
 internal fun decodeCatalogEntryRow(row: ResultRow): CatalogEntryRow = CatalogEntryRow(
-    rootAgentId = AgentId(checkNotNull(row[SessionsTable.rootAgentId])),
+    rootAgentId = AgentId(row[SessionsTable.rootAgentId]),
     archived = row[SessionsTable.archived],
     name = row[SessionsTable.name],
     cwd = row[SessionsTable.cwd],
     createdAt = row[SessionsTable.createdAt],
     updatedAt = row[SessionsTable.updatedAt],
-    environmentId = checkNotNull(row[SessionsTable.environmentId]),
+    environmentId = row[SessionsTable.environmentId],
+    runnerKind = row[SessionsTable.runnerKind],
+    clientConfigId = row[SessionsTable.clientConfigId],
 )
 
 internal fun JdbcTransaction.readSessionGroupHeads(): List<PostgresSessionGroupHead> {
@@ -80,7 +86,6 @@ internal fun JdbcTransaction.readSessionGroupHeads(): List<PostgresSessionGroupH
             latestExpr,
             hasUnarchivedExpr,
         )
-        .where { SessionsTable.kind eq SessionsTable.BuiltInKind }
         .groupBy(
             SessionsTable.environmentId,
             SessionsTable.cwd,
@@ -93,7 +98,7 @@ internal fun JdbcTransaction.readSessionGroupHeads(): List<PostgresSessionGroupH
         )
         .map { row ->
             PostgresSessionGroupHead(
-                environmentId = checkNotNull(row[SessionsTable.environmentId]),
+                environmentId = row[SessionsTable.environmentId],
                 cwd = row[SessionsTable.cwd],
                 latestUpdatedAt = row[latestExpr],
                 hasUnarchived = row[hasUnarchivedExpr],
@@ -119,8 +124,7 @@ internal fun JdbcTransaction.readSessionGroupPage(
     } else {
         SessionsTable.cwd eq cwd
     }
-    val filter = (SessionsTable.kind eq SessionsTable.BuiltInKind) and
-        (SessionsTable.environmentId eq normalizedEnv) and cwdMatch and
+    val filter = (SessionsTable.environmentId eq normalizedEnv) and cwdMatch and
         if (includeArchived) Op.TRUE else (SessionsTable.archived eq false)
 
     val baseQuery = SessionsTable
@@ -128,13 +132,13 @@ internal fun JdbcTransaction.readSessionGroupPage(
         .where { filter }
         .orderBy(
             SessionsTable.updatedAt to SortOrder.DESC_NULLS_LAST,
-            SessionsTable.sessionId to SortOrder.DESC,
+            SessionsTable.rootAgentId to SortOrder.DESC,
         )
     val entries = (if (limit == null) baseQuery else baseQuery.limit(limit)).map(::decodeCatalogEntryRow)
     val hidden = if (entries.size != limit) {
         0
     } else {
-        val countExpr = SessionsTable.sessionId.count()
+        val countExpr = SessionsTable.rootAgentId.count()
         val matching = SessionsTable.select(countExpr).where { filter }.single()[countExpr]
         (matching - entries.size).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }

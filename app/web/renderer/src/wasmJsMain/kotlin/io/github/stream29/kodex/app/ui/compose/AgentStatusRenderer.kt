@@ -61,13 +61,27 @@ internal fun rememberComposeAgentHistorySeparatorRenderer(): AgentHistorySeparat
 
 @Composable
 internal fun RuntimeConfigurationFields(menu: RuntimeConfigurationMenu, enabled: Boolean = true) {
-    RuntimeMenuButton("Runtime model", menu.modelLabel, menu.models, enabled, Modifier.layoutId(StatusBarRuntimePairStart))
-    RuntimeMenuButton("Questions", menu.modeLabel, menu.modes, enabled, Modifier)
+    menu.controls.forEachIndexed { index, control ->
+        key(control.id) {
+            RuntimeMenuButton(
+                field = control.fieldLabel,
+                label = control.triggerLabel,
+                roots = control.roots,
+                enabled = enabled && control.enabled,
+                modifier = if (index == 0) Modifier.layoutId(StatusBarRuntimePairStart) else Modifier,
+            )
+        }
+    }
 }
 
 @Composable
 internal fun RuntimeMenuButton(
-    field: String, label: String, roots: List<RuntimeMenuEntry>, enabled: Boolean, modifier: Modifier,
+    field: String,
+    label: String,
+    roots: List<RuntimeMenuEntry>,
+    enabled: Boolean,
+    modifier: Modifier,
+    fillWidth: Boolean = false,
 ) {
     var expanded by remember { mutableStateOf(false) }
     // RuntimeConfigurationMenuContent keys this renderer invocation by its borrowed VM.
@@ -82,15 +96,20 @@ internal fun RuntimeMenuButton(
             onClick = { expanded = true }, enabled = enabled && roots.isNotEmpty(),
             shape = if (flat) RoundedCornerShape(50) else RoundedCornerShape(8.dp),
             colors = ButtonDefaults.textButtonColors(
-                containerColor = if (flat) Color.Transparent else colors.surfaceContainerLow,
+                containerColor = if (flat) Color.Transparent else colors.surfaceContainer,
                 contentColor = if (flat) colors.onSurfaceVariant else colors.onSurface,
             ),
             border = if (flat) null else BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.6f)),
-            modifier = Modifier
+            modifier = (if (fillWidth) Modifier.fillMaxWidth() else Modifier)
                 .focusRequester(triggerFocus)
                 .semantics { contentDescription = "$field: $label" },
         ) {
-            MaterialText(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            MaterialText(
+                label,
+                modifier = if (fillWidth) Modifier.weight(1f) else Modifier,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Spacer(Modifier.width(4.dp))
             Icon(
                 ToolWindowIcon.ChevronDown.vector,
@@ -594,7 +613,7 @@ internal fun formatWorkspaceUnsyncedDetail(state: AgentWorkspaceSyncState.Unsync
 }
 
 @Composable
-private fun WorkspaceSyncStatusPill(
+internal fun WorkspaceSyncStatusPill(
     summary: String,
     tooltip: String,
     isError: Boolean,

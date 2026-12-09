@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -55,21 +56,23 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 launchDirectory = "/ignored", workingDirectory = directory.toString(), environmentId = FixtureDaemonId,
                 model = OpenAiModelId("caller"), reasoningEffort = ReasoningEffort.High,
                 serviceTier = ServiceTier.Flex, requestUserInputMode = RequestUserInputMode.NoQuestion,
-            )) { emptyList() })
+            )) { _ -> emptyList() })
             val caller = repository.openSessions.value.getValue(source.rootAgentId)
             val previous = caller.storage.getSettingsAt(0)
+            val previousRunner = assertIs<AgentRunnerSettings.Responses>(previous.runner)
             caller.runtime.appendUserMessage(listOf(ContentItem.InputText("caller-only history")))
             val copied = assertIs<SessionSpawnResult.Created>(management.spawnSession(SessionSpawnRequest(
                 launchDirectory = "/not-used",
                 source = SessionSpawnSource(source.rootAgentId, source.invocationId),
                 serviceTier = ServiceTier.Default,
-            )) { emptyList() })
+            )) { _ -> emptyList() })
             val fresh = repository.openSessions.value.getValue(copied.rootAgentId).storage.getSettingsAt(0)
-            assertEquals(previous.model, fresh.model)
-            assertEquals(previous.reasoning.effort, fresh.reasoning.effort)
+            val freshRunner = assertIs<AgentRunnerSettings.Responses>(fresh.runner)
+            assertEquals(previousRunner.model, freshRunner.model)
+            assertEquals(previousRunner.reasoning.effort, freshRunner.reasoning.effort)
             assertEquals(previous.requestUserInputMode, fresh.requestUserInputMode)
             assertEquals(directory.toString(), fresh.cwd)
-            assertEquals(ServiceTier.Default, fresh.serviceTier)
+            assertEquals(ServiceTier.Default, freshRunner.serviceTier)
             assertEquals("Session ${copied.rootAgentId}", fresh.name)
             assertNotEquals(previous.windowId, fresh.windowId)
             assertNotEquals(previous.turnId, fresh.turnId)
@@ -80,16 +83,16 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertEquals(0, runtime.getLatestIndex(copied.rootAgentId))
             val unchanged = repository.listEntries().map { it.rootAgentId }
             val request = SessionSpawnRequest(directory.toString(), source = SessionSpawnSource(source.rootAgentId, "other-backend"))
-            assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource), management.spawnSession(request) { emptyList() })
+            assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource), management.spawnSession(request) { _ -> emptyList() })
             repository.closeSession(source.rootAgentId)
             repository.open(source.rootAgentId)
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource),
-                management.spawnSession(request.copy(source = SessionSpawnSource(source.rootAgentId, source.invocationId))) { emptyList() })
+                management.spawnSession(request.copy(source = SessionSpawnSource(source.rootAgentId, source.invocationId))) { _ -> emptyList() })
             assertEquals(unchanged, repository.listEntries().map { it.rootAgentId })
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired),
-                management.spawnSession(SessionSpawnRequest("/not-a-daemon")) { emptyList() })
+                management.spawnSession(SessionSpawnRequest("/not-a-daemon")) { _ -> emptyList() })
             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration),
-                management.spawnSession(SessionSpawnRequest("/ignored", environmentId = FixtureDaemonId, model = OpenAiModelId("unavailable"))) {
+                management.spawnSession(SessionSpawnRequest("/ignored", environmentId = FixtureDaemonId, model = OpenAiModelId("unavailable"))) { _ ->
                     listOf(ModelInfo(slug = OpenAiModelId("available"), displayName = "Fixture"))
                 })
         }
@@ -129,12 +132,14 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val second = management.createSession(cwd)
             val a = repository.openSessions.value.getValue(first).storage.getSettingsAt(0)
             val b = repository.openSessions.value.getValue(second).storage.getSettingsAt(0)
+            val aRunner = assertIs<AgentRunnerSettings.Responses>(a.runner)
+            val bRunner = assertIs<AgentRunnerSettings.Responses>(b.runner)
             assertEquals(2, captures)
             assertEquals(original, a)
-            assertEquals(testNewSessionDefaults().model, a.model)
-            assertEquals(defaults.model, b.model)
-            assertEquals(defaults.reasoningEffort, b.reasoning.effort)
-            assertEquals(defaults.serviceTier, b.serviceTier)
+            assertEquals(testNewSessionDefaults().model, aRunner.model)
+            assertEquals(defaults.model, bRunner.model)
+            assertEquals(defaults.reasoningEffort, bRunner.reasoning.effort)
+            assertEquals(defaults.serviceTier, bRunner.serviceTier)
             assertEquals(defaults.requestUserInputMode, b.requestUserInputMode)
             assertEquals(cwd, a.cwd)
             assertEquals(cwd, b.cwd)
@@ -165,9 +170,19 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 val temporary = repository.open(index)
                 try {
                     temporary.runtime.modify {
-                        it.commit(KodexAgentSettings(model = OpenAiModelId("test-model"), name = "init-without-timestamp"))
                         it.commit(
-                            KodexAgentSettings(model = OpenAiModelId("test-model"), name = "late"),
+                            KodexAgentSettings(
+                                environmentId = FixtureDaemonId,
+                                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                                name = "init-without-timestamp",
+                            ),
+                        )
+                        it.commit(
+                            KodexAgentSettings(
+                                environmentId = FixtureDaemonId,
+                                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                                name = "late",
+                            ),
                             timestamp,
                         )
                     }
@@ -239,7 +254,7 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val current = target.getSettingsAt(target.latestIndex())
             assertNotEquals(boundarySettings.threadId, current.threadId)
             assertNotEquals(boundarySettings.turnId, current.turnId)
-            assertNull(current.turnState)
+            assertNull(assertIs<AgentRunnerSettings.Responses>(current.runner).turnState)
             assertEquals(boundarySettings.windowId, current.windowId)
             assertEquals("[fork] ${boundarySettings.name}", current.name)
             assertEquals(2, runtime.getLatestIndex(agentId))
@@ -384,7 +399,12 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             assertNotEquals(child.agentId, unrelatedSession)
             val grandchild = sqlite.createChild(child.agentId)
             val source = checkNotNull(sqlite.openAgent(child.agentId))
-            val initial = KodexAgentSettings(model = OpenAiModelId("child-model"), name = "Child title", cwd = "/child")
+            val initial = KodexAgentSettings(
+                environmentId = FixtureDaemonId,
+                cwd = "/child",
+                name = "Child title",
+                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("child-model")),
+            )
             source.runtime.modify { it.initialize(initial) }
             val childMessage = source.runtime.appendUserMessage(listOf(ContentItem.InputText("child history")))
             val childSpawn = source.runtime.modify { it.commit(StableSubagentCreatedEvent(grandchild.agentId)) }
@@ -397,7 +417,10 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals(fork, record.rootAgentId)
                 assertNull(record.parentAgentId)
                 assertFalse(record.completed)
-                assertEquals(initial.model, target.getSettingsAt(0).model)
+                assertEquals(
+                    assertIs<AgentRunnerSettings.Responses>(initial.runner).model,
+                    assertIs<AgentRunnerSettings.Responses>(target.getSettingsAt(0).runner).model,
+                )
                 assertEquals(initial.cwd, target.getSettingsAt(target.latestIndex()).cwd)
                 assertEquals("[fork] Child title", target.getSettingsAt(target.latestIndex()).name)
                 assertEquals(source.storage.getCommitExact(childMessage, AgentCommitType.IndexTypes)?.commit,
@@ -575,11 +598,12 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
                 release.complete(Unit)
                 session.runtime.latestIndex.first { it >= 0 }
                 val initialized = session.storage.getSettingsAt(0)
+                val initializedRunner = assertIs<AgentRunnerSettings.Responses>(initialized.runner)
                 assertEquals("Session 0", initialized.name)
                 assertEquals(1, captures)
-                assertEquals(captured.model, initialized.model)
-                assertEquals(captured.reasoningEffort, initialized.reasoning.effort)
-                assertEquals(captured.serviceTier, initialized.serviceTier)
+                assertEquals(captured.model, initializedRunner.model)
+                assertEquals(captured.reasoningEffort, initializedRunner.reasoning.effort)
+                assertEquals(captured.serviceTier, initializedRunner.serviceTier)
                 assertEquals(captured.requestUserInputMode, initialized.requestUserInputMode)
                 assertEquals(1, original.listEntries().size)
             } finally {

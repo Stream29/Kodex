@@ -41,8 +41,11 @@ import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
 @Composable
 internal fun rememberComposeSettingsRootRenderer(browserSession: BrowserSessionDisplay? = null): SettingsRootRenderer {
     val fields = SettingsPageFields(
-        rememberComposeSettingsRenderer(), rememberComposeSettingsRenderer(), rememberComposeSettingsRenderer(),
-        rememberComposeSettingsRenderer(), rememberComposeSettingsRenderer(),
+        preferences = rememberComposeSettingsRenderer(),
+        title = rememberComposeSettingsRenderer(),
+        defaults = rememberComposeSettingsRenderer(),
+        session = rememberComposeSettingsRenderer(),
+        providers = rememberComposeSettingsRenderer(),
     )
     val hooks = rememberComposeHookDialogRenderer()
     val mcp = rememberComposeMcpDialogRenderer()

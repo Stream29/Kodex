@@ -3,6 +3,9 @@
 
 package io.github.stream29.kodex.app.faketest
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
@@ -10,11 +13,14 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
@@ -24,6 +30,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEve
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -34,7 +42,7 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRe
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
@@ -49,8 +57,16 @@ import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.cli.app.KodexApplication
 import io.github.stream29.kodex.cli.app.withFrontendApplication
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
@@ -99,6 +115,7 @@ import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -117,6 +134,9 @@ import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -175,7 +195,6 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 public actual fun fakeDefaultBackendSettings(model: OpenAiModelId): BackendSettings = BackendSettings(
-    activeCredentialId = null,
     shell = Shell(ShellType.Bash, Path("/bin/bash")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(model = model),
@@ -184,7 +203,12 @@ public actual fun fakeDefaultBackendSettings(model: OpenAiModelId): BackendSetti
 )
 
 public actual fun fakeTestSettings(name: String, cwd: String): KodexAgentSettings =
-    KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd, name = name)
+    KodexAgentSettings(
+        environmentId = FakeDaemonId,
+        cwd = cwd,
+        name = name,
+        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+    )
 
 public actual suspend fun FlowCollector<ResponsesStreamEvent>.fakeTestAnswer() {
     emit(
@@ -230,6 +254,8 @@ private class FakeAgent(
     var turnJob: Job? = null
     var responseJob: Job? = null
     var nextAskId: Int = 1
+    var currentEnvironmentId: String = environmentId
+    val acpConfigOptions = MutableStateFlow<List<AcpConfigOption>>(emptyList())
 }
 
 public actual class FakeBackendServices internal constructor(
@@ -243,6 +269,8 @@ public actual class FakeBackendServices internal constructor(
     private val mutex = Mutex()
     private var nextAgentId = 1
     private var nextScheduleId = 1L
+    private var nextProviderSeq = 1
+    private var nextAcpClientSeq = 1
     private val agents = linkedMapOf<AgentId, FakeAgent>()
     private val schedules = linkedMapOf<Long, ScheduleRecord>()
     private val schedulesNonce = MutableStateFlow(0L)
@@ -250,6 +278,21 @@ public actual class FakeBackendServices internal constructor(
     private val backendSettings = MutableStateFlow(defaults)
     private val frontendSettings = MutableStateFlow(CliFrontendSettings())
     private val modelsFlow = MutableStateFlow(models)
+    private val providersFlow = MutableStateFlow(
+        listOf(
+            ProviderSummary(
+                id = "fixture-provider",
+                label = "Fixture Provider",
+                protocol = ProviderProtocol.CodexApi,
+                capabilities = setOf(ProviderCapability.Llm),
+                compactionStrategy = ProviderCompactionStrategy.LocalSummary(),
+                baseUrl = "https://fixture.invalid/v1",
+                apiKeyMasked = "sk-...0000",
+                updatedAt = Clock.System.now(),
+            ),
+        ),
+    )
+    private val acpClientsFlow = MutableStateFlow<List<AcpClientConfig>>(emptyList())
     private val credentialsFlow = MutableStateFlow<List<CloudOpenAiCredentialSummary>>(emptyList())
     private val authFlow = MutableStateFlow<SettingsAuthenticationState>(
         SettingsAuthenticationState.Unavailable(OpenAiAuthState.Unavailable.CredentialsNotFound),
@@ -507,6 +550,126 @@ public actual class FakeBackendServices internal constructor(
         override fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> = credentialsFlow.asStateFlow()
         override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
             error("FakeBackendServices does not support renaming credentials.")
+
+        private fun buildProviderCatalogs(
+            providers: List<ProviderSummary>,
+            models: List<ModelInfo>,
+        ): List<ProviderCatalogEntry> = providers.map { summary ->
+            ProviderCatalogEntry(
+                provider = summary,
+                models = if (ProviderCapability.Llm in summary.capabilities) models else emptyList(),
+                catalogStatus = ModelCatalogStatus(
+                    source = ModelCatalogSource.BuiltIn,
+                    modelCount = if (ProviderCapability.Llm in summary.capabilities) models.size else 0,
+                ),
+            )
+        }
+
+        override suspend fun listProviders(): List<ProviderSummary> = providersFlow.value
+        override fun getProvidersFlow(): Flow<List<ProviderSummary>> = providersFlow.asStateFlow()
+        override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary {
+            val now = Clock.System.now()
+            val id = request.id ?: "fixture-codex-${nextProviderSeq++}"
+            val summary = ProviderSummary(
+                id = id,
+                label = request.label,
+                protocol = ProviderProtocol.CodexApi,
+                capabilities = request.capabilities,
+                compactionStrategy = request.compactionStrategy,
+                baseUrl = request.baseUrl,
+                apiKeyMasked = request.apiKey?.let { "sk-...${it.takeLast(4)}" },
+                imageModel = request.imageModel,
+                customModels = request.customModels,
+                updatedAt = now,
+            )
+            providersFlow.update { list -> list.filterNot { it.id == id } + summary }
+            return summary
+        }
+        override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary {
+            var updated: ProviderSummary? = null
+            providersFlow.update { list ->
+                list.map { existing ->
+                    if (existing.id != request.id) existing
+                    else existing.copy(
+                        label = request.label ?: existing.label,
+                        baseUrl = request.baseUrl ?: existing.baseUrl,
+                        capabilities = request.capabilities ?: existing.capabilities,
+                        compactionStrategy = request.compactionStrategy ?: existing.compactionStrategy,
+                        imageModel = if (request.clearImageModel) null else (request.imageModel ?: existing.imageModel),
+                        customModels = request.customModels ?: existing.customModels,
+                        updatedAt = Clock.System.now(),
+                    ).also { updated = it }
+                }
+            }
+            return updated ?: error("Provider '${request.id}' not found.")
+        }
+        override suspend fun deleteProvider(providerId: String): Boolean {
+            var removed = false
+            providersFlow.update { list ->
+                list.filterNot { (it.id == providerId).also { match -> if (match) removed = true } }
+            }
+            return removed
+        }
+        override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
+            TestProviderConnectionResult(ok = true, modelCount = modelsFlow.value.size, latencyMs = 1L)
+        override suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> =
+            buildProviderCatalogs(providersFlow.value, modelsFlow.value)
+        override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> =
+            combine(providersFlow, modelsFlow, ::buildProviderCatalogs)
+        override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
+            ModelCatalogRefreshResult(
+                outcome = ModelCatalogRefreshOutcome.Succeeded,
+                status = ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = modelsFlow.value.size),
+            )
+        override suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
+            SettingsAccountUsageState.Unavailable
+        override fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
+            flow { emit(SettingsAccountUsageState.Unavailable) }
+        override suspend fun refreshProviderAccountUsage(providerId: String) = Unit
+        override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
+            error("FakeBackendServices does not support usage reset.")
+
+        override suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary> =
+            environmentsFlow.value.map {
+                AcpEnvironmentSummary(
+                    environmentName = it.displayName.ifBlank { it.environmentId.value },
+                    online = it.status == EnvironmentStatus.Online,
+                )
+            }
+        override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = acpClientsFlow.value
+        override suspend fun upsertAcpClientConfig(
+            id: String?,
+            name: String,
+            environmentId: String,
+            command: String,
+            args: List<String>,
+            defaults: Map<String, String>,
+        ): AcpClientConfig {
+            val resolvedId = id ?: "fixture-acp-${nextAcpClientSeq++}"
+            val env = environmentsFlow.value.firstOrNull { it.environmentId.value == environmentId }
+            val config = AcpClientConfig(
+                id = resolvedId,
+                name = name,
+                environmentId = environmentId,
+                environmentName = env?.displayName ?: environmentId,
+                command = command,
+                args = args,
+                defaults = defaults,
+                online = env?.status == EnvironmentStatus.Online,
+                updatedAt = Clock.System.now(),
+            )
+            acpClientsFlow.update { list -> list.filterNot { it.id == resolvedId } + config }
+            return config
+        }
+        override suspend fun deleteAcpClientConfig(id: String): Boolean {
+            var removed = false
+            acpClientsFlow.update { list ->
+                list.filterNot { (it.id == id).also { match -> if (match) removed = true } }
+            }
+            return removed
+        }
+        override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig =
+            acpClientsFlow.value.firstOrNull { it.id == id } ?: error("ACP client '$id' not found.")
         override suspend fun getMcpServers(): List<McpManagedServerState> = mcpFlow.value
         override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = mcpFlow.asStateFlow()
         override suspend fun reconnectMcpServer(serverName: String) = Unit
@@ -563,31 +726,48 @@ public actual class FakeBackendServices internal constructor(
         }
 
         private suspend fun unifiedEntries(): List<UnifiedSessionEntry> = mutex.withLock {
-            val scheduled = schedules.values.mapNotNullTo(hashSetOf()) { it.agentId }
+            val scheduled = schedules.values.mapTo(hashSetOf()) { it.agentId }
             agents.values.filter { it.agentId == it.rootAgentId }.map { root ->
                 val entry = catalogEntry(root)
                 val latest = root.storage.latestIndex()
-                val cwd = if (latest >= 0) root.storage.getSettingsAtOrNull(latest)?.cwd else null
+                val settings = if (latest >= 0) root.storage.getSettingsAtOrNull(latest) else null
+                val cwd = settings?.cwd
+                val runner = settings?.runner
+                val runnerKind = when (runner) {
+                    is AgentRunnerSettings.Acp -> SessionRunnerKind.Acp
+                    else -> SessionRunnerKind.Responses
+                }
+                val clientConfigId = (runner as? AgentRunnerSettings.Acp)?.clientConfigId
                 val ask = (root.storage.getLastCommitsIn(0..latest, AgentCommitType.AskUserTypes, 1)
                     .lastOrNull()?.commit as? AskUserSnapshot)?.entries?.any { it.answer == null } == true
                 val wait = (root.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.UnstableSnapshot), 1)
                     .lastOrNull()?.commit as? UnstableSnapshot)?.events?.any { it is PendingAwait } == true
                 UnifiedSessionEntry(
-                    SessionRef.BuiltIn(root.agentId), entry.name, cwd, root.environmentId, entry.archived,
-                    root.agentId in scheduled, entry.running, ask, wait,
-                    when {
+                    rootAgentId = root.agentId,
+                    runnerKind = runnerKind,
+                    name = entry.name,
+                    cwd = cwd,
+                    environmentId = root.currentEnvironmentId,
+                    archived = entry.archived,
+                    hasSchedule = root.agentId in scheduled,
+                    running = entry.running,
+                    hasPendingAsk = ask,
+                    awaitingEvent = wait,
+                    taskStatus = when {
                         ask -> TaskSessionStatus.AwaitingReply
                         entry.running -> TaskSessionStatus.Running
                         wait -> TaskSessionStatus.AwaitingEvent
                         else -> TaskSessionStatus.Idle
                     },
-                    environmentsFlow.value.any {
-                        it.environmentId.value == root.environmentId && it.status == EnvironmentStatus.Online
+                    environmentOnline = environmentsFlow.value.any {
+                        it.environmentId.value == root.currentEnvironmentId && it.status == EnvironmentStatus.Online
                     },
-                    entry.createdAt, entry.updatedAt,
+                    createdAt = entry.createdAt,
+                    updatedAt = entry.updatedAt,
+                    clientConfigId = clientConfigId,
                 )
             }.sortedWith(compareByDescending<UnifiedSessionEntry> { it.updatedAt }
-                .thenByDescending { (it.ref as SessionRef.BuiltIn).rootAgentId })
+                .thenByDescending { it.rootAgentId })
         }
 
         override suspend fun listSessionGroupHeads() = unifiedEntries().groupBy { it.environmentId to it.cwd }.map { (key, rows) ->
@@ -667,15 +847,33 @@ public actual class FakeBackendServices internal constructor(
         override suspend fun isRootAgent(agentId: AgentId): Boolean =
             mutex.withLock { agents[agentId]?.let { it.agentId == it.rootAgentId } == true }
 
-        override suspend fun createSession(cwd: String, environmentId: String): AgentId = mutex.withLock {
+        override suspend fun createSession(
+            cwd: String,
+            environmentId: String,
+            providerId: String?,
+            acpClientConfigId: String?,
+            acpConfigOverrides: Map<String, String>,
+        ): AgentId = mutex.withLock {
             require(directoryFailure(environmentId) == null) { "Fixture environment '$environmentId' is unavailable." }
             val defaults = backendSettings.value.newSession
+            val runner = if (acpClientConfigId != null) {
+                AgentRunnerSettings.Acp(
+                    clientConfigId = acpClientConfigId,
+                    configOverrides = acpConfigOverrides,
+                )
+            } else {
+                AgentRunnerSettings.Responses(
+                    providerId = providerId ?: defaults.providerId,
+                    model = defaults.model,
+                    reasoning = Reasoning(effort = defaults.reasoningEffort),
+                    serviceTier = defaults.serviceTier,
+                )
+            }
             val settings = KodexAgentSettings(
-                model = defaults.model,
-                reasoning = Reasoning(effort = defaults.reasoningEffort),
-                serviceTier = defaults.serviceTier,
-                requestUserInputMode = defaults.requestUserInputMode,
+                environmentId = environmentId.trim(),
                 cwd = cwd,
+                runner = runner,
+                requestUserInputMode = defaults.requestUserInputMode,
             )
             createRootLocked(settings, environmentId).rootAgentId
         }
@@ -689,7 +887,7 @@ public actual class FakeBackendServices internal constructor(
                 }
                 owner
             }
-            val targetEnv = request.environmentId ?: owner?.environmentId
+            val targetEnv = request.environmentId ?: owner?.currentEnvironmentId
                 ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired)
             when (directoryFailure(targetEnv)) {
                 DirectoryQueryFailure.UnknownEnvironment -> return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.UnknownEnvironment)
@@ -698,15 +896,19 @@ public actual class FakeBackendServices internal constructor(
                 else -> Unit
             }
             val dir = request.workingDirectory
-                ?: owner?.takeIf { it.environmentId == targetEnv }?.storage?.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd
+                ?: owner?.takeIf { it.currentEnvironmentId == targetEnv }?.storage?.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd
                 ?: home?.toString() ?: "~"
             val defaults = backendSettings.value.newSession
             val settings = KodexAgentSettings(
-                model = request.model ?: defaults.model,
-                reasoning = Reasoning(effort = request.reasoningEffort ?: defaults.reasoningEffort),
-                serviceTier = request.serviceTier ?: defaults.serviceTier,
-                requestUserInputMode = request.requestUserInputMode ?: defaults.requestUserInputMode,
+                environmentId = targetEnv.trim(),
                 cwd = dir,
+                runner = AgentRunnerSettings.Responses(
+                    providerId = request.providerId ?: defaults.providerId,
+                    model = request.model ?: defaults.model,
+                    reasoning = Reasoning(effort = request.reasoningEffort ?: defaults.reasoningEffort),
+                    serviceTier = request.serviceTier ?: defaults.serviceTier,
+                ),
+                requestUserInputMode = request.requestUserInputMode ?: defaults.requestUserInputMode,
             )
             val created = createRootLocked(settings, targetEnv)
             SessionSpawnResult.Created(created.rootAgentId, created.invocationId)
@@ -780,11 +982,11 @@ public actual class FakeBackendServices internal constructor(
         }
 
         override suspend fun listAllSchedules(): List<ManagedScheduleEntry> {
-            val sessions = unifiedEntries().associateBy { it.ref }
+            val sessions = unifiedEntries().associateBy { it.rootAgentId }
             return mutex.withLock {
                 schedules.values.sortedWith(compareBy({ it.triggerAt }, { it.scheduleId })).mapNotNull { record ->
                     val entry = ManagedScheduleEntry(record)
-                    val session = sessions[entry.sessionRef] ?: return@mapNotNull null
+                    val session = sessions[entry.rootAgentId] ?: return@mapNotNull null
                     entry.copy(
                         sessionName = session.name, cwd = session.cwd, environmentId = session.environmentId,
                         sessionArchived = session.archived, sessionRunning = session.running,
@@ -907,15 +1109,22 @@ public actual class FakeBackendServices internal constructor(
                 }
                 val parentLatest = parent.storage.latestIndex()
                 val parentSettings = if (parentLatest >= 0) parent.storage.getSettingsAtOrNull(parentLatest) else null
+                val parentResponses = parentSettings?.runner as? AgentRunnerSettings.Responses
                 val childId = AgentId(nextAgentId++)
-                val settings = (parentSettings ?: fakeTestSettings(request.name)).copy(
+                val base = parentSettings ?: fakeTestSettings(request.name)
+                val settings = base.copy(
+                    environmentId = parent.currentEnvironmentId,
                     name = request.name,
-                    model = request.model ?: parentSettings?.model ?: backendSettings.value.newSession.model,
-                    reasoning = Reasoning(
-                        effort = request.reasoningEffort ?: parentSettings?.reasoning?.effort
-                            ?: backendSettings.value.newSession.reasoningEffort,
-                    ),
                     cwd = request.workingDirectory ?: parentSettings?.cwd ?: ".",
+                    runner = AgentRunnerSettings.Responses(
+                        providerId = parentResponses?.providerId ?: backendSettings.value.newSession.providerId,
+                        model = request.model ?: parentResponses?.model ?: backendSettings.value.newSession.model,
+                        reasoning = Reasoning(
+                            effort = request.reasoningEffort ?: parentResponses?.reasoning?.effort
+                                ?: backendSettings.value.newSession.reasoningEffort,
+                        ),
+                        serviceTier = parentResponses?.serviceTier ?: backendSettings.value.newSession.serviceTier,
+                    ),
                 )
                 val storage = InMemoryKodexAgentStorage(settings, childId)
                 storage.commit(listOf(StableUserMessage(listOf(ContentItem.InputText(request.message)))))
@@ -995,6 +1204,90 @@ public actual class FakeBackendServices internal constructor(
             return agent.storage.getLastCommitsIn(fromInclusive..toInclusive, types, limit)
         }
 
+        override suspend fun summarizeWorkIntervals(
+            agentId: AgentId,
+            cacheNonce: Long,
+            ranges: List<WorkIntervalRange>,
+        ): List<WorkIntervalSummary> {
+            val agent = requireAgent(agentId)
+            if (agent.storage.cacheNonce() != cacheNonce) throw CacheNonceMismatch()
+            return agent.storage.summarizeWorkIntervals(ranges)
+        }
+
+        override suspend fun reconfigureAgentExecution(
+            agentId: AgentId,
+            request: ReconfigureAgentExecutionRequest,
+        ): ReconfigureAgentExecutionResult {
+            val agent = requireAgent(agentId)
+            if (agent.running.value) {
+                return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy)
+            }
+            val expectedNonce = request.expectNonce?.toLongOrNull()
+            if (expectedNonce != null && agent.storage.cacheNonce() != expectedNonce) {
+                return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch)
+            }
+            val latest = agent.storage.latestIndex()
+            val current = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest) else null
+            if (current == null) {
+                return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.Unsupported)
+            }
+            val targetEnv = request.targetEnvironmentId.trim()
+            val updated = current.copy(
+                environmentId = targetEnv,
+                cwd = request.targetCwd,
+                runner = request.targetRunner,
+            )
+            val commitIndex = if (updated == current) latest else agent.storage.commit(listOf(updated))
+            agent.currentEnvironmentId = targetEnv
+            agent.updatedAt = Clock.System.now()
+            groupsNonce.update { it + 1L }
+            return ReconfigureAgentExecutionResult.Updated(
+                commitIndex = commitIndex,
+                workspace = AgentWorkspaceSnapshot(targetEnv, request.targetCwd),
+                runner = request.targetRunner,
+                compacted = false,
+            )
+        }
+
+        override suspend fun renameSession(agentId: AgentId, name: String) {
+            val trimmed = name.trim()
+            require(trimmed.isNotBlank()) { "Session name must not be blank." }
+            val agent = requireAgent(agentId)
+            val latest = agent.storage.latestIndex()
+            val current = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest) else null
+            if (current == null) throw AgentNotFound()
+            if (current.name != trimmed) {
+                agent.storage.commit(listOf(current.copy(name = trimmed)))
+                agent.updatedAt = Clock.System.now()
+                groupsNonce.update { it + 1L }
+            }
+        }
+
+        override suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> =
+            requireAgent(agentId).acpConfigOptions.value
+
+        override fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>> = flow {
+            val agent = requireAgent(agentId)
+            agent.acpConfigOptions.collect { emit(it) }
+        }
+
+        override suspend fun setAcpConfigOption(
+            agentId: AgentId,
+            configId: String,
+            value: String,
+        ): List<AcpConfigOption> {
+            val agent = requireAgent(agentId)
+            val latest = agent.storage.latestIndex()
+            val current = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest) else null
+            val runner = current?.runner as? AgentRunnerSettings.Acp
+                ?: error("ACP config options are only available for ACP sessions.")
+            agent.storage.commit(listOf(current.copy(runner = runner.copy(configOverrides = runner.configOverrides + (configId to value)))))
+            agent.acpConfigOptions.update { options ->
+                options.map { if (it.id == configId) it.copy(currentValue = value) else it }
+            }
+            return agent.acpConfigOptions.value
+        }
+
         override suspend fun compareAndSetSettings(
             agentId: AgentId,
             expect: KodexAgentSettings,
@@ -1018,7 +1311,7 @@ public actual class FakeBackendServices internal constructor(
             agent.state.collect { emit(it) }
         }
 
-        override fun currentFlow(agentId: AgentId, nonce: Long): Flow<ResponsesStreamEvent> = flow {
+        override fun currentFlow(agentId: AgentId, nonce: Long): Flow<AgentStreamEvent> = flow {
             throw NoMatchException()
         }
 
@@ -1084,7 +1377,11 @@ public actual class FakeBackendServices internal constructor(
             agent.pendingSteer.collect { emit(it) }
         }
 
-        override suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs): AskUserEntry {
+        override suspend fun createAskUser(
+            agentId: AgentId,
+            arguments: RequestUserInputArgs,
+            deliveryMode: AskUserDeliveryMode,
+        ): AskUserEntry {
             val agent = requireAgent(agentId)
             val latest = agent.storage.latestIndex()
             val existing = if (latest >= 0) {
@@ -1267,6 +1564,7 @@ public actual suspend fun startFakeRpcFrontendFixture(
                                 models,
                                 reportUnhandledError = { error -> failures.update { it + error } },
                                 environments = global.environments,
+                                providerCatalogs = global.providerCatalogs,
                             )
                             val drafts = DefaultNewSessionViewModelFactory(views, views, global, frontendScope)
                             try {

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -19,6 +20,8 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -250,6 +253,16 @@ private class HttpBoundAgent(
         wait { runtime.submitAskUserAnswer(agentId, askId, response) }
     override suspend fun compareAndSetSettings(expect: KodexAgentSettings, update: KodexAgentSettings) =
         wait { runtime.compareAndSetSettings(agentId, expect, update) }
+    override suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest) =
+        wait { runtime.reconfigureAgentExecution(agentId, request) }
+    override suspend fun renameSession(name: String) =
+        wait { runtime.renameSession(agentId, name) }
+    override suspend fun getAcpConfigOptions(): List<AcpConfigOption> =
+        wait { runtime.getAcpConfigOptions(agentId) }
+    override fun getAcpConfigOptionsFlow(): Flow<List<AcpConfigOption>> =
+        runtime.getAcpConfigOptionsFlow(agentId)
+    override suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption> =
+        wait { runtime.setAcpConfigOption(agentId, configId, value) }
     override suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long) =
         wait { runtime.revertHistory(agentId, untilExclusive, selectedCacheNonce) }
 }

@@ -15,6 +15,9 @@ import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiDropdownState
 import io.github.stream29.kodex.cli.components.TuiDropdownTrigger
@@ -24,16 +27,23 @@ import io.github.stream29.kodex.cli.components.TuiPopupSubmenuItem
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.rememberTuiDropdownState
 import io.github.stream29.kodex.cli.settings.PopupMenuBackground
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.RequestUserInputMode
-import io.github.stream29.kodex.openai.ServiceTier
 
 @Stable
 public actual class RuntimeConfigurationDropdowns private constructor(
     public actual val model: TuiDropdownState,
     public actual val requestUserInputMode: TuiDropdownState,
 ) {
+    private val extra: MutableMap<String, TuiDropdownState> = mutableMapOf()
+
+    @Composable
+    internal fun stateFor(controlId: String): TuiDropdownState = when (controlId) {
+        "responses_model", "model" -> model
+        "questions_mode", "questions" -> requestUserInputMode
+        else -> extra[controlId] ?: key(controlId) {
+            rememberTuiDropdownState().also { extra[controlId] = it }
+        }
+    }
+
     public actual companion object {
         @Composable
         public actual fun remember(owner: Any?): RuntimeConfigurationDropdowns = key(owner) {
@@ -44,15 +54,34 @@ public actual class RuntimeConfigurationDropdowns private constructor(
     }
 }
 
+internal fun RuntimeConfigurationState.withExecutionUnavailable(
+    reason: ExecutionUnavailableReason?,
+): RuntimeConfigurationState {
+    if (reason == null) return this
+    return when (val current = runner) {
+        is RuntimeRunnerConfiguration.Responses ->
+            if (current.unavailableReason != null || reason !is ExecutionUnavailableReason.ProviderUnavailable) this
+            else copy(runner = current.copy(unavailableReason = reason))
+        is RuntimeRunnerConfiguration.Acp ->
+            if (current.unavailableReason != null || reason !is ExecutionUnavailableReason.AcpClientUnavailable) this
+            else copy(runner = current.copy(unavailableReason = reason))
+    }
+}
+
 @Composable
 internal fun RuntimeConfigurationStatusItemsWithoutSpacing(
     viewModel: RuntimeConfigurationViewModel,
     dropdowns: RuntimeConfigurationDropdowns,
     enabled: Boolean = true,
+    executionUnavailable: ExecutionUnavailableReason? = null,
 ) {
     key(viewModel) {
         val state by viewModel.state.collectAsState()
-        RuntimeConfigurationStatusItemsWithoutSpacing(state, dropdowns, enabled)
+        RuntimeConfigurationStatusItemsWithoutSpacing(
+            state = state.withExecutionUnavailable(executionUnavailable),
+            dropdowns = dropdowns,
+            enabled = enabled,
+        )
     }
 }
 
@@ -62,22 +91,22 @@ internal fun RuntimeConfigurationStatusItemsWithoutSpacing(
     dropdowns: RuntimeConfigurationDropdowns,
     enabled: Boolean = true,
 ) {
-    if (state.closed) return
-    val configuration = state.configuration
-    TuiDropdownTrigger(
-        dropdownState = dropdowns.model,
-        label = runtimeConfigurationLabel(configuration.model, configuration.reasoning, configuration.tier),
-        modifier = Modifier.background(TuiTheme.colorScheme.primaryContainer),
-        color = TuiTheme.colorScheme.onPrimaryContainer,
-        enabled = enabled,
-    )
-    TuiDropdownTrigger(
-        dropdownState = dropdowns.requestUserInputMode,
-        label = runtimeRequestUserInputModeLabel(configuration.requestUserInputMode),
-        modifier = Modifier.background(TuiTheme.colorScheme.primaryContainer),
-        color = TuiTheme.colorScheme.onPrimaryContainer,
-        enabled = enabled,
-    )
+    val menu = runtimeConfigurationMenu(state) {} ?: return
+    val colors = TuiTheme.colorScheme
+    val isProviderUnavailable = (state.runner as? RuntimeRunnerConfiguration.Responses)?.unavailableReason != null
+    menu.controls.forEach { control ->
+        key(control.id) {
+            val isError = control.id == "acp_unavailable" ||
+                (isProviderUnavailable && (control.id == "responses_model" || control.id == "model"))
+            TuiDropdownTrigger(
+                dropdownState = dropdowns.stateFor(control.id),
+                label = control.triggerLabel,
+                modifier = Modifier.background(if (isError) colors.error else colors.primaryContainer),
+                color = if (isError) colors.onError else colors.onPrimaryContainer,
+                enabled = enabled && control.enabled,
+            )
+        }
+    }
 }
 
 @Composable
@@ -94,21 +123,26 @@ public actual fun BoxScope.RuntimeConfigurationMenus(
 internal fun BoxScope.RuntimeConfigurationMenus(
     state: RuntimeConfigurationState,
     dropdowns: RuntimeConfigurationDropdowns,
-    onConfigurationSelected: (OpenAiModelId, ReasoningEffort, ServiceTier) -> Unit,
-    onRequestUserInputModeSelected: (RequestUserInputMode) -> Unit,
+    onSelect: (RuntimeMenuSelection) -> Unit,
 ) {
-    val menu = runtimeConfigurationMenu(state, onConfigurationSelected, onRequestUserInputModeSelected) ?: return
+    val menu = runtimeConfigurationMenu(state, onSelect) ?: return
     RuntimeConfigurationMenus(menu, dropdowns)
 }
 
 @Composable
 private fun BoxScope.RuntimeConfigurationMenus(menu: RuntimeConfigurationMenu, dropdowns: RuntimeConfigurationDropdowns) {
     val background = PopupMenuBackground
-    TuiDropdownMenu(dropdownState = dropdowns.model, backgroundColor = background) {
-        RuntimeNodes(menu.models, background)
-    }
-    TuiDropdownMenu(dropdownState = dropdowns.requestUserInputMode, backgroundColor = background) {
-        RuntimeNodes(menu.modes, background)
+    menu.controls.forEach { control ->
+        if (control.roots.isNotEmpty()) {
+            key(control.id) {
+                TuiDropdownMenu(
+                    dropdownState = dropdowns.stateFor(control.id),
+                    backgroundColor = background,
+                ) {
+                    RuntimeNodes(control.roots, background, enabled = control.enabled)
+                }
+            }
+        }
     }
 }
 

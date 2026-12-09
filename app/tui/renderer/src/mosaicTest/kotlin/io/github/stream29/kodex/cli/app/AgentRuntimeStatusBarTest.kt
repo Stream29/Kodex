@@ -11,6 +11,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture as startRpcFrontendFixture
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
@@ -141,12 +142,13 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
             fixture.services.runtime.submit(tab.rootAgentId, listOf(ContentItem.InputText("Metrics history")))
             real.composer.update("Metrics draft")
             val settings = real.settings.value
+            val runnerModel = (settings.runner as AgentRunnerSettings.Responses).model
             val sample = ResponseTpsSample(40, 2_000_000_000)
             val agent = object : AgentViewModel by real {
                 override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.AssistantMessage)
                 override val running = MutableStateFlow(false)
                 override val models = MutableStateFlow(listOf(
-                    ModelInfo(settings.model, "Test", contextWindow = 256_000, effectiveContextWindowPercent = 100),
+                    ModelInfo(runnerModel, "Test", contextWindow = 256_000, effectiveContextWindowPercent = 100),
                 ))
                 override val tokenCount = MutableStateFlow<Long?>(64_000)
                 override val latestResponseTpsSample = MutableStateFlow<ResponseTpsSample?>(sample)

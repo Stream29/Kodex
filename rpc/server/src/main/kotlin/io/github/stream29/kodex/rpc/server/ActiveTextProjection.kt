@@ -1,13 +1,9 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.openai.AgentMessageInputContent
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxFieldBytes
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxFields
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxOutputBytes
@@ -26,12 +22,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import java.security.SecureRandom
 import kotlin.io.encoding.Base64
 
@@ -138,7 +129,7 @@ internal class ActiveTextOutputProjector(
     private val nonce: Long,
     private val ownerEpoch: Long,
     private val kindState: KodexAgentStateValue,
-    source: SharedFlow<ResponsesStreamEvent>,
+    source: SharedFlow<AgentStreamEvent>,
     private val sinkProvider: () -> ActiveTextSink?,
     scope: CoroutineScope,
     private val onSnapshot: (AgentStateSnapshot.ActiveOutput) -> Unit,
@@ -156,11 +147,20 @@ internal class ActiveTextOutputProjector(
         data object Unavailable : SlotEntry
     }
 
-    private var item: ResponseItem? = null
-    private var webSearchStatus: String? = null
-    private var unknownPayload: JsonElement? = null
+    private var messageRole: MessageRole? = null
+    private var agentAuthor: String? = null
+    private var agentRecipient: String? = null
+    private var toolPresentation: OutputPresentation.Tool = OutputPresentation.Tool(
+        kind = OutputToolKind.Other,
+        identity = null,
+        rawName = null,
+        summary = null,
+        status = null,
+    )
+    private var unknownDiagnostic: String? = null
     private val slots = LinkedHashMap<OutputSlot, SlotEntry>()
     private var totalOutputBytes: Long = 0L
+
     @Volatile
     private var closed: Boolean = false
 
@@ -168,10 +168,6 @@ internal class ActiveTextOutputProjector(
         source.collect { event ->
             if (closed) return@collect
             processEvent(event)
-            if (event is ResponsesStreamEvent.OutputItemDone) {
-                // OutputItemDone ends this item's event consumption; runtime state transitions next.
-                return@collect
-            }
         }
     }
 
@@ -180,132 +176,88 @@ internal class ActiveTextOutputProjector(
         job.cancel()
     }
 
-    private suspend fun processEvent(event: ResponsesStreamEvent) {
+    private suspend fun processEvent(event: AgentStreamEvent) {
         when (event) {
-            is ResponsesStreamEvent.OutputItemAdded -> {
-                item = event.item
-                publishSnapshot()
-                applyInitialItemParts(event.item)
-            }
-            is ResponsesStreamEvent.ContentPartAdded -> {
-                applyContentItem(messageContentSlot(event.contentIndex), event.part)
-            }
-            is ResponsesStreamEvent.ContentPartDone -> {
-                applyContentItem(messageContentSlot(event.contentIndex), event.part)
-            }
-            is ResponsesStreamEvent.OutputTextDelta -> {
-                appendText(messageContentSlot(event.contentIndex), event.delta)
-            }
-            is ResponsesStreamEvent.OutputTextDone -> {
-                setOrAppendText(messageContentSlot(event.contentIndex), event.text)
-            }
-            is ResponsesStreamEvent.ReasoningSummaryPartAdded -> {
-                val summary = event.part as? ReasoningItemReasoningSummary.SummaryText ?: return
-                setOrAppendText(OutputSlot.ReasoningSummary(event.summaryIndex), summary.text)
-            }
-            is ResponsesStreamEvent.ReasoningSummaryTextDelta -> {
-                appendText(OutputSlot.ReasoningSummary(event.summaryIndex), event.delta)
-            }
-            is ResponsesStreamEvent.ReasoningSummaryTextDone -> {
-                setOrAppendText(OutputSlot.ReasoningSummary(event.summaryIndex), event.text)
-            }
-            is ResponsesStreamEvent.ToolCallInputDelta -> {
-                val key = item.streamingToolInputKey() ?: event.callId ?: event.itemId ?: return
-                appendText(OutputSlot.ToolInput(key), event.delta)
-            }
-            is ResponsesStreamEvent.WebSearchCallInProgress -> {
-                webSearchStatus = "starting"
+            is AgentStreamEvent.MessageStarted -> {
+                messageRole = when (event.role.lowercase()) {
+                    "user" -> MessageRole.User
+                    "developer" -> MessageRole.Developer
+                    else -> MessageRole.Assistant
+                }
                 publishSnapshot()
             }
-            is ResponsesStreamEvent.WebSearchCallSearching -> {
-                webSearchStatus = "searching"
+            is AgentStreamEvent.AgentMessageStarted -> {
+                agentAuthor = event.author
+                agentRecipient = event.recipient
                 publishSnapshot()
             }
-            is ResponsesStreamEvent.WebSearchCallCompleted -> {
-                webSearchStatus = "completed"
+            is AgentStreamEvent.ReasoningStarted -> {
+                val initial = event.initialSummary
+                if (!initial.isNullOrBlank()) {
+                    setOrAppendText(OutputSlot.ReasoningSummary(0L), initial)
+                } else {
+                    publishSnapshot()
+                }
+            }
+            is AgentStreamEvent.ToolCallStarted -> {
+                toolPresentation = OutputPresentation.Tool(
+                    kind = event.kind?.toOutputToolKind() ?: OutputToolKind.Other,
+                    identity = event.callId,
+                    rawName = event.name,
+                    summary = event.summary,
+                    status = event.status,
+                )
+                publishSnapshot()
+                val initialInput = event.initialInput
+                if (!initialInput.isNullOrBlank()) {
+                    val key = event.callId ?: event.name
+                    setOrAppendText(OutputSlot.ToolInput(key), initialInput)
+                }
+            }
+            is AgentStreamEvent.TextDelta -> {
+                appendText(messageContentSlot(event.slot.toLongOrNull() ?: 0L), event.delta)
+            }
+            is AgentStreamEvent.TextReplace -> {
+                val slot = messageContentSlot(event.slot.toLongOrNull() ?: 0L)
+                if (!event.isText) {
+                    val previous = slots[slot] as? SlotEntry.Text
+                    slots[slot] = if (event.text.contains("encrypted", ignoreCase = true)) {
+                        SlotEntry.EncryptedPlaceholder
+                    } else {
+                        SlotEntry.ImagePlaceholder
+                    }
+                    publishSnapshot()
+                    if (previous != null) deactivateQuietly(previous.textKey)
+                } else {
+                    setOrAppendText(slot, event.text)
+                }
+            }
+            is AgentStreamEvent.ReasoningDelta -> {
+                appendText(OutputSlot.ReasoningSummary(event.slot.toLongOrNull() ?: 0L), event.delta)
+            }
+            is AgentStreamEvent.ReasoningReplace -> {
+                setOrAppendText(OutputSlot.ReasoningSummary(event.slot.toLongOrNull() ?: 0L), event.text)
+            }
+            is AgentStreamEvent.ToolInputDelta -> {
+                appendText(OutputSlot.ToolInput(event.slot), event.delta)
+            }
+            is AgentStreamEvent.ToolStatusChanged -> {
+                toolPresentation = toolPresentation.copy(
+                    status = event.status,
+                    summary = event.summary ?: toolPresentation.summary,
+                )
                 publishSnapshot()
             }
-            is ResponsesStreamEvent.Other -> {
-                unknownPayload = event.payload
+            is AgentStreamEvent.UnknownItem -> {
+                unknownDiagnostic = event.diagnostic
                 publishSnapshot()
             }
-            is ResponsesStreamEvent.ReasoningTextDelta,
-            is ResponsesStreamEvent.ReasoningTextDone,
-            is ResponsesStreamEvent.Created,
-            is ResponsesStreamEvent.InProgress,
-            is ResponsesStreamEvent.Metadata,
-            is ResponsesStreamEvent.OutputItemDone,
-            is ResponsesStreamEvent.Completed,
-            is ResponsesStreamEvent.Failed,
-            is ResponsesStreamEvent.Incomplete -> Unit
         }
     }
 
     private fun messageContentSlot(contentIndex: Long): OutputSlot = when (kindState) {
         is KodexAgentStateValue.RequestResponse.AgentMessage -> OutputSlot.AgentMessageContent(contentIndex)
         else -> OutputSlot.MessageContent(contentIndex)
-    }
-
-    private suspend fun applyInitialItemParts(added: ResponseItem) {
-        when (added) {
-            is ResponseItem.Message -> {
-                added.content.forEachIndexed { index, part ->
-                    val slot = OutputSlot.MessageContent(index.toLong())
-                    when (part) {
-                        is ContentItem.InputText -> if (part.text.isNotBlank()) setOrAppendText(slot, part.text)
-                        is ContentItem.OutputText -> if (part.text.isNotBlank()) setOrAppendText(slot, part.text)
-                        is ContentItem.InputImage -> {
-                            slots[slot] = SlotEntry.ImagePlaceholder
-                            publishSnapshot()
-                        }
-                    }
-                }
-            }
-            is ResponseItem.AgentMessage -> {
-                added.content.forEachIndexed { index, part ->
-                    val slot = OutputSlot.AgentMessageContent(index.toLong())
-                    when (part) {
-                        is AgentMessageInputContent.InputText -> if (part.text.isNotBlank()) setOrAppendText(slot, part.text)
-                        is AgentMessageInputContent.EncryptedContent -> {
-                            slots[slot] = SlotEntry.EncryptedPlaceholder
-                            publishSnapshot()
-                        }
-                    }
-                }
-            }
-            is ResponseItem.Reasoning -> {
-                added.summary.forEachIndexed { index, part ->
-                    val summary = part as? ReasoningItemReasoningSummary.SummaryText ?: return@forEachIndexed
-                    if (summary.text.isNotBlank()) {
-                        setOrAppendText(OutputSlot.ReasoningSummary(index.toLong()), summary.text)
-                    }
-                }
-            }
-            else -> {
-                val input = when (added) {
-                    is ResponseItem.FunctionCall -> added.arguments
-                    is ResponseItem.CustomToolCall -> added.input
-                    is ResponseItem.ClientToolSearchCall -> added.arguments.toString()
-                    is ResponseItem.ServerToolSearchCall -> added.arguments.toString()
-                    else -> null
-                }?.takeIf(String::isNotBlank) ?: return
-                val key = added.streamingToolInputKey() ?: return
-                setOrAppendText(OutputSlot.ToolInput(key), input)
-            }
-        }
-    }
-
-    private suspend fun applyContentItem(slot: OutputSlot, part: ContentItem) {
-        when (part) {
-            is ContentItem.InputImage -> {
-                val previous = slots[slot] as? SlotEntry.Text
-                slots[slot] = SlotEntry.ImagePlaceholder
-                publishSnapshot()
-                if (previous != null) deactivateQuietly(previous.textKey)
-            }
-            is ContentItem.InputText -> setOrAppendText(slot, part.text)
-            is ContentItem.OutputText -> setOrAppendText(slot, part.text)
-        }
     }
 
     private suspend fun appendText(slot: OutputSlot, delta: String) {
@@ -392,7 +344,6 @@ internal class ActiveTextOutputProjector(
                 appendText(slot, suffix)
                 return
             }
-            // Prefix modified or replaced: withdraw old TextKey and publish a brand-new TextKey.
             val oldKey = existing.textKey
             if (fullUtf8.size > ActiveTextMaxFieldBytes || totalOutputBytes + fullUtf8.size > ActiveTextMaxOutputBytes) {
                 failSlot(slot, oldKey)
@@ -496,14 +447,12 @@ internal class ActiveTextOutputProjector(
         return when (kindState) {
             is KodexAgentStateValue.RequestResponse.Message -> AgentStateSnapshot.ActiveOutput.Message(
                 nonce = nonce,
-                presentation = OutputPresentation.Message(role = (item as? ResponseItem.Message)?.role),
+                presentation = OutputPresentation.Message(role = messageRole),
                 parts = parts,
             )
             is KodexAgentStateValue.RequestResponse.AgentMessage -> AgentStateSnapshot.ActiveOutput.AgentMessage(
                 nonce = nonce,
-                presentation = (item as? ResponseItem.AgentMessage)
-                    ?.let { OutputPresentation.AgentMessage(it.author, it.recipient) }
-                    ?: OutputPresentation.AgentMessage(author = null, recipient = null),
+                presentation = OutputPresentation.AgentMessage(author = agentAuthor, recipient = agentRecipient),
                 parts = parts,
             )
             is KodexAgentStateValue.RequestResponse.Reasoning -> AgentStateSnapshot.ActiveOutput.Reasoning(
@@ -513,19 +462,38 @@ internal class ActiveTextOutputProjector(
             )
             is KodexAgentStateValue.RequestResponse.ToolCall -> AgentStateSnapshot.ActiveOutput.ToolCall(
                 nonce = nonce,
-                presentation = item.toToolPresentation(webSearchStatus),
+                presentation = toolPresentation,
                 parts = parts,
             )
             is KodexAgentStateValue.RequestResponse.Unknown -> AgentStateSnapshot.ActiveOutput.Unknown(
                 nonce = nonce,
                 presentation = OutputPresentation.Unknown(
-                    diagnostic = unknownPayload?.let { OutputPresentation.UnknownDiagnostic(it) },
+                    diagnostic = unknownDiagnostic?.let {
+                        OutputPresentation.UnknownDiagnostic(kotlinx.serialization.json.JsonPrimitive(it))
+                    },
                 ),
                 parts = parts,
             )
             else -> error("Expected an output stream state, got $kindState")
         }
     }
+}
+
+private fun String.toOutputToolKind(): OutputToolKind = when (this) {
+    "function" -> OutputToolKind.Function
+    "custom" -> OutputToolKind.Custom
+    "client_tool_search" -> OutputToolKind.ClientToolSearch
+    "server_tool_search" -> OutputToolKind.ServerToolSearch
+    "local_shell" -> OutputToolKind.LocalShell
+    "web_search" -> OutputToolKind.WebSearch
+    "image_generation" -> OutputToolKind.ImageGeneration
+    "function_output" -> OutputToolKind.FunctionOutput
+    "mcp_output" -> OutputToolKind.McpOutput
+    "custom_output" -> OutputToolKind.CustomOutput
+    "client_tool_search_output" -> OutputToolKind.ClientToolSearchOutput
+    "server_tool_search_output" -> OutputToolKind.ServerToolSearchOutput
+    "additional_tools" -> OutputToolKind.AdditionalTools
+    else -> OutputToolKind.Other
 }
 
 private val textKeyRandom = SecureRandom()
@@ -541,201 +509,3 @@ private fun encodeStrictUtf8(text: String): ByteArray? = try {
 } catch (_: CharacterCodingException) {
     null
 }
-
-private fun ResponseItem?.streamingToolInputKey(): String? = when (this) {
-    is ResponseItem.ToolCall -> callId
-    is ResponseItem.LocalShellCall -> callId ?: id?.value
-    is ResponseItem.ServerToolSearchCall -> id?.value
-    is ResponseItem.WebSearchCall -> id?.value
-    is ResponseItem.ImageGenerationCall -> id?.value
-    else -> null
-}
-
-private fun ResponseItem?.toToolPresentation(webSearchStatus: String?): OutputPresentation.Tool = when (this) {
-    is ResponseItem.FunctionCall -> OutputPresentation.Tool(
-        kind = OutputToolKind.Function,
-        identity = callId,
-        rawName = qualifiedStreamingName(name, namespace),
-        summary = functionToolOngoingSummary(name, namespace),
-        status = "streaming",
-    )
-    is ResponseItem.CustomToolCall -> OutputPresentation.Tool(
-        kind = OutputToolKind.Custom,
-        identity = callId,
-        rawName = qualifiedStreamingName(name, namespace),
-        summary = customToolOngoingSummary(name, namespace, input),
-        status = status ?: "streaming",
-    )
-    is ResponseItem.ClientToolSearchCall -> OutputPresentation.Tool(
-        kind = OutputToolKind.ClientToolSearch,
-        identity = callId,
-        rawName = "tool_search",
-        summary = "Searching available tools",
-        status = status ?: "streaming",
-    )
-    is ResponseItem.ServerToolSearchCall -> OutputPresentation.Tool(
-        kind = OutputToolKind.ServerToolSearch,
-        identity = id?.value,
-        rawName = "server_tool_search",
-        summary = arguments.ongoingServerToolSearchSummary(),
-        status = status ?: "streaming",
-    )
-    is ResponseItem.LocalShellCall -> OutputPresentation.Tool(
-        kind = OutputToolKind.LocalShell,
-        identity = callId ?: id?.value,
-        rawName = "shell",
-        summary = "Running a command",
-        status = status.name.lowercase(),
-    )
-    is ResponseItem.WebSearchCall -> OutputPresentation.Tool(
-        kind = OutputToolKind.WebSearch,
-        identity = id?.value,
-        rawName = "hosted_web_search",
-        summary = "Searching the web",
-        status = webSearchStatus ?: status ?: "streaming",
-    )
-    is ResponseItem.ImageGenerationCall -> OutputPresentation.Tool(
-        kind = OutputToolKind.ImageGeneration,
-        identity = id?.value,
-        rawName = "hosted_image_generation",
-        summary = "Generating an image",
-        status = status,
-    )
-    is ResponseItem.FunctionCallOutput -> OutputPresentation.Tool(
-        kind = OutputToolKind.FunctionOutput,
-        identity = callId,
-        rawName = null,
-        summary = "Receiving a tool result",
-        status = "streaming",
-    )
-    is ResponseItem.McpToolCallOutput -> OutputPresentation.Tool(
-        kind = OutputToolKind.McpOutput,
-        identity = callId,
-        rawName = null,
-        summary = "Receiving an MCP tool result",
-        status = "streaming",
-    )
-    is ResponseItem.CustomToolCallOutput -> OutputPresentation.Tool(
-        kind = OutputToolKind.CustomOutput,
-        identity = callId,
-        rawName = null,
-        summary = "Receiving a tool result",
-        status = "streaming",
-    )
-    is ResponseItem.ClientToolSearchOutput -> OutputPresentation.Tool(
-        kind = OutputToolKind.ClientToolSearchOutput,
-        identity = callId,
-        rawName = null,
-        summary = "Receiving available tools",
-        status = status,
-    )
-    is ResponseItem.ServerToolSearchOutput -> OutputPresentation.Tool(
-        kind = OutputToolKind.ServerToolSearchOutput,
-        identity = id?.value,
-        rawName = null,
-        summary = "Receiving available tools",
-        status = status,
-    )
-    is ResponseItem.AdditionalTools -> OutputPresentation.Tool(
-        kind = OutputToolKind.AdditionalTools,
-        identity = id?.value,
-        rawName = null,
-        summary = "Updating the available tool catalog",
-        status = "streaming",
-    )
-    null -> OutputPresentation.Tool(
-        kind = OutputToolKind.Other,
-        identity = null,
-        rawName = null,
-        summary = null,
-        status = null,
-    )
-    else -> OutputPresentation.Tool(
-        kind = OutputToolKind.Other,
-        identity = null,
-        rawName = null,
-        summary = "Running a tool",
-        status = "streaming",
-    )
-}
-
-private fun qualifiedStreamingName(name: String, namespace: String?): String =
-    namespace?.takeIf(String::isNotBlank)?.let { "$it.$name" } ?: name
-
-private fun functionToolOngoingSummary(name: String, namespace: String?): String = when (qualifiedStreamingName(name, namespace)) {
-    "await_event" -> "Waiting for events"
-    "exec_command" -> "Run a command"
-    "shell.run" -> "Running a command"
-    "write_stdin" -> "Interacting with a terminal session"
-    "read_media" -> "Reading media"
-    "view_image" -> "Viewing an image"
-    "image_gen.imagegen",
-    "hosted_image_generation",
-        -> "Generating an image"
-    "request_user_input" -> "Waiting for user input"
-    "tool_search",
-    "server_tool_search",
-        -> "Searching available tools"
-    "web.run",
-    "hosted_web_search",
-        -> "Searching the web"
-    "spawn_agent" -> "Starting an agent"
-    "send_message" -> "Sending a message to an agent"
-    "followup_task" -> "Resuming an agent task"
-    "wait_agent" -> "Waiting for an agent"
-    "interrupt_agent" -> "Interrupting an agent"
-    "list_agents" -> "Listing agents"
-    "update_plan" -> "Updating the plan"
-    "get_context_remaining" -> "Checking remaining context"
-    "clock.curr_time" -> "Checking the current time"
-    else -> "Running ${qualifiedStreamingName(name, namespace)}"
-}
-
-private val ProjectionJson = Json { ignoreUnknownKeys = true }
-
-private fun customToolOngoingSummary(name: String, namespace: String?, input: String): String {
-    if (qualifiedStreamingName(name, namespace) != "web.run") {
-        return functionToolOngoingSummary(name, namespace)
-    }
-    val commands = runCatching {
-        ProjectionJson.decodeFromString(SearchCommands.serializer(), input)
-    }.getOrNull()
-    return commands?.ongoingToolSummary() ?: "Searching the web"
-}
-
-private fun SearchCommands.ongoingToolSummary(): String = when {
-    !searchQuery.isNullOrEmpty() -> searchQuery.orEmpty().first().q.singleLineSummary()
-        .takeIf(String::isNotBlank)
-        ?.let { query -> "Searching the web: $query" }
-        ?: "Searching the web"
-    !imageQuery.isNullOrEmpty() -> imageQuery.orEmpty().first().q.singleLineSummary()
-        .takeIf(String::isNotBlank)
-        ?.let { query -> "Searching images: $query" }
-        ?: "Searching images"
-    !open.isNullOrEmpty() -> "Opening a web page"
-    !click.isNullOrEmpty() -> "Following a web link"
-    !find.isNullOrEmpty() -> "Searching a web page for text"
-    !screenshot.isNullOrEmpty() -> "Capturing a web page"
-    !finance.isNullOrEmpty() -> "Looking up market data"
-    !weather.isNullOrEmpty() -> "Checking the weather"
-    !sports.isNullOrEmpty() -> "Checking sports information"
-    !time.isNullOrEmpty() -> "Checking the time"
-    else -> "Using web search"
-}
-
-private fun JsonElement.ongoingServerToolSearchSummary(): String {
-    val paths = ((this as? JsonObject)?.get("paths") as? JsonArray)
-        ?.mapNotNull { value -> (value as? JsonPrimitive)?.contentOrNull }
-        ?.map(String::singleLineSummary)
-        ?.filter(String::isNotBlank)
-        .orEmpty()
-    return paths.takeIf(List<String>::isNotEmpty)
-        ?.joinToString(prefix = "Searching cloud tools: ")
-        ?: "Searching cloud tools"
-}
-
-private fun String.singleLineSummary(): String =
-    lineSequence()
-        .map { it.trim() }
-        .filter(String::isNotEmpty)
-        .joinToString(" ")

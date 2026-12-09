@@ -2,9 +2,9 @@ package io.github.stream29.kodex.app.schedules.view
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -28,11 +28,11 @@ public actual fun SchedulesCatalogContent(
                 }
                 override fun refresh() = viewModel.refresh()
                 override fun showArchived(enabled: Boolean) = viewModel.setShowArchived(enabled)
-                override fun toggleSession(ref: SessionRef) = viewModel.toggleSession(ref)
-                override fun openSession(ref: SessionRef) = command { viewModel.open(ref) }
-                override fun renameSession(ref: SessionRef) = command { viewModel.rename(ref) }
-                override fun archiveSession(ref: SessionRef, archived: Boolean) = command { viewModel.setArchived(ref, archived) }
-                override fun deleteSession(ref: SessionRef) = command { viewModel.requestDelete(ref) }
+                override fun toggleSession(rootAgentId: AgentId) = viewModel.toggleSession(rootAgentId)
+                override fun openSession(rootAgentId: AgentId) = command { viewModel.open(rootAgentId) }
+                override fun renameSession(rootAgentId: AgentId) = command { viewModel.rename(rootAgentId) }
+                override fun archiveSession(rootAgentId: AgentId, archived: Boolean) = command { viewModel.setArchived(rootAgentId, archived) }
+                override fun deleteSession(rootAgentId: AgentId) = command { viewModel.requestDelete(rootAgentId) }
                 override fun updateSchedule(id: Long, trigger: ScheduleTriggerSpec?, description: String?) =
                     viewModel.updateSchedule(id, trigger, description)
                 override fun deleteSchedule(id: Long) = viewModel.deleteSchedule(id)

@@ -120,7 +120,9 @@ public actual fun HistoryIndexMenuContent(
     if (!valid) return
     val currentAdmission by rememberUpdatedState(admit)
     val currentEdit by rememberUpdatedState(edit)
-    val editable by rememberUpdatedState(canEdit)
+    val runnerCanEdit = target.viewModel.canRevertAndFork.collectAsState().value
+    val effectiveCanEdit = canEdit && runnerCanEdit
+    val editable by rememberUpdatedState(effectiveCanEdit)
     var mounted by remember(current) { mutableStateOf(false) }
     DisposableEffect(current) {
         mounted = true
@@ -129,7 +131,7 @@ public actual fun HistoryIndexMenuContent(
     fun action(command: HistoryIndexCommand, label: String, text: String? = null) =
         HistoryIndexMenuAction(command.name, label) callback@{
             if (!mounted || !origin.isPlaced || !target.isCurrent() || !currentAdmission()) return@callback
-            if (command != HistoryIndexCommand.GoTo && !editable) return@callback
+            if (command != HistoryIndexCommand.GoTo && (!editable || !target.viewModel.canRevertAndFork.value)) return@callback
             if (command == HistoryIndexCommand.RevertAndEdit &&
                 target.viewModel.window.value.entryAtOrNull(target.index)?.editableUserText != text
             ) return@callback
@@ -140,7 +142,7 @@ public actual fun HistoryIndexMenuContent(
         }
     val actions = buildList {
         add(action(HistoryIndexCommand.GoTo, "Go to"))
-        if (canEdit && target.index < Int.MAX_VALUE) {
+        if (effectiveCanEdit && target.index < Int.MAX_VALUE) {
             add(action(HistoryIndexCommand.Revert, "Revert to here"))
             add(action(HistoryIndexCommand.Fork, "Fork from here"))
             entry.editableUserText?.takeIf { target.index > 0 }?.let {
@@ -195,6 +197,7 @@ private val HistoryIndexEntryKind.displayName: String
         HistoryIndexEntryKind.AgentMessage -> "Agent message"
         HistoryIndexEntryKind.RequestUserInput -> "Request user input"
         HistoryIndexEntryKind.PlanUpdate -> "Plan update"
+        HistoryIndexEntryKind.TurnAborted -> "Turn aborted"
     }
 
 internal fun historyIndexRowPosition(position: Int, size: Int): HistoryIndexRowPosition = when {

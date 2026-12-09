@@ -8,6 +8,7 @@ import io.github.stream29.kodex.openai.CodexTokenUsageProfile
 import io.github.stream29.kodex.openai.ImageEditRequest
 import io.github.stream29.kodex.openai.ImageGenerationRequest
 import io.github.stream29.kodex.openai.ImageResponse
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiErrorResponse
@@ -21,6 +22,7 @@ import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiResultSerializer
 import io.github.stream29.kodex.openai.OpenAiResponseResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.Response
@@ -74,13 +76,13 @@ import io.ktor.client.request.get
 import io.ktor.client.request.parameter
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.request.url
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.client.utils.unwrapCancellationException
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
-import io.ktor.http.appendPathSegments
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.util.AttributeKey
@@ -257,48 +259,45 @@ internal fun HttpClientConfig<*>.configureOpenAiClient(config: OpenAiClientConfi
     install(SSE)
     install(SseCompatibility)
     defaultRequest {
-        url(config.baseUrl.trimEnd('/') + "/")
         headers[HttpHeaders.CodexOriginator] = config.originator
         headers[HttpHeaders.UserAgent] = config.userAgent
     }
 }
 
 public class OpenAiClient(
-    private val authStore: OpenAiAuthStore,
+    private val authStore: OpenAiAuthStore? = null,
     private val config: OpenAiClientConfig = OpenAiClientConfig(),
 ) : OpenAiClientContract {
     private val httpClient: HttpClient = createPlatformHttpClient { configureOpenAiClient(config) }
 
-    override suspend fun listModels(): OpenAiResponseResult<ModelsResponse> {
-        val response = httpClient.get {
-            authenticate()
-            url {
-                appendPathSegments("models")
-            }
+    override suspend fun listModels(target: ProviderTarget?): OpenAiResponseResult<ModelsResponse> {
+        val response = httpClient.get(endpoint(target, "models")) {
+            authenticate(target)
             accept(ContentType.Application.Json)
-            parameter("client_version", config.clientVersion)
+            if (shouldSendCodexClientVersion(target)) {
+                parameter("client_version", config.clientVersion)
+            }
         }
-        return response.openAiResponseResult(ModelsResponse.serializer())
+        return response.modelsResponseResult()
     }
 
-    override suspend fun fetchModelCatalog(): OpenAiModelCatalogFetchResult {
-        if (authStore.state.value !is OpenAiAuthState.Authenticated) {
+    override suspend fun fetchModelCatalog(target: ProviderTarget?): OpenAiModelCatalogFetchResult {
+        if (target == null && authStore?.state?.value !is OpenAiAuthState.Authenticated) {
             return OpenAiModelCatalogFetchResult.AuthUnavailable
         }
         val response = try {
-            httpClient.get {
+            httpClient.get(endpoint(target, "models")) {
                 attributes.put(ModelCatalogRequestKey, Unit)
-                authenticate()
-                url {
-                    appendPathSegments("models")
-                }
+                authenticate(target)
                 accept(ContentType.Application.Json)
-                parameter("client_version", config.clientVersion)
+                if (shouldSendCodexClientVersion(target)) {
+                    parameter("client_version", config.clientVersion)
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: IllegalStateException) {
-            return if (authStore.state.value !is OpenAiAuthState.Authenticated) {
+            return if (target == null && authStore?.state?.value !is OpenAiAuthState.Authenticated) {
                 OpenAiModelCatalogFetchResult.AuthUnavailable
             } else {
                 OpenAiModelCatalogFetchResult.TransportFailure(timedOut = failure.isModelCatalogTimeout())
@@ -329,18 +328,19 @@ public class OpenAiClient(
         return decodeModelCatalogSuccessBody(rawBody)
     }
 
-    override suspend fun getCodexAccountUsage(): OpenAiResponseResult<CodexAccountUsageResponse> {
-        val response = httpClient.get(accountEndpoint("wham/usage")) {
-            authenticate()
+    override suspend fun getCodexAccountUsage(target: ProviderTarget?): OpenAiResponseResult<CodexAccountUsageResponse> {
+        val response = httpClient.get(accountEndpoint(target, "wham/usage")) {
+            authenticate(target)
             accept(ContentType.Application.Json)
         }
         return response.httpStatusResponseResult(CodexAccountUsageResponse.serializer())
     }
 
-    override suspend fun listCodexRateLimitResetCredits():
-        OpenAiResponseResult<CodexRateLimitResetCreditsResponse> {
-        val response = httpClient.get(accountEndpoint("wham/rate-limit-reset-credits")) {
-            authenticate()
+    override suspend fun listCodexRateLimitResetCredits(
+        target: ProviderTarget?,
+    ): OpenAiResponseResult<CodexRateLimitResetCreditsResponse> {
+        val response = httpClient.get(accountEndpoint(target, "wham/rate-limit-reset-credits")) {
+            authenticate(target)
             accept(ContentType.Application.Json)
         }
         return response.httpStatusResponseResult(CodexRateLimitResetCreditsResponse.serializer())
@@ -349,9 +349,10 @@ public class OpenAiClient(
     override suspend fun consumeCodexRateLimitResetCredit(
         request: CodexRateLimitResetConsumeRequest,
         expectedAccount: OpenAiSubscriptionAuthState,
+        target: ProviderTarget?,
     ): OpenAiResponseResult<CodexRateLimitResetConsumeResponse> {
-        val response = httpClient.post(accountEndpoint("wham/rate-limit-reset-credits/consume")) {
-            authenticate(expectedAccount)
+        val response = httpClient.post(accountEndpoint(target, "wham/rate-limit-reset-credits/consume")) {
+            authenticate(target = target, expectedAccount = expectedAccount)
             accept(ContentType.Application.Json)
             contentType(ContentType.Application.Json)
             setBody(request)
@@ -359,9 +360,9 @@ public class OpenAiClient(
         return response.httpStatusResponseResult(CodexRateLimitResetConsumeResponse.serializer())
     }
 
-    override suspend fun getCodexTokenUsageProfile(): OpenAiResponseResult<CodexTokenUsageProfile> {
-        val response = httpClient.get(accountEndpoint("wham/profiles/me")) {
-            authenticate()
+    override suspend fun getCodexTokenUsageProfile(target: ProviderTarget?): OpenAiResponseResult<CodexTokenUsageProfile> {
+        val response = httpClient.get(accountEndpoint(target, "wham/profiles/me")) {
+            authenticate(target)
             accept(ContentType.Application.Json)
         }
         return response.httpStatusResponseResult(CodexTokenUsageProfile.serializer())
@@ -390,6 +391,7 @@ public class OpenAiClient(
         turnTrigger: String?,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
+        target: ProviderTarget?,
     ): Flow<ResponsesStreamEvent> {
         val request = ResponsesApiRequest(
             model = model,
@@ -422,10 +424,8 @@ public class OpenAiClient(
             retry = config.retry,
             onResponseHeaders = onResponseHeaders,
         ) {
-            authenticate()
-            url {
-                appendPathSegments("responses")
-            }
+            authenticate(target)
+            url(endpoint(target, "responses"))
             contentType(ContentType.Application.Json)
             request.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
             request.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }
@@ -438,6 +438,7 @@ public class OpenAiClient(
 
     override suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
+        target: ProviderTarget?,
     ): RemoteCompactionV2Response =
         retryOpenAiStreamingTransportWithBudget(
             retry = config.retry.copy(maxRetries = config.remoteCompactionMaxRetries),
@@ -446,10 +447,8 @@ public class OpenAiClient(
                 budget = budget,
                 socketTimeoutMillis = config.sseSocketTimeoutMillis,
             ) {
-                authenticate()
-                url {
-                    appendPathSegments("responses")
-                }
+                authenticate(target)
+                url(endpoint(target, "responses"))
                 contentType(ContentType.Application.Json)
                 headers[HeaderCodexBetaFeatures] = RemoteCompactionV2Feature
                 request.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
@@ -460,13 +459,13 @@ public class OpenAiClient(
             }.collectRemoteCompactionV2Response()
         }
 
-    override suspend fun generateImage(request: ImageGenerationRequest): OpenAiResponseResult<ImageResponse> {
-        val response = httpClient.post {
+    override suspend fun generateImage(
+        request: ImageGenerationRequest,
+        target: ProviderTarget?,
+    ): OpenAiResponseResult<ImageResponse> {
+        val response = httpClient.post(endpoint(target, "images", "generations")) {
             imageRequestTimeout()
-            authenticate()
-            url {
-                appendPathSegments("images", "generations")
-            }
+            authenticate(target)
             accept(ContentType.Application.Json)
             contentType(ContentType.Application.Json)
             setBody(request)
@@ -474,13 +473,13 @@ public class OpenAiClient(
         return response.openAiResponseResult(ImageResponse.serializer())
     }
 
-    override suspend fun editImage(request: ImageEditRequest): OpenAiResponseResult<ImageResponse> {
-        val response = httpClient.post {
+    override suspend fun editImage(
+        request: ImageEditRequest,
+        target: ProviderTarget?,
+    ): OpenAiResponseResult<ImageResponse> {
+        val response = httpClient.post(endpoint(target, "images", "edits")) {
             imageRequestTimeout()
-            authenticate()
-            url {
-                appendPathSegments("images", "edits")
-            }
+            authenticate(target)
             accept(ContentType.Application.Json)
             contentType(ContentType.Application.Json)
             setBody(request)
@@ -488,12 +487,12 @@ public class OpenAiClient(
         return response.openAiResponseResult(ImageResponse.serializer())
     }
 
-    override suspend fun search(request: SearchRequest): OpenAiResponseResult<SearchResponse> {
-        val response = httpClient.post {
-            authenticate()
-            url {
-                appendPathSegments("alpha", "search")
-            }
+    override suspend fun search(
+        request: SearchRequest,
+        target: ProviderTarget?,
+    ): OpenAiResponseResult<SearchResponse> {
+        val response = httpClient.post(endpoint(target, "alpha", "search")) {
+            authenticate(target)
             accept(ContentType.Application.Json)
             contentType(ContentType.Application.Json)
             headers[HttpHeaders.OpenAiSearchVersion] = config.clientVersion
@@ -506,8 +505,19 @@ public class OpenAiClient(
         httpClient.close()
     }
 
-    private fun accountEndpoint(path: String): String =
-        "${config.accountBaseUrl.trimEnd('/')}/${path.trimStart('/')}"
+    private fun endpoint(target: ProviderTarget?, vararg pathSegments: String): String {
+        val base = (target?.baseUrl ?: config.baseUrl).trimEnd('/')
+        val suffix = pathSegments.joinToString("/") { it.trim('/') }.trimStart('/')
+        return if (suffix.isEmpty()) base else "$base/$suffix"
+    }
+
+    private fun accountEndpoint(target: ProviderTarget?, path: String): String {
+        val base = (target?.accountBaseUrl ?: config.accountBaseUrl).trimEnd('/')
+        return "$base/${path.trimStart('/')}"
+    }
+
+    private fun shouldSendCodexClientVersion(target: ProviderTarget?): Boolean =
+        target == null || !target.chatGptAccountId.isNullOrBlank()
 
     private fun HttpRequestBuilder.imageRequestTimeout() {
         timeout {
@@ -517,9 +527,27 @@ public class OpenAiClient(
     }
 
     private fun HttpRequestBuilder.authenticate(
+        target: ProviderTarget? = null,
         expectedAccount: OpenAiSubscriptionAuthState? = null,
     ) {
-        val account = when (val state = authStore.state.value) {
+        if (target != null) {
+            if (expectedAccount != null) {
+                check(
+                    target.bearerToken == expectedAccount.accessToken &&
+                        target.chatGptAccountId?.takeIf(String::isNotBlank) ==
+                        expectedAccount.accountId?.takeIf(String::isNotBlank),
+                ) {
+                    "The authenticated OpenAI account changed before the request started."
+                }
+            }
+            bearerAuth(target.bearerToken)
+            target.chatGptAccountId
+                ?.takeIf(String::isNotBlank)
+                ?.let { accountId -> headers[HttpHeaders.ChatGptAccountId] = accountId }
+            return
+        }
+        val state = authStore?.state?.value ?: OpenAiAuthState.Unavailable.NotSelected
+        val account = when (state) {
             is OpenAiAuthState.Authenticated -> state.credentials
             is OpenAiAuthState.Unavailable -> {
                 throw OpenAiAuthenticationUnavailable(state.unavailableMessage())
@@ -1014,6 +1042,21 @@ internal suspend fun Flow<RemoteCompactionStreamEvent>.collectRemoteCompactionV2
     )
 }
 
+private suspend fun HttpResponse.modelsResponseResult(): OpenAiResponseResult<ModelsResponse> {
+    val payload = body<JsonElement>()
+    if (status.value in 200..299 && payload is JsonObject && "error" !in payload) {
+        val decoded = decodeModelsResponseOrNull(payload)
+        if (decoded != null) {
+            return OpenAiResult.Success(decoded)
+        }
+    }
+    return decodeOpenAiResponseResult(
+        status = status,
+        payload = payload,
+        successSerializer = ModelsResponse.serializer(),
+    )
+}
+
 private suspend fun <Success> HttpResponse.openAiResponseResult(
     successSerializer: KSerializer<Success>,
 ): OpenAiResponseResult<Success> =
@@ -1312,15 +1355,36 @@ internal fun decodeModelCatalogSuccessBody(rawBody: String): OpenAiModelCatalogF
         return OpenAiModelCatalogFetchResult.DecodeFailure
     }
     val obj = element as? JsonObject ?: return OpenAiModelCatalogFetchResult.DecodeFailure
-    if (obj["models"] !is JsonArray) return OpenAiModelCatalogFetchResult.DecodeFailure
-    val decoded = try {
-        OpenAiJsonCodec.decodeFromJsonElement(ModelsResponse.serializer(), obj)
-    } catch (_: SerializationException) {
-        return OpenAiModelCatalogFetchResult.DecodeFailure
-    } catch (_: IllegalArgumentException) {
-        return OpenAiModelCatalogFetchResult.DecodeFailure
-    }
+    val decoded = decodeModelsResponseOrNull(obj) ?: return OpenAiModelCatalogFetchResult.DecodeFailure
     return OpenAiModelCatalogFetchResult.Success(decoded)
+}
+
+private fun decodeModelsResponseOrNull(obj: JsonObject): ModelsResponse? {
+    if (obj["models"] is JsonArray) {
+        return try {
+            OpenAiJsonCodec.decodeFromJsonElement(ModelsResponse.serializer(), obj)
+        } catch (_: SerializationException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+    val dataArray = obj["data"] as? JsonArray ?: return null
+    val seen = linkedSetOf<OpenAiModelId>()
+    val models = buildList {
+        for (item in dataArray) {
+            val itemObj = item as? JsonObject ?: continue
+            val idPrimitive = itemObj["id"] as? JsonPrimitive ?: continue
+            if (!idPrimitive.isString) continue
+            val id = idPrimitive.content
+            if (id.isBlank()) continue
+            val slug = OpenAiModelId(id)
+            if (seen.add(slug)) {
+                add(ModelInfo(slug = slug, displayName = id))
+            }
+        }
+    }
+    return ModelsResponse(models = models)
 }
 
 internal fun parseRetryAfterHeader(rawHeader: String?): OpenAiRetryAfter? {

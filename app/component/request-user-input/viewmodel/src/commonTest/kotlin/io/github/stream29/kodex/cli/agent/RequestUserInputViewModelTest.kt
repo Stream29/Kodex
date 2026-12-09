@@ -8,6 +8,9 @@ import io.github.stream29.kodex.app.agent.contract.RequestUserInputDraftAnswer
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputSubmissionState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
+import io.github.stream29.kodex.app.agent.contract.freeFormText
+import io.github.stream29.kodex.app.agent.contract.isOptionSelected
+import io.github.stream29.kodex.app.agent.contract.isOtherSelected
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
@@ -301,6 +304,106 @@ val requestUserInputViewModelTest by testSuite {
             assertIs<RequestUserInputState.Idle>(model.state.value)
             model.submit(AskId(1), 0)
             assertTrue(ports.order.isEmpty())
+            model.close()
+        }
+    }
+
+    test("multi-select toggles declared options and Other and submits in option order") {
+        runTest {
+            val request = AskUserEntry(
+                askId = AskId(7),
+                questions = RequestUserInputArgs(
+                    listOf(
+                        RequestUserInputQuestion(
+                            id = "targets",
+                            header = "Targets",
+                            question = "Which targets should be built?",
+                            isOther = true,
+                            isMultiSelect = true,
+                            options = listOf(
+                                RequestUserInputQuestionOption("JVM", "Build JVM target"),
+                                RequestUserInputQuestionOption("Wasm", "Build WasmJs target"),
+                                RequestUserInputQuestionOption("Native", "Build Native target"),
+                            ),
+                        ),
+                    ),
+                ),
+                createdAt = Instant.fromEpochMilliseconds(1000),
+            )
+            val ports = RequestPorts(request)
+            val model = createRequestUserInputViewModel(ports, backgroundScope)
+            runCurrent()
+
+            assertFalse(model.pending().canSubmit)
+            assertFalse(model.updateFreeForm(request.askId, "targets", "cannot write before selecting Other"))
+
+            // Select Native then JVM (reverse order), then toggle Native off and back on.
+            assertTrue(model.selectOption(request.askId, "targets", "Native"))
+            assertTrue(model.selectOption(request.askId, "targets", "JVM"))
+            val twoSelected = model.pending()
+            assertTrue(twoSelected.canSubmit)
+            val draft = twoSelected.answers["targets"]
+            assertTrue(draft.isOptionSelected("JVM"))
+            assertTrue(draft.isOptionSelected("Native"))
+            assertFalse(draft.isOptionSelected("Wasm"))
+            assertFalse(draft.isOtherSelected)
+
+            // Toggle Other on: blank Other text blocks submit until filled or toggled off.
+            assertTrue(model.selectOther(request.askId, "targets"))
+            assertTrue(model.pending().answers["targets"].isOtherSelected)
+            assertFalse(model.pending().canSubmit)
+            assertTrue(model.updateFreeForm(request.askId, "targets", "  Custom target  "))
+            assertEquals("  Custom target  ", model.pending().answers["targets"].freeFormText)
+            assertTrue(model.pending().canSubmit)
+
+            // Submit preserves declaration order (JVM, Native) followed by trimmed user_note.
+            model.submit(request.askId, model.pending().revision)
+            val (submittedAskId, response) = ports.submitted.single()
+            assertEquals(request.askId, submittedAskId)
+            assertEquals(
+                listOf("JVM", "Native", "user_note: Custom target"),
+                response.answers.getValue("targets").answers,
+            )
+            assertIs<RequestUserInputState.Idle>(model.state.value)
+            model.close()
+        }
+    }
+
+    test("multi-select deselecting all options and Other disables submit") {
+        runTest {
+            val request = AskUserEntry(
+                askId = AskId(8),
+                questions = RequestUserInputArgs(
+                    listOf(
+                        RequestUserInputQuestion(
+                            id = "checks",
+                            header = "Checks",
+                            question = "Pick checks",
+                            isMultiSelect = true,
+                            options = listOf(
+                                RequestUserInputQuestionOption("Lint", "Run linter"),
+                                RequestUserInputQuestionOption("Test", "Run tests"),
+                            ),
+                        ),
+                    ),
+                ),
+                createdAt = Instant.fromEpochMilliseconds(1000),
+            )
+            val ports = RequestPorts(request)
+            val model = createRequestUserInputViewModel(ports, backgroundScope)
+            runCurrent()
+
+            assertTrue(model.selectOption(request.askId, "checks", "Lint"))
+            assertTrue(model.pending().canSubmit)
+            assertTrue(model.selectOther(request.askId, "checks"))
+            assertFalse(model.pending().canSubmit)
+            // Toggle Other back off while Lint is still selected -> submittable again.
+            assertTrue(model.selectOther(request.askId, "checks"))
+            assertTrue(model.pending().canSubmit)
+            // Toggle Lint off -> nothing selected -> not submittable.
+            assertTrue(model.selectOption(request.askId, "checks", "Lint"))
+            assertFalse(model.pending().canSubmit)
+            assertTrue(model.pending().answers.isEmpty())
             model.close()
         }
     }

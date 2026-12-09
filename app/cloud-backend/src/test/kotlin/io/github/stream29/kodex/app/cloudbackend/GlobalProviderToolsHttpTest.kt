@@ -34,8 +34,8 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
         val calls = ConcurrentLinkedQueue<String>()
         val nonces = ConcurrentHashMap.newKeySet<String>()
         val provider = object : GlobalProviderTools {
-            override suspend fun runGlobalWebSearch(commands: SearchCommands, model: String?): SearchResponse {
-                calls += "search:${commands.searchQuery?.single()?.q}:$model"
+            override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse {
+                calls += "search:${commands.searchQuery?.single()?.q}"
                 return SearchResponse(output = "search result")
             }
 
@@ -72,11 +72,11 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
                             ) { registerGlobalProviderTools(provider) }
                         }
                     }
-                    for ((token, model) in listOf("operator" to null, "cli" to "custom", "browser-fixture" to null)) {
+                    for (token in listOf("operator", "cli", "browser-fixture")) {
                         withBearerBusinessHttpClient("http://localhost", token, { configure -> createClient { configure(this) } }) { http ->
                             val global = httpGlobalBusiness(http, httpOAuthAttemptBusiness(http))
                             assertEquals(SearchResponse(output = "search result"),
-                                global.runGlobalWebSearch(SearchCommands(searchQuery = listOf(SearchQuery(q = "Kotlin"))), model))
+                                global.runGlobalWebSearch(SearchCommands(searchQuery = listOf(SearchQuery(q = "Kotlin")))))
                             assertEquals(GeneratedImagePayload(base64 = "AQID"),
                                 global.generateGlobalImage(ImageGenToolArguments(prompt = "landscape")))
                         }
@@ -89,8 +89,8 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
                     }
                     assertEquals(6, nonces.size)
                     assertEquals(listOf(
-                        "search:Kotlin:null", "image:landscape", "search:Kotlin:custom", "image:landscape",
-                        "search:Kotlin:null", "image:landscape",
+                        "search:Kotlin", "image:landscape", "search:Kotlin", "image:landscape",
+                        "search:Kotlin", "image:landscape",
                     ), calls.toList())
                 }
             } finally {

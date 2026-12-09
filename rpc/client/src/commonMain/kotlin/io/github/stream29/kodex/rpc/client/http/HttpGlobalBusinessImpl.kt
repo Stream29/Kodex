@@ -1,14 +1,21 @@
 package io.github.stream29.kodex.rpc.client.http
 
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
-import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
-
-import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
+import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
@@ -52,31 +59,51 @@ private class HttpGlobalBusiness(
     override fun getSettingsFlow() = watch(G.getSettingsFlow)
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
         call(G.compareAndSetSettings, B.CompareAndSet(expect, update))
-    override suspend fun getModels() = call(G.getModels)
-    override fun getModelsFlow() = watch(G.getModelsFlow)
-    override suspend fun getModelCatalogStatus() = call(G.getModelCatalogStatus)
-    override suspend fun refreshModelCatalog() = call(G.refreshModelCatalog)
 
-    override suspend fun getAuthentication() = call(G.getAuthentication)
-    override fun getAuthenticationFlow() = watch(G.getAuthenticationFlow)
-    override suspend fun getAccountUsage() = call(G.getAccountUsage)
-    override fun getAccountUsageFlow() = watch(G.getAccountUsageFlow)
-    override suspend fun refreshAccountUsage() = call(G.refreshAccountUsage)
-    override suspend fun consumeUsageReset(creditId: String) = call(G.consumeUsageReset, B.ConsumeReset(creditId))
+    override suspend fun listProviders(): List<ProviderSummary> = call(G.listProviders)
+    override fun getProvidersFlow(): Flow<List<ProviderSummary>> = watch(G.getProvidersFlow)
+    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+        call(G.upsertCodexApiProvider, request)
+    override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
+        call(G.updateProvider, request)
+    override suspend fun deleteProvider(providerId: String): Boolean =
+        call(G.deleteProvider, B.ProviderId(providerId))
+    override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
+        call(G.testProviderConnection, B.ProviderId(providerId))
+    override suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> = call(G.getProviderCatalogs)
+    override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> = watch(G.getProviderCatalogsFlow)
+    override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
+        call(G.refreshProviderModelCatalog, B.ProviderId(providerId))
+    override suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
+        http.unary(G.getProviderAccountUsage, P.Provider(providerId), Unit)
+    override fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
+        http.snapshots(G.getProviderAccountUsageFlow, P.Provider(providerId), Unit)
+    override suspend fun refreshProviderAccountUsage(providerId: String) =
+        http.unary(G.refreshProviderAccountUsage, P.Provider(providerId), Unit)
+    override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
+        http.unary(G.consumeProviderUsageReset, P.Provider(providerId), B.ConsumeReset(creditId))
+
+    override suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary> = call(G.listAcpEnvironments)
+    override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = call(G.listAcpClientConfigs)
+    override suspend fun upsertAcpClientConfig(
+        id: String?,
+        name: String,
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        defaults: Map<String, String>,
+    ): AcpClientConfig = call(G.upsertAcpClientConfig, B.UpsertAcpClientConfig(id, name, environmentId, command, args, defaults))
+    override suspend fun deleteAcpClientConfig(id: String): Boolean =
+        call(G.deleteAcpClientConfig, B.DeleteAcpClientConfig(id))
+    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig =
+        call(G.probeAcpClientConfigOptions, B.ProbeAcpClientConfig(id, cwd))
+
     override suspend fun startOAuthAttempt(target: OAuthTarget) = oauth.startOAuthAttempt(target)
     override suspend fun getOAuthAttempt(ref: AttemptRef) = oauth.getOAuthAttempt(ref)
     override fun observeOAuthAttempt(ref: AttemptRef) = oauth.observeOAuthAttempt(ref)
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauth.releasePendingOAuthAttempt(ref)
     override suspend fun cancelOAuthAttempt(ref: AttemptRef) = oauth.cancelOAuthAttempt(ref)
     override suspend fun reportFrontendError(message: String?) = call(G.reportFrontendError, B.FrontendError(message))
-    override suspend fun removeAuthentication(credentialId: String) =
-        call(G.removeAuthentication, B.RemoveAuthentication(credentialId))
-    override suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary> =
-        call(G.listOpenAiCredentials)
-    override fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> =
-        watch(G.getOpenAiCredentialsFlow)
-    override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
-        call(G.renameOpenAiCredential, B.RenameOpenAiCredential(id, label))
 
     override suspend fun getMcpServers() = call(G.getMcpServers)
     override fun getMcpServersFlow() = watch(G.getMcpServersFlow)
@@ -112,8 +139,13 @@ private class HttpGlobalBusiness(
     override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String) =
         call(G.listSessionsInGroup, B.SessionGroupQuery(cwd, includeArchived, limit, environmentId))
     override suspend fun isRootAgent(agentId: AgentId) = http.unary(G.isRootAgent, P.Agent(agentId), Unit)
-    override suspend fun createSession(cwd: String, environmentId: String) =
-        call(G.createSession, B.CreateSession(cwd, environmentId))
+    override suspend fun createSession(
+        cwd: String,
+        environmentId: String,
+        providerId: String?,
+        acpClientConfigId: String?,
+        acpConfigOverrides: Map<String, String>,
+    ) = call(G.createSession, B.CreateSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides))
     override suspend fun spawnSession(request: SessionSpawnRequest) = call(G.spawnSession, request)
 
     override suspend fun queryAgentSql(sql: String) = call(G.queryAgentSql, B.QuerySql(sql))
@@ -121,10 +153,6 @@ private class HttpGlobalBusiness(
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String) =
         http.unary(G.createSchedule, P.Agent(agentId), B.CreateSchedule(trigger, description))
     override suspend fun listSchedules(agentId: AgentId) = http.unary(G.listSchedules, P.Agent(agentId), Unit)
-    override suspend fun createAcpSessionSchedule(acpSessionId: AcpSessionId, trigger: ScheduleTriggerSpec, description: String) =
-        http.unary(G.createAcpSessionSchedule, P.AcpSession(acpSessionId), B.CreateSchedule(trigger, description))
-    override suspend fun listAcpSessionSchedules(acpSessionId: AcpSessionId) =
-        http.unary(G.listAcpSessionSchedules, P.AcpSession(acpSessionId), Unit)
     override suspend fun deleteSchedule(scheduleId: Long) = call(G.deleteSchedule, B.DeleteSchedule(scheduleId))
     override suspend fun listAllSchedules() = call(G.listAllSchedules)
     override fun getSchedulesFlow() = watch(G.getSchedule)
@@ -140,16 +168,12 @@ private class HttpGlobalBusiness(
 
     override suspend fun spawnEnvironmentTerminal(request: EnvironmentTerminalSpawnRequest) =
         call(G.spawnEnvironmentTerminal, request)
-
     override suspend fun listEnvironmentTerminals(environmentName: String?, agentId: AgentId?) =
         call(G.listEnvironmentTerminals, B.EnvironmentTerminalList(environmentName, agentId))
-
     override fun listEnvironmentTerminalsFlow(environmentName: String?, agentId: AgentId?) =
         http.snapshots(G.listEnvironmentTerminalsFlow, Unit, B.EnvironmentTerminalList(environmentName, agentId))
-
     override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef) =
         http.unary(G.getEnvironmentTerminalDetails, P.Terminal(ref), Unit)
-
     override suspend fun readEnvironmentTerminalOutput(
         ref: EnvironmentTerminalRef,
         offset: ULong,
@@ -159,7 +183,6 @@ private class HttpGlobalBusiness(
         P.Terminal(ref),
         B.EnvironmentTerminalRead(offset, limit),
     )
-
     override fun followEnvironmentTerminalOutput(
         ref: EnvironmentTerminalRef,
         offset: ULong,
@@ -171,21 +194,16 @@ private class HttpGlobalBusiness(
         emit(chunk)
         chunk.status == EnvironmentTerminalStatus.Running || chunk.nextOffset < chunk.totalByteCount
     }
-
     override suspend fun writeEnvironmentTerminal(
         ref: EnvironmentTerminalRef,
         request: EnvironmentTerminalWriteRequest,
     ): EnvironmentTerminalOutputResult = http.unary(G.writeEnvironmentTerminal, P.Terminal(ref), request)
-
     override fun awaitEvents(request: AwaitEventsRequest): Flow<AwaitEventsResult> =
         http.snapshots(G.awaitEvents, Unit, request)
-
     override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
         http.unary(G.killEnvironmentTerminal, P.Terminal(ref), Unit)
-
-    override suspend fun runGlobalWebSearch(commands: SearchCommands, model: String?) =
-        call(G.runGlobalWebSearch, B.GlobalWebSearch(commands, model))
-
+    override suspend fun runGlobalWebSearch(commands: SearchCommands) =
+        call(G.runGlobalWebSearch, B.GlobalWebSearch(commands))
     override suspend fun generateGlobalImage(arguments: ImageGenToolArguments) =
         call(G.generateGlobalImage, B.GenerateImage(arguments))
 }

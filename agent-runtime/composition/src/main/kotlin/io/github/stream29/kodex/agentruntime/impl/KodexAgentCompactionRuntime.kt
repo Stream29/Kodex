@@ -13,6 +13,8 @@ import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -30,6 +32,7 @@ import kotlinx.coroutines.withContext
 internal class KodexAgentCompactionRuntime(
     private val delegate: KodexAgentState,
     private val modelCatalog: OpenAiModelCatalogStore,
+    private val modelResolver: ((providerId: String?, model: OpenAiModelId) -> ModelInfo)? = null,
     private val logger: KLogger,
 ) : ResumableAgentLayer, KodexAgentState by delegate {
 
@@ -244,15 +247,17 @@ internal class KodexAgentCompactionRuntime(
     }
 
     private suspend fun shouldAutoCompact(): Boolean =
-        tokensUntilCompaction(modelCatalog) == 0L
+        delegate.isAutoCompactionEnabled() && tokensUntilCompaction(modelCatalog, modelResolver) == 0L
 }
 
 internal fun KodexAgentState.compactionRuntime(
     modelCatalog: OpenAiModelCatalogStore,
+    modelResolver: ((providerId: String?, model: OpenAiModelId) -> ModelInfo)? = null,
     logger: KLogger,
 ): KodexAgentCompactionRuntime = KodexAgentCompactionRuntime(
     delegate = this,
     modelCatalog = modelCatalog,
+    modelResolver = modelResolver,
     logger = logger,
 )
 

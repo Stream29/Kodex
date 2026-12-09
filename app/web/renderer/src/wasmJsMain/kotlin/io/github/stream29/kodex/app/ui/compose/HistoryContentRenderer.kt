@@ -12,12 +12,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -40,6 +37,14 @@ import kotlin.time.Duration
 internal val LocalSuppressAssistantHeading = staticCompositionLocalOf { false }
 internal val LocalInsideGroupHeading = staticCompositionLocalOf { false }
 internal val LocalInsideReasoningHeading = staticCompositionLocalOf { false }
+
+internal enum class HistoryFrameKind { Default, WorkGroup, Reasoning }
+
+internal class HistoryFrameState {
+    var kind: HistoryFrameKind = HistoryFrameKind.Default
+}
+
+internal val LocalHistoryFrameState = compositionLocalOf<HistoryFrameState?> { null }
 
 internal fun Duration.formatWebDuration(): String {
     if (isInfinite()) return toString()
@@ -95,7 +100,12 @@ private class ComposeHistoryContentRenderer(
     private val elapsed: State<Duration?>, private val expansion: State<Boolean?>,
     private val toggle: State<(() -> Unit)?>,
 ) : HistoryContentRenderer {
-    @Composable override fun Frame(content: @Composable () -> Unit) { Column(Modifier.fillMaxWidth()) { content() } }
+    @Composable override fun Frame(content: @Composable () -> Unit) {
+        val frameState = remember { HistoryFrameState() }
+        CompositionLocalProvider(LocalHistoryFrameState provides frameState) {
+            Column(Modifier.fillMaxWidth()) { content() }
+        }
+    }
     @Composable override fun Row(row: RequestUserInputHistoryRowModel) { rememberComposeHistoryFormRenderer().Row(row) }
     @Composable override fun Heading(value: String, style: HistoryTextStyle) {
         if (value == "Assistant" && LocalSuppressAssistantHeading.current) return
@@ -148,7 +158,11 @@ private class ComposeHistoryContentRenderer(
         }
     }
     @Composable override fun Text(value: String, style: HistoryTextStyle) {
-        HistoryPlainText(value, style, modifier = Modifier.padding(horizontal = 8.dp))
+        if (LocalHistoryFrameState.current?.kind == HistoryFrameKind.Reasoning) {
+            HistoryReasoningDetail(value)
+        } else {
+            HistoryPlainText(value, style, modifier = Modifier.padding(horizontal = 8.dp))
+        }
     }
     @Composable override fun AssistantText(value: String) {
         Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
@@ -230,12 +244,12 @@ private class ComposeHistoryContentRenderer(
         val expanded = expansion.value ?: localExpanded
         val colors = MaterialTheme.colorScheme
         val color = when (status) {
-            "failed" -> colors.error
+            "failed", "error" -> colors.error
             "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
             else -> colors.onSurface
         }
         val elapsedColor = when (status) {
-            "failed" -> colors.error
+            "failed", "error" -> colors.error
             "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
             else -> colors.onSurfaceVariant
         }
@@ -274,25 +288,17 @@ private class ComposeHistoryContentRenderer(
                 }
             }
             if (expanded) {
-                val guideColor = colors.outlineVariant
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .drawBehind {
-                            val strokeW = 2.dp.toPx()
-                            val x = 15.dp.toPx()
-                            val topY = 4.dp.toPx()
-                            val h = (size.height - topY - 2.dp.toPx()).coerceAtLeast(0f)
-                            if (h > 0f) {
-                                drawRoundRect(
-                                    color = guideColor,
-                                    topLeft = Offset(x, topY),
-                                    size = Size(strokeW, h),
-                                    cornerRadius = CornerRadius(1.dp.toPx()),
-                                )
-                            }
-                        }
-                        .padding(start = 29.dp, end = 8.dp, top = 2.dp),
+                        .historyVerticalGuideLine(
+                            color = colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
+                            xOffset = 15.dp,
+                            topInset = 2.dp,
+                            bottomInset = 2.dp,
+                        )
+                        .padding(start = 26.dp, end = 8.dp, top = 2.dp, bottom = 0.dp)
+                        .testTag("history-tool-detail-guide"),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     content()

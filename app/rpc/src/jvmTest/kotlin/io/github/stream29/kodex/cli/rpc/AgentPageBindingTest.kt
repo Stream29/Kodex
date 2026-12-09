@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.rpc
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
@@ -11,6 +12,8 @@ import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
@@ -23,11 +26,14 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.io.files.Path
+import kotlinx.rpc.RpcCall
+import kotlinx.rpc.RpcClient
 import kotlin.test.*
 
 val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("same Session children retain isolated settings, ask IDs, draft receipts and Stop") {
-        frontend(response = { awaitCancellation() }) {
+        var respondImmediately = false
+        frontend(response = { if (respondImmediately) answer() else awaitCancellation() }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val spawned = services.global.spawnSession(SessionSpawnRequest(
                 launchDirectory = "", workingDirectory = home.toString(), environmentId = "test-daemon",
@@ -68,14 +74,27 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 SystemCoroutineFileSystem.createDirectories(cwdBPath)
                 val cwdA = SystemCoroutineFileSystem.resolve(cwdAPath).toString()
                 val cwdB = SystemCoroutineFileSystem.resolve(cwdBPath).toString()
-                b.updateWorkingDirectory(cwdB)
-                assertTrue(settings.tryUpdateConfiguration(
-                    oldSettings.revision, oldSettings.configuration.copy(workingDirectory = cwdA, model = OpenAiModelId("child-a")),
-                ))
+                val oldRunner = assertIs<AgentRunnerSettings.Responses>(oldSettings.settings.runner)
+                respondImmediately = true
+                try {
+                    assertIs<ReconfigureAgentExecutionResult.Updated>(
+                        settings.tryReconfigureExecution(
+                            oldSettings.revision,
+                            ReconfigureAgentExecutionRequest(
+                                targetEnvironmentId = oldSettings.settings.environmentId,
+                                targetCwd = cwdA,
+                                targetRunner = oldRunner.copy(model = OpenAiModelId("child-a")),
+                            ),
+                        ),
+                    )
+                } finally {
+                    respondImmediately = false
+                }
                 a.settings.first { it.cwd == cwdA }
-                b.settings.first { it.cwd == cwdB }
-                assertEquals(OpenAiModelId("child-a"), a.settings.value.model)
-                assertNotEquals(a.settings.value.model, b.settings.value.model)
+                val aRunner = assertIs<AgentRunnerSettings.Responses>(a.settings.value.runner)
+                val bRunner = assertIs<AgentRunnerSettings.Responses>(b.settings.value.runner)
+                assertEquals(OpenAiModelId("child-a"), aRunner.model)
+                assertNotEquals(aRunner.model, bRunner.model)
                 assertEquals(SystemCoroutineFileSystem.resolve(home).toString(), rootAgent.settings.value.cwd)
                 b.composer.update("keep B")
                 rootAgent.composer.update("keep root")
@@ -92,10 +111,23 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 a.requestUserInput.state.first { it == RequestUserInputState.Idle }
                 val bStorage = b.binding.storage
                 assertNull(bStorage.getAskUsersAt(b.latestIndex.value).single().answer)
+                val pendingB = b.requestUserInput.state.filterIsInstance<RequestUserInputState.Pending>().first()
+                assertTrue(b.requestUserInput.updateFreeForm(pendingB.askId, "q", "Only B"))
+                val editedB = assertIs<RequestUserInputState.Pending>(b.requestUserInput.state.value)
+                b.requestUserInput.submit(editedB.askId, editedB.revision)
+                b.requestUserInput.state.first { it == RequestUserInputState.Idle }
                 a.cancel()
                 a.running.first { !it }
                 b.cancel()
                 b.running.first { !it }
+                respondImmediately = true
+                try {
+                    b.updateWorkingDirectory(cwdB)
+                } finally {
+                    respondImmediately = false
+                }
+                b.settings.first { it.cwd == cwdB }
+                assertEquals(cwdA, a.settings.value.cwd)
                 val oldA = a.composer.update("send to A")
                 assertNotEquals(a.composer.state.value.ownerId, b.composer.state.value.ownerId)
                 assertNotEquals(rootAgent.composer.state.value.ownerId, a.composer.state.value.ownerId)
@@ -113,9 +145,18 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertTrue(services.runtime.getFirstCommitsIn(bid, bNonce, 0, Int.MAX_VALUE, setOf(AgentCommitType.UserMessage))
                     .none { it.commit.toString().contains("send to A") })
                 val snapshot = settings.state.value as? SessionSettingsDataState.Available
-                if (snapshot != null) assertFalse(settings.tryUpdateConfiguration(
-                    snapshot.snapshot.revision, snapshot.snapshot.configuration.copy(workingDirectory = cwdB),
-                ))
+                if (snapshot != null) {
+                    assertIs<ReconfigureAgentExecutionResult.Rejected>(
+                        settings.tryReconfigureExecution(
+                            snapshot.snapshot.revision,
+                            ReconfigureAgentExecutionRequest(
+                                targetEnvironmentId = snapshot.snapshot.settings.environmentId,
+                                targetCwd = cwdB,
+                                targetRunner = snapshot.snapshot.settings.runner,
+                            ),
+                        ),
+                    )
+                }
                 assertEquals(cwdA, a.settings.value.cwd)
                 services.runtime.cancelRunningTurn(aid)
                 a.running.first { !it }
@@ -133,6 +174,56 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 settings.close()
                 application.closeTab(bTab)
                 application.closeTab(aTab)
+                owner.coroutineContext[Job]?.cancelAndJoin()
+            }
+        }
+    }
+
+    test("all manual session rename paths route through renameSession rather than compareAndSetSettings") {
+        val renameCalls = mutableListOf<String>()
+        var casCalls = 0
+        frontend(decorate = { delegate ->
+            object : RpcClient by delegate {
+                override suspend fun <T> call(call: RpcCall): T {
+                    when (call.callableName) {
+                        "renameSession" -> renameCalls += call.callableName
+                        "compareAndSetSettings" -> casCalls += 1
+                    }
+                    return delegate.call(call)
+                }
+            }
+        }) {
+            SystemCoroutineFileSystem.createDirectories(home)
+            val rootId = services.global.createSession(home.toString())
+            val session = views.open(rootId)
+            val agent = assertIs<RpcAgentViewModel>(session.rootAgent.value)
+            val owner = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
+            val source = RpcSessionSettingsSource(agent, owner, { true }, canRenameSession = true)
+            val catalog = RpcApplicationSessionCatalog(
+                services = services,
+                views = views,
+                reads = RpcCatalogReads(owner, services.global, global.environments),
+            )
+            try {
+                session.rename("Renamed via Session")
+                session.name.first { it == "Renamed via Session" }
+
+                agent.rename("Renamed via Agent")
+                agent.settings.first { it.name == "Renamed via Agent" }
+
+                val snap = source.state.filterIsInstance<SessionSettingsDataState.Available>()
+                    .first { it.snapshot.sessionName == "Renamed via Agent" }.snapshot
+                assertTrue(source.tryRenameSession(snap.revision, "Renamed via Settings"))
+                agent.settings.first { it.name == "Renamed via Settings" }
+
+                catalog.rename(rootId, "Renamed via Catalog")
+                agent.settings.first { it.name == "Renamed via Catalog" }
+
+                assertEquals(4, renameCalls.size)
+                assertEquals(0, casCalls)
+            } finally {
+                source.close()
+                views.release(session)
                 owner.coroutineContext[Job]?.cancelAndJoin()
             }
         }

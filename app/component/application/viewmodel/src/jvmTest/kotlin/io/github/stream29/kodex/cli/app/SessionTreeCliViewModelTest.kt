@@ -38,11 +38,11 @@ val sessionTreeCliViewModelTest by testSuite {
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 catalog.setShowArchived(true)
                 catalog.state.first { it.pages[key]?.entries?.size == 1 }
-                catalog.setArchived(row.ref, true)
+                catalog.setArchived(row.rootAgentId, true)
                 val archived = catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.archived == true }
                     .pages.getValue(key).entries.single()
                 vm.openNewSession()
-                catalog.open(archived.ref)
+                catalog.open(archived.rootAgentId)
                 assertSame(session, vm.navigation.value.selectedSession)
                 catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.archived == false }
                 assertSame(catalog, vm.sessionCatalog)
@@ -85,7 +85,7 @@ val sessionTreeCliViewModelTest by testSuite {
                 val cwd = session.settings.value.cwd
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
-                catalog.open(row.ref)
+                catalog.open(row.rootAgentId)
                 assertSame(session, vm.navigation.value.selectedSession)
                 assertSame(catalog, vm.sessionCatalog)
                 assertSame(popup, vm.popup.value)
@@ -97,7 +97,7 @@ val sessionTreeCliViewModelTest by testSuite {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val target = vm.submitTestSession()
-            val settings = vm.openSettingsPopup(target, SettingsPage.OpenAi)
+            val settings = vm.openSettingsPopup(target, SettingsPage.Providers)
             val login = vm.openLoginPopup(settings)
             assertSame(settings, login.returnTo)
             assertTrue(vm.dismissPopup(login))

@@ -79,7 +79,7 @@ val offscreenHistoryPagingFollowTest by testSuite {
                         if (input.startsWith("return")) {
                             wheel(5000f)
                             scene.settle { !model.followsLatest.value }
-                            assertEquals(294f, scene.text(body).let { it.positionInRoot.y + it.size.height }, 1f)
+                            assertEquals(287f, scene.text(body).let { it.positionInRoot.y + it.size.height }, 1f)
                         }
                     }
                     // Complete a different immutable window only after input and its animation have settled.

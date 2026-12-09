@@ -10,12 +10,7 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
-import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
-import io.github.stream29.kodex.cli.app.ApplicationAcpTabMenuTarget
-import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
-import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
 import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
@@ -32,7 +27,6 @@ public actual fun MosaicApplicationTabBar(
     columns: Int,
     onOperationFailure: (Throwable) -> Unit,
     onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
-    onOpenAcpTabMenu: (ApplicationAcpTabMenuTarget) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val report by rememberUpdatedState(onOperationFailure)
@@ -58,7 +52,6 @@ public actual fun MosaicApplicationTabBar(
                     try {
                         when (target) {
                             is ApplicationTab.BuiltInAgent -> viewModel.selectTab(target.tab)
-                            is ApplicationTab.AcpSession -> viewModel.selectAcpTab(target.tab)
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -73,7 +66,6 @@ public actual fun MosaicApplicationTabBar(
             when (val target = targetFor(request.identity)) {
                 is ApplicationTab.BuiltInAgent ->
                     onOpenTabMenu(ApplicationTabMenuTarget(target.tab, request.label, request.placement))
-                is ApplicationTab.AcpSession -> onOpenAcpTabMenu(ApplicationAcpTabMenuTarget(target.tab, request.label, request.placement))
                 null -> Unit
             }
         },

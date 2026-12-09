@@ -1,9 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
-import io.github.stream29.kodex.acp.contract.AcpSessionSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -36,59 +33,6 @@ public actual fun applicationTabMenuEntries(
     ApplicationMenuEntry.Action("close-and-archive", "Archive Session and close tab", onClick = onCloseAndArchive),
     ApplicationMenuEntry.Action("delete", "Delete Session", onClick = onDelete),
 )
-
-public actual fun applicationAcpTabMenuEntries(
-    sessionId: AcpSessionId, summary: AcpSessionSummary?,
-    onRename: () -> Unit, onClose: () -> Unit, onCloseAndArchive: () -> Unit,
-    onUnarchive: () -> Unit, onDelete: () -> Unit,
-): List<ApplicationMenuEntry> = buildList {
-    val title = summary?.title?.takeIf { it.isNotBlank() } ?: "Session ${sessionId.value}"
-    add(ApplicationMenuEntry.Information("acp-session-title-information", listOf(title, "ACP Session #${sessionId.value}")))
-    if (summary != null) {
-        val zone = TimeZone.currentSystemDefault()
-        add(ApplicationMenuEntry.Information("acp-session-meta-information", buildList {
-            if (summary.environmentName.isNotBlank()) add("Environment: ${summary.environmentName}")
-            when {
-                summary.awaitingRecovery -> add("Status: Awaiting recovery")
-                summary.state == AcpSessionStateValue.Stopped -> add("Status: Stopped")
-            }
-            add("Created at: ${formatPopupTimestamp(summary.createdAt, zone)}")
-            add("Updated at: ${formatPopupTimestamp(summary.updatedAt, zone)}")
-        }))
-    }
-    add(ApplicationMenuEntry.Action("rename", "Rename Session", summary != null, onRename))
-    add(ApplicationMenuEntry.Action("close", "Close ACP tab", onClick = onClose))
-    if (summary?.archived == true) {
-        add(ApplicationMenuEntry.Action("unarchive", "Unarchive Session", onClick = onUnarchive))
-    } else {
-        add(ApplicationMenuEntry.Action("close-and-archive", "Archive Session and close tab", summary != null, onCloseAndArchive))
-    }
-    val canDelete = summary != null && summary.state !is AcpSessionStateValue.Running && summary.state != AcpSessionStateValue.Attaching
-    add(ApplicationMenuEntry.Action("delete", "Delete Session", canDelete, onDelete))
-}
-
-@Composable
-internal fun ApplicationAcpTabMenuContent(
-    opening: ApplicationAcpTabMenuTarget?,
-    targetIsOpen: Boolean,
-    renderer: ApplicationMenuRenderer,
-    onDismiss: () -> Unit,
-    onClose: () -> Unit,
-    onCloseAndArchive: () -> Unit,
-    onUnarchive: () -> Unit,
-    onRename: () -> Unit,
-    onDelete: () -> Unit,
-) {
-    val current = opening ?: return
-    val valid = targetIsOpen && renderer.isTabPlaced(current.placement)
-    LaunchedEffect(current, valid) { if (!valid) onDismiss() }
-    if (!valid) return
-    val summary = current.target.state.collectAsState().value.session
-    val entries = applicationAcpTabMenuEntries(
-        current.target.sessionId, summary, onRename, onClose, onCloseAndArchive, onUnarchive, onDelete,
-    )
-    key(current) { renderer.Tab(current.placement, entries, onDismiss) }
-}
 
 public actual fun applicationHistoryMenuEntries(
     messageIndex: Int?, timestamp: String?, onRevert: () -> Unit, onFork: (() -> Unit)?,

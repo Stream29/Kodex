@@ -326,8 +326,8 @@ internal class FrontendHttpFixture(
             boundInvocation.set(body.source.invocationId)
             SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
         }
-        unary(GlobalBusinessRoutes.getModels) { _, _ -> emptyList() }
-        stream(GlobalBusinessRoutes.getModelsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
+        unary(GlobalBusinessRoutes.getProviderCatalogs) { _, _ -> emptyList() }
+        stream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
         unary(GlobalBusinessRoutes.getMcpServers) { _, _ -> emptyList() }
         val sql = PostgresBackendAgentSqlService(database, database.ioDispatcher)
         unary(GlobalBusinessRoutes.queryAgentSql) { _, input ->

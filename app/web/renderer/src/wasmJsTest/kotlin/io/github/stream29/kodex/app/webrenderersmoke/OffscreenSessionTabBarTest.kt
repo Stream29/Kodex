@@ -85,8 +85,8 @@ val offscreenSessionTabBarTest by testSuite {
             val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
             assertTrue(assertNotNull(scene.text(tab.label).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
             val style = layouts.single().layoutInput.style
-            assertEquals(14.sp, style.fontSize)
-            assertEquals(20.sp, style.lineHeight)
+            assertEquals(13.sp, style.fontSize)
+            assertEquals(18.sp, style.lineHeight)
             assertEquals(androidx.compose.ui.text.font.FontWeight.Medium, style.fontWeight)
         } finally { scene.close() }
     } }

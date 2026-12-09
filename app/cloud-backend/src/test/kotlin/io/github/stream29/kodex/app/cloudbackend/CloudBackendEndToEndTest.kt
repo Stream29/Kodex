@@ -510,7 +510,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                                 val firstModelsSnapshot = CompletableDeferred<Unit>()
                                                 val browserSseFailure = async {
                                                     try {
-                                                        browserGlobal.getModelsFlow().collect {
+                                                        browserGlobal.getProviderCatalogsFlow().collect {
                                                             firstModelsSnapshot.complete(Unit)
                                                         }
                                                         null

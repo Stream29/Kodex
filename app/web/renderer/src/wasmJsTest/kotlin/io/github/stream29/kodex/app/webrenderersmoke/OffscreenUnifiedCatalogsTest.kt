@@ -8,13 +8,16 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.ui.compose.ComposeTasksCatalog
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionGroupsRenderer
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,19 +26,19 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 
 val offscreenUnifiedCatalogsTest by testSuite {
-    val builtIn = SessionRef.BuiltIn(AgentId(31))
-    val acp = SessionRef.Acp(AcpSessionId(31))
+    val builtIn = AgentId(31)
+    val acp = AgentId(30)
     for (tasks in listOf(false, true)) {
-        test("${if (tasks) "Tasks" else "Sessions"} has orthogonal filters and routes same-number refs independently") { offscreenTest {
+        test("${if (tasks) "Tasks" else "Sessions"} has orthogonal filters and routes unified sessions with ACP badge") { offscreenTest {
             val entries = listOf(
-                unifiedFixtureEntry(acp, "Review pending", TaskSessionStatus.AwaitingReply, running = true, online = false),
+                unifiedFixtureEntry(acp, "Review pending", TaskSessionStatus.AwaitingReply, running = true, online = false, runnerKind = SessionRunnerKind.Acp),
                 unifiedFixtureEntry(builtIn, "Run build", TaskSessionStatus.Running, updatedMinutesAgo = 5),
-                unifiedFixtureEntry(SessionRef.BuiltIn(AgentId(32)), "Wait for build", TaskSessionStatus.AwaitingEvent),
-                unifiedFixtureEntry(SessionRef.BuiltIn(AgentId(33)), "Read notes", TaskSessionStatus.Idle),
-                unifiedFixtureEntry(SessionRef.BuiltIn(AgentId(34)), "Retired build", TaskSessionStatus.Idle, archived = true),
-                unifiedFixtureEntry(SessionRef.BuiltIn(AgentId(35)), "Daily build", TaskSessionStatus.Idle, scheduled = true),
-                unifiedFixtureEntry(SessionRef.Acp(AcpSessionId(36)), "Retired reminder", TaskSessionStatus.Idle,
-                    archived = true, scheduled = true),
+                unifiedFixtureEntry(AgentId(32), "Wait for build", TaskSessionStatus.AwaitingEvent),
+                unifiedFixtureEntry(AgentId(33), "Read notes", TaskSessionStatus.Idle),
+                unifiedFixtureEntry(AgentId(34), "Retired build", TaskSessionStatus.Idle, archived = true),
+                unifiedFixtureEntry(AgentId(35), "Daily build", TaskSessionStatus.Idle, scheduled = true),
+                unifiedFixtureEntry(AgentId(36), "Retired reminder", TaskSessionStatus.Idle,
+                    archived = true, scheduled = true, runnerKind = SessionRunnerKind.Acp),
             )
             val fixture = UnifiedCatalogFixture(entries)
             val scope = CoroutineScope(currentCoroutineContext())
@@ -49,7 +52,8 @@ val offscreenUnifiedCatalogsTest by testSuite {
             try {
                 scene.settle { scene.hasText("Review pending") && scene.hasText("Run build") && scene.hasText("Read notes") }
                 assertFalse(scene.hasText("Retired build") || scene.hasText("Daily build") || scene.hasText("Retired reminder"))
-                assertFalse(scene.hasText("ACP") || scene.hasText("ACP: Review pending"))
+                assertTrue(scene.hasText("ACP"))
+                assertFalse(scene.hasText("ACP: Review pending"))
                 val review = scene.text("Review pending").boundsInWindow
                 val time = scene.text("5m").boundsInWindow
                 assertTrue(scene.nodes().any {
@@ -63,6 +67,13 @@ val offscreenUnifiedCatalogsTest by testSuite {
                         .flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { label -> label.text } }
                     assertEquals(listOf("Tasks", "Awaiting reply", "Running", "Awaiting event", "Idle"), headings)
                     assertTrue(scene.hasText("Offline") && scene.hasText("project") && scene.hasText("fixture-host"))
+                    assertTrue(scene.hasDescription("fixture-host (Awaiting reply)"))
+                    assertTrue(scene.hasDescription("fixture-host (Running)"))
+                    val runRowTexts = scene.nodes()
+                        .first { it.config.getOrNull(SemanticsProperties.TestTag) == "session-catalog-row-$builtIn" }
+                        .collectDescendantTexts()
+                    assertTrue("project" in runRowTexts, "Task row must show folder name: $runRowTexts")
+                    assertFalse("fixture-host" in runRowTexts, "Task row must not repeat environment name: $runRowTexts")
                 } else {
                     scene.clickDescription("New session in fixture-host")
                     scene.clickDescription("New session in /work/project (fixture-host)")
@@ -76,7 +87,7 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 scene.click("Review pending")
                 scene.click("Run build")
                 scene.settle { fixture.opened.size == 2 }
-                assertEquals(listOf<SessionRef>(acp, builtIn), fixture.opened)
+                assertEquals(listOf(acp, builtIn), fixture.opened)
                 val title = scene.text("Review pending")
                 scene.scene.sendPointerEvent(PointerEventType.Move, title.boundsInWindow.center)
                 scene.settle { scene.descriptionNode("Open menu for Review pending").boundsInWindow.width > 1f }
@@ -108,6 +119,126 @@ val offscreenUnifiedCatalogsTest by testSuite {
             }
         } }
     }
+
+    test("Tasks groups by environment inside status, isolates collapse across statuses/filters/reloads, and disambiguates duplicate folder names") {
+        offscreenTest {
+            val macRunningRef = AgentId(41)
+            val linuxRunningRef = AgentId(42)
+            val macIdleRef = AgentId(43)
+            val macArchivedRef = AgentId(44)
+            val macScheduledRef = AgentId(45)
+            val entries = listOf(
+                unifiedFixtureEntry(
+                    macRunningRef, "Mac build", TaskSessionStatus.Running, running = true, online = true,
+                    environmentId = "env-mac", cwd = "/Users/dev/BuildKodex",
+                ),
+                unifiedFixtureEntry(
+                    linuxRunningRef, "Linux build", TaskSessionStatus.Running, running = true, online = false,
+                    environmentId = "env-linux", cwd = "/home/dev/BuildKodex",
+                ),
+                unifiedFixtureEntry(
+                    macIdleRef, "Mac notes", TaskSessionStatus.Idle, running = false, online = true,
+                    environmentId = "env-mac", cwd = "/Users/dev/BuildKodex",
+                ),
+                unifiedFixtureEntry(
+                    macArchivedRef, "Mac archived", TaskSessionStatus.Idle, running = false, online = true,
+                    archived = true, environmentId = "env-mac", cwd = "/Users/dev/BuildKodex",
+                ),
+                unifiedFixtureEntry(
+                    macScheduledRef, "Mac scheduled", TaskSessionStatus.AwaitingEvent, running = false, online = true,
+                    scheduled = true, environmentId = "env-mac", cwd = "/Users/dev/BuildKodex",
+                ),
+            )
+            val fixture = UnifiedCatalogFixture(entries)
+            fixture.environments.value = listOf(
+                EnvironmentDescriptor(
+                    environmentId = EnvironmentId("env-mac"),
+                    displayName = "MacBook Pro",
+                    osPlatform = OsPlatform.Macos,
+                    hostname = "mac.local",
+                    capabilities = EnvironmentCapabilities(),
+                    status = EnvironmentStatus.Online,
+                ),
+                EnvironmentDescriptor(
+                    environmentId = EnvironmentId("env-linux"),
+                    displayName = "ThinkPad Ubuntu",
+                    osPlatform = OsPlatform.Linux,
+                    hostname = "thinkpad.local",
+                    capabilities = EnvironmentCapabilities(),
+                    status = EnvironmentStatus.Offline,
+                ),
+            )
+            val scope = CoroutineScope(currentCoroutineContext())
+            val taskCatalog = createTasksCatalogViewModel(scope, fixture, fixture)
+            val scene = OffscreenScene.create(width = 360, height = 750) {
+                ComposeTasksCatalog(taskCatalog, linuxRunningRef, 0.dp) { throw it }
+            }
+            try {
+                scene.settle(waitForIdle = false) {
+                    scene.hasText("Mac build") && scene.hasText("Linux build") && scene.hasText("Mac notes")
+                }
+                assertTrue(scene.hasDescription("MacBook Pro (Running)"))
+                assertTrue(scene.hasDescription("ThinkPad Ubuntu (Running)"))
+                assertTrue(scene.hasDescription("MacBook Pro (Idle)"))
+                assertEquals(
+                    "Expanded; Running; Offline",
+                    scene.descriptionNode("ThinkPad Ubuntu (Running)").config.getOrNull(SemanticsProperties.StateDescription),
+                )
+                // Both rows share the folder basename BuildKodex without repeating environment labels in the row itself.
+                for (ref in listOf(macRunningRef, linuxRunningRef)) {
+                    val rowTexts = scene.nodes()
+                        .first { it.config.getOrNull(SemanticsProperties.TestTag) == "session-catalog-row-$ref" }
+                        .collectDescendantTexts()
+                    assertTrue("BuildKodex" in rowTexts, "$rowTexts")
+                    assertFalse("MacBook Pro" in rowTexts || "ThinkPad Ubuntu" in rowTexts, "$rowTexts")
+                }
+                // Context menu binds by exact SessionRef even with identical folder names across environments.
+                scene.contextText("Linux build")
+                scene.settle(waitForIdle = false) { scene.hasText("Rename") }
+                scene.click("Rename")
+                scene.settle(waitForIdle = false) { fixture.renamed == listOf(linuxRunningRef) && !scene.hasText("Rename") }
+
+                // Collapsing MacBook Pro under Running hides Mac build only, keeping Mac notes under Idle and Linux build visible.
+                scene.clickDescription("MacBook Pro (Running)")
+                scene.settle(waitForIdle = false) { !scene.hasText("Mac build") && scene.hasText("Linux build") && scene.hasText("Mac notes") }
+                assertEquals(
+                    "Collapsed; Running",
+                    scene.descriptionNode("MacBook Pro (Running)").config.getOrNull(SemanticsProperties.StateDescription),
+                )
+                assertEquals(
+                    "Expanded",
+                    scene.descriptionNode("MacBook Pro (Idle)").config.getOrNull(SemanticsProperties.StateDescription),
+                )
+
+                // Collapse state and selected focus survive Show archived / Show scheduled toggles and remote nonce reloads.
+                scene.toggleCatalogFilter("Tasks", "Show archived")
+                scene.settle(waitForIdle = false) { scene.hasText("Mac archived") }
+                assertFalse(scene.hasText("Mac build"))
+                assertTrue(scene.hasText("Linux build") && scene.hasText("Mac notes"))
+                assertEquals(
+                    true,
+                    scene.nodes()
+                        .first { it.config.getOrNull(SemanticsProperties.TestTag) == "session-catalog-row-$linuxRunningRef" }
+                        .config.getOrNull(SemanticsProperties.Selected),
+                )
+
+                scene.toggleCatalogFilter("Tasks", "Show scheduled")
+                scene.settle(waitForIdle = false) { scene.hasText("Mac scheduled") }
+                assertFalse(scene.hasText("Mac build"))
+                assertTrue(scene.hasDescription("MacBook Pro (Awaiting event)"))
+
+                fixture.bumpNonce()
+                scene.settle(waitForIdle = false) { scene.hasText("Mac scheduled") && !scene.hasText("Mac build") }
+
+                // Expanding MacBook Pro under Running restores Mac build cleanly.
+                scene.clickDescription("MacBook Pro (Running)")
+                scene.settle(waitForIdle = false) { scene.hasText("Mac build") }
+            } finally {
+                scene.close()
+                taskCatalog.close()
+            }
+        }
+    }
 }
 
 internal suspend fun OffscreenScene.toggleCatalogFilter(panel: String, label: String) {
@@ -122,22 +253,37 @@ internal fun OffscreenScene.descriptionNode(label: String) = nodes().first {
 }
 
 internal fun unifiedFixtureEntry(
-    ref: SessionRef, title: String, status: TaskSessionStatus = TaskSessionStatus.Idle,
+    rootAgentId: AgentId, title: String, status: TaskSessionStatus = TaskSessionStatus.Idle,
     running: Boolean = status == TaskSessionStatus.Running, online: Boolean = true,
     archived: Boolean = false, scheduled: Boolean = false, updatedMinutesAgo: Int = 0,
     environmentId: String = "fixture-host", cwd: String = "/work/project",
-) = UnifiedSessionEntry(ref, title, cwd, environmentId, archived, scheduled, running,
-    status == TaskSessionStatus.AwaitingReply, status == TaskSessionStatus.AwaitingEvent, status, online,
-    null, Clock.System.now() - updatedMinutesAgo.minutes)
+    runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
+) = UnifiedSessionEntry(
+    rootAgentId = rootAgentId,
+    runnerKind = runnerKind,
+    name = title,
+    cwd = cwd,
+    environmentId = environmentId,
+    archived = archived,
+    hasSchedule = scheduled,
+    running = running,
+    hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
+    awaitingEvent = status == TaskSessionStatus.AwaitingEvent,
+    taskStatus = status,
+    environmentOnline = online,
+    createdAt = null,
+    updatedAt = Clock.System.now() - updatedMinutesAgo.minutes,
+)
 
 internal class UnifiedCatalogFixture(private val entries: List<UnifiedSessionEntry>) : SessionGroupReads, SessionGroupActions {
     override val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
-    val opened = mutableListOf<SessionRef>()
-    val renamed = mutableListOf<SessionRef>()
-    val archived = mutableListOf<Pair<SessionRef, Boolean>>()
-    val deleted = mutableListOf<SessionRef>()
+    val opened = mutableListOf<AgentId>()
+    val renamed = mutableListOf<AgentId>()
+    val archived = mutableListOf<Pair<AgentId, Boolean>>()
+    val deleted = mutableListOf<AgentId>()
     val newSessions = mutableListOf<Pair<String?, String?>>()
     private val nonce = MutableStateFlow(1L)
+    fun bumpNonce() { nonce.value += 1 }
     override fun unifiedSessionCatalogNonce() = nonce
     override suspend fun listSessionGroups() = entries.groupBy { it.environmentId to it.cwd }.map { (key, rows) ->
         UnifiedSessionGroupSummary(key.first, key.second, rows.maxOfOrNull { it.updatedAt!! }, rows.any { it.running },
@@ -156,9 +302,9 @@ internal class UnifiedCatalogFixture(private val entries: List<UnifiedSessionEnt
         entries.filter { (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule) },
     )
 
-    override suspend fun open(row: SessionCatalogRow) { opened += row.ref }
-    override suspend fun rename(row: SessionCatalogRow) { renamed += row.ref }
-    override suspend fun setArchived(ref: SessionRef, archived: Boolean) { this.archived += ref to archived }
-    override suspend fun requestDelete(row: SessionCatalogRow) { deleted += row.ref }
+    override suspend fun open(row: SessionCatalogRow) { opened += row.rootAgentId }
+    override suspend fun rename(row: SessionCatalogRow) { renamed += row.rootAgentId }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { this.archived += rootAgentId to archived }
+    override suspend fun requestDelete(row: SessionCatalogRow) { deleted += row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) { newSessions += environmentId to cwd }
 }

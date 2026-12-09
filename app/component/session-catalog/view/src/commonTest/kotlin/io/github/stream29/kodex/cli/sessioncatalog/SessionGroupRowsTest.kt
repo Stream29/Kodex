@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -35,7 +34,7 @@ val sessionGroupRowsTest by testSuite {
         fun expanded(s: SessionGroupsState, focus: SessionGroupFocus?) = s.rows(focus)
             .filterIsInstance<SessionGroupRow.Header>().filter { it.expanded }.map { it.cwd }
         assertEquals(listOf("/a", "/b"), expanded(state, null))
-        val focus = SessionGroupFocus(SessionGroupKey("", null), SessionRef.BuiltIn(AgentId(9)))
+        val focus = SessionGroupFocus(SessionGroupKey("", null), AgentId(9))
         assertEquals(listOf("/a", "/b", null), expanded(state, focus))
         assertEquals(listOf("/b", "/c"), expanded(
             state.copy(
@@ -49,20 +48,20 @@ val sessionGroupRowsTest by testSuite {
         ))
     }
 
-    test("retained unbounded pages are immediately capped again; selection uses typed identity") {
+    test("retained unbounded pages are immediately capped again; selection uses unified AgentId") {
         val entries = (10 downTo 2).map { id ->
             row(id + 100).copy(cwd = "/a")
-        } + row(108).copy(ref = SessionRef.Acp(AcpSessionId(108)), cwd = "/a")
+        } + row(208).copy(cwd = "/a", runnerKind = SessionRunnerKind.Acp, clientConfigId = "acp-1")
         val groupA = SessionGroupKey("", "/a")
         val state = SessionGroupsState(
             groups = listOf(group("/a")),
             pages = mapOf(groupA to SessionGroupRows(entries, 0)),
             expandedLimitGroups = setOf(groupA),
         )
-        val focused = SessionGroupFocus(groupA, SessionRef.Acp(AcpSessionId(108)))
+        val focused = SessionGroupFocus(groupA, AgentId(208))
         val all = state.rows(focused)
         assertEquals(entries, all.filterIsInstance<SessionGroupRow.Entry>().map { it.entry })
-        assertEquals(focused.ref, all.filterIsInstance<SessionGroupRow.Entry>().single { it.selected }.entry.ref)
+        assertEquals(focused.rootAgentId, all.filterIsInstance<SessionGroupRow.Entry>().single { it.selected }.entry.rootAgentId)
         assertEquals(SessionGroupRow.Limit("/a", null), all.last())
         val limited = state.copy(expandedLimitGroups = emptySet()).rows(focused)
         val envHeader = limited.first() as SessionGroupRow.EnvironmentHeader
@@ -83,7 +82,7 @@ val sessionGroupRowsTest by testSuite {
             groups = listOf(group(null).copy(hasDefaultVisible = false, hasArchivedAndScheduled = true)),
             pages = mapOf(unsetKey to SessionGroupRows(listOf(archived), 0)),
         )
-        assertEquals(listOf(SessionGroupRow.Empty), state.rows(SessionGroupFocus(unsetKey, archived.ref)))
+        assertEquals(listOf(SessionGroupRow.Empty), state.rows(SessionGroupFocus(unsetKey, archived.rootAgentId)))
         assertEquals(listOf(SessionGroupRow.Empty), state.copy(showArchived = true).rows(null))
         assertEquals(listOf(SessionGroupRow.Empty), state.copy(showScheduled = true).rows(null))
         val rows = state.copy(showArchived = true, showScheduled = true).rows(null)
@@ -129,7 +128,7 @@ val sessionGroupRowsTest by testSuite {
                 keyB to SessionGroupRows(listOf(entryB), 0),
             ),
         )
-        val focus = SessionGroupFocus(keyB, entryB.ref)
+        val focus = SessionGroupFocus(keyB, entryB.rootAgentId)
         val rows = sessionGroupRows(state, focus, environments)
         val envHeaders = rows.filterIsInstance<SessionGroupRow.EnvironmentHeader>()
         assertEquals(listOf("env-a", "env-b"), envHeaders.map { it.environmentId })
@@ -179,10 +178,112 @@ val sessionGroupRowsTest by testSuite {
         assertEquals(null, header.subtitle)
         assertEquals(null, header.environmentStatus)
     }
+
+    test("tasksCatalogRows handles loading and empty states without emitting environment headers") {
+        assertEquals(listOf(SessionGroupRow.Loading), tasksCatalogRows(TasksCatalogState(), selected = null))
+        val emptyState = TasksCatalogState(
+            groups = TaskSessionStatus.entries.map { TaskSessionGroup(it, emptyList()) },
+        )
+        val rows = tasksCatalogRows(emptyState, selected = null)
+        assertEquals(SessionGroupRow.Empty, rows.first())
+        val headers = rows.filterIsInstance<SessionGroupRow.TaskHeader>()
+        assertEquals(listOf("Awaiting reply", "Running", "Awaiting event", "Idle"), headers.map { it.title })
+        assertTrue(headers.all { it.count == 0 })
+        assertTrue(rows.filterIsInstance<SessionGroupRow.TaskEnvironmentHeader>().isEmpty())
+    }
+
+    test("tasksCatalogRows groups by status then environment, isolates collapse keys, and keeps duplicate folders distinct") {
+        val macRunning = row(1, "env-mac").copy(name = "Build Mac", cwd = "/Users/dev/BuildKodex", running = true)
+        val macRunning2 = row(2, "env-mac").copy(name = "Test Mac", cwd = "/Users/dev/Kodex", running = true)
+        val linuxRunning = row(3, "env-linux").copy(name = "Build Linux", cwd = "/home/dev/BuildKodex", running = true, offline = true)
+        val macIdle = row(4, "env-mac").copy(name = "Notes Mac", cwd = "/Users/dev/BuildKodex")
+        val revokedIdle = row(5, "env-old").copy(name = "Legacy", cwd = "/old/BuildKodex", offline = true)
+        val unboundIdle = row(6, "").copy(name = "Orphan", cwd = null)
+        val environments = listOf(
+            EnvironmentDescriptor(
+                environmentId = EnvironmentId("env-mac"),
+                displayName = "MacBook Pro",
+                osPlatform = OsPlatform.Macos,
+                hostname = "mac.local",
+                capabilities = EnvironmentCapabilities(),
+                status = EnvironmentStatus.Online,
+            ),
+            EnvironmentDescriptor(
+                environmentId = EnvironmentId("env-linux"),
+                displayName = "ThinkPad Ubuntu",
+                osPlatform = OsPlatform.Linux,
+                hostname = "thinkpad.local",
+                capabilities = EnvironmentCapabilities(),
+                status = EnvironmentStatus.Offline,
+            ),
+            EnvironmentDescriptor(
+                environmentId = EnvironmentId("env-old"),
+                displayName = "Old Host",
+                osPlatform = OsPlatform.Linux,
+                hostname = "old.local",
+                capabilities = EnvironmentCapabilities(),
+                status = EnvironmentStatus.Revoked,
+            ),
+        )
+        val state = TasksCatalogState(
+            groups = listOf(
+                TaskSessionGroup(TaskSessionStatus.AwaitingReply, emptyList()),
+                TaskSessionGroup(TaskSessionStatus.Running, listOf(macRunning, linuxRunning, macRunning2)),
+                TaskSessionGroup(TaskSessionStatus.AwaitingEvent, emptyList()),
+                TaskSessionGroup(TaskSessionStatus.Idle, listOf(macIdle, revokedIdle, unboundIdle)),
+            ),
+        )
+
+        val rows = tasksCatalogRows(state, selected = linuxRunning.rootAgentId, environments = environments)
+        assertTrue(rows.filterIsInstance<SessionGroupRow.Header>().isEmpty(), "Tasks must not add cwd sub-group headers")
+        val taskHeaders = rows.filterIsInstance<SessionGroupRow.TaskHeader>()
+        assertEquals(listOf(0, 3, 0, 3), taskHeaders.map { it.count })
+
+        val envHeaders = rows.filterIsInstance<SessionGroupRow.TaskEnvironmentHeader>()
+        assertEquals(
+            listOf(
+                TaskEnvironmentKey(TaskSessionStatus.Running, "env-mac"),
+                TaskEnvironmentKey(TaskSessionStatus.Running, "env-linux"),
+                TaskEnvironmentKey(TaskSessionStatus.Idle, "env-mac"),
+                TaskEnvironmentKey(TaskSessionStatus.Idle, "env-old"),
+                TaskEnvironmentKey(TaskSessionStatus.Idle, ""),
+            ),
+            envHeaders.map { it.key },
+        )
+        assertEquals("MacBook Pro", envHeaders[0].title)
+        assertEquals(EnvironmentStatus.Online, envHeaders[0].environmentStatus)
+        assertEquals(2, envHeaders[0].taskCount)
+        assertTrue(envHeaders[0].hasRunning)
+        assertEquals("ThinkPad Ubuntu", envHeaders[1].title)
+        assertEquals(EnvironmentStatus.Offline, envHeaders[1].environmentStatus)
+        assertEquals("Old Host", envHeaders[3].title)
+        assertEquals(EnvironmentStatus.Revoked, envHeaders[3].environmentStatus)
+        assertEquals(UnboundEnvironmentTitle, envHeaders[4].title)
+        assertEquals(null, envHeaders[4].environmentStatus)
+
+        val entries = rows.filterIsInstance<SessionGroupRow.Entry>()
+        assertEquals(listOf(macRunning.rootAgentId, macRunning2.rootAgentId, linuxRunning.rootAgentId, macIdle.rootAgentId, revokedIdle.rootAgentId, unboundIdle.rootAgentId),
+            entries.map { it.entry.rootAgentId })
+        assertEquals(linuxRunning.rootAgentId, entries.single { it.selected }.entry.rootAgentId)
+
+        // Collapsing (Running, env-mac) hides only Mac's Running rows, leaving Mac's Idle row and Linux's Running row intact.
+        val collapsed = tasksCatalogRows(
+            state.copy(manualEnvironmentExpansion = mapOf(TaskEnvironmentKey(TaskSessionStatus.Running, "env-mac") to false)),
+            selected = linuxRunning.rootAgentId,
+            environments = environments,
+        )
+        val collapsedEnvHeaders = collapsed.filterIsInstance<SessionGroupRow.TaskEnvironmentHeader>()
+        assertFalse(collapsedEnvHeaders.first { it.key == TaskEnvironmentKey(TaskSessionStatus.Running, "env-mac") }.expanded)
+        assertTrue(collapsedEnvHeaders.first { it.key == TaskEnvironmentKey(TaskSessionStatus.Idle, "env-mac") }.expanded)
+        assertEquals(
+            listOf(linuxRunning.rootAgentId, macIdle.rootAgentId, revokedIdle.rootAgentId, unboundIdle.rootAgentId),
+            collapsed.filterIsInstance<SessionGroupRow.Entry>().map { it.entry.rootAgentId },
+        )
+    }
 }
 
 private fun row(id: Int, environmentId: String = "") = SessionCatalogRow(
-    SessionRef.BuiltIn(AgentId(id)), null, null, environmentId, false, false, false, false, false, null, null,
+    AgentId(id), null, null, environmentId, false, false, false, false, false, null, null,
 )
 
 private fun group(cwd: String?, environmentId: String = "") =

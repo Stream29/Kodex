@@ -2,8 +2,9 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.MutatePriority
@@ -14,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.boundsInWindow
@@ -27,17 +29,14 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
-import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
-import io.github.stream29.kodex.app.application.contract.ApplicationTab
-import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
-import io.github.stream29.kodex.cli.app.ApplicationAcpTabMenuTarget
 import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
 import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
 import kotlinx.coroutines.CoroutineStart
@@ -52,15 +51,14 @@ internal fun ComposeApplicationTabBar(
     viewModel: ApplicationViewModel,
     builtIn: ApplicationTabBarProjection,
     command: (suspend () -> Unit) -> Unit,
-    onOpenBuiltInMenu: (ApplicationTabMenuTarget) -> Unit,
-    onOpenAcpMenu: (ApplicationAcpTabMenuTarget) -> Unit,
+    onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val state = builtIn.state
     val projection by rememberUpdatedState(builtIn)
-    fun resolve(identity: SessionTabIdentity): ApplicationTab? =
-        projection.applicationTargetFor(identity)?.takeIf { target ->
-            viewModel.navigation.value.tabs.any { it === target }
+    fun resolve(identity: SessionTabIdentity): AgentTabViewModel? =
+        projection.targetFor(identity)?.takeIf { target ->
+            viewModel.navigation.value.builtInTabs.any { it === target }
         }
 
     WorkspaceTopBar(onOpenSettings) { tabMaximum ->
@@ -71,20 +69,14 @@ internal fun ComposeApplicationTabBar(
                     ToolWindowIconButton("New session", ToolWindowIcon.New, { command { viewModel.openNewSession() } })
                 }
                 override fun select(identity: SessionTabIdentity) {
-                    when (val target = resolve(identity)) {
-                        is ApplicationTab.BuiltInAgent -> command { viewModel.selectTab(target.tab) }
-                        is ApplicationTab.AcpSession -> command { viewModel.selectAcpTab(target.tab) }
-                        null -> Unit
-                    }
+                    val target = resolve(identity) ?: return
+                    command { viewModel.selectTab(target) }
                 }
             },
             rememberComposeSessionTabBarRenderer(tabMaximum),
             onOpenTabMenu = { request ->
-                when (val target = resolve(request.identity)) {
-                    is ApplicationTab.BuiltInAgent -> onOpenBuiltInMenu(ApplicationTabMenuTarget(target.tab, request.label, request.placement))
-                    is ApplicationTab.AcpSession -> onOpenAcpMenu(ApplicationAcpTabMenuTarget(target.tab, request.label, request.placement))
-                    null -> Unit
-                }
+                val target = resolve(request.identity) ?: return@SessionTabBarContent
+                onOpenTabMenu(ApplicationTabMenuTarget(target, request.label, request.placement))
             },
         )
     }
@@ -97,17 +89,23 @@ internal fun WorkspaceTopBar(
 ) {
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)
         .semantics { contentDescription = "Workspace top bar" }) {
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
             val showTitle = maxWidth >= 372.dp
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (showTitle) {
-                    Text("Kodex", style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                    Text(
+                        "Kodex",
+                        Modifier.padding(horizontal = 4.dp),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                    )
                 }
                 BoxWithConstraints(Modifier.weight(1f)) { tabs(minOf(maxWidth, MaximumTabWidth)) }
                 SettingsEntry(onOpenSettings, Modifier.semantics { contentDescription = "Global settings" })
             }
         }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
     }
 }
 
@@ -260,15 +258,22 @@ private class ComposeSessionTabBarRenderer(private val tabMaximum: Dp) : Session
         val origin = remember(tab.identity) { ComposeMenuOrigin() }
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
         val colors = MaterialTheme.colorScheme
+        val interaction = remember { MutableInteractionSource() }
+        val hovered by interaction.collectIsHoveredAsState()
         CompactTextButton(
             onClick = onSelect,
+            interactionSource = interaction,
             colors = ButtonDefaults.textButtonColors(
-                containerColor = if (selected) colors.secondaryContainer else colors.surface.copy(alpha = 0.72f),
-                contentColor = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
-            ),
-            border = BorderStroke(
-                1.dp,
-                if (selected) colors.outline.copy(alpha = 0.45f) else colors.outlineVariant.copy(alpha = 0.65f),
+                containerColor = when {
+                    selected -> colors.secondaryContainer
+                    hovered -> colors.onSurface.copy(alpha = 0.08f)
+                    else -> Color.Transparent
+                },
+                contentColor = when {
+                    selected -> colors.onSecondaryContainer
+                    hovered -> colors.onSurface
+                    else -> colors.onSurfaceVariant
+                },
             ),
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             modifier = Modifier.widthIn(max = tabMaximum).onGloballyPositioned { origin.bounds = it.boundsInWindow() }
@@ -292,9 +297,15 @@ private class ComposeSessionTabBarRenderer(private val tabMaximum: Dp) : Session
         ) {
             if (tab.running) {
                 RunningSpinner()
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(5.dp))
             }
-            Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
+            Text(
+                tab.label,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            )
         }
     }
 }

@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
@@ -17,6 +18,7 @@ import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -95,11 +97,11 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 val oauth = config.oauth as McpOAuthConfiguration.Initialized
                 current + ("alpha" to config.copy(oauth = oauth.copy(accessToken = McpSecret("new-token"))))
             }
-            assertFalse(global.compareAndSetSettings(old, old.copy(activeCredentialId = "cred-1")))
+            assertFalse(global.compareAndSetSettings(old, old.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1"))))
             assertEquals(1, fs.moves)
-            assertEquals(null, global.settings.value.activeCredentialId)
+            assertEquals(null, global.settings.value.toolRouting.webSearchProviderId)
             val current = global.settings.value
-            assertTrue(global.compareAndSetSettings(current, current.copy(activeCredentialId = "cred-1")))
+            assertTrue(global.compareAndSetSettings(current, current.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1"))))
             val saved = UnifiedSettingsStore.open(
                 Path(global.unified.path.parent!!.toString()), old,
             ).current.backend
@@ -149,11 +151,11 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
             val initial = global.settings.value
             fs.fail = true
             assertFailsWith<IllegalStateException> {
-                global.compareAndSetSettings(initial, initial.copy(activeCredentialId = "cred-1"))
+                global.compareAndSetSettings(initial, initial.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1")))
             }
             assertEquals(initial, global.settings.value)
             fs.fail = false
-            assertTrue(global.compareAndSetSettings(initial, initial.copy(activeCredentialId = "cred-1")))
+            assertTrue(global.compareAndSetSettings(initial, initial.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1"))))
         }
     }
     test("CAS publication and a queued token write share the actual store lock") {
@@ -164,7 +166,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 val release = CompletableDeferred<Unit>()
                 fs.beforeMove = { entered.complete(Unit); release.await() }
                 val cas = async {
-                    global.compareAndSetSettings(initial, initial.copy(activeCredentialId = "cred-1"))
+                    global.compareAndSetSettings(initial, initial.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-1")))
                 }
                 entered.await()
                 val refresh = async(start = CoroutineStart.UNDISPATCHED) {
@@ -175,7 +177,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
                 release.complete(Unit)
                 assertTrue(cas.await())
                 refresh.await()
-                assertEquals("cred-1", global.settings.value.activeCredentialId)
+                assertEquals("cred-1", global.settings.value.toolRouting.webSearchProviderId)
                 assertEquals(emptyMap(), global.settings.value.mcpServers)
                 assertEquals(2, fs.moves)
             }
@@ -233,28 +235,37 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
         ))
         try {
             val unified = UnifiedSettingsStore.open(root, initial)
-            withBackendGlobalState(
-                unified, root, root, root, mockOpenAiClient { listModels { awaitCancellation() } },
-                InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
-                tokenRefresher = { error("No initialized credentials in this test.") },
-                loginPreparer = { error("No login in this test.") },
-            ) { global ->
-                global.mcpServers.first { it.singleOrNull()?.enabled == false }
-                assertTrue(global.mcpService.clients.value.isEmpty())
-                val config = initial.mcpServers.getValue("alpha") as McpServerConfiguration.StreamableHttp
-                val enabled = initial.copy(mcpServers = mapOf("alpha" to config.copy(enabled = true)))
-                assertTrue(global.compareAndSetSettings(initial, enabled))
-                val first = global.mcpService.clients.first { "alpha" in it }.getValue("alpha")
-                first.state.first { it == McpClientState.AuthenticationBlocked }
-                assertTrue(global.compareAndSetSettings(enabled, enabled))
-                assertSame(first, global.mcpService.clients.value["alpha"])
-                val renamed = enabled.copy(mcpServers = mapOf("beta" to config.copy(enabled = true)))
-                assertTrue(global.compareAndSetSettings(enabled, renamed))
-                val next = global.mcpService.clients.first { "beta" in it && "alpha" !in it }.getValue("beta")
-                assertNotSame(first, next)
-                assertTrue(global.compareAndSetSettings(renamed, initial))
-                global.mcpService.clients.first { it.isEmpty() }
-                global.mcpServers.first { it.singleOrNull()?.serverName == "alpha" && !it.single().enabled }
+            kotlinx.coroutines.coroutineScope {
+                val catalog = ownedOpenAiModelCatalog(
+                    client = mockOpenAiClient { listModels { awaitCancellation() } },
+                    authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
+                )
+                try {
+                    withBackendGlobalState(
+                        unified, root, root, root, catalog,
+                        tokenRefresher = { error("No initialized credentials in this test.") },
+                        loginPreparer = { error("No login in this test.") },
+                    ) { global ->
+                        global.mcpServers.first { it.singleOrNull()?.enabled == false }
+                        assertTrue(global.mcpService.clients.value.isEmpty())
+                        val config = initial.mcpServers.getValue("alpha") as McpServerConfiguration.StreamableHttp
+                        val enabled = initial.copy(mcpServers = mapOf("alpha" to config.copy(enabled = true)))
+                        assertTrue(global.compareAndSetSettings(initial, enabled))
+                        val first = global.mcpService.clients.first { "alpha" in it }.getValue("alpha")
+                        first.state.first { it == McpClientState.AuthenticationBlocked }
+                        assertTrue(global.compareAndSetSettings(enabled, enabled))
+                        assertSame(first, global.mcpService.clients.value["alpha"])
+                        val renamed = enabled.copy(mcpServers = mapOf("beta" to config.copy(enabled = true)))
+                        assertTrue(global.compareAndSetSettings(enabled, renamed))
+                        val next = global.mcpService.clients.first { "beta" in it && "alpha" !in it }.getValue("beta")
+                        assertNotSame(first, next)
+                        assertTrue(global.compareAndSetSettings(renamed, initial))
+                        global.mcpService.clients.first { it.isEmpty() }
+                        global.mcpServers.first { it.singleOrNull()?.serverName == "alpha" && !it.single().enabled }
+                    }
+                } finally {
+                    catalog.close()
+                }
             }
         } finally {
             deleteGlobalTestTree(root)
@@ -280,7 +291,7 @@ val backendGlobalStateTest by testSuite(testConfig = TestConfig.testScope(isEnab
 
             // Revoking env-live later does not block unrelated edits when the existing hook binding is unchanged.
             available.remove("env-live")
-            assertTrue(global.compareAndSetSettings(currentBackend, currentBackend.copy(activeCredentialId = "cred-2")))
+            assertTrue(global.compareAndSetSettings(currentBackend, currentBackend.copy(toolRouting = ToolRoutingSettings(webSearchProviderId = "cred-2"))))
 
             // Frontend hooks enforce the same environment validation.
             val frontendInitial = global.unified.current.frontend
@@ -309,13 +320,22 @@ private suspend fun withGlobalFixture(
     val service = GlobalTestMcpService()
     try {
         val unified = UnifiedSettingsStore.open(root, globalDefaults(), fs)
-        withBackendGlobalState(
-            unified, Path(root, "agents"), root, Path(root, "codex"), client,
-            InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
-            loginPreparer = { error("No browser login in this fixture.") },
-            serviceFactory = { _, _ -> service },
-            isStdioEnvironmentAvailable = isStdioEnvironmentAvailable,
-        ) { global -> block(global, service, fs, root) }
+        kotlinx.coroutines.coroutineScope {
+            val catalog = ownedOpenAiModelCatalog(
+                client = client,
+                authStore = InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("test-token")),
+            )
+            try {
+                withBackendGlobalState(
+                    unified, Path(root, "agents"), root, Path(root, "codex"), catalog,
+                    loginPreparer = { error("No browser login in this fixture.") },
+                    serviceFactory = { _, _ -> service },
+                    isStdioEnvironmentAvailable = isStdioEnvironmentAvailable,
+                ) { global -> block(global, service, fs, root) }
+            } finally {
+                catalog.close()
+            }
+        }
         assertTrue(service.closed)
     } finally {
         deleteGlobalTestTree(root)
@@ -342,7 +362,6 @@ private class GlobalTestFileSystem : CoroutineFileSystem by SystemCoroutineFileS
 }
 
 private fun globalDefaults(): BackendSettings = BackendSettings(
-    activeCredentialId = null,
     shell = Shell(ShellType.Sh, Path("/bin/sh")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),

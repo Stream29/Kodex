@@ -17,6 +17,7 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -46,8 +47,14 @@ private fun configurationState(
     configuration: RuntimeConfiguration,
     models: List<ModelInfo> = emptyList(),
 ): RuntimeConfigurationState = RuntimeConfigurationState(
-    configuration,
-    (models.map { it.slug } + configuration.model).distinct().map { model ->
+    runner = RuntimeRunnerConfiguration.Responses(
+        providerId = configuration.providerId,
+        model = configuration.model,
+        reasoning = configuration.reasoning,
+        tier = configuration.tier,
+        requestUserInputMode = configuration.requestUserInputMode,
+    ),
+    modelOptions = (models.map { it.slug } + configuration.model).distinct().map { model ->
         val info = models.firstOrNull { it.slug == model }
         RuntimeConfigurationModelOption(
             model,
@@ -59,11 +66,15 @@ private fun configurationState(
 
 private fun configurationViewModel(settings: KodexAgentSettings): RuntimeConfigurationViewModel =
     object : RuntimeConfigurationViewModel {
+        private val responses = settings.runner as AgentRunnerSettings.Responses
         override val state = MutableStateFlow(configurationState(RuntimeConfiguration(
-            settings.model, settings.reasoning.effort, settings.serviceTier, settings.requestUserInputMode,
+            responses.model, responses.reasoning.effort, responses.serviceTier, settings.requestUserInputMode, responses.providerId,
         )))
-        override suspend fun updateModelConfiguration(model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) = Unit
+        override val controls = MutableStateFlow(projectRuntimeMenuControls(state.value))
+        override suspend fun select(selection: RuntimeMenuSelection) = Unit
+        override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) = Unit
         override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
+        override suspend fun updateAcpConfigOption(configId: String, value: String) = Unit
         override fun close() = Unit
     }
 
@@ -151,15 +162,19 @@ val newSessionStatusBarTest by testSuite {
                     RuntimeConfigurationMenus(
                         state = configurationState(configuration, listOf(modelInfo)),
                         dropdowns = dropdowns,
-                        onConfigurationSelected = { selectedModel, effort, tier ->
-                            configuration = configuration.copy(
-                                model = selectedModel,
-                                reasoning = effort,
-                                tier = tier,
-                            )
-                        },
-                        onRequestUserInputModeSelected = { mode ->
-                            configuration = configuration.copy(requestUserInputMode = mode)
+                        onSelect = { selection ->
+                            when (selection) {
+                                is RuntimeMenuSelection.ResponsesModel -> configuration = configuration.copy(
+                                    providerId = selection.providerId,
+                                    model = selection.model,
+                                    reasoning = selection.effort,
+                                    tier = selection.tier,
+                                )
+                                is RuntimeMenuSelection.QuestionsMode -> configuration = configuration.copy(
+                                    requestUserInputMode = selection.mode,
+                                )
+                                is RuntimeMenuSelection.AcpOption -> Unit
+                            }
                         },
                     )
                 }
@@ -207,15 +222,19 @@ val newSessionStatusBarTest by testSuite {
                     RuntimeConfigurationMenus(
                         state = configurationState(configuration),
                         dropdowns = dropdowns,
-                        onConfigurationSelected = { selectedModel, effort, tier ->
-                            configuration = configuration.copy(
-                                model = selectedModel,
-                                reasoning = effort,
-                                tier = tier,
-                            )
-                        },
-                        onRequestUserInputModeSelected = { mode ->
-                            configuration = configuration.copy(requestUserInputMode = mode)
+                        onSelect = { selection ->
+                            when (selection) {
+                                is RuntimeMenuSelection.ResponsesModel -> configuration = configuration.copy(
+                                    providerId = selection.providerId,
+                                    model = selection.model,
+                                    reasoning = selection.effort,
+                                    tier = selection.tier,
+                                )
+                                is RuntimeMenuSelection.QuestionsMode -> configuration = configuration.copy(
+                                    requestUserInputMode = selection.mode,
+                                )
+                                is RuntimeMenuSelection.AcpOption -> Unit
+                            }
                         },
                     )
                 }
@@ -417,9 +436,12 @@ val newSessionStatusBarTest by testSuite {
 }
 
 private fun testSettings(workingDirectory: Path): KodexAgentSettings = KodexAgentSettings(
-    model = OpenAiModelId("test-model"),
+    environmentId = "",
     cwd = workingDirectory.toString(),
-    reasoning = Reasoning(effort = ReasoningEffort.High),
+    runner = AgentRunnerSettings.Responses(
+        model = OpenAiModelId("test-model"),
+        reasoning = Reasoning(effort = ReasoningEffort.High),
+    ),
 )
 
 private suspend fun TestMosaic<String>.click(column: Int) {

@@ -37,6 +37,7 @@ import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
@@ -156,17 +157,18 @@ internal fun CatalogRow(
     onOpen: () -> Unit,
     selected: Boolean,
     taskStatus: TaskSessionStatus?,
-    environmentLabel: String?,
     onMenu: (SessionCatalogMenuOrigin) -> Unit,
 ) {
     val time = entry.updatedAt?.let { sidebarRelativeTime(it, Clock.System.now()) }
     val awaitingEvent = taskStatus == TaskSessionStatus.AwaitingEvent
+    val isAcp = entry.runnerKind == SessionRunnerKind.Acp
     SidebarMenuRow(
-        title = entry.title, identity = entry.ref, item = entry, fallback = fallback, onOpen = onOpen,
+        title = entry.title, identity = entry.rootAgentId, item = entry, fallback = fallback, onOpen = onOpen,
         selected = selected, onMenu = onMenu,
         semantics = {
-            testTag = "session-catalog-row-${entry.ref}"
+            testTag = "session-catalog-row-${entry.rootAgentId}"
             stateDescription = buildList {
+                if (isAcp) add("ACP")
                 if (entry.running) add("Running")
                 if (entry.hasPendingAsk) add("Awaiting reply")
                 if (awaitingEvent) add("Awaiting event")
@@ -176,10 +178,10 @@ internal fun CatalogRow(
             }.joinToString("; ")
         },
     ) {
-        SidebarSessionTitle(entry.title, entry.running, time)
+        SidebarSessionTitle(entry.title, entry.running, time, isAcp = isAcp)
         SidebarSessionStatus(taskStatus == null && entry.hasPendingAsk, entry.archived, entry.hasSchedule,
             offline = taskStatus != null && entry.offline, awaitingEvent = awaitingEvent)
-        if (taskStatus != null) TaskDirectoryContext(entry.cwd, environmentLabel ?: entry.environmentId)
+        if (taskStatus != null) TaskDirectoryContext(entry.cwd)
     }
 }
 
@@ -261,7 +263,8 @@ internal fun SidebarMenuRow(
 }
 
 @Composable
-internal fun SidebarSessionTitle(title: String, running: Boolean, trailing: String?) {
+internal fun SidebarSessionTitle(title: String, running: Boolean, trailing: String?, isAcp: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (running) {
             RunningSpinner()
@@ -269,10 +272,25 @@ internal fun SidebarSessionTitle(title: String, running: Boolean, trailing: Stri
         }
         Text(title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.labelLarge)
+        if (isAcp) {
+            Spacer(Modifier.width(4.dp))
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = colors.secondaryContainer,
+                contentColor = colors.onSecondaryContainer,
+            ) {
+                Text(
+                    "ACP",
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                )
+            }
+        }
         if (trailing != null) Text(
             trailing, Modifier.padding(start = 6.dp), maxLines = 1,
             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = colors.onSurfaceVariant,
         )
     }
 }

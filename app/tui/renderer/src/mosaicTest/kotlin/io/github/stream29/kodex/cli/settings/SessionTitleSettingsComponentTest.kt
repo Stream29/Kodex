@@ -198,15 +198,39 @@ private suspend fun TestMosaic<String>.clickTitleText(snapshot: String, text: St
 private class TitleRenderPorts : SessionTitleSettingsDependencies {
     override val settings = MutableStateFlow(SessionTitleSettings())
     override val defaultModel = OpenAiModelId("injected-render-default")
-    override val models = MutableStateFlow(
+    val models = MutableStateFlow(
         listOf(ModelInfo(OpenAiModelId("first"), "first"), ModelInfo(OpenAiModelId("second"), "second")),
+    )
+    override val providerCatalogs = MutableStateFlow(
+        listOf(
+            io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry(
+                provider = io.github.stream29.kodex.app.settings.contract.ProviderSummary(
+                    id = "provider-1",
+                    label = "Default",
+                    protocol = io.github.stream29.kodex.app.settings.contract.ProviderProtocol.ChatGptOAuth,
+                    capabilities = setOf(io.github.stream29.kodex.app.settings.contract.ProviderCapability.Llm),
+                    compactionStrategy = io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy.RemoteV2,
+                    updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
+                ),
+                models = models.value,
+                catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
+                    source = io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn,
+                    modelCount = models.value.size,
+                ),
+            ),
+        ),
     )
     override val operationFailure = MutableStateFlow(false)
     val enabledWrites = mutableListOf<Boolean>()
+    val providerWrites = mutableListOf<String?>()
     val modelWrites = mutableListOf<OpenAiModelId?>()
     val reasoningWrites = mutableListOf<ReasoningEffort>()
     override fun setEnabled(expected: Boolean, enabled: Boolean): Boolean {
         enabledWrites += enabled
+        return true
+    }
+    override fun setProviderId(expected: String?, providerId: String?): Boolean {
+        providerWrites += providerId
         return true
     }
     override fun setModel(expected: OpenAiModelId?, model: OpenAiModelId?): Boolean {

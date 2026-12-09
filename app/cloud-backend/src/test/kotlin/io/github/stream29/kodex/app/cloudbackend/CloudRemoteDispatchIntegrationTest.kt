@@ -6,9 +6,10 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdFailure
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
-import kotlinx.serialization.json.JsonObject
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentWorkspace
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
@@ -561,25 +562,19 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
                     val (tools, execClient) = bridge.createRemoteToolSet(owner.runtime, owner.runtime.invocationId, a.value, Clock.System)
                     val tool = tools.single { it.spec == SetCwdSpec }
-                    suspend fun callSetCwd(arguments: JsonObject): StableJsonTool =
-                        assertIs(tool.handle(PendingFunctionToolCall(
+                    suspend fun setCwd(cwd: String): StableSetCwd =
+                        assertIs(tool.handle(PendingSetCwd(
                             callId = "call-set-cwd",
-                            name = "set_cwd",
-                            arguments = arguments,
+                            rawCwd = cwd,
                         )))
-                    suspend fun setCwd(cwd: String): StableJsonTool =
-                        callSetCwd(buildJsonObject { put("cwd", cwd) })
-                    suspend fun assertRejectedArgs(arguments: JsonObject, error: String) {
+                    suspend fun assertRejected(cwd: String, error: String) {
                         val before = storage.getWorkspace()
                         val index = storage.latestIndex()
-                        val result = callSetCwd(arguments)
-                        assertEquals(false, result.success)
-                        assertTrue(result.result.jsonObject.getValue("error").jsonPrimitive.content.contains(error))
+                        val result = setCwd(cwd)
+                        val failure = assertIs<StableSetCwdResult.Failure>(result.result)
+                        assertTrue((failure.message ?: failure.failure?.description.orEmpty()).contains(error))
                         assertEquals(before, storage.getWorkspace())
                         assertEquals(index, storage.latestIndex())
-                    }
-                    suspend fun assertRejected(cwd: String, error: String) {
-                        assertRejectedArgs(buildJsonObject { put("cwd", cwd) }, error)
                     }
                     val envAName = "Cloud test daemon ${a.value}"
                     val envBName = "Cloud test daemon ${b.value}"
@@ -587,22 +582,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         for ((path, canonical) in listOf("child" to "/canonical/child", "/absolute" to "/absolute", "~" to "/home/a")) {
                             val before = storage.getWorkspace().cwd
                             val result = setCwd("$envAName:$path")
-                            assertEquals(true, result.success)
-                            assertEquals(buildJsonObject {
-                                put("previous_workspace", buildJsonObject {
-                                    put("environment_id", a.value)
-                                    put("path", before)
-                                })
-                                put("workspace", buildJsonObject {
-                                    put("environment_id", a.value)
-                                    put("path", canonical)
-                                })
-                            }, result.result)
+                            val success = assertIs<StableSetCwdResult.Success>(result.result)
+                            assertEquals(SetCwdWorkspace(a.value, before), success.previous)
+                            assertEquals(SetCwdWorkspace(a.value, canonical), success.updated)
                         }
-                        assertRejectedArgs(buildJsonObject {
-                            put("path", "/absolute")
-                            put("environment_id", a.value)
-                        }, "<env_name>:<path>")
                         assertRejected("no-colon", "<env_name>:<path>")
                         assertRejected("missing-env:/absolute", "registered with that exact name")
                         assertRejected("$envAName:/missing", "does not exist or is not a directory")
@@ -633,17 +616,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         ) {
                             assertRejected("$envBName:child", "require an absolute path or ~")
                             val result = setCwd("$envBName:~/new")
-                            assertEquals(true, result.success)
-                            assertEquals(buildJsonObject {
-                                put("previous_workspace", buildJsonObject {
-                                    put("environment_id", a.value)
-                                    put("path", "/home/a")
-                                })
-                                put("workspace", buildJsonObject {
-                                    put("environment_id", b.value)
-                                    put("path", "/home/b/new")
-                                })
-                            }, result.result)
+                            val success = assertIs<StableSetCwdResult.Success>(result.result)
+                            assertEquals(SetCwdWorkspace(a.value, "/home/a"), success.previous)
+                            assertEquals(SetCwdWorkspace(b.value, "/home/b/new"), success.updated)
                             assertEquals(PostgresAgentWorkspace(b.value, "/home/b/new"), storage.getWorkspace())
                             assertNotNull(oldTerminal.unavailableReason)
                             assertFailsWith<UnifiedExecToolException> { oldTerminal.writeStdin("ignored", false) }
@@ -735,24 +710,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
                     val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
                     val tool = bridge.createSetCwdTool(state, Clock.System, assertIs(state.unifiedExecToolClient))
-                    val result = assertIs<StableJsonTool>(tool.handle(PendingFunctionToolCall(
+                    val result = assertIs<StableSetCwd>(tool.handle(PendingSetCwd(
                         callId = "call-recover",
-                        name = "set_cwd",
-                        arguments = buildJsonObject {
-                            put("cwd", "Cloud test daemon ${target.value}:/recovered")
-                        },
+                        rawCwd = "Cloud test daemon ${target.value}:/recovered",
                     )))
-                    assertEquals(true, result.success)
-                    assertEquals(buildJsonObject {
-                        put("previous_workspace", buildJsonObject {
-                            put("environment_id", unmapped.environmentId)
-                            put("path", "/start")
-                        })
-                        put("workspace", buildJsonObject {
-                            put("environment_id", target.value)
-                            put("path", "/recovered")
-                        })
-                    }, result.result)
+                    val success = assertIs<StableSetCwdResult.Success>(result.result)
+                    assertEquals(SetCwdWorkspace(unmapped.environmentId, "/start"), success.previous)
+                    assertEquals(SetCwdWorkspace(target.value, "/recovered"), success.updated)
                 }
             }
         }

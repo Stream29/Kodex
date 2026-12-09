@@ -9,7 +9,6 @@ import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.AcpNewSessionConfiguration
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
@@ -66,8 +65,7 @@ public actual fun MosaicNewSessionPage(
     TuiPopupHost(Modifier.width(columns).height(rows)) {
         NewSessionScreen(viewModel, columns, rows, newLineKey, statusBarRows = { width ->
             val parameterWidths = when (target) {
-                is WorkspaceTarget.BuiltIn -> if (runtime.closed) emptyList()
-                    else runtimeConfigurationButtonWidths(runtime.configuration)
+                is WorkspaceTarget.BuiltIn -> runtimeConfigurationButtonWidths(runtime)
                 is WorkspaceTarget.AcpClient -> acp?.notice()?.let {
                     listOf(it.ellipsizeToTerminalWidth(statusBarWidth(width)).terminalCellWidth())
                 } ?: if (acp == null) emptyList() else options.map { option ->
@@ -154,14 +152,8 @@ public actual fun newSessionStatusBarRows(
     selectedEnvironmentId: String,
     environments: List<EnvironmentDescriptor>,
 ): Int {
-    val configuration = RuntimeConfiguration(
-        model = settings.model,
-        reasoning = settings.reasoning.effort,
-        tier = settings.serviceTier,
-        requestUserInputMode = settings.requestUserInputMode,
-    )
     val environmentName = environments.firstOrNull { it.environmentId.value == selectedEnvironmentId }?.displayName
-    return draftStatusRows(columns, runtimeConfigurationButtonWidths(configuration), environmentName, settings.cwd)
+    return draftStatusRows(columns, runtimeConfigurationButtonWidths(settings), environmentName, settings.cwd)
 }
 
 private fun draftStatusRows(

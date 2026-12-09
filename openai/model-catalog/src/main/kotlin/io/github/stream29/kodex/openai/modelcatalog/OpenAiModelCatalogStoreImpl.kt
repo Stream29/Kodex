@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.openai.modelcatalog
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.openai.CustomModelSpec
 import io.github.stream29.kodex.openai.DefaultEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.ModelCatalogAttemptDiagnostic
 import io.github.stream29.kodex.openai.ModelCatalogFailureReason
@@ -11,6 +12,7 @@ import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
@@ -50,6 +52,7 @@ private val logger = KotlinLogging.logger {}
 internal class OpenAiModelCatalogStoreImpl(
     private val client: OpenAiClient,
     private val authStore: OpenAiAuthStore? = null,
+    private val providerConfigFlow: StateFlow<ProviderCatalogConfig>? = null,
     private val scope: CoroutineScope,
     private val wallClock: () -> Instant = { Clock.System.now() },
     private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
@@ -79,12 +82,23 @@ internal class OpenAiModelCatalogStoreImpl(
 
     private class ActiveFetch(
         val generation: Long,
+        val target: ProviderTarget?,
         val completion: CompletableDeferred<ModelCatalogRefreshResult> = CompletableDeferred(),
         var job: Job? = null,
     )
 
     private val mutex = Mutex()
-    private var state = CatalogState()
+    private var currentProviderConfig: ProviderCatalogConfig? = providerConfigFlow?.value
+    private var rawRemoteModels: List<ModelInfo>? = null
+    private var state = CatalogState(
+        models = providerConfigFlow?.value?.let { config ->
+            projectProviderModels(
+                source = ModelCatalogSource.BuiltIn,
+                rawRemote = null,
+                config = config,
+            )
+        } ?: BuiltInModelCatalog,
+    )
     private val modelsFlow = MutableStateFlow(state.models)
     private val statusFlow = MutableStateFlow(state.toStatus())
 
@@ -104,21 +118,35 @@ internal class OpenAiModelCatalogStoreImpl(
     private var retryAfterWall: Instant? = null
 
     init {
-        if (authStore == null) {
-            scope.launch {
-                mutex.withLock {
-                    if (!closed) {
-                        authInitialized = true
-                        generation = 1L
-                        startFetchLocked(generation)
+        when {
+            providerConfigFlow != null -> {
+                scope.launch {
+                    providerConfigFlow.collect { nextConfig ->
+                        mutex.withLock {
+                            applyProviderConfigLocked(nextConfig)
+                        }
                     }
                 }
             }
-        } else {
-            scope.launch {
-                authStore.state.collect { nextAuth ->
+
+            authStore == null -> {
+                scope.launch {
                     mutex.withLock {
-                        applyAuthStateLocked(nextAuth)
+                        if (!closed) {
+                            authInitialized = true
+                            generation = 1L
+                            startFetchLocked(generation)
+                        }
+                    }
+                }
+            }
+
+            else -> {
+                scope.launch {
+                    authStore.state.collect { nextAuth ->
+                        mutex.withLock {
+                            applyAuthStateLocked(nextAuth)
+                        }
                     }
                 }
             }
@@ -133,11 +161,13 @@ internal class OpenAiModelCatalogStoreImpl(
                     status = state.toStatus(),
                 )
             }
-            if (authStore != null) {
-                applyAuthStateLocked(authStore.state.value)
-            } else if (!authInitialized) {
-                authInitialized = true
-                generation = 1L
+            when {
+                providerConfigFlow != null -> applyProviderConfigLocked(providerConfigFlow.value)
+                authStore != null -> applyAuthStateLocked(authStore.state.value)
+                !authInitialized -> {
+                    authInitialized = true
+                    generation = 1L
+                }
             }
             if (!isAuthenticatedLocked()) {
                 return ModelCatalogRefreshResult(
@@ -201,16 +231,85 @@ internal class OpenAiModelCatalogStoreImpl(
         return fetch
     }
 
-    override fun resolve(model: OpenAiModelId): ModelInfo {
-        val currentModels = modelsFlow.value
-        val requestedSlug = model.value
-        val matchingModel = currentModels.longestPrefixMatch(requestedSlug)
-            ?: requestedSlug.singleNamespaceSuffix()?.let(currentModels::longestPrefixMatch)
-        return matchingModel?.copy(slug = model) ?: fallbackModelInfo(model)
+    override fun resolve(model: OpenAiModelId): ModelInfo =
+        resolveModelInfo(modelsFlow.value, model)
+
+    private fun isAuthenticatedLocked(): Boolean = when {
+        providerConfigFlow != null -> currentProviderConfig?.target != null
+        else -> authStore == null || currentAuth is OpenAiAuthState.Authenticated
     }
 
-    private fun isAuthenticatedLocked(): Boolean =
-        authStore == null || currentAuth is OpenAiAuthState.Authenticated
+    private fun applyProviderConfigLocked(nextConfig: ProviderCatalogConfig) {
+        if (closed) return
+        if (authInitialized && nextConfig == currentProviderConfig) return
+        val previousConfig = currentProviderConfig
+        val nextTarget = nextConfig.target
+        val nextKey = nextTarget.providerTargetAccountKey()
+        val accountChanged = !authInitialized || nextKey != currentAccountKey
+        val tokenChanged = !accountChanged && nextTarget != previousConfig?.target
+        val projectionChanged = previousConfig == null ||
+            nextConfig.customModels != previousConfig.customModels ||
+            nextConfig.enrichWithBuiltIn != previousConfig.enrichWithBuiltIn ||
+            nextConfig.fallbackModels != previousConfig.fallbackModels
+
+        authInitialized = true
+        currentProviderConfig = nextConfig
+
+        if (accountChanged) {
+            currentAccountKey = nextKey
+            rawRemoteModels = null
+            generation++
+            cancelInFlightAndTimerLocked(ModelCatalogRefreshOutcome.Superseded)
+            consecutiveTransientFailures = 0
+            lastRequestStartedMark = null
+            retryAfterDeadline = null
+            retryAfterWall = null
+            updateStateLocked(
+                CatalogState(
+                    models = projectProviderModels(
+                        source = ModelCatalogSource.BuiltIn,
+                        rawRemote = null,
+                        config = nextConfig,
+                    ),
+                    source = ModelCatalogSource.BuiltIn,
+                    lastSucceededAt = null,
+                    refreshing = false,
+                    lastAttempt = null,
+                    nextAutoRefreshAt = null,
+                ),
+            )
+            if (nextTarget != null) {
+                startFetchLocked(generation)
+            }
+            return
+        }
+
+        if (projectionChanged) {
+            updateStateLocked(
+                state.copy(
+                    models = projectProviderModels(
+                        source = state.source,
+                        rawRemote = rawRemoteModels,
+                        config = nextConfig,
+                    ),
+                ),
+            )
+        }
+
+        if (tokenChanged && nextTarget != null) {
+            generation++
+            cancelInFlightAndTimerLocked(ModelCatalogRefreshOutcome.Superseded)
+            val nowMark = timeSource.markNow()
+            val nowWall = wallClock()
+            val retryUntil = activeRetryAfterAtLocked(nowMark, nowWall)
+            if (retryUntil != null) {
+                val remaining = (retryAfterDeadline!! - nowMark).coerceAtLeast(Duration.ZERO)
+                scheduleAutoRefreshLocked(generation, remaining, retryUntil)
+            } else {
+                startFetchLocked(generation)
+            }
+        }
+    }
 
     private fun applyAuthStateLocked(nextAuth: OpenAiAuthState) {
         if (closed) return
@@ -279,7 +378,10 @@ internal class OpenAiModelCatalogStoreImpl(
     private fun startFetchLocked(targetGeneration: Long): ActiveFetch {
         scheduledTimer?.cancel()
         scheduledTimer = null
-        val fetch = ActiveFetch(targetGeneration)
+        val fetch = ActiveFetch(
+            generation = targetGeneration,
+            target = currentProviderConfig?.target,
+        )
         activeFetch = fetch
         val startedMark = timeSource.markNow()
         lastRequestStartedMark = startedMark
@@ -293,7 +395,7 @@ internal class OpenAiModelCatalogStoreImpl(
     private suspend fun runFetch(fetch: ActiveFetch, startedMark: ComparableTimeMark) {
         val result: OpenAiModelCatalogFetchResult = try {
             withTimeoutOrNull(refreshBudget) {
-                client.fetchModelCatalog()
+                client.fetchModelCatalog(target = fetch.target)
             } ?: OpenAiModelCatalogFetchResult.TransportFailure(timedOut = true)
         } catch (cancelled: CancellationException) {
             withContext(NonCancellable) {
@@ -340,6 +442,14 @@ internal class OpenAiModelCatalogStoreImpl(
             when (result) {
                 is OpenAiModelCatalogFetchResult.Success -> {
                     val normalized = result.response.models.normalizeReasoningPresets()
+                    rawRemoteModels = normalized
+                    val published = currentProviderConfig?.let { config ->
+                        projectProviderModels(
+                            source = ModelCatalogSource.Remote,
+                            rawRemote = normalized,
+                            config = config,
+                        )
+                    } ?: normalized
                     consecutiveTransientFailures = 0
                     retryAfterDeadline = null
                     retryAfterWall = null
@@ -347,7 +457,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     val nextWall = finishedWall + nextDelay
                     updateStateLocked(
                         CatalogState(
-                            models = normalized,
+                            models = published,
                             source = ModelCatalogSource.Remote,
                             lastSucceededAt = finishedWall,
                             refreshing = false,
@@ -360,7 +470,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     )
                     scheduleAutoRefreshLocked(fetch.generation, nextDelay, nextWall)
                     logger.info {
-                        "OpenAI model catalog refreshed: source=remote modelCount=${normalized.size} elapsedMs=$elapsedMs"
+                        "OpenAI model catalog refreshed: source=remote modelCount=${published.size} elapsedMs=$elapsedMs"
                     }
                     fetch.completion.complete(
                         ModelCatalogRefreshResult(
@@ -629,6 +739,116 @@ internal fun CoroutineScope.ownedOpenAiModelCatalogForTest(
         autoRefreshInterval = autoRefreshInterval,
         manualRefreshCooldown = manualRefreshCooldown,
     )
+
+/**
+ * Resolves [model] against [models] using the longest matching slug prefix.
+ * If no direct match exists, a single provider namespace segment may be
+ * stripped before matching. The result retains the requested slug, even when
+ * a more general entry supplied its metadata. An unknown slug receives
+ * conservative 272k fallback metadata.
+ */
+public fun resolveModelInfo(
+    models: List<ModelInfo>,
+    model: OpenAiModelId,
+): ModelInfo {
+    val requestedSlug = model.value
+    val matchingModel = models.longestPrefixMatch(requestedSlug)
+        ?: requestedSlug.singleNamespaceSuffix()?.let(models::longestPrefixMatch)
+    return matchingModel?.copy(slug = model) ?: fallbackModelInfo(model)
+}
+
+/**
+ * Enriches [models] with built-in reference metadata and user-configured [customModels].
+ *
+ * For any model in [models] missing `contextWindow`, `supportedReasoningLevels`,
+ * or `defaultReasoningLevel`, overlays those missing fields from [BuiltInModelCatalog]
+ * (matching by exact slug, longest prefix, or single-namespace suffix) without
+ * injecting account-specific `serviceTiers`. Then merges [customModels], adding
+ * custom entries not already present and overriding `contextWindow` or
+ * `effectiveContextWindowPercent` whenever explicitly specified.
+ */
+public fun enrichModelCatalogWithBuiltInAndCustom(
+    models: List<ModelInfo>,
+    customModels: List<CustomModelSpec> = emptyList(),
+): List<ModelInfo> {
+    val merged = linkedMapOf<OpenAiModelId, ModelInfo>()
+    for (model in models) {
+        if (model.slug !in merged) {
+            merged[model.slug] = model.overlayBuiltInMetadata()
+        }
+    }
+    for (spec in customModels) {
+        val slug = OpenAiModelId(spec.id)
+        val existing = merged[slug]
+        if (existing != null) {
+            merged[slug] = existing.copy(
+                contextWindow = spec.contextWindowTokens ?: existing.contextWindow,
+                effectiveContextWindowPercent = spec.effectiveContextWindowPercent
+                    ?: existing.effectiveContextWindowPercent,
+            )
+        } else {
+            val base = ModelInfo(
+                slug = slug,
+                displayName = spec.id,
+            ).overlayBuiltInMetadata()
+            merged[slug] = base.copy(
+                contextWindow = spec.contextWindowTokens ?: base.contextWindow,
+                effectiveContextWindowPercent = spec.effectiveContextWindowPercent
+                    ?: base.effectiveContextWindowPercent,
+            )
+        }
+    }
+    return merged.values.toList()
+}
+
+private fun projectProviderModels(
+    source: ModelCatalogSource,
+    rawRemote: List<ModelInfo>?,
+    config: ProviderCatalogConfig,
+): List<ModelInfo> = when {
+    source == ModelCatalogSource.Remote && rawRemote != null -> {
+        if (config.enrichWithBuiltIn || config.customModels.isNotEmpty()) {
+            enrichModelCatalogWithBuiltInAndCustom(rawRemote, config.customModels)
+        } else {
+            rawRemote
+        }
+    }
+
+    else -> {
+        if (config.customModels.isNotEmpty()) {
+            enrichModelCatalogWithBuiltInAndCustom(config.fallbackModels, config.customModels)
+        } else {
+            config.fallbackModels
+        }
+    }
+}
+
+private fun ModelInfo.overlayBuiltInMetadata(): ModelInfo {
+    val builtIn = BuiltInModelCatalog.longestPrefixMatch(slug.value)
+        ?: slug.value.singleNamespaceSuffix()?.let(BuiltInModelCatalog::longestPrefixMatch)
+        ?: return this
+    val resolvedContextWindow = contextWindow ?: builtIn.contextWindow
+    val resolvedMaxContextWindow = maxContextWindow ?: if (contextWindow == null) builtIn.maxContextWindow else null
+    val resolvedDefaultReasoning = defaultReasoningLevel ?: builtIn.defaultReasoningLevel
+    val resolvedSupportedReasoning = supportedReasoningLevels.ifEmpty { builtIn.supportedReasoningLevels }
+    if (
+        resolvedContextWindow == contextWindow &&
+        resolvedMaxContextWindow == maxContextWindow &&
+        resolvedDefaultReasoning == defaultReasoningLevel &&
+        resolvedSupportedReasoning == supportedReasoningLevels
+    ) {
+        return this
+    }
+    return copy(
+        contextWindow = resolvedContextWindow,
+        maxContextWindow = resolvedMaxContextWindow,
+        defaultReasoningLevel = resolvedDefaultReasoning,
+        supportedReasoningLevels = resolvedSupportedReasoning,
+    )
+}
+
+private fun ProviderTarget?.providerTargetAccountKey(): String? =
+    this?.let { "${it.baseUrl.trimEnd('/')}|${it.chatGptAccountId?.takeIf(String::isNotBlank).orEmpty()}" }
 
 private fun OpenAiAuthState?.accountKey(): String? =
     (this as? OpenAiAuthState.Authenticated)?.credentials?.let {

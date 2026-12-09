@@ -3,8 +3,9 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdFailure
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentWorkspace
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
@@ -14,11 +15,6 @@ import io.github.stream29.kodex.openai.ResponsesApiTool
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.typedTool
 import kotlinx.schema.json.PropertyBuilder
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonObjectBuilder
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import kotlin.time.Clock
 
 internal val SetCwdSpec = ResponsesApiTool(
@@ -41,28 +37,24 @@ internal fun CloudEnvironmentRuntimeBridge.createSetCwdTool(
     state: KodexAgentState,
     clock: Clock,
     execClient: RemoteUnifiedExecClient,
-): Tool = typedTool(SetCwdSpec, { it as? PendingFunctionToolCall }) { pending ->
+): Tool = typedTool(SetCwdSpec, { it as? PendingSetCwd }) { pending ->
     var target: SetCwdWorkspace? = null
-    fun result(success: Boolean, fields: JsonObjectBuilder.() -> Unit): StableJsonTool =
-        StableJsonTool(
+    fun result(outcome: StableSetCwdResult): StableSetCwd =
+        StableSetCwd(
             callId = pending.callId,
             itemId = pending.itemId,
-            name = pending.name,
-            namespace = pending.namespace,
-            arguments = buildJsonObject { target?.let { put("target", it.toJson()) } },
-            result = buildJsonObject(fields),
-            success = success,
+            target = target,
+            result = outcome,
         )
 
-    fun reject(reason: SetCwdFailure) = result(false) {
-        put("error_code", reason.name)
-        put("error", reason.description)
-    }
+    fun reject(reason: SetCwdFailure): StableSetCwd = result(
+        StableSetCwdResult.Failure(
+            failure = reason,
+            message = reason.description,
+        ),
+    )
 
-    val args = pending.arguments as? JsonObject
-    val cwd = (args?.get("cwd") as? JsonPrimitive)
-        ?.takeIf { args.keys == setOf("cwd") && it.isString }
-        ?.content?.let(::parseQualifiedCwd)
+    val cwd = parseQualifiedCwd(pending.rawCwd)
         ?: return@typedTool reject(SetCwdFailure.InvalidSyntax)
 
     try {
@@ -75,13 +67,16 @@ internal fun CloudEnvironmentRuntimeBridge.createSetCwdTool(
         }
         target = SetCwdWorkspace(id.value, cwd.path)
         val change = changeWorkspace(state, expected, cwd.path, id, clock, hub, execClient::retireEnvironment)
-        result(true) {
-            put("previous_workspace", change.previous.recordReference())
-            put("workspace", change.updated.recordReference())
-        }
+        result(
+            StableSetCwdResult.Success(
+                previous = change.previous.toSetCwdWorkspace(),
+                updated = change.updated.toSetCwdWorkspace(),
+            ),
+        )
     } catch (rejected: WorkspaceChangeRejected) {
         reject(rejected.reason)
     }
 }
 
-private fun PostgresAgentWorkspace.recordReference(): JsonObject = SetCwdWorkspace(environmentId, cwd).toJson()
+private fun PostgresAgentWorkspace.toSetCwdWorkspace(): SetCwdWorkspace =
+    SetCwdWorkspace(environmentId, cwd)

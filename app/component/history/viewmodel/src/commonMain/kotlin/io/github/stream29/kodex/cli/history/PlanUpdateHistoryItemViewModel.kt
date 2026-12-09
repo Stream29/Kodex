@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.app.history.contract.item.PlanUpdateHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PlanUpdateHistoryItemViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,7 +14,7 @@ internal class PlanUpdateHistoryItemViewModelImpl(
 ) : PlanUpdateHistoryItemViewModel, ReleasableHistoryItem {
     private val mutableState: MutableStateFlow<PlanUpdateHistoryItemState> = MutableStateFlow(
         try {
-            val event = descriptor.event as? StablePlanUpdate
+            val event = descriptor.event as? PlanCommit
                 ?: error("History item $index is not a plan update.")
             PlanUpdateHistoryItemState.Ready(
                 event = event,

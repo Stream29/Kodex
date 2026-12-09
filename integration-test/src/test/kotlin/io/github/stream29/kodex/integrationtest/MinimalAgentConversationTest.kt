@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstate.contract.forcedCompact
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -37,6 +38,7 @@ import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.ModelsResponse
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseInclude
@@ -121,6 +123,7 @@ private class RecordingOpenAiClient(
         turnTrigger: String?,
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
+        target: ProviderTarget?,
     ): Flow<ResponsesStreamEvent> {
         requests += RecordedCodexResponse(
             ResponsesApiRequest(
@@ -162,14 +165,16 @@ private class RecordingOpenAiClient(
             turnTrigger = turnTrigger,
             turnState = turnState,
             onResponseHeaders = onResponseHeaders,
+            target = target,
         )
     }
 
     override suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
+        target: ProviderTarget?,
     ): RemoteCompactionV2Response {
         remoteCompactionV2Requests += RecordedCodexResponse(request)
-        return delegate.createRemoteCompactionV2Response(request)
+        return delegate.createRemoteCompactionV2Response(request, target)
     }
 }
 
@@ -418,7 +423,12 @@ private fun scriptedConversationClient(
 
 val minimalAgentConversationTest by testSuite {
     testFixture {
-        val testStorage = InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("test-model")))
+        val testStorage = InMemoryKodexAgentStorage(
+            KodexAgentSettings(
+                environmentId = "conversation-test-daemon",
+                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+            ),
+        )
         val testRequests = mutableListOf<ResponsesApiRequest>()
         val testClient = scriptedConversationClient(testRequests)
         val testAgent = testSuiteCoroutineScope.KodexAgentState(
@@ -459,7 +469,10 @@ val minimalAgentConversationTest by testSuite {
             assertIs<StableUserMessage>(storage.getCommitExact(1, AgentCommitType.IndexTypes)?.commit)
             assertIs<StableAssistantMessage>(storage.getCommitExact(2, AgentCommitType.IndexTypes)?.commit)
             assertIs<StableAssistantMessage>(storage.getCommitExact(3, AgentCommitType.IndexTypes)?.commit)
-            assertEquals(OpenAiModelId("test-model"), checkNotNull(storage.getSettingsAt(2)).model)
+            assertEquals(
+                OpenAiModelId("test-model"),
+                assertIs<AgentRunnerSettings.Responses>(checkNotNull(storage.getSettingsAt(2)).runner).model,
+            )
             assertTrue(checkNotNull(storage.getCommitExact(3)?.createdAt) > Instant.fromEpochSeconds(0))
             assertEquals(0, storage.getCommitAtOrBefore(storage.latestIndex(), AgentCommitType.LlmRequestMetaTypes)?.index)
         }
@@ -474,7 +487,12 @@ val openAiStoryContinuationProbeTest by testSuite {
             "real client continues story from storage",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 180.seconds),
         ) { client ->
-            val storage = InMemoryKodexAgentStorage(KodexAgentSettings(model = testOpenAiModel()))
+            val storage = InMemoryKodexAgentStorage(
+                KodexAgentSettings(
+                    environmentId = "conversation-test-daemon",
+                    runner = AgentRunnerSettings.Responses(model = testOpenAiModel()),
+                ),
+            )
             val agent = KodexAgentState(
                 client = client,
                 storage = storage,
@@ -538,8 +556,9 @@ val openAiReadMediaToolRuntimeProbeTest by testSuite {
             try {
                 val storage = InMemoryKodexAgentStorage(
                     KodexAgentSettings(
-                        model = testOpenAiModel(),
+                        environmentId = "conversation-test-daemon",
                         cwd = imageRoot.toString(),
+                        runner = AgentRunnerSettings.Responses(model = testOpenAiModel()),
                     ),
                 )
                 val createdState = testScope.KodexAgentState(
@@ -609,9 +628,12 @@ val openAiForcedCompactProbeTest by testSuite {
             val model = testOpenAiModel()
             val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
-                    model = model,
+                    environmentId = "conversation-test-daemon",
+                    runner = AgentRunnerSettings.Responses(
+                        model = model,
+                        promptCacheKey = "kodex-forced-compact-probe",
+                    ),
                     instructions = "Summarize the conversation into a compact continuation context.",
-                    promptCacheKey = "kodex-forced-compact-probe",
                 ),
             )
             storage.commit(LlmRequestMeta.Initialization(0L), Instant.DISTANT_PAST)

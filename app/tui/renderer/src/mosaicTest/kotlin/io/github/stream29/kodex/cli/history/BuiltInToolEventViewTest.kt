@@ -21,6 +21,7 @@ import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -169,12 +170,12 @@ val builtInToolEventViewTest by testSuite {
 
     test("utilityRendersOriginalTextWithoutArgumentOrResultGroups") {
         listOf("clock" to "curr_time", null to "get_context_remaining").forEach { (namespace, name) ->
-            val event = StableTextTool(
+            val event = StableFallbackJsonTool(
                 "utility",
                 name = name,
                 namespace = namespace,
                 arguments = JsonObject(emptyMap()),
-                result = "The original returned sentence.",
+                result = JsonPrimitive("The original returned sentence."),
                 success = true,
             )
             runMosaicTest {

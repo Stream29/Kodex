@@ -1,17 +1,26 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
-import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 
-/** Internal reference carried by the built-in tool's JSON, not a provider argument. */
-public data class SetCwdWorkspace(public val environmentId: String, public val path: String) {
-    public fun toJson(): JsonObject = kotlinx.serialization.json.buildJsonObject {
-        put("environment_id", kotlinx.serialization.json.JsonPrimitive(environmentId))
-        put("path", kotlinx.serialization.json.JsonPrimitive(path))
+/** Internal workspace reference carried by `StableSetCwd`, not a provider argument. */
+@Serializable
+public data class SetCwdWorkspace(
+    @SerialName("environment_id")
+    public val environmentId: String,
+    public val path: String,
+) {
+    public fun toJson(): JsonObject = buildJsonObject {
+        put("environment_id", JsonPrimitive(environmentId))
+        put("path", JsonPrimitive(path))
     }
 }
 
 /** Closed, safe reasons; never interpolate an exception, requested name, raw path or ID. */
+@Serializable
 public enum class SetCwdFailure(public val description: String) {
     InvalidSyntax("Expected exactly one string argument, cwd, in the form <env_name>:<path>."),
     UnknownEnvironment("No environment is registered with that exact name."),
@@ -29,18 +38,5 @@ public enum class SetCwdFailure(public val description: String) {
     Unsupported("This Agent does not support workspace changes."),
 }
 
-public data class SetCwdRecord(
-    public val target: SetCwdWorkspace?,
-    public val previous: SetCwdWorkspace?,
-    public val updated: SetCwdWorkspace?,
-    public val failure: SetCwdFailure?,
-    public val legacy: Boolean,
-)
-
 /** Built-in tools are unnamespaced; MCP tools are namespaced even if the local name matches. */
 public fun isBuiltinSetCwd(name: String, namespace: String?): Boolean = name == "set_cwd" && namespace.isNullOrBlank()
-
-public expect fun StableJsonTool.readSetCwdRecord(): SetCwdRecord?
-
-/** An old requested path may be shown only with its own explicitly recorded environment ID. */
-public expect fun readLegacySetCwdTarget(arguments: JsonElement): SetCwdWorkspace?

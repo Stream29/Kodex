@@ -5,8 +5,6 @@ package io.github.stream29.kodex.tool.applypatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.openai.FreeformTool
@@ -40,21 +38,7 @@ public actual class ApplyPatchTool actual constructor(
         currentCoroutineContext().ensureActive()
         return try {
             when (pending) {
-                is PendingFunctionToolCall -> {
-                    val message = "apply_patch received function-call JSON payload"
-                    StableTextTool(
-                        callId = pending.callId,
-                        itemId = pending.itemId,
-                        name = pending.name,
-                        namespace = pending.namespace,
-                        arguments = pending.arguments,
-                        result = message,
-                        success = false,
-                    )
-                }
-
                 is PendingPatch -> handlePatch(pending)
-
                 else -> error("apply_patch requires a parsed pending patch event.")
             }.also { currentCoroutineContext().ensureActive() }
         } catch (cancellation: CancellationException) {

@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.utils.rpcexception.NoMatchException
@@ -25,7 +25,7 @@ internal fun CoroutineScope.projectOutput(
     state: StateFlow<AgentStateValue>,
 ): StateFlow<KodexAgentStateValue> {
     var nonce = state.value.nonce()
-    var events = MutableSharedFlow<ResponsesStreamEvent>(replay = Int.MAX_VALUE)
+    var events = MutableSharedFlow<AgentStreamEvent>(replay = Int.MAX_VALUE)
     val result = MutableStateFlow(state.value.display(events.asSharedFlow()))
     launch {
         coroutineScope {
@@ -65,7 +65,7 @@ private fun AgentStateValue.nonce(): Long? = when (this) {
     else -> null
 }
 
-private fun AgentStateValue.display(events: SharedFlow<ResponsesStreamEvent>): KodexAgentStateValue = when (this) {
+private fun AgentStateValue.display(events: SharedFlow<AgentStreamEvent>): KodexAgentStateValue = when (this) {
     AgentStateValue.Empty -> KodexAgentStateValue.Empty
     AgentStateValue.UserMessage -> KodexAgentStateValue.UserMessage
     AgentStateValue.AssistantMessage -> KodexAgentStateValue.AssistantMessage

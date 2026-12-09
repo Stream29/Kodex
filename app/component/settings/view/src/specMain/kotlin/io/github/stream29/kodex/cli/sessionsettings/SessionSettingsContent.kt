@@ -6,7 +6,9 @@ import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.SessionWorkingDirectoryPicker
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 
-public enum class SessionChoiceField { Model, Reasoning, ServiceTier, Questions }
+public enum class SessionChoiceField { Runner, Provider, Model, Reasoning, ServiceTier, Questions }
+
+public const val SessionAcpOptionChoicePrefix: String = "AcpOption:"
 
 /** Unmount hides unaccepted interactions, never closes the borrowed Settings child or its source. */
 @Composable

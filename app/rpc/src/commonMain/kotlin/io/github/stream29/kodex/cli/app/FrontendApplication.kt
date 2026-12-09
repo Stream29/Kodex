@@ -5,9 +5,6 @@ package io.github.stream29.kodex.cli.app
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.app.acp.createAcpConfigViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
@@ -22,20 +19,19 @@ import io.github.stream29.kodex.app.settings.createSettingsViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
+import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
 import io.github.stream29.kodex.cli.rpc.*
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.client.http.httpAcpBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
-import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
@@ -79,7 +75,6 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
         val oauth = httpOAuthAttemptBusiness(observedClient)
         val global = httpGlobalBusiness(observedClient, oauth)
         val agent = httpAgentBusiness(observedClient, httpAgentPreview(observedClient))
-        val acp = httpAcpBusiness(observedClient)
         val domains = context.openFrontendGlobalDomains(global) { target, scope ->
             startHttpOAuth(oauth, target, scope)
         }
@@ -90,10 +85,18 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             models = domains.settings.models,
             reportUnhandledError = context.reportUnhandledError,
             environments = domains.settings.environments,
+            providerCatalogs = domains.settings.providerCatalogs,
+            acpClients = domains.settings.acpClientsOrNull,
             reconnectNotifications = context.rpcReconnectNotifications(),
         )
         context.onClose { views.close() }
-        val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acp)
+        val acpClientsPort = object : NewSessionAcpClientsPort {
+            override suspend fun listClientConfigs() =
+                global.listAcpClientConfigs().also { domains.settings.updateAcpClients(it) }
+            override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String) =
+                global.probeAcpClientConfigOptions(clientConfigId, cwd)
+        }
+        val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acpClientsPort)
         val catalog = domains.sessionGroups(
             open = { id, name, environmentId -> views.openImmediate(id, initialName = name, initialEnvironmentId = environmentId) },
             rename = { id, name -> renameHttpRootSession(global, agent, id, name) },
@@ -108,7 +111,7 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
                 directoryPicker = domains.directoryPicker,
                 editSettings = domains.editSettings,
                 editAccess = domains.editAccess,
-                acp = acp,
+                reportUnhandledError = context.reportUnhandledError,
             ),
             login = domains.login,
             directoryPicker = domains.directoryPicker,
@@ -116,7 +119,6 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             sidebarSettings = domains.sidebarSettings,
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
-            acp = acp,
             schedules = RpcSchedulesCatalog(globalBusinessViewPort(global), catalog, context.rpcReconnectNotifications()),
         )
     }
@@ -146,13 +148,7 @@ private suspend fun renameHttpRootSession(
 ) {
     check(global.isRootAgent(rootAgentId)) { "The original Session no longer exists." }
     agent.keepAgentAlive(rootAgentId)
-    val nonce = agent.getCacheNonce(rootAgentId)
-    val settings = agent.getLastCommitsIn(
-        rootAgentId, nonce, 0, Int.MAX_VALUE, setOf(AgentCommitType.SettingsSnapshot), 1,
-    ).single().commit as KodexAgentSettings
-    check(agent.compareAndSetSettings(rootAgentId, settings, settings.copy(name = name))) {
-        "Session settings changed while renaming. Try again."
-    }
+    agent.renameSession(rootAgentId, name)
 }
 
 private fun frontendSettingsFactory(
@@ -161,7 +157,7 @@ private fun frontendSettingsFactory(
     directoryPicker: (path: String, environmentId: String) -> DirectoryPickerViewModel,
     editSettings: () -> GlobalSettingsViewModel,
     editAccess: () -> AccessSettingsViewModel,
-    acp: AcpBusiness? = null,
+    reportUnhandledError: (Throwable) -> Unit,
 ): (root: () -> ApplicationViewModel) -> SettingsViewModelFactory = { root ->
     SettingsViewModelFactory { arguments ->
         val source = if (arguments.agent != null) {
@@ -185,15 +181,18 @@ private fun frontendSettingsFactory(
             editSettings(),
             createSessionSettingsViewModel(
                 SessionSettingsDependencies(
-                    source,
-                    settings.models,
-                    createDirectoryPicker = { path -> directoryPicker(path, targetEnvId) },
+                    source = source,
+                    providerCatalogs = settings.providerCatalogs,
+                    acpClients = settings.acpClients,
+                    environments = settings.environments,
+                    defaultNewSessionSettings = settings.settings.projectState { it.newSession },
+                    createDirectoryPicker = { envId, path -> directoryPicker(path, envId.ifBlank { targetEnvId }) },
+                    reportUnhandledError = { error, _ -> reportUnhandledError(error) },
                 ),
                 frontendScope,
             ),
             RpcNewSessionSettings(settings, frontendScope),
             editAccess(),
-            acp = acp?.let { createAcpConfigViewModel(frontendScope, it) },
         )
     }
 }
@@ -233,9 +232,14 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
         val settings = RpcGlobalSettings.open(services.global, frontendScope, applicationWidth ?: 0, notifications)
         context.onClose { settings.close() }
         val sessionViews = RpcSessionViews(
-            frontendScope, services, settings.models, reportUnhandledError,
+            scope = frontendScope,
+            services = services,
+            models = settings.models,
+            reportUnhandledError = reportUnhandledError,
             connectionAvailable = { connection.available },
             environments = settings.environments,
+            providerCatalogs = settings.providerCatalogs,
+            acpClients = settings.acpClients,
         )
         context.onClose { sessionViews.close() }
         connection.onReconnection { client, isConnected ->
@@ -276,6 +280,7 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
                 directoryPicker = directoryPicker,
                 editSettings = { RpcGlobalEditor(settings, services.global, frontendScope, cwd, boundGlobalRpc) },
                 editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource(boundGlobalRpc), frontendScope, accessBackendUrl) },
+                reportUnhandledError = reportUnhandledError,
             ),
             login = OpenAiLoginViewModelFactory { target ->
                 createOpenAiLoginViewModel(
@@ -348,7 +353,6 @@ private suspend fun <R> assembleFrontendApplication(
             NewSessionViewModelArguments(cwd, binding.recentEnvironment, backendUrl),
             supervisedScope,
             sessionGroups = binding.sessionGroups,
-            acpBusiness = binding.acp,
             schedules = binding.schedules,
         )
         application = root

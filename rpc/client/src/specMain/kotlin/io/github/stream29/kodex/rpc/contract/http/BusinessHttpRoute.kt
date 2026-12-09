@@ -18,9 +18,9 @@ public enum class BusinessHttpResponse(public val status: Int, public val event:
 
 /** Business object used by the existing owner. */
 public enum class BusinessScope {
-    Global, Access, Directory, Settings, Account, OAuthTarget, OAuthAttempt, Environment, EnvironmentTerminal, SessionBinding,
+    Global, Access, Directory, Settings, Account, Provider, OAuthTarget, OAuthAttempt, Environment, EnvironmentTerminal, SessionBinding,
     SessionGroup, SessionRoot, SpawnSource, PersistentAgent, ActiveAgent, AgentInvocation, HistoryWindow,
-    CurrentTurn, ActiveOutput, Ask, McpServer, McpTool, ScheduleRecord, AcpConfig, AcpSession,
+    CurrentTurn, ActiveOutput, Ask, McpServer, McpTool, ScheduleRecord, AcpConfig,
 }
 
 public enum class BusinessRecovery {
@@ -66,8 +66,8 @@ public enum class BusinessBudget(
     T(0, ActiveTextMaxEncodedFrameBytes, 15.seconds, BusinessCancellation.SubscriptionOnly, BusinessRecovery.ResumeText, 45.seconds),
 }
 
-public enum class BusinessFamily { Global, Agent, Acp }
-public enum class BusinessToken { AgentId, AskId, AcpSessionId, Int, Long, UInt, ULong, Boolean, Opaque128 }
+public enum class BusinessFamily { Global, Agent }
+public enum class BusinessToken { AgentId, AskId, ProviderId, Int, Long, UInt, ULong, Boolean, Opaque128 }
 
 public data class BusinessUrlField(public val name: String, public val token: BusinessToken)
 

@@ -175,8 +175,7 @@ internal class PostgresSessionProjections(
             SessionsTable
                 .select(RootCatalogColumns)
                 .where {
-                    (SessionsTable.kind eq SessionsTable.BuiltInKind) and
-                        if (includeArchived) Op.TRUE else (SessionsTable.archived eq false)
+                    if (includeArchived) Op.TRUE else (SessionsTable.archived eq false)
                 }
                 .orderBy(SessionsTable.rootAgentId to SortOrder.ASC)
                 .map { row -> toEntry(decodeCatalogEntryRow(row), activeSessions, activeTurnIds) }
@@ -261,6 +260,8 @@ internal class PostgresSessionProjections(
             override val isActive = owner != null
             override val running = (owner?.runtime?.runningTurn?.value != null) || (rootId in activeTurnIds)
             override val environmentId = row.environmentId
+            override val runnerKind = row.runnerKind
+            override val clientConfigId = row.clientConfigId
             override suspend fun archive() = archive(rootId, true)
             override suspend fun unarchive() = archive(rootId, false)
         }
@@ -286,9 +287,9 @@ internal class PostgresSessionProjections(
             )
             .where { SessionsTable.rootAgentId inList runningAgentIds.map { it.value } }
             .associate { row ->
-                AgentId(checkNotNull(row[SessionsTable.rootAgentId])) to SessionCatalogGroup(
+                AgentId(row[SessionsTable.rootAgentId]) to SessionCatalogGroup(
                     cwd = row[SessionsTable.cwd],
-                    environmentId = checkNotNull(row[SessionsTable.environmentId]),
+                    environmentId = row[SessionsTable.environmentId],
                 )
             }
     }

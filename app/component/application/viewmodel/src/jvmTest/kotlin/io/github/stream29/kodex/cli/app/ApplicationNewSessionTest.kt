@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
@@ -35,7 +35,6 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             assertNotNull(vm.tasksCatalog)
             assertNull(singleton.acpConfiguration.value)
-            assertNull(vm.openAcpSession(AcpSessionId(1)))
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             repeat(3) { vm.openNewSession() }
             assertNull(vm.submitNewSession(singleton.composer.state.value.revision))
@@ -213,8 +212,9 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val tier = page.state.first { it.settings.serviceTier == ServiceTier.Ultrafast }
             page.updateRequestUserInputMode(tier.revision, RequestUserInputMode.AskUser)
             singleton.settings.first {
-                it.model == OpenAiModelId("from-settings") && it.reasoning.effort == ReasoningEffort.High &&
-                    it.serviceTier == ServiceTier.Ultrafast && it.requestUserInputMode == RequestUserInputMode.AskUser
+                val runner = it.runner as? AgentRunnerSettings.Responses
+                runner?.model == OpenAiModelId("from-settings") && runner.reasoning.effort == ReasoningEffort.High &&
+                    runner.serviceTier == ServiceTier.Ultrafast && it.requestUserInputMode == RequestUserInputMode.AskUser
             }
             assertEquals(original, tab.settings.value)
             assertEquals(SessionSettingsState.Unavailable, settings.viewModel.session.state.value)

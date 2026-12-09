@@ -9,13 +9,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentsession.test.TestDaemonId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
@@ -69,7 +71,11 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 private fun settings(name: String = ""): KodexAgentSettings =
-    KodexAgentSettings(model = OpenAiModelId("test-model"), name = name)
+    KodexAgentSettings(
+        environmentId = TestDaemonId,
+        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+        name = name,
+    )
 
 private fun userMessage(): StableUserMessage =
     StableUserMessage(
@@ -422,12 +428,11 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
 
             assertEquals(2, calls)
             assertEquals(KodexAgentStateValue.AssistantMessage, root.runtime.state.value)
-            val failed = assertIs<StableTextTool>(
+            val failed = assertIs<StableInvalidToolCall>(
                 root.storage.getCommitAtOrBefore(root.storage.latestIndex(), AgentCommitType.WorkTypes)?.commit,
             )
             assertEquals("call_host_only", failed.callId)
-            assertEquals(false, failed.success)
-            assertTrue("unsupported tool call" in failed.result)
+            assertTrue("unsupported tool call" in failed.message)
         }
 
         test("cancelling a turn fails its persisted pending tool calls") {
@@ -462,9 +467,8 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             pending.await()
             turn.cancelJobAndJoin()
 
-            val failure = assertIs<StableTextTool>(root.storage.getCommitAtOrBefore(3, AgentCommitType.WorkTypes)?.commit)
-            assertEquals("user interrupt", failure.result)
-            assertEquals(false, failure.success)
+            val failure = assertIs<StableInvalidToolCall>(root.storage.getCommitAtOrBefore(3, AgentCommitType.WorkTypes)?.commit)
+            assertEquals("user interrupt", failure.message)
             assertEquals(emptyList(), root.storage.getUnstableAtOrNull(3))
             assertEquals(KodexAgentStateValue.ToolCompleted, root.runtime.state.value)
             assertNull(root.runtime.runningTurn.value)

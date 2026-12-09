@@ -26,11 +26,15 @@ val toolWindowBarTest by testSuite {
         for ((columns, labels) in tiers) {
             assertEquals(labels, toolWindowBarButtons(columns, null, null).map { it.label })
         }
+        val tuiTools = ToolWindowId.entries.filterNot { it == ToolWindowId.SessionConfig }.toSet()
         for (columns in 0..55) {
             val buttons = toolWindowBarButtons(columns, ToolWindowId.Schedules, ToolWindowId.TerminalSessions)
             assertTrue(buttons.sumOf { it.label.length } <= columns, "columns=$columns, buttons=$buttons")
             if (columns >= 1) assertTrue(buttons.any { it.id == ToolWindowId.Schedules }, "columns=$columns")
-            if (columns >= 5) assertEquals(ToolWindowId.entries.toSet(), buttons.map { it.id }.toSet())
+            if (columns >= 5) assertEquals(tuiTools, buttons.map { it.id }.toSet())
+            val sessionConfigFallback = toolWindowBarButtons(columns, null, ToolWindowId.SessionConfig)
+            assertTrue(sessionConfigFallback.sumOf { it.label.length } <= columns, "columns=$columns")
+            assertTrue(sessionConfigFallback.none { it.id == ToolWindowId.SessionConfig })
         }
         assertEquals(
             ToolWindowId.Tasks, toolWindowBarButtons(1, ToolWindowId.Tasks, null).single().id,

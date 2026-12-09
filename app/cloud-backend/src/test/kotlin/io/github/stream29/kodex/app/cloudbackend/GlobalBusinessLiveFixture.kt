@@ -156,7 +156,7 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                             observations.add(event)
                             logBusinessObservation(event)
                         }) {
-                            registerGlobalDomains(services, checkNotNull(hub.acpSessions))
+                            registerGlobalDomains(services)
                             registerEnvironmentTerminalDomains(hub, envTerminalStore)
                             registerSubscriptionMultiplexer(subscriptionMultiplexer)
                         }

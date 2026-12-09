@@ -39,52 +39,32 @@ val pendingToolEventHierarchySerializationTest by testSuite {
 
         assertEquals(JsonPrimitive("server_tool_search"), element["type"])
         assertEquals(event, pendingHierarchyJson.decodeFromString<PendingRecord>(encoded))
-        assertEquals(listOf(call), event.toResponseHistoryItems())
     }
 
-    test("round trips a client pending tool through the unstable root") {
-        val event: PendingRecord = PendingFunctionToolCall(
-            callId = "call_function",
-            itemId = ResponseItemId("item_function"),
-            name = "search",
-            arguments = buildJsonObject {
-                put("query", "design context")
-            },
+    test("round trips a pending ACP tool call through the unstable root") {
+        val event: PendingRecord = PendingAcpToolCall(
+            toolCallId = "acp_call_1",
+            title = "Search files",
+            kind = "search",
+            status = "in_progress",
+            summary = "Searching codebase",
+            rawInput = buildJsonObject { put("query", "TurnDriver") },
         )
 
         val encoded = pendingHierarchyJson.encodeToString<PendingRecord>(event)
+        val element = pendingHierarchyJson.parseToJsonElement(encoded).jsonObject
 
+        assertEquals(JsonPrimitive("acp_tool_call"), element["type"])
         assertEquals(event, pendingHierarchyJson.decodeFromString<PendingRecord>(encoded))
-        assertEquals(
-            event.toResponseHistoryItems(),
-            listOf(
-                ResponseItem.FunctionCall(
-                    id = ResponseItemId("item_function"),
-                    callId = "call_function",
-                    name = "search",
-                    arguments = """{"query":"design context"}""",
-                ),
-            ),
-        )
     }
 
     test("round trips every pending tool event kind") {
         val events: List<Pair<PendingToolCall, String>> = listOf(
-            PendingFunctionToolCall(
-                callId = "call_function",
-                itemId = ResponseItemId("item_function"),
-                name = "search",
-                namespace = "google_drive",
-                arguments = buildJsonObject {
-                    put("query", "design context")
-                },
-            ) to "function",
-            PendingCustomToolCall(
-                callId = "call_custom",
-                itemId = ResponseItemId("item_custom"),
-                name = "custom_tool",
-                input = "freeform input",
-            ) to "custom",
+            PendingSetCwd(
+                callId = "call_set_cwd",
+                itemId = ResponseItemId("item_set_cwd"),
+                rawCwd = "mac:/repo",
+            ) to "set_cwd",
             PendingPatch(
                 callId = "call_apply_patch",
                 itemId = ResponseItemId("item_apply_patch"),

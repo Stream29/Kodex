@@ -8,6 +8,8 @@ import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentsession.test.TestDaemonId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -361,7 +363,10 @@ private class FakeTerminalLifecycleObserver(
 private suspend fun CoroutineScope.openAwaitLintSession(
     observer: AwaitLifecycleObserver,
     client: OpenAiClient,
-    settings: KodexAgentSettings = KodexAgentSettings(OpenAiModelId("test-model")),
+    settings: KodexAgentSettings = KodexAgentSettings(
+        environmentId = TestDaemonId,
+        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+    ),
 ): KodexAgentSession {
     val repository = (this + AwaitLifecycleObserverContext(observer)).InMemoryKodexSessionRepository(
         testKodexAgentDependencies(client),

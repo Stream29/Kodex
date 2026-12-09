@@ -43,14 +43,8 @@ val awaitEventToolsTest by testSuite {
             val type = assertIs<JsonPrimitive>(
                 assertIs<JsonArray>(fields.getValue("type").jsonObject.getValue("enum")).single(),
             ).content
-            val required = fields.keys - setOf("expected_turn_id", "expected_cache_nonce")
+            val required = fields.keys - setOf("expected_cache_nonce")
             assertEquals(required.map(::JsonPrimitive).toSet(), assertIs<JsonArray>(obj["required"]).toSet())
-            if (type == "acp_session_stopped") {
-                val sessionId = fields.getValue("acp_session_id").jsonObject
-                assertEquals(JsonPrimitive("integer"), sessionId["type"])
-                assertEquals(1.0, (sessionId.getValue("minimum") as JsonPrimitive).content.toDouble())
-                assertEquals(Int.MAX_VALUE.toDouble(), (sessionId.getValue("maximum") as JsonPrimitive).content.toDouble())
-            }
             type to (fields.keys - "type")
         }
         assertEquals(
@@ -59,7 +53,6 @@ val awaitEventToolsTest by testSuite {
                 "ask_user_answered" to emptySet(),
                 "schedule_triggered" to emptySet(),
                 "terminal_exited" to setOf("terminal_id"),
-                "acp_session_stopped" to setOf("acp_session_id", "expected_turn_id"),
                 "agent_stopped" to setOf("agent_id", "expected_cache_nonce"),
                 "timeout" to setOf("duration_ms"),
             ),
@@ -74,7 +67,6 @@ val awaitEventToolsTest by testSuite {
             AwaitEventInput.AskUserAnswered,
             AwaitEventInput.ScheduleTriggered,
             AwaitEventInput.TerminalExited(terminal),
-            AwaitEventInput.AcpSessionStopped(Int.MAX_VALUE, "turn-1"),
             AwaitEventInput.AgentStopped(0, 9L),
             AwaitEventInput.TerminalExited(terminal),
             AwaitEventInput.Timeout(5000),
@@ -89,20 +81,6 @@ val awaitEventToolsTest by testSuite {
         assertFailsWith<IllegalArgumentException> {
             inputs.timeoutAt(Instant.fromEpochSeconds(Long.MAX_VALUE) - 1.milliseconds)
         }
-    }
-
-    test("ACP stop model input requires a positive unquoted Int ID") {
-        val prefix = """{"name":"Wait for ACP","events":[{"type":"acp_session_stopped""""
-        val expected = AwaitEventInput.AcpSessionStopped(1)
-        assertEquals(expected, decodeAwaitEventArguments("""$prefix,"acp_session_id":1}]}""").events.single())
-        for (literal in listOf("0", "-1", "2147483648", "\"1\"", "1.0", "1e0", "true", "null", "{}")) {
-            val failure = assertFailsWith<IllegalArgumentException>(literal) {
-                decodeAwaitEventArguments("""$prefix,"acp_session_id":$literal}]}""")
-            }
-            assertContains(requireNotNull(failure.message), "acp_session_id")
-        }
-        assertFailsWith<IllegalArgumentException> { decodeAwaitEventArguments("$prefix}]}") }
-        assertFailsWith<IllegalArgumentException> { AwaitEventInput.AcpSessionStopped(0) }
     }
 
     test("strict model input rejects legacy, empty or malformed variants") {
@@ -132,18 +110,16 @@ val awaitEventToolsTest by testSuite {
         }
     }
 
-    test("CLI wait supports all four targets, no timeout, and the shortest of multiple timeouts") {
+    test("CLI wait supports all three targets, no timeout, and the shortest of multiple timeouts") {
         val request = decodeAwaitEventsRequest("""
             {"events":[
                 {"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAA"},
-                {"type":"acp_session_stopped","acp_session_id":12,"expected_turn_id":"turn-1"},
                 {"type":"agent_stopped","agent_id":0,"expected_cache_nonce":9007199254740997},
                 {"type":"ask_user_answered","agent_id":3,"ask_id":0}
             ]}
         """.trimIndent())
         assertEquals(listOf(
             CliAwaitEventInput.TerminalExited(EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")),
-            CliAwaitEventInput.AcpSessionStopped(12, "turn-1"),
             CliAwaitEventInput.AgentStopped(0, 9007199254740997),
             CliAwaitEventInput.AskUserAnswered(3, 0),
         ), request.events)
@@ -164,8 +140,7 @@ val awaitEventToolsTest by testSuite {
             """{"events":[{"type":"timeout","duration_ms":1,"wrong":2}]}""",
             """{"events":[{"type":"terminal_exited","session_id":7}]}""",
             """{"events":[{"type":"terminal_exited","terminal_id":7}]}""",
-            """{"events":[{"type":"acp_session_stopped","acp_session_id":"12"}]}""",
-            """{"events":[{"type":"acp_session_stopped","acp_session_id":1,"expected_turn_id":" "}]}""",
+            """{"events":[{"type":"acp_session_stopped","acp_session_id":1}]}""",
             """{"events":[{"type":"agent_stopped","agent_id":-1}]}""",
             """{"events":[{"type":"agent_stopped","agent_id":0,"expected_cache_nonce":"1"}]}""",
             """{"events":[{"type":"ask_user_answered","agent_id":1}]}""",

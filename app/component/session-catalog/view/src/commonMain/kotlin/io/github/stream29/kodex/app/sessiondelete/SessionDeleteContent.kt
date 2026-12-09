@@ -8,7 +8,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
@@ -30,10 +29,7 @@ public actual fun SessionDeleteContent(
     val scope = rememberCoroutineScope()
     val currentOnResult by rememberUpdatedState(onResult)
     val report by rememberUpdatedState(onFailure)
-    val id = when (val ref = viewModel.ref) {
-        is SessionRef.BuiltIn -> ref.rootAgentId.value
-        is SessionRef.Acp -> ref.sessionId.value
-    }
+    val id = viewModel.rootAgentId.value
     val title = viewModel.name?.takeIf { it.isNotBlank() } ?: "Session $id"
     var deleting by remember(viewModel) { mutableStateOf(false) }
     DisposableEffect(viewModel) { onDispose(viewModel::close) }

@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
@@ -33,12 +32,6 @@ public data class AcpNewSessionConfiguration(
 ) {
     public fun effectiveValue(option: AcpConfigOption): String =
         configOverrides[option.id] ?: defaults[option.id] ?: option.currentValue
-}
-
-/** The persisted result; Application alone owns opening the corresponding page. */
-public sealed interface CreatedSession {
-    public data class BuiltIn(public val session: PersistedSessionViewModel) : CreatedSession
-    public data class Acp(public val sessionId: AcpSessionId) : CreatedSession
 }
 
 /**
@@ -108,7 +101,7 @@ public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
      * @throws Exception if creation, opening, initial append or synchronous resume admission fails.
      * An exception does not establish whether an entity or message was already persisted.
      */
-    public suspend fun submit(expectedRevision: Long): CreatedSession?
+    public suspend fun submit(expectedRevision: Long): PersistedSessionViewModel?
 }
 
 /** Optional initial path and preferred daemon, plus the public endpoint used for onboarding. */

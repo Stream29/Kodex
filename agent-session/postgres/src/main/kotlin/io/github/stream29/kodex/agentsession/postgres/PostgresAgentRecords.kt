@@ -77,6 +77,7 @@ internal object PostgresAgentRecords {
 
     fun JdbcTransaction.createRoot(
         environmentId: String,
+        clientConfigId: String? = null,
     ): AgentId {
         val nextId = Table.Dual.select(NextAgentIdExpr).single()[NextAgentIdExpr].toInt()
         AgentsTable.insert {
@@ -86,8 +87,9 @@ internal object PostgresAgentRecords {
         }
         SessionsTable.insert {
             it[rootAgentId] = nextId
-            it[kind] = BuiltInKind
             it[SessionsTable.environmentId] = environmentId
+            it[runnerKind] = if (clientConfigId == null) SessionsTable.ResponsesKind else SessionsTable.AcpKind
+            it[SessionsTable.clientConfigId] = clientConfigId
         }
         return AgentId(nextId)
     }

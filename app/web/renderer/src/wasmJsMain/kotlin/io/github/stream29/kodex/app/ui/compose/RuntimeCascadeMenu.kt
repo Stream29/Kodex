@@ -256,6 +256,7 @@ internal fun RuntimeCascadeMenu(
                 ))
             }
             val rectangles = mutableListOf<IntRect>()
+            var preferLeft = false
             surfaces.forEachIndexed { level, surface ->
                 panels[level].viewportHeight = surface.height
                 val size = IntSize(surface.width, surface.height)
@@ -265,8 +266,8 @@ internal fun RuntimeCascadeMenu(
                     val row = panel.rows[state.path[level - 1]] ?: IntRect.Zero
                     RuntimeCascadeGeometry.child(
                         parent, row.translate(IntOffset(parent.left, parent.top - panel.scroll.value)),
-                        size, window,
-                    )
+                        size, window, preferLeft = preferLeft,
+                    ).also { if (it.x < parent.left) preferLeft = true }
                 }
                 rectangles += IntRect(offset, size)
             }

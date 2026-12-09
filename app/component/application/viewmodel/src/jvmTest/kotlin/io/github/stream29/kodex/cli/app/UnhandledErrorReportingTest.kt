@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.hooksettings.HookEditorDraft
 import io.github.stream29.kodex.app.hooksettings.HookSettingsDialog
@@ -54,7 +55,9 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             }
             app.viewModel.dismissPopup(popup)
             app.viewModel.newSession.updateServiceTier(ServiceTier.Ultrafast)
-            app.viewModel.newSession.settings.first { it.serviceTier == ServiceTier.Ultrafast }
+            app.viewModel.newSession.settings.first {
+                (it.runner as? AgentRunnerSettings.Responses)?.serviceTier == ServiceTier.Ultrafast
+            }
             val session = app.viewModel.submitTestSession("before local errors")
             val agent = assertNotNull(session.rootAgent.value)
             val output = Path(home, "host-errors.jsonl")

@@ -1,12 +1,14 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -15,12 +17,17 @@ import kotlin.time.Instant
 
 /** Appends one compaction output and its updated settings at a single index. */
 public actual suspend fun MutableKodexAgentStorage.appendCompaction(
-    output: StableContextCompaction,
+    output: CompactionCheckpoint,
     timestamp: Instant,
     nextWindowId: String,
     previousSettings: KodexAgentSettings,
 ): Int {
+    val nextRunner = when (val runner = previousSettings.runner) {
+        is AgentRunnerSettings.Responses -> runner.copy(turnState = null, previousResponseId = null)
+        is AgentRunnerSettings.Acp -> runner.copy(externalSessionId = null)
+    }
     val nextSettings = previousSettings.copy(
+        runner = nextRunner,
         windowNumber = previousSettings.windowNumber + 1,
         firstWindowId = previousSettings.firstWindowId,
         previousWindowId = previousSettings.windowId,
@@ -39,6 +46,7 @@ public actual suspend fun MutableKodexAgentStorage.appendCompaction(
 public actual suspend fun MutableKodexAgentStorage.createAskUser(
     questions: RequestUserInputArgs,
     timestamp: Instant,
+    deliveryMode: AskUserDeliveryMode,
 ): AskUserEntry {
     val currentLatest = latestIndex()
     require(currentLatest >= 0) { "AskUser updates require an existing state index." }
@@ -49,6 +57,7 @@ public actual suspend fun MutableKodexAgentStorage.createAskUser(
         questions = questions,
         answer = null,
         createdAt = timestamp,
+        deliveryMode = deliveryMode,
     )
     commit(listOf(AskUserSnapshot(existing + created)), timestamp)
     return created

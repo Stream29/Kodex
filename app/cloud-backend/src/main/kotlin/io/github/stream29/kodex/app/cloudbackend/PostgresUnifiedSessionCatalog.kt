@@ -1,8 +1,7 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.acp.backend.AcpSessionService
-import io.github.stream29.kodex.acp.contract.AcpSessionId
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleRow
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -12,11 +11,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.postgres.AcpClientConfigsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
@@ -27,11 +25,9 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.CoroutineDispatcher
 import org.jetbrains.exposed.v1.core.JoinType
-import org.jetbrains.exposed.v1.core.CustomFunction
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.TextColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.count
 import org.jetbrains.exposed.v1.core.eq
@@ -44,19 +40,16 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.sql.Connection
 import kotlin.time.Instant
 
-private val Catalog = SessionsTable.join(
-    AcpClientConfigsTable, JoinType.LEFT, SessionsTable.clientConfigId, AcpClientConfigsTable.configId,
-)
-private val Environment = CustomFunction(
-    "COALESCE", TextColumnType(), SessionsTable.environmentId, AcpClientConfigsTable.environmentId,
-)
 private val HasSchedule
-    get() = exists(SchedulesTable.select(SchedulesTable.sessionId).where {
-        SchedulesTable.sessionId eq SessionsTable.sessionId
-    })
+    get() = exists(
+        SchedulesTable.select(SchedulesTable.rootAgentId).where {
+            SchedulesTable.rootAgentId eq SessionsTable.rootAgentId
+        },
+    )
 
 private data class CatalogRow(
-    val ref: SessionRef,
+    val rootAgentId: AgentId,
+    val runnerKind: SessionRunnerKind,
     val environmentId: String,
     val cwd: String?,
     val name: String?,
@@ -67,7 +60,7 @@ private data class CatalogRow(
     val clientConfigId: String?,
 )
 
-/** Queries persisted sessions and samples live facts; never acquires a session owner. */
+/** Queries unified persisted sessions (Responses + ACP) and samples live facts; never acquires a session owner. */
 internal class PostgresUnifiedSessionCatalog(
     private val database: PostgresDatabase,
     private val dispatcher: CoroutineDispatcher,
@@ -76,14 +69,13 @@ internal class PostgresUnifiedSessionCatalog(
 ) {
     suspend fun groupHeads(): List<UnifiedSessionGroupSummary> {
         val rows = database.suspendTransaction(dispatcher) { readRows(Op.TRUE, limit = null).first }
-        val running = readBuiltInRunning(rows.mapNotNull { it.ref as? SessionRef.BuiltIn })
-        val acpFacts = readAcpFacts(rows, bridge.currentHub()?.acpSessions)
+        val running = readRunningAgents(rows.map { it.rootAgentId })
         return rows.groupBy { it.environmentId to it.cwd }.map { (key, group) ->
             UnifiedSessionGroupSummary(
                 environmentId = key.first,
                 cwd = key.second,
                 latestUpdatedAt = group.first().updatedAt,
-                hasRunning = group.any { it.ref in running || acpFacts[it.ref]?.state is AcpSessionStateValue.Running },
+                hasRunning = group.any { it.rootAgentId in running },
                 hasDefaultVisible = group.any { !it.archived && !it.hasSchedule },
                 hasArchivedOnly = group.any { it.archived && !it.hasSchedule },
                 hasScheduledOnly = group.any { !it.archived && it.hasSchedule },
@@ -94,7 +86,7 @@ internal class PostgresUnifiedSessionCatalog(
 
     suspend fun groupPage(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
         val cwd = query.cwd
-        val filter = (Environment eq query.environmentId) and
+        val filter = (SessionsTable.environmentId eq query.environmentId) and
             (if (cwd == null) SessionsTable.cwd.isNull() else SessionsTable.cwd eq cwd) and
             visibility(query.includeArchived, query.includeScheduled)
         val (rows, hidden) = database.suspendTransaction(dispatcher) { readRows(filter, query.limit) }
@@ -105,23 +97,23 @@ internal class PostgresUnifiedSessionCatalog(
         val (rows) = database.suspendTransaction(dispatcher) {
             readRows(visibility(query.includeArchived, query.includeScheduled), limit = null)
         }
-        // Stable sort preserves updated_at DESC NULLS LAST, session_id DESC within each status.
+        // Stable sort preserves updated_at DESC NULLS LAST, root_agent_id DESC within each status.
         return UnifiedTasksSnapshot(project(rows).sortedBy { it.taskStatus })
     }
 
     suspend fun managedSchedules(): List<ManagedScheduleEntry> {
         val rows = database.suspendTransaction(dispatcher) {
-            Catalog.join(SchedulesTable, JoinType.INNER, SessionsTable.sessionId, SchedulesTable.sessionId)
+            SessionsTable.join(SchedulesTable, JoinType.INNER, SessionsTable.rootAgentId, SchedulesTable.rootAgentId)
                 .selectAll()
                 .orderBy(SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST, SchedulesTable.scheduleId to SortOrder.ASC)
                 .map { decodeScheduleRow(it) to it.catalogRow(hasSchedule = true) }
         }
-        val byRef = project(rows.map { it.second }.distinctBy { it.ref }).associateBy { it.ref }
+        val byAgent = project(rows.map { it.second }.distinctBy { it.rootAgentId }).associateBy { it.rootAgentId }
         return rows.map { (record, row) ->
-            val session = byRef.getValue(row.ref)
+            val session = byAgent.getValue(row.rootAgentId)
             ManagedScheduleEntry(
                 record = record,
-                sessionRef = session.ref,
+                rootAgentId = session.rootAgentId,
                 sessionName = session.name,
                 cwd = session.cwd,
                 environmentId = session.environmentId,
@@ -135,13 +127,11 @@ internal class PostgresUnifiedSessionCatalog(
 
     private suspend fun project(rows: List<CatalogRow>): List<UnifiedSessionEntry> {
         if (rows.isEmpty()) return emptyList()
-        val refs = rows.map { it.ref }
-        val roots = refs.filterIsInstance<SessionRef.BuiltIn>()
-        val rootIds = roots.map { it.rootAgentId }
+        val rootIds = rows.map { it.rootAgentId }
         val hub = bridge.currentHub()
-        val running = readBuiltInRunning(roots)
-        val acpFacts = readAcpFacts(rows, hub?.acpSessions)
-        val online = hub?.environments?.value.orEmpty().filter { it.status == EnvironmentStatus.Online }
+        val running = readRunningAgents(rootIds)
+        val online = hub?.environments?.value.orEmpty()
+            .filter { it.status == EnvironmentStatus.Online }
             .mapTo(hashSetOf()) { it.environmentId.value }
         val (rootAsks, waits) = database.suspendTransaction(dispatcher) {
             readRootFacts(rootIds, AgentCommitType.AskUserSnapshot) { payload ->
@@ -151,38 +141,34 @@ internal class PostgresUnifiedSessionCatalog(
             }
         }
         return rows.map { row ->
-            val acp = acpFacts[row.ref]
-            val pending = when (val ref = row.ref) {
-                is SessionRef.BuiltIn -> ref.rootAgentId in rootAsks
-                is SessionRef.Acp -> acp?.pendingAsk != null
-            }
-            val awaiting = when (val ref = row.ref) {
-                is SessionRef.BuiltIn -> ref.rootAgentId in waits
-                is SessionRef.Acp -> acp?.awaitingRecovery == true
-            }
-            val active = row.ref in running || acp?.state is AcpSessionStateValue.Running
+            val pending = row.rootAgentId in rootAsks
+            val awaiting = row.rootAgentId in waits
+            val active = row.rootAgentId in running
             UnifiedSessionEntry(
-                row.ref, row.name, row.cwd, row.environmentId, row.archived, row.hasSchedule,
-                active, pending, awaiting, taskStatus(pending, active, awaiting),
-                row.environmentId in online, row.createdAt, row.updatedAt, row.clientConfigId,
+                rootAgentId = row.rootAgentId,
+                runnerKind = row.runnerKind,
+                name = row.name,
+                cwd = row.cwd,
+                environmentId = row.environmentId,
+                archived = row.archived,
+                hasSchedule = row.hasSchedule,
+                running = active,
+                hasPendingAsk = pending,
+                awaitingEvent = awaiting,
+                taskStatus = taskStatus(pending, active, awaiting),
+                environmentOnline = row.environmentId in online,
+                createdAt = row.createdAt,
+                updatedAt = row.updatedAt,
+                clientConfigId = row.clientConfigId,
             )
         }
     }
 
-    private suspend fun readAcpFacts(rows: List<CatalogRow>, acp: AcpSessionService?): Map<SessionRef, AcpSessionService.CatalogFacts> {
-        if (acp == null) return emptyMap()
-        val archivedBySession = rows.mapNotNull { row ->
-            (row.ref as? SessionRef.Acp)?.let { it.sessionId to row.archived }
-        }.toMap()
-        return acp.readCatalogFacts(archivedBySession).mapKeys { (id, _) -> SessionRef.Acp(id) }
-    }
-
-    private suspend fun readBuiltInRunning(roots: List<SessionRef.BuiltIn>): Set<SessionRef> {
+    private suspend fun readRunningAgents(roots: List<AgentId>): Set<AgentId> {
         if (roots.isEmpty()) return emptySet()
         val open = sessions.openSessions.value
         val active = sessions.turnStore.listActiveAgentIds()
-        return roots.filterTo(hashSetOf()) { root ->
-            val id = root.rootAgentId
+        return roots.filterTo(hashSetOf()) { id ->
             id in active || open[id]?.runtime?.runningTurn?.value != null
         }
     }
@@ -201,11 +187,11 @@ private fun visibility(includeArchived: Boolean, includeScheduled: Boolean): Op<
 
 private fun JdbcTransaction.readRows(filter: Op<Boolean>, limit: Int?): Pair<List<CatalogRow>, Int> {
     val scheduled = HasSchedule
-    val count = SessionsTable.sessionId.count().over()
-    val columns = SessionsTable.columns + AcpClientConfigsTable.environmentId + scheduled
-    val query = Catalog.select(if (limit == null) columns else columns + count)
+    val count = SessionsTable.rootAgentId.count().over()
+    val columns = SessionsTable.columns + scheduled
+    val query = SessionsTable.select(if (limit == null) columns else columns + count)
         .where { filter }
-        .orderBy(SessionsTable.updatedAt to SortOrder.DESC_NULLS_LAST, SessionsTable.sessionId to SortOrder.DESC)
+        .orderBy(SessionsTable.updatedAt to SortOrder.DESC_NULLS_LAST, SessionsTable.rootAgentId to SortOrder.DESC)
     if (limit != null) query.limit(limit.coerceAtLeast(1))
     val rows = query.toList()
     val total = if (limit != null) rows.firstOrNull()?.get(count) ?: 0L else rows.size.toLong()
@@ -214,9 +200,12 @@ private fun JdbcTransaction.readRows(filter: Op<Boolean>, limit: Int?): Pair<Lis
 }
 
 private fun ResultRow.catalogRow(hasSchedule: Boolean): CatalogRow = CatalogRow(
-    ref = this[SessionsTable.rootAgentId]?.let { SessionRef.BuiltIn(AgentId(it)) }
-        ?: SessionRef.Acp(AcpSessionId(checkNotNull(this[SessionsTable.acpSessionId]))),
-    environmentId = checkNotNull(this[SessionsTable.environmentId] ?: getOrNull(AcpClientConfigsTable.environmentId)),
+    rootAgentId = AgentId(this[SessionsTable.rootAgentId]),
+    runnerKind = when (this[SessionsTable.runnerKind]) {
+        "acp" -> SessionRunnerKind.Acp
+        else -> SessionRunnerKind.Responses
+    },
+    environmentId = this[SessionsTable.environmentId],
     cwd = this[SessionsTable.cwd],
     name = this[SessionsTable.name],
     archived = this[SessionsTable.archived],

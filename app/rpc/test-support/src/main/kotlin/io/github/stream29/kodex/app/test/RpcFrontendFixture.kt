@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.test
 
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -56,7 +57,12 @@ public class RpcFrontendFixture internal constructor(
 }
 
 public fun testSettings(name: String = "", cwd: Path = Path(".")): KodexAgentSettings =
-    KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd.toString(), name = name)
+    KodexAgentSettings(
+        environmentId = io.github.stream29.kodex.agentsession.test.TestDaemonId,
+        cwd = cwd.toString(),
+        name = name,
+        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+    )
 
 /**
  * Runs the backend on Default. A renderer test may supply its single interaction dispatcher
@@ -120,6 +126,7 @@ public suspend fun startRpcFrontendFixture(
                                 models,
                                 reportUnhandledError = { error -> failures.update { it + error } },
                                 environments = global.environments,
+                                providerCatalogs = global.providerCatalogs,
                             )
                             val drafts = DefaultNewSessionViewModelFactory(views, views, global, frontendScope)
                             try {

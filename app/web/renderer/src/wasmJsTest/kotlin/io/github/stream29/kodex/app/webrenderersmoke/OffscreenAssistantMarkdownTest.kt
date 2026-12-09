@@ -20,6 +20,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import kotlin.io.encoding.Base64
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
@@ -35,9 +36,6 @@ import io.github.stream29.kodex.cli.history.HistoryTextStyle
 import io.github.stream29.kodex.cli.history.HistoryStreamingContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.AgentMessageInputContent
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -78,11 +76,11 @@ val offscreenAssistantMarkdownTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("Markdown headings use compact 18sp-17sp-16sp hierarchy near 16sp body") { offscreenTest {
+    test("Markdown headings use compact 18sp-16sp-15sp hierarchy near 14sp body") { offscreenTest {
         val source = buildString {
             appendLine("# MARKDOWN_HEADING — 一级标题 (18sp Bold)")
             appendLine()
-            appendLine("**MARKDOWN_BOLD** — 正文段落示例，字号 16sp Normal，与 H1 标题差距温和紧凑。")
+            appendLine("**MARKDOWN_BOLD** — 正文段落示例，字号 14sp Normal，与 H1 标题差距温和紧凑。")
             appendLine()
             appendLine("# H1_TITLE")
             appendLine("## H2_TITLE")
@@ -120,24 +118,24 @@ val offscreenAssistantMarkdownTest by testSuite {
 
             val h1 = styleOf("H1_TITLE")
             assertEquals(18.sp, h1.fontSize)
-            assertEquals(26.sp, h1.lineHeight)
+            assertEquals(25.sp, h1.lineHeight)
             assertEquals(FontWeight.Bold, h1.fontWeight)
 
             val h2 = styleOf("H2_TITLE")
-            assertEquals(17.sp, h2.fontSize)
-            assertEquals(24.sp, h2.lineHeight)
+            assertEquals(16.sp, h2.fontSize)
+            assertEquals(23.sp, h2.lineHeight)
             assertEquals(FontWeight.SemiBold, h2.fontWeight)
 
             listOf("H3_TITLE", "H4_TITLE", "H5_TITLE", "H6_TITLE").forEach { heading ->
                 val style = styleOf(heading)
-                assertEquals(16.sp, style.fontSize, heading)
-                assertEquals(24.sp, style.lineHeight, heading)
+                assertEquals(15.sp, style.fontSize, heading)
+                assertEquals(22.sp, style.lineHeight, heading)
                 assertEquals(FontWeight.SemiBold, style.fontWeight, heading)
             }
 
             val body = styleOf("BODY_PARAGRAPH")
-            assertEquals(16.sp, body.fontSize)
-            assertEquals(24.sp, body.lineHeight)
+            assertEquals(14.sp, body.fontSize)
+            assertEquals(21.sp, body.lineHeight)
             assertEquals(FontWeight.Normal, body.fontWeight)
             println("KODEX_MARKDOWN_HEADINGS_PNG ${Base64.encode(scene.frame())}")
         } finally { scene.close() }
@@ -155,9 +153,8 @@ val offscreenAssistantMarkdownTest by testSuite {
     } }
 
     test("streamed snapshots append and replace without duplicating Markdown") { offscreenTest {
-        val events = MutableSharedFlow<ResponsesStreamEvent>(replay = 16)
-        events.emit(ResponsesStreamEvent.OutputItemAdded(0,
-            ResponseItem.Message(role = MessageRole.Assistant, content = emptyList())))
+        val events = MutableSharedFlow<AgentStreamEvent>(replay = 16)
+        events.emit(AgentStreamEvent.MessageStarted("assistant"))
         val scene = OffscreenScene.create(width = 500, height = 1000) {
             HistoryStreamingContent(HistoryStreamingItem.Output(HistoryStreamingKind.Message, events),
                 rememberComposeHistoryContentRenderer())
@@ -165,13 +162,12 @@ val offscreenAssistantMarkdownTest by testSuite {
         try {
             scene.settle { scene.hasText("Assistant responding") }
             withTimeout(5_000) { events.subscriptionCount.first { it == 1 } }
-            events.emit(ResponsesStreamEvent.OutputTextDelta("fixture", 0, 0, "# Heading\n\nHello **"))
-            events.emit(ResponsesStreamEvent.OutputTextDelta("fixture", 0, 0, "world**"))
+            events.emit(AgentStreamEvent.TextDelta("0", "# Heading\n\nHello **"))
+            events.emit(AgentStreamEvent.TextDelta("0", "world**"))
             scene.settle("streamed Markdown") { scene.hasText("Heading") && scene.hasText("Hello world") }
-            events.emit(ResponsesStreamEvent.OutputTextDone("fixture", 0, 0, "# Replacement\n\n> quoted"))
-            events.emit(ResponsesStreamEvent.ContentPartAdded("fixture", 0, 1,
-                ContentItem.InputImage("data:image/png;base64,FAKE")))
-            events.emit(ResponsesStreamEvent.OutputTextDelta("fixture", 0, 2, "**Second part**"))
+            events.emit(AgentStreamEvent.TextReplace("0", "# Replacement\n\n> quoted"))
+            events.emit(AgentStreamEvent.TextReplace("1", "[image]", isText = false))
+            events.emit(AgentStreamEvent.TextDelta("2", "**Second part**"))
             scene.settle("replacement Markdown") {
                 scene.hasText("Replacement") && scene.hasText("quoted") && scene.hasText("[image]") && scene.hasText("Second part")
             }
@@ -180,10 +176,9 @@ val offscreenAssistantMarkdownTest by testSuite {
     } }
 
     test("streamed inter-Agent message remains raw") { offscreenTest {
-        val events = MutableSharedFlow<ResponsesStreamEvent>(replay = 4)
-        events.emit(ResponsesStreamEvent.OutputItemAdded(0, io.github.stream29.kodex.openai.ResponseItem.AgentMessage(
-            author = "A", recipient = "B", content = listOf(AgentMessageInputContent.InputText("# Agent **raw**")),
-        )))
+        val events = MutableSharedFlow<AgentStreamEvent>(replay = 4)
+        events.emit(AgentStreamEvent.AgentMessageStarted(author = "A", recipient = "B"))
+        events.emit(AgentStreamEvent.TextDelta("0", "# Agent **raw**"))
         val scene = OffscreenScene.create {
             HistoryStreamingContent(HistoryStreamingItem.Output(HistoryStreamingKind.AgentMessage, events),
                 rememberComposeHistoryContentRenderer())
@@ -195,9 +190,8 @@ val offscreenAssistantMarkdownTest by testSuite {
     } }
 
     test("long synthetic Markdown stream remains interactive and reaches the final snapshot") { offscreenTest {
-        val events = MutableSharedFlow<ResponsesStreamEvent>(replay = 256)
-        events.emit(ResponsesStreamEvent.OutputItemAdded(0,
-            ResponseItem.Message(role = MessageRole.Assistant, content = emptyList())))
+        val events = MutableSharedFlow<AgentStreamEvent>(replay = 256)
+        events.emit(AgentStreamEvent.MessageStarted("assistant"))
         val sent = MutableStateFlow(0)
         var clicked by mutableStateOf(false)
         val scene = OffscreenScene.create(width = 700, height = 1000) {
@@ -214,8 +208,8 @@ val offscreenAssistantMarkdownTest by testSuite {
                 val elapsed = TimeSource.Monotonic.markNow()
                 val producer = launch {
                     repeat(120) { index ->
-                        events.emit(ResponsesStreamEvent.OutputTextDelta(
-                            "markdown-benchmark", 0, 0, "\n\n**STREAM_PART_${index.toString().padStart(3, '0')}** " +
+                        events.emit(AgentStreamEvent.TextDelta(
+                            "0", "\n\n**STREAM_PART_${index.toString().padStart(3, '0')}** " +
                                 "synthetic long text 中文 ".repeat(5),
                         ))
                         sent.value = index + 1

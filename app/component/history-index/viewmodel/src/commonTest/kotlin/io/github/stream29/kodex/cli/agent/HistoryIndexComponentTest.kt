@@ -5,14 +5,19 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
+import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
@@ -266,11 +271,49 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals("msg 1", assertNotNull(fullWindow.entryAtOrNull(1)).summary)
         }
     }
+
+    test("unified index commits project summary compaction, ACP plan update, turn aborted, and runner gating") {
+        val deps = IndexPorts(production = false, canRevertAndFork = MutableStateFlow(false))
+        deps.timeline.values.putAll(mapOf(
+            1 to StableSummaryCompaction(summary = "Handoff summary for next window."),
+            2 to StableAcpPlanUpdate(arguments = UpdatePlanArgs(
+                explanation = "ACP plan",
+                plan = listOf(
+                    PlanItemArg("inspect", StepStatus.Completed),
+                    PlanItemArg("patch", StepStatus.InProgress),
+                ),
+            )),
+            3 to StableTurnAborted(reason = TurnAbortReason.Failed, message = "Upstream timeout"),
+        ))
+        deps.latestIndex.value = 3
+        withIndex(deps) { vm ->
+            assertFalse(vm.canRevertAndFork.value)
+            val window = vm.awaitWindow { it.indexes == listOf(1, 2, 3) }
+            val compaction = assertNotNull(window.entryAtOrNull(1))
+            assertEquals(HistoryIndexEntryKind.CompactionPoint, compaction.kind)
+            assertEquals("Context compacted", compaction.summary)
+            assertEquals("Handoff summary for next window.", compaction.detail.content)
+
+            val plan = assertNotNull(window.entryAtOrNull(2))
+            assertEquals(HistoryIndexEntryKind.PlanUpdate, plan.kind)
+            assertEquals("patch", plan.summary)
+            assertEquals("ACP plan\n\n[x] inspect\n[>] patch", plan.detail.content)
+            assertIs<StableAcpPlanUpdate>(plan.detail.plan)
+
+            val aborted = assertNotNull(window.entryAtOrNull(3))
+            assertEquals(HistoryIndexEntryKind.TurnAborted, aborted.kind)
+            assertEquals("Turn failed: Upstream timeout", aborted.summary)
+            assertEquals("Turn failed\n\nUpstream timeout", aborted.detail.content)
+        }
+    }
 }
 
 private fun message(text: String): IndexCommit = StableUserMessage(listOf(ContentItem.InputText(text)))
 
-private class IndexPorts(production: Boolean = true) : HistoryIndexDependencies {
+private class IndexPorts(
+    production: Boolean = true,
+    override val canRevertAndFork: MutableStateFlow<Boolean> = MutableStateFlow(true),
+) : HistoryIndexDependencies {
     val timeline = FakeTimeline<IndexCommit>()
     val timestamp = FakeTimeline<Instant>()
     override val storage: KodexAgentStorage = object : KodexAgentStorage {

@@ -8,6 +8,8 @@ import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -57,7 +59,7 @@ val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("first-frame failure, late error and P22 finite EOF all release SSE capacity") {
+    test("first-frame failure, late error and A39 finite EOF all release SSE capacity") {
         withLocalBusinessSse(HttpClient.Version.HTTP_1_1) { fixture, client ->
             client.openLocal(fixture, state(38)).use { it.checkHeadError(BusinessErrorCode.AGENT_NOT_ACTIVE) }
             awaitSseState { fixture.subscriptions.isIdle() }
@@ -66,15 +68,31 @@ val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertTrue(it.nextEvent().startsWith("event: snapshot\n"))
                 it.checkStateTerminal(BusinessErrorCode.AGENT_NOT_ACTIVE)
             }
-            client.openLocal(fixture, localAcpText).use {
+            client.openLocal(fixture, localFiniteAsk).use {
                 assertEquals(200, it.status)
                 assertEquals(BusinessSseKeepalive, it.nextFrame())
-                assertEquals("event: snapshot\ndata: \"a中🙂\"\n\n", it.nextFrame())
-                assertEquals("event: snapshot\ndata: \"\\r\\n终\"\n\n", it.nextFrame())
+                val first = BusinessSse.decodeFrame(
+                    assertNotNull(it.nextFrame()).encodeToByteArray(),
+                    BusinessSseEvent.Snapshot,
+                    AgentBusinessRoutes.awaitAskUserAnswer.responseSerializer,
+                )
+                assertEquals(
+                    RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("a中🙂")))),
+                    assertIs<BusinessSseFrame.Value<RequestUserInputResponse>>(first).value,
+                )
+                val second = BusinessSse.decodeFrame(
+                    assertNotNull(it.nextFrame()).encodeToByteArray(),
+                    BusinessSseEvent.Snapshot,
+                    AgentBusinessRoutes.awaitAskUserAnswer.responseSerializer,
+                )
+                assertEquals(
+                    RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("\r\n终")))),
+                    assertIs<BusinessSseFrame.Value<RequestUserInputResponse>>(second).value,
+                )
                 assertNull(it.nextFrame())
             }
             awaitSseState { fixture.subscriptions.isIdle() }
-            assertTrue(fixture.observations.any { it.operation == "P22" && it.outcome == BusinessOutcome.Eof })
+            assertTrue(fixture.observations.any { it.operation == "A39" && it.outcome == BusinessOutcome.Eof })
         }
     }
 

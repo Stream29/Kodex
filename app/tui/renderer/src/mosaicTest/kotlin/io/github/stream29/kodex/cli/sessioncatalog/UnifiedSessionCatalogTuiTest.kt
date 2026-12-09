@@ -8,7 +8,6 @@ import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.cli.components.TuiPopupHost
@@ -40,15 +39,17 @@ val unifiedSessionCatalogTuiTest by testSuite {
                         }
                     }
                     val first = screen { "Local draft" in it && "Review" in it }
-                    assertFalse("ACP" in first, first)
+                    assertTrue("[ACP]" in first, first)
                     val reply = first.lines().first { "Review" in it }
                     assertTrue(Regex("[⠋-⠿]Review \\(Offline\\)").containsMatchIn(reply), first)
                     if (tasks) {
                         val headings = listOf("Awaiting reply", "Running", "Awaiting event", "Idle")
                         assertEquals(headings, first.lines().map(String::trim).filter { it in headings })
-                        assertTrue(first.indexOf("Awaiting reply") < first.indexOf("Review"))
-                        assertTrue(first.indexOf("Review") < first.indexOf("Running"))
-                        assertTrue(reply.startsWith("["), first)
+                        assertTrue("▾ ● host (offline)" in first, first)
+                        assertTrue(first.indexOf("Awaiting reply") < first.indexOf("▾ ● host (offline)"), first)
+                        assertTrue(first.indexOf("▾ ● host (offline)") < first.indexOf("Review"), first)
+                        assertTrue(first.indexOf("Review") < first.indexOf("Running"), first)
+                        assertTrue(reply.startsWith(" ["), first)
                         assertFalse("workspace" in first, first)
                     } else {
                         assertEquals(1, first.lines().count { "▾ workspace" in it })
@@ -83,21 +84,21 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     click(filters(false, false), "Review")
                     click(screen { actions.opened.size == 1 }, "Local draft")
                     screen { actions.opened.size == 2 }
-                    assertEquals(listOf(reads.review.ref, reads.local.ref), actions.opened)
+                    assertEquals(listOf(reads.review.rootAgentId, reads.local.rootAgentId), actions.opened)
 
-                    suspend fun rowAction(title: String, label: String) {
+                    suspend fun rowAction(title: String, expectedIndex: Int, label: String) {
                         click(screen { title in it }, title, MouseEvent.Button.Right)
-                        click(screen { "Index: 4" in it && "Rename" in it }, label)
+                        click(screen { "Index: $expectedIndex" in it && "Rename" in it }, label)
                     }
-                    rowAction("Review", "Rename")
+                    rowAction("Review", 8, "Rename")
                     screen { actions.renamed.isNotEmpty() && "Rename" !in it }
-                    rowAction("Review", "Archive")
+                    rowAction("Review", 8, "Archive")
                     screen { actions.archived.isNotEmpty() && "Rename" !in it }
-                    rowAction("Local draft", "Delete")
+                    rowAction("Local draft", 4, "Delete")
                     screen { actions.deleteRequested.isNotEmpty() && "Rename" !in it }
-                    assertEquals(listOf(reads.review.ref), actions.renamed)
-                    assertEquals(listOf(reads.review.ref to true), actions.archived)
-                    assertEquals(listOf(reads.local.ref), actions.deleteRequested)
+                    assertEquals(listOf(reads.review.rootAgentId), actions.renamed)
+                    assertEquals(listOf(reads.review.rootAgentId to true), actions.archived)
+                    assertEquals(listOf(reads.local.rootAgentId), actions.deleteRequested)
                 } finally {
                     taskCatalog.close()
                     sessions.close()
@@ -110,19 +111,19 @@ val unifiedSessionCatalogTuiTest by testSuite {
 private class SidebarReads : SessionGroupReads {
     override val environments = MutableStateFlow(emptyList<EnvironmentDescriptor>())
     private val nonce = MutableStateFlow(0L)
-    val local = entry(SessionRef.BuiltIn(AgentId(4)), "Local draft")
-    val review = entry(SessionRef.Acp(AcpSessionId(4)), "Review").copy(
+    val local = entry(AgentId(4), "Local draft")
+    val review = entry(AgentId(8), "Review", runnerKind = SessionRunnerKind.Acp).copy(
         running = true, hasPendingAsk = true, environmentOnline = false, taskStatus = TaskSessionStatus.AwaitingReply,
     )
     private val rows = listOf(
         review, local,
-        entry(SessionRef.BuiltIn(AgentId(5)), "Old draft").copy(
+        entry(AgentId(5), "Old draft").copy(
             archived = true, awaitingEvent = true, taskStatus = TaskSessionStatus.AwaitingEvent,
         ),
-        entry(SessionRef.BuiltIn(AgentId(6)), "Reminder").copy(
+        entry(AgentId(6), "Reminder").copy(
             hasSchedule = true, running = true, taskStatus = TaskSessionStatus.Running,
         ),
-        entry(SessionRef.BuiltIn(AgentId(7)), "Retired plan").copy(archived = true, hasSchedule = true),
+        entry(AgentId(7), "Retired plan").copy(archived = true, hasSchedule = true),
     )
     override fun unifiedSessionCatalogNonce() = nonce
     override suspend fun listSessionGroups() = listOf(
@@ -139,22 +140,37 @@ private class SidebarReads : SessionGroupReads {
     private fun visible(archived: Boolean, scheduled: Boolean) =
         rows.filter { (archived || !it.archived) && (scheduled || !it.hasSchedule) }
 
-    private fun entry(ref: SessionRef, title: String) = UnifiedSessionEntry(
-        ref, title, "/workspace", "host", archived = false, hasSchedule = false, running = false,
-        hasPendingAsk = false, awaitingEvent = false, TaskSessionStatus.Idle, environmentOnline = true,
-        createdAt = null, updatedAt = null,
+    private fun entry(
+        rootAgentId: AgentId,
+        title: String,
+        runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
+    ) = UnifiedSessionEntry(
+        rootAgentId = rootAgentId,
+        name = title,
+        cwd = "/workspace",
+        environmentId = "host",
+        archived = false,
+        hasSchedule = false,
+        running = false,
+        hasPendingAsk = false,
+        awaitingEvent = false,
+        taskStatus = TaskSessionStatus.Idle,
+        environmentOnline = true,
+        createdAt = null,
+        updatedAt = null,
+        runnerKind = runnerKind,
     )
 }
 
 private class SidebarActions : SessionGroupActions {
-    val opened = mutableListOf<SessionRef>()
-    val renamed = mutableListOf<SessionRef>()
-    val archived = mutableListOf<Pair<SessionRef, Boolean>>()
-    val deleteRequested = mutableListOf<SessionRef>()
-    override suspend fun open(row: SessionCatalogRow) { opened += row.ref }
-    override suspend fun rename(row: SessionCatalogRow) { renamed += row.ref }
-    override suspend fun setArchived(ref: SessionRef, archived: Boolean) { this.archived += ref to archived }
-    override suspend fun requestDelete(row: SessionCatalogRow) { deleteRequested += row.ref }
+    val opened = mutableListOf<AgentId>()
+    val renamed = mutableListOf<AgentId>()
+    val archived = mutableListOf<Pair<AgentId, Boolean>>()
+    val deleteRequested = mutableListOf<AgentId>()
+    override suspend fun open(row: SessionCatalogRow) { opened += row.rootAgentId }
+    override suspend fun rename(row: SessionCatalogRow) { renamed += row.rootAgentId }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { this.archived += rootAgentId to archived }
+    override suspend fun requestDelete(row: SessionCatalogRow) { deleteRequested += row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
 }
 

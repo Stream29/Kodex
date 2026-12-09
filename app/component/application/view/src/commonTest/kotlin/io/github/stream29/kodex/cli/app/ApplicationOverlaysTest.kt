@@ -3,18 +3,10 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.acp.AcpAskUserViewModel
-import io.github.stream29.kodex.app.acp.AcpComposerViewModel
-import io.github.stream29.kodex.app.acp.AcpHistoryIndexViewModel
-import io.github.stream29.kodex.app.acp.AcpHistoryViewModel
-import io.github.stream29.kodex.app.acp.AcpSessionTabState
-import io.github.stream29.kodex.app.acp.AcpSessionTabViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -24,35 +16,41 @@ import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.*
 import kotlin.test.*
-import kotlin.time.Instant
 
 val applicationOverlaysTest by testSuite {
-    test("ACP, built-in and sidebar menus replace each other and an application popup excludes menus and hover") { runTest {
+    test("tab and sidebar menus replace each other and an application popup excludes menus and hover") { runTest {
         val state = ApplicationOverlayStateImpl(this)
         val placement = object : SessionTabMenuPlacement {}
-        val tab = object : AgentTabViewModel {
+        val firstTab = object : AgentTabViewModel {
             override val agentId = AgentId(1)
-            override val name = MutableStateFlow("Built-in")
+            override val name = MutableStateFlow("First")
             override val agent = MutableStateFlow<AgentViewModel?>(null)
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
             override fun close() = error("The overlay does not own tabs")
         }
-        val builtIn = ApplicationOverlayMenu.Tab(ApplicationTabMenuTarget(tab, "Built-in", placement))
-        val acp = ApplicationOverlayMenu.AcpTab(ApplicationAcpTabMenuTarget(OverlayAcpTab, "ACP", placement))
+        val secondTab = object : AgentTabViewModel {
+            override val agentId = AgentId(2)
+            override val name = MutableStateFlow("Second")
+            override val agent = MutableStateFlow<AgentViewModel?>(null)
+            override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
+            override fun close() = error("The overlay does not own tabs")
+        }
+        val first = ApplicationOverlayMenu.Tab(ApplicationTabMenuTarget(firstTab, "First", placement))
+        val second = ApplicationOverlayMenu.Tab(ApplicationTabMenuTarget(secondTab, "Second", placement))
         val side = ApplicationOverlayMenu.Index(SessionSidebarSide.Right, HistoryIndexMenuOpening(OverlayIndex))
         val hover = ApplicationOverlayHover.Index(SessionSidebarSide.Right, OverlayIndex)
         state.hoverChanged(hover, true)
         assertSame(hover, state.hover)
-        for (opening in listOf(acp, builtIn, acp, side, acp)) {
+        for (opening in listOf(second, first, second, side, second)) {
             state.openMenu(opening)
             assertSame(opening, state.menu)
             state.hoverChanged(hover, true)
             assertNull(state.hover)
         }
-        assertFalse(state.dismissMenu(builtIn))
+        assertFalse(state.dismissMenu(first))
         assertFalse(state.dismissMenu(side))
         val popup = ApplicationPopupState.DeleteSession(object : SessionDeleteViewModel {
-            override val ref = SessionRef.Acp(OverlayAcpTab.sessionId)
+            override val rootAgentId = AgentId(2)
             override val name = null
             override val isActive = true
             override suspend fun delete() = error("The overlay does not run commands")
@@ -60,7 +58,7 @@ val applicationOverlaysTest by testSuite {
         })
         state.onPopupChanged(popup)
         assertNull(state.menu)
-        state.openMenu(acp)
+        state.openMenu(second)
         state.hoverChanged(hover, true)
         assertNull(state.menu)
         assertNull(state.hover)
@@ -137,21 +135,6 @@ val applicationOverlaysTest by testSuite {
         state.clearSidebar()
         assertNull(state.hover)
     } }
-}
-
-private object OverlayAcpTab : AcpSessionTabViewModel {
-    override val sessionId = AcpSessionId(1)
-    override val state = MutableStateFlow(AcpSessionTabState())
-    override val history: AcpHistoryViewModel get() = error("Unexpected history read")
-    override val historyIndex: AcpHistoryIndexViewModel get() = error("Unexpected index read")
-    override val askUser: AcpAskUserViewModel get() = error("Unexpected question read")
-    override val composer: AcpComposerViewModel get() = error("Unexpected composer read")
-    override fun stopSession() = error("Unexpected stop")
-    override fun setSessionConfig(configId: String, value: String) = error("Unexpected config")
-    override fun renameSession(title: String) = error("Unexpected rename")
-    override fun setArchived(archived: Boolean) = error("Unexpected archive")
-    override fun applySessionMetadata(updatedAt: Instant, title: String?, archived: Boolean?) = error("Unexpected metadata write")
-    override fun close() = error("The overlay does not own tabs")
 }
 
 private class OverlayShell : SidebarShellInteraction {

@@ -72,7 +72,7 @@ val responseTpsRecordingTest by testSuite {
         test("missing output usage estimates message and tool strings once without replacing the context budget") {
             for (reportedTotal in listOf(null, 670L)) {
                 val storage = responseTpsStorage()
-                storage.commit(LlmRequestMeta.Legacy(totalTokens = 330L))
+                storage.commit(LlmRequestMeta.Usage(totalTokens = 330L))
                 val message = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("abcde")))
                 val response = Response(
                     id = "estimated",
@@ -114,7 +114,7 @@ val responseTpsRecordingTest by testSuite {
                 agent.appendUserMessage(listOf(ContentItem.InputText("input")))
                 assertEquals(RequestFinish.Finish, agent.requestResponseApi())
                 assertNull(storage.responseMeasurement())
-                assertEquals(LlmRequestMeta.Legacy(10), storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
+                assertEquals(LlmRequestMeta.Usage(10), storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
             } finally {
                 agent.cancelAndJoin()
             }
@@ -159,7 +159,7 @@ val responseTpsRecordingTest by testSuite {
 }
 
 private fun responseTpsStorage(): InMemoryKodexAgentStorage =
-    InMemoryKodexAgentStorage(KodexAgentSettings(OpenAiModelId("fixture")))
+    InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("fixture")))
 
 private fun timedCompletion(response: Response, outputTokens: Long?, totalTokens: Long?): ObservedResponseEvent =
     ObservedResponseEvent(ResponsesStreamEvent.Completed(response), ObservedResponseCompletion(500.microseconds, outputTokens, totalTokens))

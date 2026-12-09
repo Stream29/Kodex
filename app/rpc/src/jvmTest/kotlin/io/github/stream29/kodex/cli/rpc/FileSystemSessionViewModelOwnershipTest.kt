@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateValue
@@ -60,7 +61,7 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             session.rename("renamed")
             session.name.first { it == "renamed" }
             session.updateReasoningEffort(ReasoningEffort.High)
-            session.settings.first { it.reasoning.effort == ReasoningEffort.High }
+            session.settings.first { (it.runner as AgentRunnerSettings.Responses).reasoning.effort == ReasoningEffort.High }
             assertEquals("renamed", session.settings.value.name)
             assertNotNull(session.readCreatedAt())
             assertNotNull(session.readUpdatedAt())

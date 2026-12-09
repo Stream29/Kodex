@@ -27,7 +27,7 @@ public data class StableReadMedia(
     public val itemId: ResponseItemId? = null,
     public val arguments: ReadMediaToolArguments,
     public val result: StableReadMediaResult,
-) : WorkCommit, AgentCommit.CompletedTool {
+) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             stableFunctionCall(

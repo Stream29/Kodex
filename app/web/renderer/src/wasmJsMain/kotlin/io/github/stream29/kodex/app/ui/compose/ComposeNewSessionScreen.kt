@@ -1,4 +1,4 @@
-@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 
 package io.github.stream29.kodex.app.ui.compose
 
@@ -12,6 +12,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.session.contract.AcpNewSessionConfiguration
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
@@ -20,6 +22,7 @@ import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
+import io.github.stream29.kodex.cli.app.AgentStatusRenderer
 import io.github.stream29.kodex.cli.app.NewSessionStatusContent
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.app.NewSessionDraft
@@ -38,7 +41,7 @@ internal fun ComposeNewSessionScreen(
     val environments by viewModel.environments.collectAsState()
     Box(
         Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp),
-        contentAlignment = BiasAlignment(0f, -0.38f),
+        contentAlignment = BiasAlignment(0f, -0.32f),
     ) {
         Column(
             Modifier.widthIn(max = 760.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
@@ -68,7 +71,7 @@ internal fun ComposeNewSessionScreen(
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 ComposeComposerCard(
                     variant = ComposerCardVariant.Hero,
                     showEditor = selectedOnline,
@@ -78,18 +81,14 @@ internal fun ComposeNewSessionScreen(
                     footer = {
                         Row(
                             Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Box(Modifier.weight(1f)) {
-                                val status = rememberComposeAgentStatusRenderer(heroComposer = true)
-                                CompositionLocalProvider(LocalFlatStatusControls provides true) {
-                                    NewSessionStatusContent(
-                                        viewModel, status,
-                                        onBrowseWorkingDirectory, onOpenSettings,
-                                    ) { configuration, onOverride -> NewSessionAcpOptions(configuration, onOverride) }
-                                }
-                            }
+                            Text(
+                                newSessionShortcutHint(newLineKey),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.outline,
+                            )
                             UiAction(
                                 label = "Send",
                                 enabled = selectedOnline && composerState.text.isNotEmpty(),
@@ -99,9 +98,49 @@ internal fun ComposeNewSessionScreen(
                         }
                     },
                 )
+                val baseStatus = rememberComposeAgentStatusRenderer(heroComposer = true)
+                val flowStatus = remember(baseStatus) {
+                    object : AgentStatusRenderer by baseStatus {
+                        @Composable
+                        override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
+                            FlowRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp)
+                                    .semantics { contentDescription = "New session configuration" },
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                regular()
+                                settings()
+                            }
+                        }
+
+                        @Composable
+                        override fun Settings(onOpen: () -> Unit) {
+                            SettingsEntry(
+                                onOpen = onOpen,
+                                modifier = Modifier.semantics { contentDescription = "Session settings" },
+                                label = "Settings",
+                            )
+                        }
+                    }
+                }
+                CompositionLocalProvider(LocalFlatStatusControls provides false) {
+                    NewSessionStatusContent(
+                        viewModel, flowStatus,
+                        onBrowseWorkingDirectory, onOpenSettings,
+                    ) { configuration, onOverride -> NewSessionAcpOptions(configuration, onOverride) }
+                }
             }
         }
     }
+}
+
+private fun newSessionShortcutHint(newLineKey: NewLineKey): String = when (newLineKey) {
+    NewLineKey.ShiftEnter -> "Enter to send, Shift+Enter for newline"
+    NewLineKey.Enter -> "Ctrl+Enter to send, Enter for newline"
 }
 
 @Composable

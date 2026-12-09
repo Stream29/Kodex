@@ -29,9 +29,10 @@ import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
 import io.github.stream29.kodex.app.ui.compose.rememberComposeApplicationPopupRenderer
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.ui.compose.ComposeToolWindowRail
@@ -202,8 +203,8 @@ val offscreenSessionGroupsTest by testSuite {
                     val node = scene.control(label)
                     assertEquals(Role.Button, node.config.getOrNull(SemanticsProperties.Role))
                     assertEquals(false, node.config.getOrNull(SemanticsProperties.Selected))
-                    assertEquals(36f, node.boundsInWindow.width)
-                    assertEquals(36f, node.boundsInWindow.height)
+                    assertEquals(32f, node.boundsInWindow.width)
+                    assertEquals(32f, node.boundsInWindow.height)
                     assertFalse(scene.hasText(label))
                 }
                 assertTrue(scene.control("Sessions").boundsInWindow.right <= 40)
@@ -376,13 +377,13 @@ val offscreenSessionGroupsTest by testSuite {
             var last by mutableStateOf(entries.last())
             var menu by mutableStateOf<Pair<SessionGroupRow.Entry, SessionCatalogMenuOrigin>?>(null)
             var pendingDelete by mutableStateOf<SessionDeleteViewModel?>(null)
-            val commands = mutableListOf<Pair<String, SessionRef>>()
+            val commands = mutableListOf<Pair<String, AgentId>>()
             val scene = OffscreenScene.create(width = 320, height = 270) {
                 val renderer = rememberComposeSessionGroupsRenderer()
                 renderer.Panel(
                     listOf(header) + entries.dropLast(1) + last,
                     "Sessions", false, false, {}, {}, {}, {}, {}, {},
-                    onOpen = { commands += "open" to it.entry.ref },
+                    onOpen = { commands += "open" to it.entry.rootAgentId },
                     onContextMenu = { row, origin -> menu = row to origin },
                     onToggleEnvironment = {},
                     onNewInEnvironment = {},
@@ -392,11 +393,11 @@ val offscreenSessionGroupsTest by testSuite {
                     val (row, origin) = request
                     renderer.ContextMenu(
                         row, origin, ::dismiss,
-                        onRename = { dismiss(); commands += "rename" to row.entry.ref },
-                        onToggleArchived = { dismiss(); commands += "unarchive" to row.entry.ref },
+                        onRename = { dismiss(); commands += "rename" to row.entry.rootAgentId },
+                        onToggleArchived = { dismiss(); commands += "unarchive" to row.entry.rootAgentId },
                         onDelete = {
                             dismiss()
-                            pendingDelete = createSessionDeleteViewModel(row.entry.ref, row.entry.name) {
+                            pendingDelete = createSessionDeleteViewModel(row.entry.rootAgentId, row.entry.name) {
                                 commands += "delete" to it
                                 true
                             }
@@ -426,7 +427,7 @@ val offscreenSessionGroupsTest by testSuite {
                 assertFalse(scene.hasText("Fork"))
                 scene.key(Key.Enter)
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
-                val lastRef: SessionRef = SessionRef.BuiltIn(AgentId(1500))
+                val lastRef = AgentId(1500)
                 assertEquals(listOf("rename" to lastRef), commands)
 
                 scene.key(Key.F10, shift = true)
@@ -438,7 +439,7 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Rename") }
                 val stale = scene.controlText("Unarchive").config[SemanticsActions.OnClick].action!!
-                last = last.copy(entry = last.entry.copy(name = "Replacement", ref = SessionRef.BuiltIn(AgentId(9000))))
+                last = last.copy(entry = last.entry.copy(name = "Replacement", rootAgentId = AgentId(9000)))
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("New session") }
                 stale()
                 assertEquals(expected, commands)
@@ -447,7 +448,7 @@ val offscreenSessionGroupsTest by testSuite {
                 scene.settle { scene.overlayTextFocused("Rename") }
                 scene.click("Delete")
                 scene.settle { scene.hasText("Delete Replacement?") && scene.overlayTextFocused("Cancel") }
-                assertEquals(SessionRef.BuiltIn(AgentId(9000)), pendingDelete?.ref)
+                assertEquals(AgentId(9000), pendingDelete?.rootAgentId)
                 scene.click("Cancel")
                 scene.settle { !scene.hasText("Delete Replacement?") }
                 assertEquals(expected, commands)
@@ -575,12 +576,156 @@ val offscreenSessionGroupsTest by testSuite {
             } finally { scene.close() }
         }
     }
+
+    test("tasks status-environment-entry rows keep same env independent across statuses, avoid duplicate spinners, and show folder-only secondary line") {
+        offscreenTest {
+            var macRunningExpanded by mutableStateOf(false)
+            val toggledTaskEnvs = mutableListOf<TaskEnvironmentKey>()
+            val scene = OffscreenScene.create(width = 280, height = 420) {
+                rememberComposeSessionGroupsRenderer().Panel(
+                    rows = buildList {
+                        add(SessionGroupRow.TaskHeader(TaskSessionStatus.Running, "Running", count = 2))
+                        add(
+                            SessionGroupRow.TaskEnvironmentHeader(
+                                status = TaskSessionStatus.Running,
+                                environmentId = "macbook",
+                                title = "MacBook Pro",
+                                environmentStatus = EnvironmentStatus.Online,
+                                expanded = macRunningExpanded,
+                                hasRunning = true,
+                                taskCount = 1,
+                            ),
+                        )
+                        if (macRunningExpanded) {
+                            add(
+                                SessionGroupRow.Entry(
+                                    cwd = "/Users/dev/BuildKodex",
+                                    entry = catalogFixtureRow(AgentId(301), "Mac build", environmentId = "macbook", running = true)
+                                        .copy(cwd = "/Users/dev/BuildKodex"),
+                                    selected = false,
+                                    environmentId = "macbook",
+                                    taskStatus = TaskSessionStatus.Running,
+                                ),
+                            )
+                        }
+                        add(
+                            SessionGroupRow.TaskEnvironmentHeader(
+                                status = TaskSessionStatus.Running,
+                                environmentId = "old-box",
+                                title = "Old Box",
+                                environmentStatus = EnvironmentStatus.Revoked,
+                                expanded = true,
+                                hasRunning = false,
+                                taskCount = 1,
+                            ),
+                        )
+                        add(
+                            SessionGroupRow.Entry(
+                                cwd = "/srv/BuildKodex",
+                                entry = catalogFixtureRow(AgentId(302), "Revoked build", environmentId = "old-box")
+                                    .copy(cwd = "/srv/BuildKodex"),
+                                selected = false,
+                                environmentId = "old-box",
+                                taskStatus = TaskSessionStatus.Running,
+                            ),
+                        )
+                        add(SessionGroupRow.TaskHeader(TaskSessionStatus.Idle, "Idle", count = 1))
+                        add(
+                            SessionGroupRow.TaskEnvironmentHeader(
+                                status = TaskSessionStatus.Idle,
+                                environmentId = "macbook",
+                                title = "MacBook Pro",
+                                environmentStatus = EnvironmentStatus.Online,
+                                expanded = true,
+                                hasRunning = false,
+                                taskCount = 1,
+                            ),
+                        )
+                        add(
+                            SessionGroupRow.Entry(
+                                cwd = "/Users/dev/stream",
+                                entry = catalogFixtureRow(AgentId(303), "Mac idle", environmentId = "macbook")
+                                    .copy(cwd = "/Users/dev/stream"),
+                                selected = true,
+                                environmentId = "macbook",
+                                taskStatus = TaskSessionStatus.Idle,
+                            ),
+                        )
+                    },
+                    title = "Tasks",
+                    showArchived = false,
+                    showScheduled = false,
+                    onShowArchived = {},
+                    onShowScheduled = {},
+                    onNewSession = null,
+                    onToggleGroup = {},
+                    onNewInGroup = {},
+                    onToggleLimit = {},
+                    onOpen = {},
+                    onContextMenu = { _, _ -> },
+                    onToggleEnvironment = {},
+                    onNewInEnvironment = {},
+                    onToggleTaskEnvironment = {
+                        toggledTaskEnvs += it
+                        if (it == TaskEnvironmentKey(TaskSessionStatus.Running, "macbook")) {
+                            macRunningExpanded = !macRunningExpanded
+                        }
+                    },
+                )
+            }
+            try {
+                fun spinners() = scene.nodes().count {
+                    it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo) == ProgressBarRangeInfo.Indeterminate
+                }
+                scene.settle(waitForIdle = false) {
+                    scene.hasText("MacBook Pro") && scene.hasText("(revoked)") && scene.hasText("Mac idle") && spinners() == 1
+                }
+                assertEquals(
+                    "Collapsed; Running",
+                    scene.control("MacBook Pro (Running)").config.getOrNull(SemanticsProperties.StateDescription),
+                )
+                assertEquals(
+                    "Expanded; Revoked",
+                    scene.control("Old Box (Running)").config.getOrNull(SemanticsProperties.StateDescription),
+                )
+                assertEquals(
+                    "Expanded",
+                    scene.control("MacBook Pro (Idle)").config.getOrNull(SemanticsProperties.StateDescription),
+                )
+                val envHeaderLeft = scene.control("MacBook Pro (Idle)").boundsInWindow.left
+                val taskRowLeft = scene.control("Mac idle").boundsInWindow.left
+                assertTrue(envHeaderLeft < taskRowLeft, "Task row should indent under its environment header")
+                val macIdleRowTexts = scene.control("Mac idle").collectDescendantTexts()
+                assertTrue("stream" in macIdleRowTexts, "$macIdleRowTexts")
+                assertFalse("MacBook Pro" in macIdleRowTexts, "$macIdleRowTexts")
+
+                scene.clickDescription("MacBook Pro (Running)")
+                scene.settle(waitForIdle = false) { scene.hasText("Mac build") && spinners() == 1 }
+                scene.clickDescription("MacBook Pro (Idle)")
+                assertEquals(
+                    listOf(
+                        TaskEnvironmentKey(TaskSessionStatus.Running, "macbook"),
+                        TaskEnvironmentKey(TaskSessionStatus.Idle, "macbook"),
+                    ),
+                    toggledTaskEnvs,
+                )
+            } finally { scene.close() }
+        }
+    }
+}
+
+internal fun androidx.compose.ui.semantics.SemanticsNode.collectDescendantTexts(): List<String> = buildList {
+    fun visit(node: androidx.compose.ui.semantics.SemanticsNode) {
+        node.config.getOrNull(SemanticsProperties.Text)?.forEach { add(it.text) }
+        node.children.forEach(::visit)
+    }
+    visit(this@collectDescendantTexts)
 }
 
 internal fun catalogFixtureRow(
     id: AgentId, name: String, environmentId: String = "", archived: Boolean = false,
     running: Boolean = false, updatedAt: Instant? = null, createdAt: Instant? = null,
-) = SessionCatalogRow(SessionRef.BuiltIn(id), name, null, environmentId, archived, false,
+) = SessionCatalogRow(id, name, null, environmentId, archived, false,
     running, false, false, updatedAt, createdAt)
 
 private fun OffscreenScene.control(label: String) = nodes().single {

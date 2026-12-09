@@ -86,6 +86,7 @@ private fun HistoryItemViewModel.historyContentType(): HistoryContentType = when
     is PlanUpdateHistoryItemViewModel -> HistoryContentType.CompletedTool
     is PatchHistoryItemViewModel -> HistoryContentType.Patch
     is ContextCompactionHistoryItemViewModel -> HistoryContentType.Context
+    is TurnStatusHistoryItemViewModel -> HistoryContentType.TurnStatus
     is WorkGroupHistoryItemViewModel -> HistoryContentType.WorkGroup
 }
 
@@ -97,6 +98,7 @@ private fun PendingRecord.historyContentType(): HistoryContentType = when (this)
 private fun PendingRecord.historyIdentity(position: Int): String = when (this) {
     is PendingToolCall -> "call:$callId"
     is PendingServerToolSearch -> "server:${call.id?.value ?: position}"
+    is PendingAcpToolCall -> "acp:$toolCallId"
 }
 
 private fun HistoryStreamingItem.historyIdentity(): Any = when (this) {
@@ -129,5 +131,5 @@ private data object CompactingHistoryKey
 private enum class HistoryMarker { Loading, Failure, Empty }
 private enum class HistoryContentType {
     StreamingStatus, StreamingMessage, StreamingReasoning, StreamingTool, Message, Reasoning,
-    CompletedTool, PendingTool, Patch, Context, WorkGroup, Marker,
+    CompletedTool, PendingTool, Patch, Context, TurnStatus, WorkGroup, Marker,
 }

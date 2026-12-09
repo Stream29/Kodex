@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -16,7 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
@@ -56,7 +57,10 @@ private fun storage(
     InMemoryKodexAgentStorage(initialSettings)
 
 private fun settings(model: String): KodexAgentSettings =
-    KodexAgentSettings(model = OpenAiModelId(model))
+    KodexAgentSettings(
+        environmentId = "test-env",
+        runner = AgentRunnerSettings.Responses(model = OpenAiModelId(model)),
+    )
 
 private fun timestamp(seconds: Long): Instant =
     Instant.fromEpochSeconds(seconds)
@@ -71,10 +75,9 @@ private fun workEvent(status: String): StableWebSearchCall =
     StableWebSearchCall(ResponseItem.WebSearchCall(status = status))
 
 private fun pendingTool(callId: String): PendingToolCall =
-    PendingCustomToolCall(
+    PendingSetCwd(
         callId = callId,
-        name = "tool-$callId",
-        input = "input-$callId",
+        rawCwd = "/work/$callId",
     )
 
 val inMemoryKodexAgentStorageTest by testSuite {
@@ -114,7 +117,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
 
         assertNull(first.agentId)
         assertEquals(0, first.latestIndex())
-        assertEquals(OpenAiModelId("initial-model"), first.getSettingsAt(0).model)
+        assertEquals(OpenAiModelId("initial-model"), (first.getSettingsAt(0).runner as AgentRunnerSettings.Responses).model)
         assertTrue(first.getSettingsAt(0).turnId.isNotEmpty())
         assertNull(first.getCommitAtOrBefore(0, AgentCommitType.IndexTypes))
         assertNull(first.getCommitExact(0, AgentCommitType.IndexTypes))

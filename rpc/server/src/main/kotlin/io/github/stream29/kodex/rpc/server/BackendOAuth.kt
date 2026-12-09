@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.cli.auth.BackendOpenAiCredentialStore
+import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
@@ -41,7 +41,7 @@ import kotlin.time.Duration.Companion.minutes
  */
 internal class BackendOAuth internal constructor(
     scope: CoroutineScope,
-    private val credentials: BackendOpenAiCredentialStore,
+    private val providers: BackendProviderStore,
     private val openAi: OpenAiLoginClient,
     private val mcp: McpManagerImpl,
     private val allowCustomRedirect: Boolean = false,
@@ -164,7 +164,7 @@ internal class BackendOAuth internal constructor(
     }
 
     internal suspend fun prepareOpenAiDeviceCode(target: OAuthTarget.OpenAi): OpenAiDeviceCodeChallenge = accepted {
-        credentials.validateLoginTarget(target.target)
+        providers.validateLoginTarget(target.target)
         when (val result = openAi.requestDeviceCode()) {
             is OpenAiResult.Success -> result.value
             is OpenAiResult.Failure -> error("OpenAI device code request failed: ${result.error.message}")
@@ -191,7 +191,7 @@ internal class BackendOAuth internal constructor(
                 ),
             )
         ) {
-            is OpenAiResult.Success -> credentials.commitLogin(target.target, result.value)
+            is OpenAiResult.Success -> providers.commitOAuthLogin(target.target, result.value)
             is OpenAiResult.Failure -> error("OpenAI login failed: ${result.error.message}")
         }
     }
@@ -208,7 +208,7 @@ internal class BackendOAuth internal constructor(
                 }
             }
         }
-        credentials.remove(credentialId)
+        providers.deleteProvider(credentialId)
     }
 
     suspend fun logoutMcpServer(name: String): Unit = accepted { mcp.logout(name) }

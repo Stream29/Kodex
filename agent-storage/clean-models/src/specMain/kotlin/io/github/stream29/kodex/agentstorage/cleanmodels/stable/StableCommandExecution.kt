@@ -26,7 +26,7 @@ public data class StableCommandExecution(
     public val itemId: ResponseItemId? = null,
     public val action: StableCommandExecutionAction,
     public val result: StableCommandExecutionResult,
-) : WorkCommit, AgentCommit.CompletedTool {
+) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
             action.toFunctionCall(callId, itemId),

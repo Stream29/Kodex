@@ -2,11 +2,13 @@
 
 package io.github.stream29.kodex.cli.newsession
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
+import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
@@ -14,13 +16,19 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
-import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
+
+/** Minimal ACP client catalog/probe port for New Session workspace targets. */
+public interface NewSessionAcpClientsPort {
+    public suspend fun listClientConfigs(): List<AcpClientConfig>
+    public suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String): AcpClientConfig
+}
 
 public expect class DefaultNewSessionViewModelFactory(
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
@@ -28,7 +36,7 @@ public expect class DefaultNewSessionViewModelFactory(
     sessions: PersistedSessionViewModelRegistry,
     createRuntimeConfiguration: (AgentSettingsViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
     scope: CoroutineScope,
-    acp: AcpBusiness? = null,
+    acpClients: NewSessionAcpClientsPort? = null,
 ) : NewSessionViewModelFactory {
     override fun create(arguments: NewSessionViewModelArguments): NewSessionViewModel
 }
@@ -40,6 +48,8 @@ public expect class DefaultNewSessionViewModelFactory(
 public interface NewSessionDraftPort : AutoCloseable {
     public val settings: StateFlow<KodexAgentSettings>
     public val composer: ComposerViewModel
+    public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
+        get() = defaultAgentProviderCatalogState()
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()
     public val workspace: StateFlow<NewSessionWorkspace>?
@@ -61,5 +71,11 @@ public interface NewSessionDraftPort : AutoCloseable {
         else updateEnvironmentAndDirectory(target.environmentId, directory)
     }
     public suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T?
+    public suspend fun <T> submitAcp(
+        expectedRevision: Long,
+        clientConfigId: String,
+        configOverrides: Map<String, String>,
+        open: suspend (AgentId) -> T,
+    ): T? = null
     override fun close()
 }

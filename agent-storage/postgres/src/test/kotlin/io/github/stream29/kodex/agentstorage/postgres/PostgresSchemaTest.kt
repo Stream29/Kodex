@@ -3,8 +3,10 @@ package io.github.stream29.kodex.agentstorage.postgres
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -38,9 +40,9 @@ private fun JdbcTransaction.rootAgent(id: Int) {
         it[parentAgentId] = null
     }
     SessionsTable.insert {
-        it[kind] = BuiltInKind
         it[rootAgentId] = id
         it[environmentId] = StorageTestDaemonId
+        it[runnerKind] = SessionsTable.ResponsesKind
     }
 }
 
@@ -62,7 +64,12 @@ private fun JdbcTransaction.put(
 
 private fun settingsPayload(name: String, cwd: String): String = OpenAiJsonCodec.encodeToString(
     KodexAgentSettings.serializer(),
-    KodexAgentSettings(model = OpenAiModelId("synthetic"), name = name, cwd = cwd),
+    KodexAgentSettings(
+        environmentId = StorageTestDaemonId,
+        cwd = cwd,
+        name = name,
+        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("synthetic")),
+    ),
 )
 
 private fun JdbcTransaction.catalog(id: Int): List<Any?> =
@@ -313,13 +320,13 @@ val postgresSchemaTest by testSuite {
         }
     }
 
-    test("current schema accepts ACP stop commits and refuses to rewrite a stale type check") {
+    test("current schema accepts turn_aborted commits and refuses to rewrite a stale type check") {
         withIsolatedPostgresDatabase { db ->
-            val stop = StableAcpSessionStoppedEvent(5, "turn-1", "end_turn", timestamp = Instant.fromEpochSeconds(1234))
-            val legacyTypes = (AgentCommitType.entries - stop.commitType).joinToString(", ") { "'${it.wireName}'" }
+            val aborted = StableTurnAborted(reason = TurnAbortReason.NonMessageStop, rawStopReason = "end_turn")
+            val legacyTypes = (AgentCommitType.entries - aborted.commitType).joinToString(", ") { "'${it.wireName}'" }
             db.transaction {
                 rootAgent(1)
-                put(1, stop.commitType.wireName, 0, stop.encodePayloadJson())
+                put(1, aborted.commitType.wireName, 0, aborted.encodePayloadJson())
                 AgentCommitsTable.deleteWhere { AgentCommitsTable.agentId eq 1 }
                 exec(
                     """
@@ -331,7 +338,7 @@ val postgresSchemaTest by testSuite {
                 put(1, "settings_snapshot", 0, settingsPayload("existing", "/workspace"))
             }
             assertEquals("23514", assertFailsWith<PostgresFailure> {
-                db.transaction { put(1, stop.commitType.wireName, 1, stop.encodePayloadJson()) }
+                db.transaction { put(1, aborted.commitType.wireName, 1, aborted.encodePayloadJson()) }
             }.sqlState)
 
             assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
@@ -342,14 +349,18 @@ val postgresSchemaTest by testSuite {
     }
 
     test("startup refuses either legacy physical catalog before creating any objects") {
-        for (legacy in listOf("session_catalog_view", "acp_sessions")) {
+        val cases = listOf(
+            "session_catalog_view" to "'session_catalog_view' is not a compatibility view",
+            "acp_sessions" to "Retired legacy ACP relation 'acp_sessions' still exists",
+        )
+        for ((legacy, expectedMessage) in cases) {
             withIsolatedPostgresDatabase(initializeSchema = false) { db ->
                 db.transaction {
                     exec("CREATE TABLE $legacy (id INTEGER)")
                     exec("INSERT INTO $legacy VALUES (7)")
                 }
                 val failure = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
-                assertTrue(failure.message.orEmpty().contains("'$legacy' is not a compatibility view"))
+                assertTrue(failure.message.orEmpty().contains(expectedMessage), failure.message)
                 db.transaction {
                     assertEquals(7, exec("SELECT id FROM $legacy") { rs -> check(rs.next()); rs.getInt(1) })
                     assertEquals(true, exec("SELECT to_regclass('sessions') IS NULL") { rs -> check(rs.next()); rs.getBoolean(1) })
@@ -366,8 +377,8 @@ val postgresSchemaTest by testSuite {
             }
             fun reject(sql: String, state: String) =
                 assertEquals(state, assertFailsWith<PostgresFailure> { db.transaction { exec(sql) } }.sqlState)
-            reject("INSERT INTO sessions (kind, root_agent_id, environment_id) VALUES ('built_in', 9, 'env')", "23503")
-            reject("INSERT INTO schedules (session_id, description, created_at) VALUES (9, 'child', now())", "23503")
+            reject("INSERT INTO sessions (root_agent_id, environment_id, runner_kind) VALUES (9, 'env', 'responses')", "23503")
+            reject("INSERT INTO schedules (root_agent_id, description, created_at) VALUES (9, 'child', now())", "23503")
             reject("UPDATE agents SET completed = TRUE WHERE agent_id = 1", "23514")
             reject("UPDATE session_catalog_view SET name = 'forbidden' WHERE root_agent_id = 1", "55000")
             db.transaction { assertEquals(1, SessionCatalogViewTable.selectAll().single()[SessionCatalogViewTable.rootAgentId]) }
@@ -380,7 +391,7 @@ val postgresSchemaTest by testSuite {
                 rootAgent(0)
                 assertEquals(listOf(0, StorageTestDaemonId, null, null, null, null), catalog(0))
 
-                val defaultPayload = """{"model":"synthetic"}"""
+                val defaultPayload = """{"environmentId":"$StorageTestDaemonId","runner":{"type":"responses","model":"synthetic"}}"""
                 val t2 = Instant.fromEpochSeconds(100, 999_000)
                 put(0, "settings_snapshot", 2, defaultPayload, createdAt = t2)
                 recomputeSessionCatalog(AgentId(0))
@@ -485,12 +496,12 @@ val postgresSchemaTest by testSuite {
 
             ensureKodexPostgresSchema(db)
             ensureKodexPostgresSchema(db)
-            db.transaction { exec("DROP INDEX idx_schedules_session_id") }
+            db.transaction { exec("DROP INDEX idx_schedules_root_agent_id") }
             val missingIndex = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
-            assertTrue(missingIndex.message.orEmpty().contains("idx_schedules_session_id"))
-            db.transaction { exec("ALTER TABLE sessions DROP CONSTRAINT sessions_kind_shape_check") }
+            assertTrue(missingIndex.message.orEmpty().contains("idx_schedules_root_agent_id"))
+            db.transaction { exec("ALTER TABLE sessions DROP CONSTRAINT sessions_runner_client_check") }
             val missingCheck = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
-            assertTrue(missingCheck.message.orEmpty().contains("sessions_kind_shape_check"))
+            assertTrue(missingCheck.message.orEmpty().contains("sessions_runner_client_check"))
         }
     }
 }

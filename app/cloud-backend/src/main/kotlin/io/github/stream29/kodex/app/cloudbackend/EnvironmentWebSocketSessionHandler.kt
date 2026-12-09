@@ -207,7 +207,6 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 detachSession(previousSession, DisconnectReason.GenerationSuperseded)
             }
             withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
-            acpSessions?.onEnvironmentConnected(created.environmentId.value)
             created
         } ?: return
 

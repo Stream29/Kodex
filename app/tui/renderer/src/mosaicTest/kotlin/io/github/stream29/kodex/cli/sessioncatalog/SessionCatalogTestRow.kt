@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import kotlin.time.Instant
 
 internal fun catalogRow(
@@ -12,7 +12,18 @@ internal fun catalogRow(
     archived: Boolean = false,
     running: Boolean = false,
     updatedAt: Instant? = null,
+    runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
 ) = SessionCatalogRow(
-    SessionRef.BuiltIn(rootAgentId), name, null, environmentId, archived,
-    hasSchedule = false, running, hasPendingAsk = false, offline = false, updatedAt, createdAt = null,
+    rootAgentId = rootAgentId,
+    name = name,
+    cwd = null,
+    environmentId = environmentId,
+    archived = archived,
+    hasSchedule = false,
+    running = running,
+    hasPendingAsk = false,
+    offline = false,
+    updatedAt = updatedAt,
+    createdAt = null,
+    runnerKind = runnerKind,
 )

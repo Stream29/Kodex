@@ -10,6 +10,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
+            api(project(":acp-contract"))
             api(project(":app-rpc-protocol"))
             api(project(":agent-state-contract"))
             api(project(":agent-storage-clean-models"))

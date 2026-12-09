@@ -2,22 +2,20 @@
 
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.app.accountusage.*
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.applicationpreferences.*
-import io.github.stream29.kodex.app.authenticationsettings.*
 import io.github.stream29.kodex.app.contextsourcesettings.*
 import io.github.stream29.kodex.app.environmentsettings.*
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.mcpsettings.*
-import io.github.stream29.kodex.app.modelcatalog.*
+import io.github.stream29.kodex.app.providerssettings.*
 import io.github.stream29.kodex.app.sessiontitlesettings.*
 import io.github.stream29.kodex.app.settings.SettingsUpdateQueue
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.app.usagereset.contract.*
-import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
@@ -96,54 +94,74 @@ public actual class RpcGlobalEditor internal constructor(
         RpcApplicationPreferencesDependencies(global, global.frontend.settings.projectState { it.newLineKey }, ::acceptWrite),
         scope,
     )
-    actual override val usageReset: UsageResetViewModel = createUsageResetViewModel(
-        object : UsageResetDependencies {
-            override val usage = global.usage
-            override suspend fun consume(creditId: String): CodexRateLimitResetOutcome = rpc.consumeUsageReset(creditId)
-            override suspend fun refreshUsage() { rpc.refreshAccountUsage() }
-        }, scope,
-    )
-    actual override val authenticationSettings: AuthenticationSettingsViewModel = createAuthenticationSettingsViewModel(
-        object : AuthenticationSettingsDependencies {
-            override val activeCredentialId = global.settings.projectState { it.activeCredentialId }
-            override val credentials = global.credentials
-            override val authentication = global.authentication
-            override val operationFailure = global.operationFailure
-            override fun selectCredential(credentialId: String?): Boolean {
-                usageReset.dismiss()
-                return writes.edit(global.settings.value.activeCredentialId, { it.activeCredentialId }) {
-                    it.copy(activeCredentialId = credentialId)
-                }
-            }
-            override suspend fun renameCredential(id: String, label: String): CloudOpenAiCredentialSummary =
-                rpc.renameOpenAiCredential(id, label)
-            override suspend fun remove(credentialId: String) { rpc.removeAuthentication(credentialId) }
-            override fun openLogin(target: OpenAiOAuthTarget) {
+    actual override val providersSettings: ProvidersSettingsViewModel = createProvidersSettingsViewModel(
+        object : ProvidersSettingsDataSource {
+            override val providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
+            override val toolRouting: StateFlow<ToolRoutingSettings> = global.settings.projectState { it.toolRouting }
+            override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
+            override val operationFailure: StateFlow<Boolean> = global.operationFailure
+
+            override fun openChatGptOAuthLogin(target: OpenAiOAuthTarget) {
                 if (!owner.isActive) return
-                // Preserve the old buffered intent. The host captures target when it creates Login.
                 scope.launch { effectsChannel.send(GlobalSettingsEffect.OpenLogin(target)) }
             }
+
+            override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+                rpc.upsertCodexApiProvider(request)
+
+            override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
+                rpc.updateProvider(request)
+
+            override suspend fun deleteProvider(providerId: String): Boolean =
+                rpc.deleteProvider(providerId)
+
+            override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
+                rpc.testProviderConnection(providerId)
+
+            override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
+                rpc.refreshProviderModelCatalog(providerId)
+
+            override fun observeProviderAccountUsage(providerId: String): Flow<SettingsAccountUsageState> =
+                rpc.getProviderAccountUsageFlow(providerId)
+
+            override suspend fun refreshProviderAccountUsage(providerId: String) {
+                rpc.refreshProviderAccountUsage(providerId)
+            }
+
+            override suspend fun consumeProviderUsageReset(
+                providerId: String,
+                creditId: String,
+            ): CodexRateLimitResetOutcome = rpc.consumeProviderUsageReset(providerId, creditId)
+
+            override suspend fun listAcpClientConfigs(): List<AcpClientConfig> =
+                rpc.listAcpClientConfigs().also { global.updateAcpClients(it) }
+
+            override suspend fun upsertAcpClientConfig(
+                id: String?,
+                name: String,
+                environmentId: String,
+                command: String,
+                args: List<String>,
+                defaults: Map<String, String>,
+            ): AcpClientConfig = rpc.upsertAcpClientConfig(id, name, environmentId, command, args, defaults).also {
+                global.refreshAcpClientsAsync(rpc)
+            }
+
+            override suspend fun deleteAcpClientConfig(id: String): Boolean =
+                rpc.deleteAcpClientConfig(id).also { global.refreshAcpClientsAsync(rpc) }
+
+            override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig =
+                rpc.probeAcpClientConfigOptions(id).also { global.refreshAcpClientsAsync(rpc) }
+
+            override fun admitToolRouting(
+                expected: ToolRoutingSettings,
+                requested: ToolRoutingSettings,
+            ): Boolean = writes.edit(expected, { it.toolRouting }) { it.copy(toolRouting = requested) }
+
             override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
             override fun dismissFailure() { global.dismissOperationFailure() }
-        }, scope,
-    )
-    actual override val accountUsage: AccountUsageViewModel = createAccountUsageViewModel(
-        object : AccountUsageDependencies {
-            override val usage = global.usage
-            override val operationFailure = global.operationFailure
-            override suspend fun refresh() { rpc.refreshAccountUsage() }
-            override fun requestReset() { usageReset.show() }
-            override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
-            override fun dismissFailure() { global.dismissOperationFailure() }
-        }, scope,
-    )
-    actual override val modelCatalog: ModelCatalogSettingsViewModel = createModelCatalogSettingsViewModel(
-        object : ModelCatalogSettingsDependencies {
-            override suspend fun getStatus() = rpc.getModelCatalogStatus()
-            override suspend fun refresh() = rpc.refreshModelCatalog()
-            override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
-            override fun dismissFailure() { global.dismissOperationFailure() }
-        }, scope,
+        },
+        scope,
     )
     actual override val mcpSettings: McpSettingsViewModel = createMcpSettingsViewModel(
         RpcMcpSettingsDependencies(global, startLogin, mcp, ::acceptWrite), scope,
@@ -168,10 +186,7 @@ public actual class RpcGlobalEditor internal constructor(
         contextSourceSettings.close()
         sessionTitleSettings.close()
         applicationPreferences.close()
-        authenticationSettings.close()
-        accountUsage.close()
-        modelCatalog.close()
-        usageReset.close()
+        providersSettings.close()
         mcpSettings.close()
         hookSettings.close()
         frontendErrorHooks.close()

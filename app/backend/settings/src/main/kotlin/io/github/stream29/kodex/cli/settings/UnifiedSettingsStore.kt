@@ -62,7 +62,9 @@ public class UnifiedSettingsStore private constructor(
     public val backendStore: BackendSettingsStore = object : BackendSettingsStore {
         override val settings: StateFlow<BackendSettings> get() = backendSettings
         override suspend fun update(transform: (BackendSettings) -> BackendSettings): BackendSettings = mutex.withLock {
-            val proposed = snapshot.copy(backend = transform(snapshot.backend))
+            val nextBackend = transform(snapshot.backend)
+            if (nextBackend == snapshot.backend) return@withLock snapshot.backend
+            val proposed = snapshot.copy(backend = nextBackend)
             persist(proposed)
             proposed.backend
         }

@@ -3,7 +3,7 @@ package io.github.stream29.kodex.cli.rpc
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginState
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
@@ -207,21 +207,19 @@ private suspend fun acceptedFrontendLifetime(explicitCancel: Boolean) {
             assertEquals("https://auth.openai.com/codex/device", waiting.verificationUrl)
             assertEquals("DEV-CODE-99", waiting.userCode)
             login.entered.await()
-            assertTrue(services.global.listOpenAiCredentials().isEmpty())
+            assertTrue(services.global.listProviders().none { it.protocol == ProviderProtocol.ChatGptOAuth })
             if (explicitCancel) vm.cancel() else vm.close()
             released.await()
             if (explicitCancel) {
                 login.cancelled.await()
-                assertTrue(services.global.listOpenAiCredentials().isEmpty())
+                assertTrue(services.global.listProviders().none { it.protocol == ProviderProtocol.ChatGptOAuth })
             } else {
                 assertFalse(login.cancelled.isCompleted)
                 login.proceed.complete(Unit)
-                val created = services.global.getOpenAiCredentialsFlow().first { it.isNotEmpty() }.single()
+                val created = services.global.getProvidersFlow()
+                    .first { list -> list.any { it.protocol == ProviderProtocol.ChatGptOAuth } }
+                    .single { it.protocol == ProviderProtocol.ChatGptOAuth }
                 assertEquals("work", created.label)
-                assertNull(services.global.getSettings().activeCredentialId)
-                val current = services.global.getSettings()
-                assertTrue(services.global.compareAndSetSettings(current, current.copy(activeCredentialId = created.id)))
-                services.global.getAuthenticationFlow().first { it is SettingsAuthenticationState.Authenticated }
             }
             assertEquals(1, login.exchanges)
         } finally {

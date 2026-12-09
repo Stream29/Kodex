@@ -15,11 +15,11 @@ import com.github.ajalt.clikt.parameters.groups.single
 import com.github.ajalt.clikt.parameters.options.check
 import com.github.ajalt.clikt.parameters.options.convert
 import com.github.ajalt.clikt.parameters.options.flag
+import com.github.ajalt.clikt.parameters.options.multiple
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.required
 import com.github.ajalt.clikt.parameters.options.switch
 import com.github.ajalt.clikt.parameters.types.int
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
@@ -166,6 +166,19 @@ public class AgentSpawnCommand : SessionAgentOperation("spawn", "Delegate one ta
         metavar = "ENV:DIR",
         help = "Initial workspace <env_name>:<path> on the calling Agent's bound environment. Relative paths resolve from the parent working directory on that daemon.",
     )
+    public val providerId: String? by option("--provider", metavar = "ID", help = "Override the calling Agent's LLM provider ID.")
+        .convert { it.trim().also { v -> require(v.isNotEmpty()) { "Provider ID must not be blank." } } }
+    public val acpClientConfigId: String? by option("--acp-client", metavar = "ID", help = "Run the child as an ACP session using this ACP client profile ID.")
+        .convert { it.trim().also { v -> require(v.isNotEmpty()) { "ACP client profile ID must not be blank." } } }
+    public val acpConfigOverrides: List<Pair<String, String>> by option(
+        "--acp-config",
+        metavar = "KEY=VALUE",
+        help = "Override an initial ACP config option (repeatable; requires --acp-client).",
+    ).convert {
+        val sep = it.indexOf('=')
+        if (sep < 1 || it.substring(0, sep).isBlank()) fail("Expected KEY=VALUE with a nonblank key.")
+        it.substring(0, sep) to it.substring(sep + 1)
+    }.multiple()
     public val model: OpenAiModelId? by option("--model", metavar = "MODEL", help = "Override the calling Agent's model.")
         .convert { require(it.isNotBlank()) { "Model must not be blank." }; OpenAiModelId(it) }
     public val reasoningEffort: ReasoningEffort? by option("--reasoning-effort", metavar = "EFFORT", help = "Override the calling Agent's reasoning effort.")
@@ -178,6 +191,9 @@ public class AgentSpawnCommand : SessionAgentOperation("spawn", "Delegate one ta
     override fun validate() {
         if (name.isBlank() || name.any { it.isISOControl() }) {
             throw UsageError("Name must not be blank single-line text.", paramName = "--name")
+        }
+        if (providerId != null && acpClientConfigId != null) {
+            throw UsageError("--provider and --acp-client cannot be used together.")
         }
         cwd?.let { validateQualifiedCwdOption(it) }
         if ((message as? CliPayloadInput.Inline)?.value?.isBlank() == true) {
@@ -196,6 +212,19 @@ public class SessionSpawnCommand : SessionAgentOperation("spawn", "Create an ind
         metavar = "ENV:DIR",
         help = "Initial workspace <env_name>:<path> (for example, thinkpad:/repo or 'win11:C:\\repo'). See `kodex environment list`. Omit to inherit or use the only online daemon.",
     )
+    public val providerId: String? by option("--provider", metavar = "ID", help = "Select a specific LLM provider ID for a built-in Responses session.")
+        .convert { it.trim().also { v -> require(v.isNotEmpty()) { "Provider ID must not be blank." } } }
+    public val acpClientConfigId: String? by option("--acp-client", metavar = "ID", help = "Create an ACP session using this ACP client profile ID.")
+        .convert { it.trim().also { v -> require(v.isNotEmpty()) { "ACP client profile ID must not be blank." } } }
+    public val acpConfigOverrides: List<Pair<String, String>> by option(
+        "--acp-config",
+        metavar = "KEY=VALUE",
+        help = "Override an initial ACP config option (repeatable; requires --acp-client).",
+    ).convert {
+        val sep = it.indexOf('=')
+        if (sep < 1 || it.substring(0, sep).isBlank()) fail("Expected KEY=VALUE with a nonblank key.")
+        it.substring(0, sep) to it.substring(sep + 1)
+    }.multiple()
     public val model: OpenAiModelId? by option("--model", metavar = "MODEL", help = "Override the initial model.")
         .convert { require(it.isNotBlank()) { "Model must not be blank." }; OpenAiModelId(it) }
     public val reasoningEffort: ReasoningEffort? by option("--reasoning-effort", metavar = "EFFORT", help = "Override the initial reasoning effort.")
@@ -211,6 +240,9 @@ public class SessionSpawnCommand : SessionAgentOperation("spawn", "Create an ind
     public val message: CliPayloadInput<String>? by textOperationInput("--message", "Initial message text.")
 
     override fun validate() {
+        if (providerId != null && acpClientConfigId != null) {
+            throw UsageError("--provider and --acp-client cannot be used together.")
+        }
         cwd?.let { validateQualifiedCwdOption(it) }
     }
 }
@@ -270,19 +302,14 @@ public class SessionUnarchiveCommand : ExplicitSessionOperation("unarchive", "Re
 
 public class SessionDeleteCommand : ExplicitSessionOperation("delete", "Close and permanently delete the specified Session.")
 
-public class AskAnswerCommand : SessionAgentOperation("answer", "Submit a structured answer to an Agent or ACP question.") {
-    public val agentId: AgentId? by option("--agent", "-a", metavar = "ID", help = "Explicit target Agent ID (required for built-in Agent answers).")
+public class AskAnswerCommand : SessionAgentOperation("answer", "Submit a structured answer to an Agent question.") {
+    public val agentId: AgentId? by option("--agent", "-a", metavar = "ID", help = "Target Agent ID (defaults to KODEX_AGENT_ID).")
         .int().convert { if (it < 0) fail("Agent ID must be non-negative.") else AgentId(it) }
-    public val acpSessionId: AcpSessionId? by acpSessionOption("--acp-session")
     public val askId: AskId by argument("ask-id", help = "1-based local ask ID.")
         .int().convert { if (it <= 0) fail("Ask ID must be positive.") else AskId(it) }
     public val response: CliPayloadInput<String> by textOperationInput(
         "--json", "Answer JSON object ({\"answers\":{\"q1\":{\"answers\":[\"value\"]}}}).",
     ).required()
-
-    public override fun validate() {
-        if (agentId != null && acpSessionId != null) throw UsageError("--agent and --acp-session cannot be used together.")
-    }
 }
 
 private fun ParameterHolder.textOperationInput(

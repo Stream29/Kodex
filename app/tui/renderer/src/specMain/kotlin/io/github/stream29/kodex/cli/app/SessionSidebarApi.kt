@@ -6,10 +6,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.acp.AcpHistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.cli.acp.MosaicAcpHistoryIndexState
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexInteractionRequest
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuRequest
@@ -62,8 +60,6 @@ public expect fun SessionSidebar(
     onResizeStart: (Int) -> Unit = {},
     onResize: (Int) -> Unit = {},
     onResizeEnd: (Int) -> Unit = {},
-    acpHistoryIndex: AcpHistoryIndexViewModel? = null,
-    acpIndexState: MosaicAcpHistoryIndexState? = null,
 ): Unit
 
 /** Hosts a sidebar body beside its existing resize splitter. [content] receives the body width. */

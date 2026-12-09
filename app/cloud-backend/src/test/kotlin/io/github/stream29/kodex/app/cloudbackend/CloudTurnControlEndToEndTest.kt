@@ -7,12 +7,15 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
@@ -455,7 +458,13 @@ private suspend fun createInitializedUnopenedRootAgent(
     val agentId = repoA.create(TurnControlDaemonId.value)
     val session = repoA.open(agentId)
     session.runtime.modify { storage ->
-        storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"), cwd = cwd))
+        storage.initialize(
+            KodexAgentSettings(
+                environmentId = TurnControlDaemonId.value,
+                cwd = cwd,
+                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+            ),
+        )
     }
     repoA.closeSession(agentId)
     assertNull(repoA.openSessions.value[agentId], "Node A must not retain a local openSession")
@@ -776,10 +785,11 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
                 // Seed a crash-leftover non-await PendingToolCall directly in PG.
                 val directStorage = io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage(ctx.database, agentId)
-                val staleCall = PendingFunctionToolCall(
+                val staleCall = PendingCommandExecution(
                     callId = "stale-crash-call-1",
-                    name = "exec_command",
-                    arguments = buildJsonObject { put("cmd", "echo never-replay") },
+                    action = PendingCommandExecutionAction.ExecCommand(
+                        ExecCommandArguments(command = "echo never-replay", name = "stale", yieldTimeMillis = 1000),
+                    ),
                 )
                 directStorage.commit(
                     listOf(

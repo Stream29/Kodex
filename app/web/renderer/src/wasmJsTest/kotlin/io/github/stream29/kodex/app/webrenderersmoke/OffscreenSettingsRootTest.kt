@@ -18,14 +18,14 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.accountusage.*
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.applicationpreferences.createApplicationPreferencesViewModel
-import io.github.stream29.kodex.app.authenticationsettings.createAuthenticationSettingsViewModel
 import io.github.stream29.kodex.app.contextsourcesettings.*
 import io.github.stream29.kodex.app.environmentsettings.*
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.mcpsettings.*
-import io.github.stream29.kodex.app.modelcatalog.*
+import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDataSource
+import io.github.stream29.kodex.app.providerssettings.createProvidersSettingsViewModel
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogSource
@@ -41,8 +41,6 @@ import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRootRenderer
-import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
-import io.github.stream29.kodex.app.usagereset.contract.UsageResetDependencies
 import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -52,11 +50,14 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.NotificationHook
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlin.test.*
+import kotlin.time.Instant
 
 val offscreenSettingsRootTest by testSuite {
     for ((width, height) in listOf(1200 to 1000, 900 to 240, 320 to 240)) {
@@ -73,7 +74,7 @@ val offscreenSettingsRootTest by testSuite {
                     banner = { if (failed) renderer.FailureBanner { failed = false } },
                 ) {
                     UiText("Page body")
-                    if (page == SettingsPage.OpenAi && refreshing) UiText("Refreshing usage…")
+                    if (page == SettingsPage.Providers && refreshing) UiText("Refreshing usage…")
                     if (page == SettingsPage.Mcp) Spacer(Modifier.height(1200.dp))
                 }
             }
@@ -113,7 +114,7 @@ val offscreenSettingsRootTest by testSuite {
                     scene.settle { scene.hasDescription("Settings content ${next.name}") }
                     assertStable("selecting $next")
                     if (next == SettingsPage.Mcp) assertTrue(contentScrolls(next))
-                    if (next == SettingsPage.OpenAi) {
+                    if (next == SettingsPage.Providers) {
                         for (loading in listOf(true, false)) {
                             refreshing = loading
                             scene.settle { scene.hasText("Refreshing usage…") == loading }
@@ -221,11 +222,6 @@ val offscreenSettingsRootTest by testSuite {
                 scene.settle { navigationFocused(page) }
                 scene.key(Key.Enter)
                 scene.settle { scene.hasDescription("Settings content ${page.name}") }
-                if (page == SettingsPage.Acp) {
-                    // This fixture has no ACP provider; the fallback contains no focusable fields.
-                    assertTrue(scene.hasText("ACP settings are unavailable in this host."))
-                    continue
-                }
                 scene.key(Key.DirectionRight)
                 scene.settle { !navigationFocused(page) }
                 var lefts = 0
@@ -521,13 +517,13 @@ val offscreenSettingsRootTest by testSuite {
             scene.selectSettingsPage(SettingsPage.ContextSources)
             scene.settle { scene.hasText("Context source path editing is unavailable in this host.") }
             assertFalse(scene.hasText("Add source"))
-            scene.selectSettingsPage(SettingsPage.OpenAi)
-            scene.settle { scene.hasText("Add credential") }
-            scene.click("Add credential")
+            scene.selectSettingsPage(SettingsPage.Providers)
+            scene.settle { scene.hasText("+ Add ChatGPT OAuth") }
+            scene.click("+ Add ChatGPT OAuth")
             scene.frame()
-            assertTrue(fixture.global.authPorts.loginTargets.isEmpty())
+            assertTrue(fixture.global.loginTargets.isEmpty())
             assertEquals(0, logins)
-            assertTrue(scene.hasText("Provider sign-in is unavailable in this host. Sign in using the Native client."))
+            assertTrue(scene.hasText("ChatGPT OAuth sign-in is unavailable in this host."))
             scene.selectSettingsPage(SettingsPage.Hooks)
             scene.settle { scene.hasText("Frontend shell hooks are unavailable in this host.") }
             scene.selectSettingsPage(SettingsPage.CurrentSession)
@@ -572,7 +568,7 @@ val offscreenSettingsRootTest by testSuite {
             val markers = linkedMapOf(
                 SettingsPage.General to "Input", SettingsPage.Environments to "Execution environments",
                 SettingsPage.ContextSources to "Built-in sources",
-                SettingsPage.OpenAi to "OpenAI account", SettingsPage.Mcp to "MCP servers",
+                SettingsPage.Providers to "Providers", SettingsPage.Mcp to "MCP servers",
                 SettingsPage.Hooks to "Backend notifications", SettingsPage.CurrentSession to "Identity",
                 SettingsPage.NewSession to "Title generation",
             )
@@ -584,7 +580,6 @@ val offscreenSettingsRootTest by testSuite {
                 assertFalse(scene.hasText("A settings operation failed."))
                 scene.frame()
             }
-            assertEquals(1, fixture.global.usageRefreshes)
             scene.click("Dismiss")
             scene.settle { !scene.hasText(SettingsOperationFailureMessage) }
             assertFalse(fixture.global.operationFailure.value)
@@ -819,8 +814,9 @@ internal class RootSettingsFixture(owner: CoroutineScope) {
     val root = createSettingsViewModel(
         SettingsPage.General, global,
         createSessionSettingsViewModel(SessionSettingsDependencies(
-            source, DefaultsPorts().models,
-            createDirectoryPicker = { SettingsDirectoryFixture(it).also(browsers::add) },
+            source = source,
+            providerCatalogs = DefaultsPorts().providerCatalogs,
+            createDirectoryPicker = { _, path -> SettingsDirectoryFixture(path).also(browsers::add) },
             reportUnhandledError = { failure, _ -> throw AssertionError("Unexpected Session failure", failure) },
         ), owner),
         createNewSessionDefaultsViewModel(DefaultsPorts(), owner),
@@ -858,9 +854,11 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         ),
     )
     val revokedEnvironmentIds = mutableListOf<EnvironmentId>()
+    val loginTargets = mutableListOf<OpenAiOAuthTarget>()
+    val providerCatalogs = MutableStateFlow(DefaultsPorts().providerCatalogs.value)
+    val toolRouting = MutableStateFlow(ToolRoutingSettings())
     override val applicationPreferences = createApplicationPreferencesViewModel(preferencesPorts, owner)
     override val sessionTitleSettings = createSessionTitleSettingsViewModel(titlePorts, owner)
-    override val authenticationSettings = createAuthenticationSettingsViewModel(authPorts, owner)
     override val contextSourceSettings = createContextSourceSettingsViewModel(contextPorts, owner)
     override val hookSettings = createHookSettingsViewModel(hookPorts, owner)
     override val frontendErrorHooks = createHookSettingsViewModel(frontendHookPorts, owner)
@@ -890,7 +888,7 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
             io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand(
                 unixCommand = "curl -fsSL https://kodex.example/connect.sh | sh -s -- --token web_tok",
                 windowsCommand = "& ([scriptblock]::Create((irm 'https://kodex.example/connect.ps1'))) -Token 'web_tok'",
-                expiresAt = kotlin.time.Instant.fromEpochSeconds(1_800_000_000),
+                expiresAt = Instant.fromEpochSeconds(1_800_000_000),
                 displayName = displayName,
                 foreground = foreground,
             )
@@ -899,36 +897,54 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
     }, owner)
     private val usage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     var usageRefreshes = 0
-    override val usageReset = createUsageResetViewModel(object : UsageResetDependencies {
-        override val usage = this@RootGlobalFixture.usage
-        override suspend fun consume(creditId: String): CodexRateLimitResetOutcome = error("No credit in fixture")
-        override suspend fun refreshUsage() { usageRefreshes++ }
-    }, owner)
-    override val accountUsage = createAccountUsageViewModel(object : AccountUsageDependencies {
-        override val usage = this@RootGlobalFixture.usage
-        override val operationFailure = this@RootGlobalFixture.operationFailure
-        override suspend fun refresh() { usageRefreshes++ }
-        override fun requestReset() { usageReset.show() }
-        override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-        override fun dismissFailure() { operationFailure.value = false }
-    }, owner)
-    override val modelCatalog = createModelCatalogSettingsViewModel(object : ModelCatalogSettingsDependencies {
-        private val status = ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 12)
-        override suspend fun getStatus(): ModelCatalogStatus = status
-        override suspend fun refresh(): ModelCatalogRefreshResult =
-            ModelCatalogRefreshResult(outcome = ModelCatalogRefreshOutcome.Succeeded, status = status)
-        override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-        override fun dismissFailure() { operationFailure.value = false }
-    }, owner)
     val intents = Channel<GlobalSettingsEffect>(Channel.BUFFERED)
     override val effects = intents.receiveAsFlow()
+    override val providersSettings = createProvidersSettingsViewModel(object : ProvidersSettingsDataSource {
+        override val providerCatalogs = this@RootGlobalFixture.providerCatalogs
+        override val toolRouting = this@RootGlobalFixture.toolRouting
+        override val environments = this@RootGlobalFixture.environmentsState
+        override val operationFailure = this@RootGlobalFixture.operationFailure
+        override fun openChatGptOAuthLogin(target: OpenAiOAuthTarget) {
+            loginTargets += target
+            intents.trySend(GlobalSettingsEffect.OpenLogin(target))
+        }
+        override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+            error("Not used in root fixture")
+        override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
+            error("Not used in root fixture")
+        override suspend fun deleteProvider(providerId: String): Boolean = true
+        override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
+            TestProviderConnectionResult(ok = true, modelCount = 2, latencyMs = 10)
+        override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
+            ModelCatalogRefreshResult(
+                outcome = ModelCatalogRefreshOutcome.Succeeded,
+                status = ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 2),
+            )
+        override fun observeProviderAccountUsage(providerId: String): Flow<SettingsAccountUsageState> = usage
+        override suspend fun refreshProviderAccountUsage(providerId: String) { usageRefreshes++ }
+        override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
+            error("No credit in fixture")
+        override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = emptyList()
+        override suspend fun upsertAcpClientConfig(
+            id: String?, name: String, environmentId: String, command: String,
+            args: List<String>, defaults: Map<String, String>,
+        ): AcpClientConfig = error("Not used in root fixture")
+        override suspend fun deleteAcpClientConfig(id: String): Boolean = true
+        override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig =
+            error("Not used in root fixture")
+        override fun admitToolRouting(expected: ToolRoutingSettings, requested: ToolRoutingSettings): Boolean {
+            toolRouting.value = requested
+            return true
+        }
+        override fun reportFailure(failure: Throwable) { operationFailure.value = true }
+        override fun dismissFailure() { operationFailure.value = false }
+    }, owner)
     var closes = 0
     override fun dismissOperationFailure() { operationFailure.value = false }
     override fun close() {
         if (closes != 0) return
         closes++
         environmentSettings.close(); contextSourceSettings.close(); sessionTitleSettings.close(); applicationPreferences.close()
-        authenticationSettings.close(); accountUsage.close(); modelCatalog.close(); usageReset.close()
-        mcpSettings.close(); hookSettings.close(); frontendErrorHooks.close(); intents.close()
+        providersSettings.close(); mcpSettings.close(); hookSettings.close(); frontendErrorHooks.close(); intents.close()
     }
 }

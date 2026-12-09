@@ -4,8 +4,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
 import io.github.stream29.kodex.acp.backend.AcpStreamLineDecoder
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.acp.contract.AcpTransport
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
@@ -52,6 +52,7 @@ internal sealed class AcpBridgeCloseCause(
 
 internal class HubAcpEnvironmentBridgeProvider(
     private val hub: EnvironmentConnectionHub,
+    private val invocationIdForAgent: (AgentId) -> String? = { null },
     private val backendUrlProvider: () -> String = hub.backendUrlProvider,
 ) : AcpEnvironmentBridgeProvider {
     override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> = hub.listEnvironments().map { env ->
@@ -78,19 +79,9 @@ internal class HubAcpEnvironmentBridgeProvider(
         environmentId: String,
         command: String,
         args: List<String>,
-        sessionId: AcpSessionId?,
+        agentId: AgentId?,
     ): Pair<Long, AcpTransport> {
         require(command.isNotBlank()) { "ACP bridge command must not be blank." }
-        val environment = sessionId?.let {
-            val backendUrl = backendUrlProvider().trim()
-            check(backendUrl.isNotEmpty()) { "The ACP backend URL is not available." }
-            mapOf(
-                "KODEX_ACP_SESSION_ID" to it.value.toString(),
-                "KODEX_BACKEND_URL" to backendUrl,
-                // Override a token inherited from the daemon so the CLI uses its local login.
-                "KODEX_BACKEND_TOKEN" to "",
-            )
-        }.orEmpty()
         val (live, transport) = synchronized(hub.stateLock) {
             val live = hub.liveSessions[EnvironmentId(environmentId)]?.takeIf { !it.closed }
                 ?: error("The ACP environment is no longer available.")
@@ -103,6 +94,29 @@ internal class HubAcpEnvironmentBridgeProvider(
             live.acpBridges[transport.bridgeId] = transport
             live to transport
         }
+        val environment = agentId?.let { id ->
+            val backendUrl = backendUrlProvider().trim()
+            check(backendUrl.isNotEmpty()) { "The ACP backend URL is not available." }
+            val invocationId = invocationIdForAgent(id)
+            val scopedToken = if (invocationId != null) {
+                hub.agentCliRegistry.issue(
+                    hostKey = AgentCliHostKey(
+                        agentId = id,
+                        invocationId = invocationId,
+                        environmentId = live.environmentId,
+                        connectionGeneration = live.generation,
+                    ),
+                    ttl = kotlin.time.Duration.Companion.run { kotlin.time.Duration.parse("12h") },
+                ).plaintextToken
+            } else {
+                ""
+            }
+            mapOf(
+                "KODEX_AGENT_ID" to id.value.toString(),
+                "KODEX_BACKEND_URL" to backendUrl,
+                "KODEX_BACKEND_TOKEN" to scopedToken,
+            )
+        }.orEmpty()
         try {
             val ready = withTimeoutOrNull(10_000) {
                 live.outgoing.send(

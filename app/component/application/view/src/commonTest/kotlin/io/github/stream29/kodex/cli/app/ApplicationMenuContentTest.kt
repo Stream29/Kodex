@@ -1,68 +1,15 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
-import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.openai.ContentItem
-import kotlinx.datetime.TimeZone
 import kotlin.test.*
 import kotlin.time.Duration
-import kotlin.time.Instant
 
 val applicationMenuContentTest by testSuite {
-    test("ACP entries keep four actions, loading and Running only gate the appropriate writes") {
-        val id = AcpSessionId(9)
-        val created = Instant.fromEpochSeconds(6)
-        val updated = Instant.fromEpochSeconds(12)
-        val summary = AcpSessionSummary(
-            id, "cfg-desktop", "Desktop ACP", "desktop", "/workspace", "Review", online = true,
-            state = AcpSessionStateValue.Idle, createdAt = created, updatedAt = updated,
-        )
-        val calls = mutableListOf<String>()
-        fun entries(session: AcpSessionSummary?) = applicationAcpTabMenuEntries(
-            id, session, { calls += "rename" }, { calls += "close" }, { calls += "archive" },
-            { calls += "unarchive" }, { calls += "delete" },
-        )
-        val active = entries(summary)
-        val zone = TimeZone.currentSystemDefault()
-        assertEquals(listOf(
-            ApplicationMenuEntry.Information("acp-session-title-information", listOf("Review", "ACP Session #9")),
-            ApplicationMenuEntry.Information("acp-session-meta-information", listOf(
-                "Environment: desktop", "Created at: ${formatPopupTimestamp(created, zone)}",
-                "Updated at: ${formatPopupTimestamp(updated, zone)}",
-            )),
-        ), active.filterIsInstance<ApplicationMenuEntry.Information>())
-        val actions = active.filterIsInstance<ApplicationMenuEntry.Action>()
-        assertEquals(listOf("rename", "close", "close-and-archive", "delete"), actions.map { it.key })
-        assertEquals(listOf("Rename Session", "Close ACP tab", "Archive Session and close tab", "Delete Session"), actions.map { it.label })
-        assertTrue(actions.all { it.enabled })
-        actions.forEach { it.onClick() }
-        val archived = entries(summary.copy(archived = true, title = " ", environmentName = ""))
-        val info = archived.filterIsInstance<ApplicationMenuEntry.Information>()
-        assertEquals(listOf("Session 9", "ACP Session #9"), info.first().lines)
-        assertEquals(2, info.last().lines.size)
-        val unarchive = archived.filterIsInstance<ApplicationMenuEntry.Action>()[2]
-        assertEquals("unarchive", unarchive.key)
-        assertEquals("Unarchive Session", unarchive.label)
-        assertTrue(unarchive.enabled)
-        unarchive.onClick()
-        assertEquals(listOf("rename", "close", "archive", "delete", "unarchive"), calls)
-        val running = entries(summary.copy(state = AcpSessionStateValue.Running("turn", AcpRunningPhase.Started)))
-        assertEquals(listOf(true, true, true, false), running.filterIsInstance<ApplicationMenuEntry.Action>().map { it.enabled })
-        val stopped = entries(summary.copy(online = false, state = AcpSessionStateValue.Stopped))
-        assertTrue("Status: Stopped" in stopped.filterIsInstance<ApplicationMenuEntry.Information>().last().lines)
-        assertTrue(stopped.filterIsInstance<ApplicationMenuEntry.Action>().single { it.key == "delete" }.enabled)
-        val recovering = entries(summary.copy(online = false, state = AcpSessionStateValue.Detached(), awaitingRecovery = true))
-        assertTrue("Status: Awaiting recovery" in recovering.filterIsInstance<ApplicationMenuEntry.Information>().last().lines)
-        val loading = entries(null)
-        assertEquals(listOf("Session 9", "ACP Session #9"), loading.filterIsInstance<ApplicationMenuEntry.Information>().single().lines)
-        assertEquals(listOf(false, true, false, false), loading.filterIsInstance<ApplicationMenuEntry.Action>().map { it.enabled })
-    }
-
     test("tab information is optional and actions retain ordering and exact callbacks") {
         val calls = mutableListOf<String>()
         val entries = applicationTabMenuEntries(

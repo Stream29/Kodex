@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -175,7 +176,14 @@ private val CompletionTypes = setOf(AgentCommitType.EventSubagentCompleted)
 private suspend fun InMemoryKodexSessionRepository.initializedChild(parentId: AgentId): Pair<AgentId, KodexAgentSession> {
     val id = createChild(parentId).agentId
     val owner = checkNotNull(openAgent(id))
-    owner.runtime.modify { it.initialize(KodexAgentSettings(model = OpenAiModelId("test-model"))) }
+    owner.runtime.modify {
+        it.initialize(
+            KodexAgentSettings(
+                environmentId = FixtureDaemonId,
+                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+            ),
+        )
+    }
     return id to owner
 }
 

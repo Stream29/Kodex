@@ -17,9 +17,10 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRef
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.TimeoutCancellationException
@@ -178,11 +179,11 @@ val mosaicSessionGroupsRendererTest by testSuite {
 
     test("session rows indent twice; pointer and keyboard menus retain the exact target") {
         var context by mutableStateOf<Pair<SessionGroupRow.Entry, SessionCatalogMenuOrigin>?>(null)
-        val opened = mutableListOf<SessionRef>()
-        val renamed = mutableListOf<SessionRef>()
+        val opened = mutableListOf<AgentId>()
+        val renamed = mutableListOf<AgentId>()
         val firstRow = sessionRow(4, "First", selected = true)
-        val secondRow = sessionRow(4, "Second", archived = true).let {
-            it.copy(entry = it.entry.copy(ref = SessionRef.Acp(AcpSessionId(4))))
+        val secondRow = sessionRow(5, "Second", archived = true).let {
+            it.copy(entry = it.entry.copy(runnerKind = SessionRunnerKind.Acp))
         }
         runMosaicTest {
             val screen = setContentAndSnapshot {
@@ -197,7 +198,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                             onToggleGroup = {},
                             onNewInGroup = {},
                             onToggleLimit = {},
-                            onOpen = { opened += it.entry.ref },
+                            onOpen = { opened += it.entry.rootAgentId },
                             onContextMenu = { row, origin -> context = row to origin },
                             onToggleEnvironment = {},
                             onNewInEnvironment = {},
@@ -206,7 +207,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                             renderer.ContextMenu(
                                 row, origin,
                                 onDismiss = { context = null },
-                                onRename = { renamed += row.entry.ref; context = null },
+                                onRename = { renamed += row.entry.rootAgentId; context = null },
                                 onToggleArchived = { context = null },
                                 onDelete = { context = null },
                             )
@@ -217,13 +218,12 @@ val mosaicSessionGroupsRendererTest by testSuite {
             }
             val lines = screen.lines()
             assertTrue(lines[2].startsWith("  [First]"), screen)
-            assertTrue(lines[3].startsWith("  [Second]"), screen)
-            assertFalse("ACP" in screen, screen)
+            assertTrue(lines[3].startsWith("  [Second [ACP]]"), screen)
             assertTrue(lines[4].startsWith("  Show more (7)"), screen)
 
             click(9, 3, MouseEvent.Button.Right)
             val menu = awaitText("Unarchive")
-            assertTrue("Index: 4" in menu && "Rename" in menu && "Delete" in menu, menu)
+            assertTrue("Index: 5" in menu && "Runner: ACP" in menu && "Rename" in menu && "Delete" in menu, menu)
             assertEquals(secondRow, context?.first)
             assertEquals(IntOffset(7, 0), (context?.second as MosaicCatalogOrigin).clickPosition)
             assertTrue(opened.isEmpty())
@@ -231,13 +231,13 @@ val mosaicSessionGroupsRendererTest by testSuite {
             // Rename is first actionable item; its callback closes this exact opening.
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitText("Show more (7)", absent = "Unarchive")
-            assertEquals(listOf(secondRow.entry.ref), renamed)
+            assertEquals(listOf(secondRow.entry.rootAgentId), renamed)
 
             click(5, 2)
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift))
             val keyboardMenu = awaitText("Index: 4")
             assertFalse("Unarchive" in keyboardMenu, keyboardMenu)
-            assertEquals(listOf(firstRow.entry.ref), opened)
+            assertEquals(listOf(firstRow.entry.rootAgentId), opened)
             assertEquals(firstRow, context?.first)
             assertNull((context?.second as MosaicCatalogOrigin).clickPosition)
         }
@@ -380,6 +380,97 @@ val mosaicSessionGroupsRendererTest by testSuite {
             createdInGroups,
         )
         assertEquals(listOf(SessionGroupKey(environmentId = "macbook", cwd = sharedCwd)), toggledGroups)
+    }
+
+    test("tasks status-environment-entry rows keep same environment distinct across statuses and toggle independently") {
+        val toggledTaskEnvs = mutableListOf<TaskEnvironmentKey>()
+        val rows = listOf(
+            SessionGroupRow.TaskHeader(TaskSessionStatus.Running, "Running", count = 2),
+            SessionGroupRow.TaskEnvironmentHeader(
+                status = TaskSessionStatus.Running,
+                environmentId = "macbook",
+                title = "macbook",
+                environmentStatus = EnvironmentStatus.Online,
+                expanded = false,
+                hasRunning = true,
+                taskCount = 1,
+            ),
+            SessionGroupRow.TaskEnvironmentHeader(
+                status = TaskSessionStatus.Running,
+                environmentId = "thinkpad",
+                title = "thinkpad",
+                environmentStatus = EnvironmentStatus.Offline,
+                expanded = true,
+                hasRunning = true,
+                taskCount = 1,
+            ),
+            SessionGroupRow.Entry(
+                cwd = "/home/dev/BuildKodex",
+                entry = catalogRow(AgentId(31), name = "Linux task", environmentId = "thinkpad", running = true),
+                selected = false,
+                environmentId = "thinkpad",
+                taskStatus = TaskSessionStatus.Running,
+            ),
+            SessionGroupRow.TaskHeader(TaskSessionStatus.Idle, "Idle", count = 1),
+            SessionGroupRow.TaskEnvironmentHeader(
+                status = TaskSessionStatus.Idle,
+                environmentId = "macbook",
+                title = "macbook",
+                environmentStatus = EnvironmentStatus.Online,
+                expanded = true,
+                hasRunning = false,
+                taskCount = 1,
+            ),
+            SessionGroupRow.Entry(
+                cwd = "/Users/dev/BuildKodex",
+                entry = catalogRow(AgentId(32), name = "Mac idle task", environmentId = "macbook"),
+                selected = true,
+                environmentId = "macbook",
+                taskStatus = TaskSessionStatus.Idle,
+            ),
+        )
+        runMosaicTest {
+            val screen = setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(60).height(10)) {
+                    val renderer = rememberMosaicSessionGroupsRenderer(columns = 34)
+                    renderer.Panel(
+                        rows = rows,
+                        title = "Tasks", showArchived = false, showScheduled = false,
+                        onShowArchived = {}, onShowScheduled = {},
+                        onNewSession = null,
+                        onToggleGroup = {},
+                        onNewInGroup = {},
+                        onToggleLimit = {},
+                        onOpen = {},
+                        onContextMenu = { _, _ -> },
+                        onToggleEnvironment = {},
+                        onNewInEnvironment = {},
+                        onToggleTaskEnvironment = { toggledTaskEnvs += it },
+                    )
+                    renderer.Overlays()
+                }
+            }
+            val lines = screen.lines()
+            assertEquals("Running", lines[1].trim())
+            assertTrue(Regex("▸ ● [⠋-⠿]macbook \\(1\\)").containsMatchIn(lines[2]), screen)
+            assertFalse("[+]" in lines[2], screen)
+            assertTrue(lines[3].startsWith("▾ ● thinkpad (offline)"), screen)
+            assertTrue(Regex("^ \\[[⠋-⠿]Linux task]").containsMatchIn(lines[4]), screen)
+            assertEquals("Idle", lines[5].trim())
+            assertTrue(lines[6].startsWith("▾ ● macbook"), screen)
+            assertTrue(lines[7].startsWith(" [Mac idle task]"), screen)
+
+            click(2, 2)
+            click(2, 6)
+            awaitText("Mac idle task")
+        }
+        assertEquals(
+            listOf(
+                TaskEnvironmentKey(TaskSessionStatus.Running, "macbook"),
+                TaskEnvironmentKey(TaskSessionStatus.Idle, "macbook"),
+            ),
+            toggledTaskEnvs,
+        )
     }
 }
 

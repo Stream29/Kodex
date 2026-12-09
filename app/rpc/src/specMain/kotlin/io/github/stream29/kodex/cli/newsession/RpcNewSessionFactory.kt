@@ -4,7 +4,6 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRe
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.rpc.RpcSessionViews
 import kotlinx.coroutines.CoroutineScope
-import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 
 /** Adapts the shared draft owner to RPC without exposing RPC in its component contract. */
 public expect fun DefaultNewSessionViewModelFactory(
@@ -12,5 +11,5 @@ public expect fun DefaultNewSessionViewModelFactory(
     sessions: PersistedSessionViewModelRegistry = views,
     global: RpcGlobalSettings,
     scope: CoroutineScope,
-    acp: AcpBusiness? = null,
+    acpClients: NewSessionAcpClientsPort? = null,
 ): DefaultNewSessionViewModelFactory

@@ -2,11 +2,10 @@ package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
 import kotlinx.coroutines.flow.SharedFlow
 
 @Composable
@@ -37,13 +36,18 @@ public actual fun HistoryStreamingContent(
 }
 
 @Composable
-private fun StreamingToolCallTail(events: SharedFlow<ResponsesStreamEvent>, onContentChange: () -> Unit) {
+private fun StreamingToolCallTail(events: SharedFlow<AgentStreamEvent>, onContentChange: () -> Unit) {
     val snapshot = rememberStreamingSnapshot(events, onContentChange)
-    val presentation = snapshot.item.streamingToolPresentation(snapshot.webSearchStatus)
+    val summary = snapshot.toolSummary?.takeIf(String::isNotBlank)
+        ?: snapshot.toolName?.takeIf(String::isNotBlank)?.let { functionToolOngoingSummary(it, null) }
+        ?: "Running a tool"
+    val rawName = snapshot.toolName?.takeIf(String::isNotBlank)
+        ?: snapshot.toolKind?.takeIf(String::isNotBlank)
+    val status = snapshot.toolStatus?.takeIf(String::isNotBlank) ?: "streaming"
     ToolEvent(
-        summary = presentation.summary,
-        rawName = presentation.rawName,
-        status = presentation.status,
+        summary = summary,
+        rawName = rawName,
+        status = status,
         expansionKey = events,
         detailStyle = TextStyle.Dim,
     ) {
@@ -54,7 +58,7 @@ private fun StreamingToolCallTail(events: SharedFlow<ResponsesStreamEvent>, onCo
 }
 
 @Composable
-private fun StreamingUnknownTail(events: SharedFlow<ResponsesStreamEvent>, onContentChange: () -> Unit) {
+private fun StreamingUnknownTail(events: SharedFlow<AgentStreamEvent>, onContentChange: () -> Unit) {
     val snapshot = rememberStreamingSnapshot(events, onContentChange)
     ToolEvent(
         summary = "Unknown",
@@ -63,38 +67,6 @@ private fun StreamingUnknownTail(events: SharedFlow<ResponsesStreamEvent>, onCon
         expansionKey = events,
         detailStyle = TextStyle.Dim,
     ) {
-        WrappedHistoryText(snapshot.unknownPayload?.toString() ?: "{}", TextStyle.Dim)
+        WrappedHistoryText(snapshot.unknownDiagnostic?.takeIf(String::isNotBlank) ?: "{}", TextStyle.Dim)
     }
 }
-
-private data class StreamingToolPresentation(val summary: String, val rawName: String?, val status: String)
-
-private fun ResponseItem?.streamingToolPresentation(webSearchStatus: String?): StreamingToolPresentation = when (this) {
-    is ResponseItem.FunctionCall -> StreamingToolPresentation(
-        functionToolOngoingSummary(name, namespace), qualifiedStreamingName(name, namespace), "streaming",
-    )
-    is ResponseItem.CustomToolCall -> StreamingToolPresentation(
-        customToolOngoingSummary(name, namespace, input), qualifiedStreamingName(name, namespace), status ?: "streaming",
-    )
-    is ResponseItem.ClientToolSearchCall -> StreamingToolPresentation(
-        "Searching available tools", "tool_search", status ?: "streaming",
-    )
-    is ResponseItem.ServerToolSearchCall -> StreamingToolPresentation(
-        arguments.ongoingServerToolSearchSummary(), "server_tool_search", status ?: "streaming",
-    )
-    is ResponseItem.LocalShellCall -> StreamingToolPresentation("Running a command", "shell", status.name.lowercase())
-    is ResponseItem.WebSearchCall -> StreamingToolPresentation(
-        "Searching the web", "hosted_web_search", webSearchStatus ?: status ?: "streaming",
-    )
-    is ResponseItem.ImageGenerationCall -> StreamingToolPresentation("Generating an image", "hosted_image_generation", status)
-    is ResponseItem.FunctionCallOutput -> StreamingToolPresentation("Receiving a tool result", null, "streaming")
-    is ResponseItem.McpToolCallOutput -> StreamingToolPresentation("Receiving an MCP tool result", null, "streaming")
-    is ResponseItem.CustomToolCallOutput -> StreamingToolPresentation("Receiving a tool result", null, "streaming")
-    is ResponseItem.ClientToolSearchOutput -> StreamingToolPresentation("Receiving available tools", null, status)
-    is ResponseItem.ServerToolSearchOutput -> StreamingToolPresentation("Receiving available tools", null, status)
-    is ResponseItem.AdditionalTools -> StreamingToolPresentation("Updating the available tool catalog", null, "streaming")
-    else -> StreamingToolPresentation("Running a tool", null, "streaming")
-}
-
-private fun qualifiedStreamingName(name: String, namespace: String?): String =
-    namespace?.takeIf(String::isNotBlank)?.let { "$it.$name" } ?: name

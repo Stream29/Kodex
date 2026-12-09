@@ -31,8 +31,8 @@ import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiDropdownTrigger
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.components.rememberTuiDropdownState
-import io.github.stream29.kodex.cli.settings.AuthenticationLogoutFrame
 import io.github.stream29.kodex.cli.settings.MosaicSettingsRenderer
+import io.github.stream29.kodex.cli.settings.SettingsModalDialogFrame
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
@@ -363,7 +363,7 @@ private fun BoxScope.RenderAuthPage(vm: AuthenticationSettingsViewModel) {
     }
     with(renderer) { Menus() }
     AuthenticationLogoutHost(vm) { title, onDismiss, content ->
-        AuthenticationLogoutFrame(title, onDismiss, content)
+        SettingsModalDialogFrame(title, 72, onDismiss, content)
     }
 }
 

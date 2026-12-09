@@ -3,10 +3,12 @@ package io.github.stream29.kodex.rpc.contract
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.openai.ContentItem
@@ -43,12 +45,10 @@ val completedToolValuesTest by testSuite {
             ),
         ),
     )
-    val work = StableTextTool(
+    val work = StableSetCwd(
         callId = "work-1",
-        name = "tool",
-        arguments = Json.parseToJsonElement("""{"n":1}"""),
-        result = "user interrupt",
-        success = false,
+        target = SetCwdWorkspace(environmentId = "env-1", path = "/tmp"),
+        result = StableSetCwdResult.Failure(message = "user interrupt"),
     )
 
     test("completion union round trips index and work tool events") {

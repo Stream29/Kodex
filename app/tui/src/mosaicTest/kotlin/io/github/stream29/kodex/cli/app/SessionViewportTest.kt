@@ -55,12 +55,14 @@ val sessionViewportTest by testSuite {
                 sendKeyEvent(KeyboardEvent(13))
                 awaitNewSessionSnapshot("First Tab focuses and activates the model trigger") {
                     requireNotNull(dropdowns).model.expanded &&
-                        Regex("""\[test-model\s+>]""").containsMatchIn(it)
+                        (Regex("""\[test-model\s+>]""").containsMatchIn(it) ||
+                            Regex("""\[Fixture Provider\s+>]""").containsMatchIn(it))
                 }
                 sendKeyEvent(KeyboardEvent(27))
                 awaitNewSessionSnapshot("Model menu dismissed before the next Tab") {
                     !requireNotNull(dropdowns).model.expanded &&
-                        !Regex("""\[test-model\s+>]""").containsMatchIn(it)
+                        !Regex("""\[test-model\s+>]""").containsMatchIn(it) &&
+                        !Regex("""\[Fixture Provider\s+>]""").containsMatchIn(it)
                 }
                 sendKeyEvent(KeyboardEvent(9))
                 val focusedMode = awaitNewSessionSnapshot(

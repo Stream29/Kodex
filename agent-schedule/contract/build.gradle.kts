@@ -11,7 +11,6 @@ kotlin {
     sourceSets {
         named("specMain") {
             dependencies {
-                api(project(":acp-contract"))
                 api(project(":agent-storage-clean-models"))
                 api(libs.kotlinx.coroutines.core)
                 api(libs.kotlinx.datetime)

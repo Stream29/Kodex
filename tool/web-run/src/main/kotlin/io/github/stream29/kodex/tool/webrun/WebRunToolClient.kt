@@ -2,6 +2,7 @@ package io.github.stream29.kodex.tool.webrun
 
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponseResult
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchRequest
 import io.github.stream29.kodex.openai.SearchResponse
@@ -17,15 +18,17 @@ public class WebRunToolClient(
     private val modelProvider: suspend () -> OpenAiModelId,
     private val settings: SearchSettings = SearchSettings(),
     private val maxOutputTokens: Long = WebRunDefaultMaxOutputTokens,
+    private val targetProvider: suspend () -> ProviderTarget? = { null },
 ) {
     public suspend fun run(commands: SearchCommands): OpenAiResponseResult<SearchResponse> =
         client.search(
-            SearchRequest(
+            request = SearchRequest(
                 id = sessionId,
                 model = modelProvider(),
                 commands = commands,
                 settings = settings,
                 maxOutputTokens = maxOutputTokens,
             ),
+            target = targetProvider(),
         )
 }

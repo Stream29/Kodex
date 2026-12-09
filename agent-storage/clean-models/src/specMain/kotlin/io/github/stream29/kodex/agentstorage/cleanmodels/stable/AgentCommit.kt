@@ -26,7 +26,19 @@ public enum class AgentCommitFamily {
 }
 
 /**
- * Fine-grained persisted commit discriminator matching `agent_commits.type`.
+ * Authoritative dormant/stable phase derived from the latest phase-bearing commit.
+ *
+ * Single source of truth shared by `KodexAgentStateImpl.stateAt`, `CloudAwaitEventSources.readDormantState`,
+ * and `inspectPostgresAgentSnapshot`.
+ */
+public enum class StableCommitPhase {
+    UserMessage,
+    AssistantMessage,
+    ToolCompleted,
+}
+
+/**
+ * Fine-grained persisted commit discriminator matching `agent_commits.type` (exact 34 entries).
  */
 @Serializable
 public enum class AgentCommitType(
@@ -75,14 +87,14 @@ public enum class AgentCommitType(
     @SerialName("tool_read_media")
     ToolReadMedia("tool_read_media", AgentCommitFamily.Work),
 
-    @SerialName("tool_json")
-    ToolJson("tool_json", AgentCommitFamily.Work),
+    @SerialName("tool_set_cwd")
+    ToolSetCwd("tool_set_cwd", AgentCommitFamily.Work),
 
-    @SerialName("tool_text")
-    ToolText("tool_text", AgentCommitFamily.Work),
+    @SerialName("fallback_json_tool")
+    FallbackJsonTool("fallback_json_tool", AgentCommitFamily.Work),
 
-    @SerialName("tool_custom")
-    ToolCustom("tool_custom", AgentCommitFamily.Work),
+    @SerialName("acp_tool_call")
+    AcpToolCall("acp_tool_call", AgentCommitFamily.Work),
 
     @SerialName("tool_invalid_call")
     ToolInvalidCall("tool_invalid_call", AgentCommitFamily.Work),
@@ -102,11 +114,20 @@ public enum class AgentCommitType(
     @SerialName("plan_update")
     PlanUpdate("plan_update", AgentCommitFamily.Index),
 
+    @SerialName("acp_plan_update")
+    AcpPlanUpdate("acp_plan_update", AgentCommitFamily.Index),
+
     @SerialName("compaction_replay")
     CompactionReplay("compaction_replay", AgentCommitFamily.Index),
 
-    @SerialName("llm_request_meta_legacy")
-    LlmRequestMetaLegacy("llm_request_meta_legacy", AgentCommitFamily.LlmRequestMeta),
+    @SerialName("summary_compaction")
+    SummaryCompaction("summary_compaction", AgentCommitFamily.Index),
+
+    @SerialName("turn_aborted")
+    TurnAborted("turn_aborted", AgentCommitFamily.Index),
+
+    @SerialName("llm_request_meta_usage")
+    LlmRequestMetaUsage("llm_request_meta_usage", AgentCommitFamily.LlmRequestMeta),
 
     @SerialName("llm_request_meta_initialization")
     LlmRequestMetaInitialization("llm_request_meta_initialization", AgentCommitFamily.LlmRequestMeta),
@@ -124,10 +145,56 @@ public enum class AgentCommitType(
     UnstableSnapshot("unstable_snapshot", AgentCommitFamily.Unstable),
 
     @SerialName("ask_user_snapshot")
-    AskUserSnapshot("ask_user_snapshot", AgentCommitFamily.AskUser),
+    AskUserSnapshot("ask_user_snapshot", AgentCommitFamily.AskUser);
 
-    @SerialName("event_acp_session_stopped")
-    EventAcpSessionStopped("event_acp_session_stopped", AgentCommitFamily.Work);
+    /**
+     * Authoritative mapping from persisted commit type to stable agent phase,
+     * or `null` for non-phase commits (metadata, reasoning, compaction checkpoints, developer/subagent-created).
+     */
+    public fun toStableCommitPhase(): StableCommitPhase? =
+        when (this) {
+            UserMessage,
+            AgentMessage,
+            EventAskUser,
+            EventSchedule,
+            EventSubagentCompleted,
+            EventTerminalExited,
+            -> StableCommitPhase.UserMessage
+
+            AssistantMessageCommentary,
+            AssistantMessageFinal,
+            TurnAborted,
+            -> StableCommitPhase.AssistantMessage
+
+            ToolAwaitEvent,
+            PlanUpdate,
+            AcpPlanUpdate,
+            ToolCommandExecution,
+            ToolPatch,
+            ToolReadMedia,
+            ToolSetCwd,
+            FallbackJsonTool,
+            AcpToolCall,
+            ToolInvalidCall,
+            ToolServerSearch,
+            ToolHostedWebSearch,
+            ToolHostedImageGeneration,
+            -> StableCommitPhase.ToolCompleted
+
+            DeveloperMessage,
+            EventSubagentCreated,
+            Reasoning,
+            CompactionReplay,
+            SummaryCompaction,
+            LlmRequestMetaUsage,
+            LlmRequestMetaInitialization,
+            LlmRequestMetaCompaction,
+            LlmRequestMetaResponse,
+            SettingsSnapshot,
+            UnstableSnapshot,
+            AskUserSnapshot,
+            -> null
+        }
 
     public companion object {
         private val byWireName: Map<String, AgentCommitType> =
@@ -137,15 +204,28 @@ public enum class AgentCommitType(
 
         public val IndexTypes: Set<AgentCommitType> = entries.filter { it.family == AgentCommitFamily.Index }.toSet()
 
+        public val CompactionCheckpointTypes: Set<AgentCommitType> = setOf(
+            CompactionReplay,
+            SummaryCompaction,
+        )
+
+        public val TurnTerminalTypes: Set<AgentCommitType> = setOf(
+            AssistantMessageFinal,
+            TurnAborted,
+        )
+
+        public val StatePhaseCommitTypes: Set<AgentCommitType> =
+            entries.filter { it.toStableCommitPhase() != null }.toSet()
+
         public val TurnStartBoundaryTypes: Set<AgentCommitType> = setOf(
             UserMessage,
             EventAskUser,
             EventSchedule,
             EventSubagentCompleted,
             EventTerminalExited,
-            EventAcpSessionStopped,
             AssistantMessageCommentary,
             AssistantMessageFinal,
+            TurnAborted,
         )
 
         public val CompactionRetainedTypes: Set<AgentCommitType> = setOf(
@@ -153,6 +233,7 @@ public enum class AgentCommitType(
             EventAskUser,
             EventSchedule,
             PlanUpdate,
+            AcpPlanUpdate,
             EventSubagentCreated,
         )
 
@@ -185,7 +266,7 @@ public sealed interface AgentCommit {
     @Serializable
     public sealed interface Steerable : ConversationMessage
 
-    /** Completed tool interactions that can be produced by a tool handler. */
+    /** Completed tool interactions that can be produced by a local or hosted built-in tool handler. */
     @Serializable
     public sealed interface CompletedTool : AgentCommit
 
@@ -195,7 +276,6 @@ public sealed interface AgentCommit {
             is StableAskUserEvent -> AgentCommitType.EventAskUser
             is StableScheduleEvent -> AgentCommitType.EventSchedule
             is StableTerminalExitedEvent -> AgentCommitType.EventTerminalExited
-            is StableAcpSessionStoppedEvent -> AgentCommitType.EventAcpSessionStopped
             is StableSubagentCreatedEvent -> AgentCommitType.EventSubagentCreated
             is StableSubagentCompletedEvent -> AgentCommitType.EventSubagentCompleted
             is StableAssistantMessage -> when (phase) {
@@ -205,21 +285,24 @@ public sealed interface AgentCommit {
             is StableDeveloperMessage -> AgentCommitType.DeveloperMessage
             is StableAgentMessage -> AgentCommitType.AgentMessage
             is StablePlanUpdate -> AgentCommitType.PlanUpdate
+            is StableAcpPlanUpdate -> AgentCommitType.AcpPlanUpdate
             is StableContextCompaction -> AgentCommitType.CompactionReplay
+            is StableSummaryCompaction -> AgentCommitType.SummaryCompaction
+            is StableTurnAborted -> AgentCommitType.TurnAborted
             is StableReasoning -> AgentCommitType.Reasoning
             is StableCommandExecution -> AgentCommitType.ToolCommandExecution
             is StableAwait -> AgentCommitType.ToolAwaitEvent
             is StablePatch -> AgentCommitType.ToolPatch
             is StableReadMedia -> AgentCommitType.ToolReadMedia
+            is StableSetCwd -> AgentCommitType.ToolSetCwd
+            is StableFallbackJsonTool -> AgentCommitType.FallbackJsonTool
+            is StableAcpToolCall -> AgentCommitType.AcpToolCall
             is StableInvalidToolCall -> AgentCommitType.ToolInvalidCall
             is StableServerToolSearch -> AgentCommitType.ToolServerSearch
             is StableWebSearchCall -> AgentCommitType.ToolHostedWebSearch
             is StableImageGenerationCall -> AgentCommitType.ToolHostedImageGeneration
-            is StableJsonTool -> AgentCommitType.ToolJson
-            is StableTextTool -> AgentCommitType.ToolText
-            is StableCustomTool -> AgentCommitType.ToolCustom
             is KodexAgentSettings -> AgentCommitType.SettingsSnapshot
-            is LlmRequestMeta.Legacy -> AgentCommitType.LlmRequestMetaLegacy
+            is LlmRequestMeta.Usage -> AgentCommitType.LlmRequestMetaUsage
             is LlmRequestMeta.Initialization -> AgentCommitType.LlmRequestMetaInitialization
             is LlmRequestMeta.Compaction -> AgentCommitType.LlmRequestMetaCompaction
             is LlmRequestMeta.Response -> AgentCommitType.LlmRequestMetaResponse
@@ -271,7 +354,7 @@ private val AskUserEntryListSerializer: KSerializer<List<AskUserEntry>> =
     ListSerializer(AskUserEntry.serializer())
 
 /**
- * Encodes the payload JSON stored in `agent_commits.payload_json` and `.kodex/sessions` mirror files.
+ * Encodes the payload JSON stored in `agent_commits.payload_json`.
  */
 public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
     when (this) {
@@ -294,8 +377,8 @@ public fun AgentCommitType.decodePayloadJson(
         in AgentCommitType.IndexTypes -> json.decodeFromString(IndexCommit.serializer(), payloadJson)
         in AgentCommitType.WorkTypes -> json.decodeFromString(WorkCommit.serializer(), payloadJson)
         AgentCommitType.SettingsSnapshot -> json.decodeFromString(KodexAgentSettings.serializer(), payloadJson)
-        AgentCommitType.LlmRequestMetaLegacy ->
-            json.decodeFromString(LlmRequestMeta.Legacy.serializer(), payloadJson)
+        AgentCommitType.LlmRequestMetaUsage ->
+            json.decodeFromString(LlmRequestMeta.Usage.serializer(), payloadJson)
         AgentCommitType.LlmRequestMetaInitialization ->
             json.decodeFromString(LlmRequestMeta.Initialization.serializer(), payloadJson)
         AgentCommitType.LlmRequestMetaCompaction ->

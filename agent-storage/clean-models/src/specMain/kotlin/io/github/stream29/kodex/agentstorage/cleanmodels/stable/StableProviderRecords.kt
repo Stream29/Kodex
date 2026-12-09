@@ -27,7 +27,7 @@ public data class StableInvalidToolCall(
     public val itemId: ResponseItemId? = null,
     public val invocation: InvalidToolInvocation,
     public val message: String,
-) : WorkCommit, AgentCommit.CompletedTool {
+) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         invocation.toResponseHistoryItems(
             callId = callId,
@@ -42,7 +42,7 @@ public data class StableInvalidToolCall(
 public data class StableServerToolSearch(
     public val call: ResponseItem.ServerToolSearchCall,
     public val output: ResponseItem.ServerToolSearchOutput,
-) : WorkCommit, AgentCommit.CompletedTool {
+) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(call, output)
 }
@@ -52,7 +52,7 @@ public data class StableServerToolSearch(
 @SerialName("hosted_web_search")
 public data class StableWebSearchCall(
     public val item: ResponseItem.WebSearchCall,
-) : WorkCommit, AgentCommit.CompletedTool {
+) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(item)
 }
@@ -62,7 +62,7 @@ public data class StableWebSearchCall(
 @SerialName("hosted_image_generation")
 public data class StableImageGenerationCall(
     public val item: ResponseItem.ImageGenerationCall,
-) : WorkCommit, AgentCommit.CompletedTool {
+) : WorkCommit, AgentCommit.CompletedTool, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(item)
 }
@@ -82,8 +82,8 @@ public data class StableContextCompaction(
     @SerialName("encrypted_content")
     public val encryptedContent: String,
     @SerialName("retained_items")
-    public val retainedItems: List<CompactionRetainedItem> = emptyList(),
-) : IndexCommit {
+    override val retainedItems: List<CompactionRetainedItem> = emptyList(),
+) : CompactionCheckpoint {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         buildList {
             for (item: AgentCommit in retainedItems) {

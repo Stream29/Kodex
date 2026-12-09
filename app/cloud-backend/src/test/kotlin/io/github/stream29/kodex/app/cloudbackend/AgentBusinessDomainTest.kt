@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -76,6 +77,9 @@ import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
@@ -197,7 +201,14 @@ private class AgentHttpFixture(
     suspend fun root(active: Boolean = true, askMode: RequestUserInputMode = RequestUserInputMode.AskUser): AgentId {
         val id = repo.create(testEnvironment.value)
         repo.open(id).runtime.modify {
-            it.initialize(KodexAgentSettings(model = fixtureModel, cwd = fixture.root.toString(), requestUserInputMode = askMode))
+            it.initialize(
+                KodexAgentSettings(
+                    environmentId = testEnvironment.value,
+                    cwd = fixture.root.toString(),
+                    runner = AgentRunnerSettings.Responses(model = fixtureModel),
+                    requestUserInputMode = askMode,
+                ),
+            )
         }
         if (!active) repo.closeSession(id)
         return id
@@ -230,12 +241,41 @@ private suspend fun withRealAgentHttp(
             val bridge = CloudEnvironmentRuntimeBridge(dispatcher = f.database.ioDispatcher, sharedRedis = f.redis)
             val registry = AgentCliCredentialRegistry()
             val oauth = CloudOAuthCallbackHub()
+            val providerRepo = PostgresProviderRepository(f.database)
+            val now = kotlin.time.Clock.System.now()
+            val seededOAuth = providerRepo.createOAuth(
+                label = "FHP-05 Fixture OAuth",
+                payload = io.github.stream29.kodex.cli.auth.CredentialWritePayload(
+                    authMode = "chatgpt",
+                    accountId = "acct-fixture",
+                    email = "fixture@example.com",
+                    planType = io.github.stream29.kodex.openai.OpenAiSubscriptionPlan.Pro,
+                    tokens = io.github.stream29.kodex.openai.OpenAiSubscriptionTokens(
+                        idToken = "id-tok",
+                        accessToken = "access-tok",
+                        refreshToken = "refresh-tok",
+                        accountId = "acct-fixture",
+                    ),
+                    expiresAt = now + 3600.seconds,
+                    lastRefreshAt = now,
+                ),
+                now = now,
+            )
+            val seededProviderId = (seededOAuth as io.github.stream29.kodex.cli.auth.ProviderMutationResult.Success).record.id
             withBackendServicesWithPersistence(
                 home = Path(f.root.toString(), "home"),
                 codexHome = Path(f.root.toString(), "codex"),
                 agentsHome = Path(f.root.toString(), "agents"),
-                defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(enabled = false)),
+                defaults = defaultBackendSettings().copy(
+                    newSession = io.github.stream29.kodex.cli.settings.KodexNewSessionSettings(providerId = seededProviderId),
+                    toolRouting = io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings(
+                        webSearchProviderId = seededProviderId,
+                        imageProviderId = seededProviderId,
+                    ),
+                    sessionTitle = SessionTitleSettings(enabled = false),
+                ),
                 createClient = { createClient() },
+                providerRepository = providerRepo,
                 turnStore = turns,
                 openOAuthListener = { _, _, _ -> error("OAuth not used in fixture") },
                 createPersistence = { owner, dependencies, admission ->
@@ -372,7 +412,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                     }
                 }
             }
-            assertEquals(28, ops.size)
+            assertEquals(35, ops.size)
             assertEquals(ops, f.observations.map { it.operation }.toSet())
             assertTrue(f.observations.none { it.stage == BusinessStage.Handler || it.stage == BusinessStage.Admission })
         }
@@ -549,12 +589,29 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 rejected(CACHE_NONCE_MISMATCH, BusinessEffect.NotApplied) { a.revertHistory(id, afterSettings, nonce) }
                 rejected(CACHE_NONCE_MISMATCH) { a.countCommitsIn(id, nonce, 0, before, types) }
                 val subdir = Files.createDirectory(f.fixture.root.resolve("subdir"))
-                assertTrue(a.compareAndSetSettings(id, settings, settings.copy(cwd = "subdir")))
-                val currentSettings = f.repo.openSessions.value.getValue(id).storage.getSettingsAt(a.getLatestIndex(id))
+                val updated = assertIs<ReconfigureAgentExecutionResult.Updated>(
+                    a.reconfigureAgentExecution(
+                        id,
+                        ReconfigureAgentExecutionRequest(
+                            targetEnvironmentId = testEnvironment.value,
+                            targetCwd = "subdir",
+                            targetRunner = settings.runner,
+                        ),
+                    ),
+                )
+                val currentSettings = f.repo.openSessions.value.getValue(id).storage.getSettingsAt(updated.commitIndex)
                 assertEquals(subdir.toRealPath().toString(), currentSettings.cwd)
-                rejected(INVALID_ENVIRONMENT_OR_DIRECTORY, BusinessEffect.NotApplied) {
-                    a.compareAndSetSettings(id, currentSettings, currentSettings.copy(cwd = "no-such-directory"))
-                }
+                val missingDir = assertIs<ReconfigureAgentExecutionResult.Rejected>(
+                    a.reconfigureAgentExecution(
+                        id,
+                        ReconfigureAgentExecutionRequest(
+                            targetEnvironmentId = testEnvironment.value,
+                            targetCwd = "no-such-directory",
+                            targetRunner = currentSettings.runner,
+                        ),
+                    ),
+                )
+                assertEquals(ReconfigureAgentExecutionRejection.NotDirectory, missingDir.reason)
                 rejected(ASK_DISABLED, BusinessEffect.NotApplied) { a.createAskUser(other, questions) }
                 rejected(ASK_NOT_FOUND, BusinessEffect.NotApplied) { a.submitAskUserAnswer(id, AskId(0), answer) }
                 val askCreated = async(start = CoroutineStart.UNDISPATCHED) {
@@ -794,7 +851,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 release.complete(Unit)
                 finished.await()
                 assertEquals(1, calls.get())
-                assertEquals(fixtureModel, providerModel.get())
+                assertEquals(OpenAiModelId("gpt-5.6-sol"), providerModel.get())
                 val result = a.runWebSearch(id, SearchCommands())
                 assertEquals("isolated search", result.output)
                 assertNull(result.encryptedOutput)

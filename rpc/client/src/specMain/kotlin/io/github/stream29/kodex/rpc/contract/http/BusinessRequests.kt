@@ -1,16 +1,11 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.acp.contract.AcpAskUserAnswer
-import io.github.stream29.kodex.acp.contract.AcpAskUserArgs
-import io.github.stream29.kodex.acp.contract.AcpCommitDirection
-import io.github.stream29.kodex.acp.contract.AcpCommitType
-import io.github.stream29.kodex.acp.contract.AcpPromptPart
-import io.github.stream29.kodex.acp.contract.AcpReadView
-import io.github.stream29.kodex.acp.contract.AcpSessionId
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
@@ -35,12 +30,10 @@ public object BusinessParameters {
     @Serializable public data class TerminalFollow(public val ref: EnvironmentTerminalRef, public val offset: ULong = 0uL)
     @Serializable public data class SubscriptionStream(public val ref: SubscriptionStreamRef)
     @Serializable public data class Catalog(public val includeArchived: Boolean)
+    @Serializable public data class Provider(public val providerId: String)
     @Serializable public data class Output(
         public val agentId: AgentId, public val nonce: Long, public val textKey: TextKey, public val offset: UInt,
     )
-    @Serializable public data class AcpSession(public val acpSessionId: AcpSessionId)
-    @Serializable public data class AcpAsk(public val acpSessionId: AcpSessionId, public val askId: Int)
-    @Serializable public data class AcpText(public val textKey: String)
 }
 
 /** Only HTTP request envelopes; existing reusable request and result values retain their identities. */
@@ -50,8 +43,7 @@ public object BusinessRequests {
     @Serializable public data class ConsumeReset(public val creditId: String)
     @Serializable public data class StartOAuth(public val target: OAuthTarget)
     @Serializable public data class FrontendError(public val message: String?)
-    @Serializable public data class RemoveAuthentication(public val credentialId: String)
-    @Serializable public data class RenameOpenAiCredential(public val id: String, public val label: String)
+    @Serializable public data class ProviderId(public val providerId: String)
     @Serializable public data class McpServer(public val serverName: String)
     @Serializable public data class McpEnabled(public val serverName: String, public val enabled: Boolean)
     @Serializable public data class RevokeEnvironment(public val environmentId: EnvironmentId)
@@ -63,7 +55,13 @@ public object BusinessRequests {
         public val limit: Int? = null,
         public val environmentId: String = "",
     )
-    @Serializable public data class CreateSession(public val cwd: String, public val environmentId: String)
+    @Serializable public data class CreateSession(
+        public val cwd: String,
+        public val environmentId: String,
+        public val providerId: String? = null,
+        public val acpClientConfigId: String? = null,
+        public val acpConfigOverrides: Map<String, String> = emptyMap(),
+    )
     @Serializable public data class QuerySql(public val sql: String)
     @Serializable public data class CreateSchedule(public val trigger: ScheduleTriggerSpec, public val description: String)
     @Serializable public data class DeleteSchedule(public val scheduleId: Long)
@@ -90,13 +88,20 @@ public object BusinessRequests {
         public val types: Set<AgentCommitType> = AgentCommitType.All,
         public val limit: Int = Int.MAX_VALUE,
     )
+    @Serializable public data class WorkIntervals(
+        public val cacheNonce: Long,
+        public val ranges: List<WorkIntervalRange>,
+    )
     @Serializable public data class Submit(
         public val content: List<ContentItem>, public val expectedInvocationId: String? = null,
     )
     @Serializable public data class SubmitAnswer(public val response: RequestUserInputResponse)
-    @Serializable public data class CreateAsk(public val arguments: RequestUserInputArgs)
+    @Serializable public data class CreateAsk(
+        public val arguments: RequestUserInputArgs,
+        public val deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
+    )
     @Serializable public data class WebSearch(public val commands: SearchCommands)
-    @Serializable public data class GlobalWebSearch(public val commands: SearchCommands, public val model: String? = null)
+    @Serializable public data class GlobalWebSearch(public val commands: SearchCommands)
     @Serializable public data class GenerateImage(public val arguments: ImageGenToolArguments)
     @Serializable public data class EnvironmentTerminalList(
         public val environmentName: String? = null,
@@ -119,52 +124,12 @@ public object BusinessRequests {
         public val id: String,
         public val cwd: String? = null,
     )
-    @Serializable public data class ListAcpSessions(
-        public val environmentName: String? = null,
-        public val includeArchived: Boolean = false,
-    )
-    @Serializable public data class SpawnAcpSession(
-        public val clientConfigId: String,
-        public val cwd: String,
-        public val configOverrides: Map<String, String> = emptyMap(),
-        public val initialParts: List<AcpPromptPart>? = null,
-    )
-    @Serializable public data class ReadAcpEvents(
-        public val afterSeq: Int? = null,
-        public val beforeSeq: Int? = null,
-        public val limit: Int = 100,
-        public val view: AcpReadView = AcpReadView.Full,
-    )
-    @Serializable public data class CountAcpCommits(
-        public val fromInclusive: Int,
-        public val toInclusive: Int,
-        public val types: Set<AcpCommitType>,
-    )
-    @Serializable public data class QueryAcpCommits(
-        public val fromInclusive: Int,
-        public val toInclusive: Int,
-        public val types: Set<AcpCommitType>,
-        public val direction: AcpCommitDirection,
-        public val limit: Int,
-    )
-    @Serializable public data class CreateAcpAsk(
-        public val arguments: AcpAskUserArgs,
-        public val waitForAnswer: Boolean = false,
-    )
-    @Serializable public data class SubmitAcpAnswer(public val answers: AcpAskUserAnswer)
-    @Serializable public data class SubmitAcpCommand(
-        public val parts: List<AcpPromptPart>,
-        public val commandId: String,
-    )
     @Serializable public data class SetAcpConfigOption(
         public val configId: String,
         public val value: String,
     )
-    @Serializable public data class RenameAcpSession(
-        public val title: String,
-    )
-    @Serializable public data class ArchiveAcpSession(
-        public val archived: Boolean,
+    @Serializable public data class RenameSession(
+        public val name: String,
     )
 }
 

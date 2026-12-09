@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -21,16 +20,6 @@ public sealed interface AwaitTriggeredEvent {
         @SerialName("terminal_id") public val terminalId: EnvironmentTerminalRef,
         public val status: EnvironmentTerminalStatus,
         @SerialName("exit_code") public val exitCode: Int?,
-    ) : AwaitTriggeredEvent
-
-    @Serializable
-    @SerialName("acp_session_stopped")
-    public data class AcpSessionStopped(
-        @SerialName("acp_session_id") public val acpSessionId: Int,
-        public val state: AcpSessionStateValue,
-        @SerialName("turn_id") public val turnId: String?,
-        @SerialName("stop_reason") public val stopReason: String?,
-        @SerialName("latest_seq") public val latestSeq: Int,
     ) : AwaitTriggeredEvent
 
     @Serializable

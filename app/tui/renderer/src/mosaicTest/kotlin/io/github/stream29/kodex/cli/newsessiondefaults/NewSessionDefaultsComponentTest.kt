@@ -97,8 +97,10 @@ val newSessionDefaultsComponentTest by testSuite {
                 assertEquals(listOf("model", "effort", "tier", "questions"), ports.admissions)
                 assertEquals(
                     KodexNewSessionSettings(
-                        OpenAiModelId("catalog-b"), ReasoningEffort.Max,
-                        ServiceTier.Ultrafast, RequestUserInputMode.NoQuestion,
+                        model = OpenAiModelId("catalog-b"),
+                        reasoningEffort = ReasoningEffort.Max,
+                        serviceTier = ServiceTier.Ultrafast,
+                        requestUserInputMode = RequestUserInputMode.NoQuestion,
                     ),
                     ports.defaults.value,
                 )
@@ -279,12 +281,36 @@ private suspend fun TestMosaic<String>.clickDefaults(snapshot: String, text: Str
 
 private class DefaultsRenderPorts : NewSessionDefaultsDependencies {
     override val defaults = MutableStateFlow(KodexNewSessionSettings(model = OpenAiModelId("orphan")))
-    override val models = MutableStateFlow(
+    val models = MutableStateFlow(
         listOf(ModelInfo(OpenAiModelId("catalog-a"), "a"), ModelInfo(OpenAiModelId("catalog-b"), "b")),
+    )
+    override val providerCatalogs = MutableStateFlow(
+        listOf(
+            io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry(
+                provider = io.github.stream29.kodex.app.settings.contract.ProviderSummary(
+                    id = "provider-1",
+                    label = "Default",
+                    protocol = io.github.stream29.kodex.app.settings.contract.ProviderProtocol.ChatGptOAuth,
+                    capabilities = setOf(io.github.stream29.kodex.app.settings.contract.ProviderCapability.Llm),
+                    compactionStrategy = io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy.RemoteV2,
+                    updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
+                ),
+                models = models.value,
+                catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
+                    source = io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn,
+                    modelCount = models.value.size,
+                ),
+            ),
+        ),
     )
     override val operationFailure = MutableStateFlow(false)
     val admissions = mutableListOf<String>()
     var dismissals = 0
+    override fun admitProvider(expected: String?, requested: String?): Boolean {
+        assertEquals(defaults.value.providerId, expected)
+        admissions += "provider"; defaults.value = defaults.value.copy(providerId = requested)
+        return true
+    }
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean {
         assertEquals(defaults.value.model, expected)
         admissions += "model"; defaults.value = defaults.value.copy(model = requested)

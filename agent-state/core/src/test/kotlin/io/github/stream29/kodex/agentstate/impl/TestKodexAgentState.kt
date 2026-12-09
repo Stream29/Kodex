@@ -4,11 +4,15 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState as KodexAgentStateContract
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
@@ -25,6 +29,7 @@ internal suspend fun CoroutineScope.KodexAgentState(
     contextSettings: StateFlow<AgentContextSettings> = TestAgentContextSettings,
     clock: Clock = Clock.System,
     remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
+    providerResolver: (suspend (providerId: String?) -> ProviderExecutionTarget?)? = null,
 ): KodexAgentStateContract {
     val store = InMemoryTurnStore()
     return try {
@@ -35,6 +40,7 @@ internal suspend fun CoroutineScope.KodexAgentState(
             turnStore = store,
             clock = clock,
             remoteContextProvider = remoteContextProvider,
+            providerResolver = providerResolver,
         ).also { state ->
             state.coroutineContext.job.invokeOnCompletion { store.close() }
         }
@@ -43,6 +49,31 @@ internal suspend fun CoroutineScope.KodexAgentState(
         throw failure
     }
 }
+
+internal fun testResponsesSettings(
+    model: OpenAiModelId = OpenAiModelId("test-model"),
+    environmentId: String = "test-env",
+    cwd: String = ".",
+    name: String = "",
+    autoCompactionTokenLimit: Long? = null,
+    runner: AgentRunnerSettings.Responses = AgentRunnerSettings.Responses(model = model),
+): KodexAgentSettings = KodexAgentSettings(
+    environmentId = environmentId,
+    cwd = cwd,
+    name = name,
+    runner = runner,
+    autoCompactionTokenLimit = autoCompactionTokenLimit,
+)
+
+internal fun KodexAgentSettings.withResponses(
+    transform: AgentRunnerSettings.Responses.() -> AgentRunnerSettings.Responses,
+): KodexAgentSettings {
+    val current = runner as AgentRunnerSettings.Responses
+    return copy(runner = current.transform())
+}
+
+internal val KodexAgentSettings.responsesRunner: AgentRunnerSettings.Responses
+    get() = runner as AgentRunnerSettings.Responses
 
 internal val TestAgentContextSettings: StateFlow<AgentContextSettings> =
     MutableStateFlow(

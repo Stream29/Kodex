@@ -67,9 +67,7 @@ internal class CloudNotificationHookDispatcher(
             notifications.collect { notification ->
                 val matchingHooks = hooksProvider().filter { notification.hookType in it.types }
                 if (matchingHooks.isEmpty()) return@collect
-                val cacheNonce = notification.agentId?.let { id ->
-                    runCatching { captureCacheNonce(id) }.getOrNull() ?: return@collect
-                }
+                val cacheNonce = runCatching { captureCacheNonce(notification.agentId) }.getOrNull() ?: return@collect
                 queue.trySend(
                     QueuedNotificationHook(
                         notification = notification,
@@ -117,8 +115,7 @@ internal class CloudNotificationHookDispatcher(
         }
 
     private suspend fun isQueuedItemStillValid(item: QueuedNotificationHook): Boolean {
-        if (item.notification is Notification.AcpSessionStopped || item.notification is Notification.AcpAskUserCreated) return true
-        val agentId = item.notification.agentId ?: return false
+        val agentId = item.notification.agentId
         return database.suspendTransaction(database.ioDispatcher) {
             val currentNonce = AgentsTable
                 .select(AgentsTable.cacheNonce)
@@ -139,7 +136,7 @@ internal class CloudNotificationHookDispatcher(
                         .select(AgentCommitsTable.payloadJson)
                         .where {
                             (AgentCommitsTable.agentId eq agentId.value) and
-                                (AgentCommitsTable.type eq AgentCommitType.AskUserSnapshot.name)
+                                (AgentCommitsTable.type eq AgentCommitType.AskUserSnapshot.wireName)
                         }
                         .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
                         .limit(1)
@@ -156,21 +153,19 @@ internal class CloudNotificationHookDispatcher(
                         .select(AgentCommitsTable.commitIndex)
                         .where {
                             (AgentCommitsTable.agentId eq agentId.value) and
-                                (AgentCommitsTable.type eq AgentCommitType.AssistantMessageFinal.name)
+                                (AgentCommitsTable.type eq AgentCommitType.AssistantMessageFinal.wireName)
                         }
                         .limit(1)
                         .any() || AgentCommitsTable
                         .select(AgentCommitsTable.commitIndex)
                         .where {
                             (AgentCommitsTable.agentId eq agentId.value) and
-                                (AgentCommitsTable.type eq AgentCommitType.AssistantMessageCommentary.name)
+                                (AgentCommitsTable.type eq AgentCommitType.AssistantMessageCommentary.wireName)
                         }
                         .limit(1)
                         .any()
                 }
                 is Notification.Stop.UnhandledError -> true
-                is Notification.AcpSessionStopped, is Notification.AcpAskUserCreated ->
-                    error("ACP notifications are not bound to built-in agents.")
             }
         }
     }

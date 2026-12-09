@@ -59,7 +59,13 @@ public data class CliAgentStatusOutput(
     public val agentId: AgentId,
     public val name: String,
     public val cwd: String,
-    public val model: OpenAiModelId,
+    @SerialName("runner_kind")
+    public val runnerKind: String = "responses",
+    @SerialName("provider_id")
+    public val providerId: String? = null,
+    @SerialName("client_config_id")
+    public val clientConfigId: String? = null,
+    public val model: OpenAiModelId? = null,
     @SerialName("reasoning_effort")
     public val reasoningEffort: ReasoningEffort? = null,
     @SerialName("service_tier")
@@ -219,7 +225,7 @@ public class KodexCommand(
     ImageCommand(),
     McpCommand(),
     HookCommand(),
-    AuthCommand(),
+    ProviderCommand(),
     SettingsCommand(),
     ToolCommand(),
     *mcpDomains.filter { it.commandName !in ReservedMcpServerNames }.toTypedArray(),

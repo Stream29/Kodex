@@ -89,11 +89,13 @@ internal fun toolWindowBarButtons(
         ToolWindowBarItem(ToolWindowId.HistoryIndex, labels[3]),
         ToolWindowBarItem(ToolWindowId.TerminalSessions, labels[4]),
     )
-    val activeLeftButton = left.firstOrNull { it.id == activeLeft } ?: left.first()
-    val activeRightButton = right.firstOrNull { it.id == activeRight } ?: right.first()
+    val visibleLeft = activeLeft?.takeIf { id -> left.any { it.id == id } }
+    val visibleRight = activeRight?.takeIf { id -> right.any { it.id == id } }
+    val activeLeftButton = left.firstOrNull { it.id == visibleLeft } ?: left.first()
+    val activeRightButton = right.firstOrNull { it.id == visibleRight } ?: right.first()
     return when {
         columns <= 0 -> emptyList()
-        columns == 1 && activeLeft == null && activeRight != null -> listOf(activeRightButton)
+        columns == 1 && visibleLeft == null && visibleRight != null -> listOf(activeRightButton)
         columns == 1 -> listOf(activeLeftButton)
         columns == 2 -> listOf(activeLeftButton, activeRightButton)
         columns == 3 -> left.filter { it == activeLeftButton || it == left.first { it != activeLeftButton } } +

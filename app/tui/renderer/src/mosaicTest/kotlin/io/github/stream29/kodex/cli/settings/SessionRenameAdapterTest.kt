@@ -3,9 +3,14 @@
 package io.github.stream29.kodex.cli.settings
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
@@ -58,9 +63,21 @@ val sessionRenameAdapterTest by testSuite {
 
 private class RenameSettingsSource(revision: Long, name: String) : SessionSettingsDataSource {
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Available(
-        SessionSettingsSnapshot(revision, name,
-            SessionSettingsConfiguration(OpenAiModelId("test"), ".", ReasoningEffort.High,
-                ServiceTier.Default, RequestUserInputMode.AskUser), editable = true),
+        SessionSettingsSnapshot(
+            revision = revision,
+            sessionName = name,
+            settings = KodexAgentSettings(
+                environmentId = "local",
+                cwd = ".",
+                runner = AgentRunnerSettings.Responses(
+                    model = OpenAiModelId("test"),
+                    reasoning = Reasoning(effort = ReasoningEffort.High),
+                    serviceTier = ServiceTier.Default,
+                ),
+                requestUserInputMode = RequestUserInputMode.AskUser,
+            ),
+            editable = true,
+        ),
     ))
     val requests = mutableListOf<Pair<Long, String>>()
     var closed = false
@@ -68,6 +85,14 @@ private class RenameSettingsSource(revision: Long, name: String) : SessionSettin
         requests += expectedRevision to sessionName
         return true
     }
-    override suspend fun tryUpdateConfiguration(expectedRevision: Long, configuration: SessionSettingsConfiguration) = true
+    override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings) = true
+    override suspend fun tryReconfigureExecution(
+        expectedRevision: Long,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult = ReconfigureAgentExecutionResult.Updated(
+        commitIndex = 1,
+        workspace = AgentWorkspaceSnapshot(request.targetEnvironmentId, request.targetCwd),
+        runner = request.targetRunner,
+    )
     override fun close() { closed = true }
 }

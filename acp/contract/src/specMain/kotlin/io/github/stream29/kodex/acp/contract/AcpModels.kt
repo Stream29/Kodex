@@ -2,12 +2,8 @@
 
 package io.github.stream29.kodex.acp.contract
 
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.EncodeDefault
-import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
-import kotlin.jvm.JvmInline
 import kotlin.time.Instant
 
 /** Canonical JSON codec for ACP contract models and wire payloads. */
@@ -15,15 +11,6 @@ public val AcpContractJson: Json = Json {
     ignoreUnknownKeys = true
     explicitNulls = false
     encodeDefaults = true
-}
-
-/** Stable positive integer identifier for a Kodex-tracked ACP session. */
-@JvmInline
-@Serializable
-public value class AcpSessionId(public val value: Int) {
-    init {
-        require(value >= 1) { "AcpSessionId must be >= 1, got $value." }
-    }
 }
 
 /** An operator-managed ACP executable and its last observed session options. */
@@ -70,161 +57,10 @@ public data class AcpContextUsage(
         require(used >= 0L) { "used must be >= 0, got $used." }
         require(size >= 0L) { "size must be >= 0, got $size." }
     }
+
+    /** Normalizes `size == 0` to `null` per the unified usage invariant. */
+    public fun normalizedContextWindowTokens(): Long? = size.takeIf { it > 0L }
 }
-
-/** Reason an ACP session is currently in [AcpSessionStateValue.Detached]. */
-@Serializable
-public enum class AcpDetachReason {
-    @SerialName("never_attached")
-    NeverAttached,
-
-    @SerialName("idle_evicted")
-    IdleEvicted,
-
-    @SerialName("explicitly_closed")
-    ExplicitlyClosed,
-
-    @SerialName("disconnected")
-    Disconnected,
-
-    @SerialName("external_missing")
-    ExternalMissing,
-}
-
-/** Sub-phase while an ACP session is in [AcpSessionStateValue.Running]. */
-@Serializable
-public enum class AcpRunningPhase {
-    @SerialName("started")
-    Started,
-
-    @SerialName("streaming")
-    Streaming,
-
-    @SerialName("cancelling")
-    Cancelling,
-}
-
-@Serializable
-public data class AcpActiveToolCall(
-    public val toolCallId: String,
-    public val title: String,
-    public val status: String,
-    public val kind: String? = null,
-    public val inputSummary: String? = null,
-)
-
-/**
- * Admissibility state machine for an ACP session.
- *
- * Environment reachability (`online: Boolean`) is an independent external projection
- * A session can report [AwaitingAnswer] or durable [Stopped] even when no ACP bridge is attached.
- */
-@Serializable
-public sealed interface AcpSessionStateValue {
-    @Serializable
-    @SerialName("detached")
-    public data class Detached(
-        public val reason: AcpDetachReason = AcpDetachReason.NeverAttached,
-    ) : AcpSessionStateValue
-
-    @Serializable
-    @SerialName("attaching")
-    public data object Attaching : AcpSessionStateValue
-
-    @Serializable
-    @SerialName("idle")
-    public data object Idle : AcpSessionStateValue
-
-    @Serializable
-    @SerialName("stopped")
-    public data object Stopped : AcpSessionStateValue
-
-    @Serializable
-    @SerialName("awaiting_answer")
-    public data object AwaitingAnswer : AcpSessionStateValue
-
-    @Serializable
-    @SerialName("running")
-    public data class Running(
-        public val turnId: String,
-        public val phase: AcpRunningPhase,
-        public val activeTextKey: String? = null,
-        @OptIn(ExperimentalSerializationApi::class)
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        public val activeThoughtKey: String? = null,
-        @OptIn(ExperimentalSerializationApi::class)
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        public val activeToolCalls: List<AcpActiveToolCall> = emptyList(),
-    ) : AcpSessionStateValue {
-        init {
-            require(turnId.isNotBlank()) { "Running turnId must not be blank." }
-        }
-    }
-}
-
-/** Projection view density for `kodex acp read` and event list queries. */
-@Serializable
-public enum class AcpReadView {
-    @SerialName("summary")
-    Summary,
-
-    @SerialName("messages")
-    Messages,
-
-    @SerialName("full")
-    Full,
-}
-
-/** One input content block submitted to an ACP session. */
-@Serializable
-public sealed interface AcpPromptPart {
-    @Serializable
-    @SerialName("text")
-    public data class Text(public val text: String) : AcpPromptPart
-
-    @Serializable
-    @SerialName("image")
-    public data class Image(
-        public val dataBase64: String,
-        public val mimeType: String,
-    ) : AcpPromptPart
-}
-
-/** User-visible input that is still waiting to be sent. */
-@Serializable
-public data class QueuedAcpPrompt(
-    public val messageId: String,
-    public val parts: List<AcpPromptPart>,
-    public val submittedAtEpochMs: Long,
-) {
-    init {
-        require(messageId.isNotBlank()) { "messageId must not be blank." }
-        require(parts.isNotEmpty()) { "QueuedAcpPrompt requires at least one part." }
-    }
-}
-
-/** Catalog + live-state projection of one ACP session (never exposes internal `environment_id`). */
-@Serializable
-public data class AcpSessionSummary(
-    public val sessionId: AcpSessionId,
-    public val clientConfigId: String,
-    public val clientName: String,
-    public val environmentName: String,
-    public val cwd: String,
-    public val title: String,
-    public val archived: Boolean = false,
-    public val online: Boolean,
-    public val state: AcpSessionStateValue,
-    public val latestSeq: Int = -1,
-    public val pendingInputCount: Int = 0,
-    public val configOptions: List<AcpConfigOption> = emptyList(),
-    public val usage: AcpContextUsage? = null,
-    public val createdAt: Instant,
-    public val updatedAt: Instant,
-    public val pendingInputs: List<QueuedAcpPrompt> = emptyList(),
-    public val pendingAsk: AcpAskUserEntry? = null,
-    public val awaitingRecovery: Boolean = false,
-)
 
 /** An environment that can be selected when registering an ACP client. */
 @Serializable
@@ -232,79 +68,3 @@ public data class AcpEnvironmentSummary(
     public val environmentName: String,
     public val online: Boolean,
 )
-
-/** Level-triggered wait anchor stored in `PendingAwait.acpTargets`. */
-@Serializable
-public data class AcpAwaitTarget(
-    public val acpSessionId: AcpSessionId,
-    public val expectedTurnId: String,
-) {
-    init {
-        require(expectedTurnId.isNotBlank()) { "expectedTurnId must not be blank." }
-    }
-}
-
-/** Terminal turn event emitted when an ACP session leaves [AcpSessionStateValue.Running]. */
-@Serializable
-public sealed interface AcpStopEvent {
-    public val sessionId: AcpSessionId
-    public val turnId: String
-
-    @Serializable
-    @SerialName("turn_completed")
-    public data class TurnCompleted(
-        override val sessionId: AcpSessionId,
-        override val turnId: String,
-        public val stopReason: String,
-        public val lastAssistantText: String? = null,
-        public val usage: AcpContextUsage? = null,
-    ) : AcpStopEvent
-
-    @Serializable
-    @SerialName("awaiting_answer")
-    public data class AwaitingAnswer(
-        override val sessionId: AcpSessionId,
-        override val turnId: String,
-        public val ask: AcpAskUserEntry,
-    ) : AcpStopEvent
-
-    @Serializable
-    @SerialName("turn_cancelled")
-    public data class TurnCancelled(
-        override val sessionId: AcpSessionId,
-        override val turnId: String,
-    ) : AcpStopEvent
-
-    @Serializable
-    @SerialName("turn_failed")
-    public data class TurnFailed(
-        override val sessionId: AcpSessionId,
-        override val turnId: String,
-        public val message: String,
-    ) : AcpStopEvent
-}
-
-/** Incremental SSE frame emitted by `GET /acp/sessions/{acpSessionId}/events/stream`. */
-@Serializable
-public sealed interface AcpSessionStreamEvent {
-    @Serializable
-    @SerialName("snapshot")
-    public data class Snapshot(
-        public val summary: AcpSessionSummary,
-    ) : AcpSessionStreamEvent
-
-    @Serializable
-    @SerialName("state_changed")
-    public data class StateChanged(
-        public val state: AcpSessionStateValue,
-        public val online: Boolean,
-        public val latestSeq: Int,
-        public val pendingInputCount: Int,
-        public val configOptions: List<AcpConfigOption>? = null,
-        public val usage: AcpContextUsage? = null,
-        public val title: String? = null,
-        public val pendingInputs: List<QueuedAcpPrompt> = emptyList(),
-        public val pendingAsk: AcpAskUserEntry? = null,
-        public val awaitingRecovery: Boolean = false,
-    ) : AcpSessionStreamEvent
-}

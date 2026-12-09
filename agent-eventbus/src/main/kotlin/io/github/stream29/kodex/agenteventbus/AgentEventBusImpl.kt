@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -106,13 +105,6 @@ private class RepositoryAgentEventBus(
 
     override suspend fun submitAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline) {
         repository.openForAwaitDeadline(agentId, expected)?.runtime?.requestAwaitDeadlineCheck(expected)?.join()
-    }
-
-    override suspend fun submitAcpSessionStopped(agentId: AgentId, event: StableAcpSessionStoppedEvent) {
-        val events = listOf(event)
-        dispatchSteer(agentId, events) { session ->
-            session.runtime.submit(events)
-        }
     }
 
     private suspend fun dispatchSteer(

@@ -1,8 +1,11 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogState
 import io.github.stream29.kodex.app.sessioncatalog.contract.key
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -64,11 +67,63 @@ internal fun SessionGroupsState.rows(
                 val all = key in expandedLimitGroups
                 val entries = if (all) page.entries else page.entries.take(5)
                 entries.forEach { entry ->
-                    add(SessionGroupRow.Entry(cwd, entry, focus?.ref == entry.ref, envId))
+                    add(SessionGroupRow.Entry(cwd, entry, focus?.rootAgentId == entry.rootAgentId, envId))
                 }
                 val hidden = page.hiddenCount + (page.entries.size - entries.size)
                 if (all) add(SessionGroupRow.Limit(cwd, null, envId))
                 else if (hidden > 0) add(SessionGroupRow.Limit(cwd, hidden, envId))
+            }
+        }
+    }
+}
+
+internal fun TasksCatalogState.rows(
+    selected: AgentId?,
+    environments: List<EnvironmentDescriptor> = emptyList(),
+): List<SessionGroupRow> {
+    val taskGroups = groups ?: return listOf(SessionGroupRow.Loading)
+    val envById = environments.associateBy { it.environmentId.value }
+    return buildList {
+        if (taskGroups.all { it.rows.isEmpty() }) add(SessionGroupRow.Empty)
+        for (group in taskGroups) {
+            add(SessionGroupRow.TaskHeader(group.status, group.title, group.rows.size))
+            if (group.rows.isEmpty()) continue
+            val rowsByEnv = group.rows.groupBy { it.environmentId }
+            rowsByEnv.forEach envRows@{ (envId, envEntries) ->
+                val descriptor = envById[envId]
+                val envLabel = environmentLabel(envId, descriptor)
+                val envTitle = envLabel ?: UnboundEnvironmentTitle
+                val envStatus = descriptor?.status ?: when {
+                    envId.isBlank() -> null
+                    envEntries.any { it.offline } -> EnvironmentStatus.Offline
+                    else -> EnvironmentStatus.Online
+                }
+                val envKey = TaskEnvironmentKey(status = group.status, environmentId = envId)
+                val expanded = isEnvironmentExpanded(envKey)
+                add(
+                    SessionGroupRow.TaskEnvironmentHeader(
+                        status = group.status,
+                        environmentId = envId,
+                        title = envTitle,
+                        environmentStatus = envStatus,
+                        expanded = expanded,
+                        hasRunning = envEntries.any { it.running },
+                        taskCount = envEntries.size,
+                    ),
+                )
+                if (!expanded) return@envRows
+                for (entry in envEntries) {
+                    add(
+                        SessionGroupRow.Entry(
+                            cwd = entry.cwd,
+                            entry = entry,
+                            selected = entry.rootAgentId == selected,
+                            environmentId = entry.environmentId,
+                            taskStatus = group.status,
+                            environmentLabel = envLabel,
+                        ),
+                    )
+                }
             }
         }
     }

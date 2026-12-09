@@ -3,7 +3,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.acp.backend.AcpSessionService
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
@@ -68,11 +69,17 @@ public class EnvironmentConnectionHub(
     @Volatile
     internal var terminalStore: EnvironmentTerminalStore? = null
 
-    private val acpSessionServiceState = MutableStateFlow<AcpSessionService?>(null)
-    internal val acpSessionServices = acpSessionServiceState.asStateFlow()
-    internal var acpSessions: AcpSessionService?
-        get() = acpSessionServiceState.value
-        set(value) { acpSessionServiceState.value = value }
+    private val acpConfigServiceState = MutableStateFlow<AcpClientConfigService?>(null)
+    internal val acpClientConfigServices = acpConfigServiceState.asStateFlow()
+    internal var acpClientConfigService: AcpClientConfigService?
+        get() = acpConfigServiceState.value
+        set(value) { acpConfigServiceState.value = value }
+
+    @Volatile
+    internal var acpEnvironmentProvider: AcpEnvironmentBridgeProvider? = null
+
+    @Volatile
+    internal var onAcpEnvironmentDisconnected: (suspend (environmentId: String, generation: Long) -> Unit)? = null
 
     private fun currentAcpBridge(live: LiveAgentSession, generation: ConnectionGeneration, bridgeId: String) =
         synchronized(stateLock) {
@@ -110,7 +117,7 @@ public class EnvironmentConnectionHub(
 
     private suspend fun notifyAcpDisconnected(live: LiveAgentSession, bridgeId: String? = null) {
         try {
-            acpSessions?.onEnvironmentDisconnected(live.environmentId.value, live.generation.value, bridgeId)
+            onAcpEnvironmentDisconnected?.invoke(live.environmentId.value, live.generation.value)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {

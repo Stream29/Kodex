@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.*
@@ -34,11 +35,10 @@ val offscreenHistoryReadingAnchorTest by testSuite {
             AgentHistorySource(InMemoryKodexAgentStorage.empty(), MutableStateFlow(0),
                 MutableStateFlow(KodexAgentStateValue.UserMessage)), owner, MutableStateFlow(false),
         )
-        val events = MutableSharedFlow<ResponsesStreamEvent>(replay = 128)
+        val events = MutableSharedFlow<AgentStreamEvent>(replay = 128)
         val text = (0 until 80).joinToString("\n\n") { "READING_${it.toString().padStart(3, '0')}" }
-        events.tryEmit(ResponsesStreamEvent.OutputItemAdded(0, ResponseItem.Message(
-            ResponseItemId("reading-anchor"), MessageRole.Assistant, listOf(ContentItem.OutputText(text)),
-        )))
+        events.tryEmit(AgentStreamEvent.MessageStarted("assistant"))
+        events.tryEmit(AgentStreamEvent.TextDelta("0", text))
         val displayed = object : AgentHistoryViewModel by model {
             override val streamingItem = MutableStateFlow<HistoryStreamingItem?>(
                 HistoryStreamingItem.Output(HistoryStreamingKind.Message, events),
@@ -64,7 +64,7 @@ val offscreenHistoryReadingAnchorTest by testSuite {
             assertEquals(1, before.lineCount)
             val anchorY = scene.text(marker).positionInRoot.y + before.getLineTop(0)
             val delta = (80 until 88).joinToString("") { "\n\nREADING_$it" }
-            events.emit(ResponsesStreamEvent.OutputTextDelta("reading-anchor", 0, 0, delta))
+            events.emit(AgentStreamEvent.TextDelta("0", delta))
             scene.settle { scene.hasText("READING_87") }
             val after = layout(marker)
             assertEquals(1, after.lineCount)

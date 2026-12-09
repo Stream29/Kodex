@@ -9,7 +9,6 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
-import io.github.stream29.kodex.rpc.contract.http.AcpBusiness
 import kotlinx.coroutines.CoroutineScope
 
 /**
@@ -28,7 +27,6 @@ public expect fun createApplicationViewModel(
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog? = null,
-    acpBusiness: AcpBusiness? = null,
     schedules: SchedulesCatalogPort? = null,
 ): ApplicationViewModel
 
@@ -44,6 +42,5 @@ public expect fun createApplicationViewModel(
     newSessionArguments: NewSessionViewModelArguments,
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog? = null,
-    acpBusiness: AcpBusiness? = null,
     schedules: SchedulesCatalogPort? = null,
 ): ApplicationViewModel

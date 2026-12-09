@@ -4,12 +4,13 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdFailure
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -44,85 +45,63 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val modelHistoryProjectionTest by testSuite {
-    test("projects structured, legacy, text, invalid, retained, and namespaced set_cwd commits safely") {
-        val structured = StableJsonTool(
+    test("projects structured, legacy, invalid, retained, and namespaced set_cwd commits safely") {
+        val structured = StableSetCwd(
             callId = "call-1",
-            name = "set_cwd",
-            arguments = buildJsonObject {
-                put("target", workspace("env-b", "/repo/b"))
-            },
-            result = buildJsonObject {
-                put("previous_workspace", workspace("env-a", "/repo/a"))
-                put("workspace", workspace("env-b", "/repo/b"))
-            },
-            success = true,
+            target = SetCwdWorkspace("env-b", "/repo/b"),
+            result = StableSetCwdResult.Success(
+                previous = SetCwdWorkspace("env-a", "/repo/a"),
+                updated = SetCwdWorkspace("env-b", "/repo/b"),
+            ),
         )
-        val structuredMissingPrev = StableJsonTool(
+        val structuredMissingPrev = StableSetCwd(
             callId = "call-2",
-            name = "set_cwd",
-            arguments = buildJsonObject {
-                put("target", workspace("env-b", "/repo/b2"))
-            },
-            result = buildJsonObject {
-                put("previous_workspace", workspace("env-gone", "/gone"))
-                put("workspace", workspace("env-b", "/repo/b2"))
-            },
-            success = true,
+            target = SetCwdWorkspace("env-b", "/repo/b2"),
+            result = StableSetCwdResult.Success(
+                previous = SetCwdWorkspace("env-gone", "/gone"),
+                updated = SetCwdWorkspace("env-b", "/repo/b2"),
+            ),
         )
-        val failed = StableJsonTool(
+        val failed = StableSetCwd(
             callId = "call-3",
-            name = "set_cwd",
-            arguments = buildJsonObject {
-                put("target", workspace("env-b", "/missing"))
-            },
-            result = buildJsonObject {
-                put("error_code", SetCwdFailure.NotDirectory.name)
-                put("error", "leak env-b")
-            },
-            success = false,
+            target = SetCwdWorkspace("env-b", "/missing"),
+            result = StableSetCwdResult.Failure(
+                failure = SetCwdFailure.NotDirectory,
+                message = "leak env-b",
+            ),
         )
-        val legacyWithNames = StableJsonTool(
+        val legacyWithNames = StableSetCwd(
             callId = "call-legacy-1",
-            name = "set_cwd",
-            arguments = buildJsonObject {
-                put("environment_id", "env-b")
-                put("path", "/legacy/b")
-            },
-            result = buildJsonObject {
-                put("previous_environment_id", "env-a")
-                put("previous_cwd", "/legacy/a")
-                put("previous_environment_name", "SpoofedA")
-                put("environment_id", "env-b")
-                put("cwd", "/legacy/b")
-                put("environment_name", "SpoofedB")
-            },
-            success = true,
+            target = SetCwdWorkspace("env-b", "/legacy/b"),
+            result = StableSetCwdResult.Success(
+                previous = SetCwdWorkspace("env-a", "/legacy/a"),
+                updated = SetCwdWorkspace("env-b", "/legacy/b"),
+            ),
+            legacy = true,
         )
-        val legacyMissingName = StableJsonTool(
+        val legacyMissingName = StableSetCwd(
             callId = "call-legacy-2",
-            name = "set_cwd",
-            arguments = buildJsonObject {
-                put("environment_id", "env-secret")
-                put("path", "/secret")
-            },
-            result = buildJsonObject {
-                put("error", "Environment 'env-secret' is offline.")
-            },
-            success = false,
+            target = SetCwdWorkspace("env-secret", "/secret"),
+            result = StableSetCwdResult.Failure(
+                failure = null,
+                message = null,
+            ),
+            legacy = true,
         )
-        val interruptedText = StableTextTool(
+        val interruptedLegacy = StableSetCwd(
             callId = "call-text",
-            name = "set_cwd",
-            arguments = workspace("env-b", "/pending"),
-            result = "Interrupted",
-            success = false,
+            target = SetCwdWorkspace("env-b", "/pending"),
+            result = StableSetCwdResult.Failure(
+                message = "Outcome not confirmed.",
+            ),
+            legacy = true,
         )
         val invalid = StableInvalidToolCall(
             callId = "call-invalid",
             invocation = InvalidToolInvocation.Function("set_cwd", null, """{"path":"/old"}"""),
             message = "bad json env-secret",
         )
-        val namespaced = StableJsonTool(
+        val namespaced = StableFallbackJsonTool(
             callId = "call-mcp",
             name = "set_cwd",
             namespace = "fs",
@@ -143,7 +122,7 @@ val modelHistoryProjectionTest by testSuite {
             failed,
             legacyWithNames,
             legacyMissingName,
-            interruptedText,
+            interruptedLegacy,
             invalid,
             namespaced,
             compacted,
@@ -203,17 +182,15 @@ val modelHistoryProjectionTest by testSuite {
         cancelAndJoin()
     } asContextForEach {
         test("KodexAgentStateImpl projects set_cwd history for both requestResponseApi and compact inputs") {
-            val initialSettings = KodexAgentSettings(OpenAiModelId("test"))
+            val initialSettings = testResponsesSettings(model = OpenAiModelId("test"))
             val storage = InMemoryKodexAgentStorage(initialSettings, AgentId(9))
-            val setCwdCommit = StableJsonTool(
+            val setCwdCommit = StableSetCwd(
                 callId = "call-live",
-                name = "set_cwd",
-                arguments = buildJsonObject { put("target", workspace("env-live", "/work")) },
-                result = buildJsonObject {
-                    put("previous_workspace", workspace("env-old", "/start"))
-                    put("workspace", workspace("env-live", "/work"))
-                },
-                success = true,
+                target = SetCwdWorkspace("env-live", "/work"),
+                result = StableSetCwdResult.Success(
+                    previous = SetCwdWorkspace("env-old", "/start"),
+                    updated = SetCwdWorkspace("env-live", "/work"),
+                ),
             )
             storage.commit(listOf(StableUserMessage(listOf(ContentItem.InputText("hi"))), setCwdCommit))
 
@@ -270,7 +247,4 @@ val modelHistoryProjectionTest by testSuite {
     }
 }
 
-private fun workspace(environmentId: String, path: String): JsonObject = buildJsonObject {
-    put("environment_id", environmentId)
-    put("path", path)
-}
+

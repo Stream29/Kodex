@@ -8,6 +8,7 @@ import io.github.stream29.kodex.openai.ImageResponse
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.CodexResponsesClientMetadata
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
@@ -136,5 +137,31 @@ val mockOpenAiClientTest by testSuite {
         assertFailsWith<IllegalStateException> {
             client.listModels()
         }
+    }
+
+    test("target-aware handlers receive per-request ProviderTarget") {
+        val relay = ProviderTarget(baseUrl = "https://relay.example.com/v1", bearerToken = "sk-relay")
+        var observedListTarget: ProviderTarget? = null
+        var observedResponseTarget: ProviderTarget? = null
+        val completed = ResponsesStreamEvent.Completed(Response(id = "done"))
+
+        val client = mockOpenAiClient {
+            listModelsWithTarget { target ->
+                observedListTarget = target
+                OpenAiResult.Success(ModelsResponse())
+            }
+            createResponseWithTarget { _, _, target ->
+                observedResponseTarget = target
+                flowOf(completed)
+            }
+        }
+
+        assertEquals(OpenAiResult.Success(ModelsResponse()), client.listModels(target = relay))
+        assertEquals(relay, observedListTarget)
+        assertEquals(
+            listOf(completed),
+            client.createResponse(OpenAiModelId("gpt-6.2-sol"), emptyList(), target = relay).toList(),
+        )
+        assertEquals(relay, observedResponseTarget)
     }
 }

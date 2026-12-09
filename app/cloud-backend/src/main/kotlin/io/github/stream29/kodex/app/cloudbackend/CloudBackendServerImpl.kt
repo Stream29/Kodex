@@ -5,15 +5,9 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.acp.backend.AcpSessionService
-import io.github.stream29.kodex.acp.backend.AcpSqlQueryService
-import io.github.stream29.kodex.acp.backend.DefaultAcpRedisKeyPrefix
-import io.github.stream29.kodex.acp.backend.InMemoryAcpHotStateBacking
-import io.github.stream29.kodex.acp.backend.InMemoryAcpStore
-import io.github.stream29.kodex.acp.backend.PostgresAcpStore
-import io.github.stream29.kodex.acp.backend.RedisAcpHotStateBacking
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTarget
-import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.InMemoryAcpClientConfigStore
+import io.github.stream29.kodex.acp.backend.PostgresAcpClientConfigStore
 import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -27,7 +21,6 @@ import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.CloudAccessOperations
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.KotlinxWebsocketSerializationConverter
 import io.ktor.server.application.install
@@ -91,11 +84,11 @@ public suspend fun <R> withCloudBackendServer(
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
     val trustedProxies = validateTransportConfig(config)
-    val acpDataSource = if (config.acpInMemory) null else CloudAcpDataSource(database)
-    val acpStore = if (acpDataSource == null) InMemoryAcpStore() else {
-        PostgresAcpStore(acpDataSource).also { withContext(database.ioDispatcher) { it.ensureSchema() } }
+    val acpConfigStore = if (config.acpInMemory) {
+        InMemoryAcpClientConfigStore()
+    } else {
+        PostgresAcpClientConfigStore(database.jdbcDataSource)
     }
-    val acpSql = acpDataSource?.let(::AcpSqlQueryService)
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
     val oauthAttemptStore = RedisOAuthAttemptStore(sharedRedis, namespace = config.commandAdmissionNamespace)
     val subscriptionMultiplexer = CloudSubscriptionMultiplexer(sharedRedis, namespace = config.commandAdmissionNamespace)
@@ -151,35 +144,30 @@ public suspend fun <R> withCloudBackendServer(
     }
 
     val backgroundScope = supervisorChildScope()
-    val acpRedis = sharedRedis?.takeUnless { config.acpInMemory }
-    val acpPubSub = acpRedis?.let(::RedisPubSubBus)
-    val turnPrefix = config.turnKeyPrefix.trimEnd(':')
-    val acpPrefix = if (turnPrefix == CloudBackendServerConfig.DefaultTurnKeyPrefix) DefaultAcpRedisKeyPrefix
-        else "$turnPrefix:acp:v1"
-    val redisAcpState = acpRedis?.let { RedisAcpHotStateBacking(it, acpPrefix, pubSub = checkNotNull(acpPubSub)) }
-    val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeHub) {
+    val acpEnvironments = HubAcpEnvironmentBridgeProvider(
+        hub = activeHub,
+        invocationIdForAgent = { id -> services.sessionRepository.openSessions.value[id]?.runtime?.invocationId },
+    ) {
         activeHub.backendUrlProvider().ifBlank { resolvedBackendUrl }
     }
-    val acpEventBus by lazy {
-        environmentBridge?.agentEventBus ?: AgentEventBus(services.sessionRepository, turnStore) { agentId ->
-            readCloudAgentFrontier(database, database.ioDispatcher, agentId)?.epoch
+    val acpClientConfigService = AcpClientConfigService(
+        scope = backgroundScope,
+        store = acpConfigStore,
+        envProvider = acpEnvironments,
+    )
+    activeHub.acpClientConfigService = acpClientConfigService
+    activeHub.acpEnvironmentProvider = acpEnvironments
+    activeHub.onAcpEnvironmentDisconnected = { envId, generation ->
+        for (session in services.sessionRepository.openSessions.value.values) {
+            runCatching { session.runtime.onEnvironmentDisconnected(envId, generation) }
         }
     }
-    val acpEvents = CloudAcpStopEvents({ acpEventBus }, activeHub.clock)
-    val acpSessions = AcpSessionService(
-        scope = backgroundScope,
-        store = acpStore,
-        hotState = redisAcpState ?: InMemoryAcpHotStateBacking(),
-        envProvider = acpEnvironments,
-        injectKodexSystemPrompt = config.injectKodexSystemPrompt,
-        onStopEvent = acpEvents::publish,
-        onAskCreated = acpEvents::publishAskCreated,
-        onDeleteSession = { services.deleteAcpSessionSchedules(ScheduleTarget.AcpSession(it)) },
-    )
-    activeHub.acpSessions = acpSessions
+    environmentBridge?.injectKodexSystemPromptForAcp = config.injectKodexSystemPrompt
     val awaitEventSources = CloudAwaitEventSources(
-        environmentTerminalStore, acpSessions,
-        services.sessionRepository, services.runtime, database,
+        environmentTerminalStore,
+        services.sessionRepository,
+        services.runtime,
+        database,
     )
     val awaitEvents = AwaitEventsCoordinator(awaitEventSources::observe, activeHub.clock)
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
@@ -286,10 +274,9 @@ public suspend fun <R> withCloudBackendServer(
             installCloudBusinessRoutes(businessAuthentication::authenticate, businessSubscriptions, commandAdmission, legacy = { call, _ ->
                 BusinessLegacyServices(services.globalWithAccess(cloudAccess(call)), services.runtime)
             }) {
-                registerGlobalDomains(services, acpSessions)
+                registerGlobalDomains(services)
                 registerAgentDomains(CloudAgentWorkspaceService(services, environmentBridge, database))
                 registerOAuthDomains(services, oauthAttemptStore)
-                registerAcpDomains(acpSessions, acpSql)
                 registerAwaitEventDomain(awaitEvents)
                 environmentTerminalStore?.let { registerEnvironmentTerminalDomains(activeHub, it) }
                 activeTextStore?.let { registerActiveTextDomains(services, it) }
@@ -327,7 +314,7 @@ public suspend fun <R> withCloudBackendServer(
     var turnWorkerScope: CoroutineScope? = null
     val notificationHookDispatcher = CloudNotificationHookDispatcher(
         parentScope = this,
-        notifications = merge(services.notifications, acpEvents.notifications),
+        notifications = services.notifications,
         hooksProvider = { services.settings.unified.current.backend.hooks },
         database = database,
         hub = activeHub,
@@ -424,15 +411,14 @@ public suspend fun <R> withCloudBackendServer(
                     try {
                         engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
                     } finally {
-                        activeHub.acpSessions = null
+                        activeHub.acpClientConfigService = null
+                        activeHub.acpEnvironmentProvider = null
+                        activeHub.onAcpEnvironmentDisconnected = null
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }
                         runCatching { subscriptionMultiplexer.close() }
                         runCatching { activeTextStore?.close() }
                         runCatching { environmentTerminalStore?.close() }
-                        runCatching { acpSessions.close() }
-                        runCatching { redisAcpState?.close() }
-                        runCatching { acpPubSub?.close() }
                     }
                 }
             }

@@ -4,6 +4,7 @@ package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.application.contract.SidebarWidthRequests
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog
 import io.github.stream29.kodex.app.settings.contract.*
@@ -54,7 +55,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 val error = IllegalStateException("controlled transport failure")
                 val reported = CompletableDeferred<Throwable>()
                 val rpc = object : GlobalRpc by services.global {
-                    override fun getModelsFlow(): Flow<List<ModelInfo>> = flow {
+                    override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> = flow {
                         entered.complete(Unit)
                         try { proceed.await() } finally { throw error }
                     }
@@ -227,7 +228,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertTrue(global.models.value.isNotEmpty())
             } finally { global.close(); global.join() }
             assertFailsWith<CancellationException> {
-                global.settings.editField(global.settings.value.activeCredentialId, { it.activeCredentialId }, { it }, global::ensureActive)
+                global.settings.editField(global.settings.value.toolRouting, { it.toolRouting }, { it }, global::ensureActive)
             }
         }
     }
@@ -273,10 +274,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val source = RpcSessionSettingsSource(view, this)
             val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList())), this)
             val initial = assertIs<SessionSettingsState.Available>(vm.state.value).snapshot
-            vm.requestRename(initial.revision)
-            val rename = assertNotNull(vm.rename.value)
-            rename.viewModel.updateDraftName("queued")
-            rename.viewModel.rename()
+            vm.updateRequestUserInputMode(initial.revision, RequestUserInputMode.NoQuestion)
             calls.first { it > 0 }
             vm.close()
             val stopped = calls.value
@@ -652,7 +650,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
                 val view = assertNotNull(draft.submit(draft.composer.update("first"), views::open))
                 assertEquals("Session ${view.rootAgentId}", view.current().settings.value.name)
-                assertEquals(OpenAiModelId("shared"), view.current().settings.value.model)
+                assertEquals(OpenAiModelId("shared"), (view.current().settings.value.runner as AgentRunnerSettings.Responses).model)
                 val source = RpcSessionSettingsSource(view, this)
                 try {
                     val expected = assertIs<SessionSettingsDataState.Available>(source.state.value).snapshot

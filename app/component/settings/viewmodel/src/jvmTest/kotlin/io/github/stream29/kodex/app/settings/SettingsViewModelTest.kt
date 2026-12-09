@@ -1,305 +1,322 @@
 package io.github.stream29.kodex.app.settings
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.acp.AcpConfigState
-import io.github.stream29.kodex.app.acp.AcpConfigViewModel
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesState
+import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
+import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceDialogToken
+import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsState
+import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsState
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
+import io.github.stream29.kodex.app.hooksettings.HookDialogToken
+import io.github.stream29.kodex.app.hooksettings.HookEditorDraft
+import io.github.stream29.kodex.app.hooksettings.HookSettingsState
+import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
+import io.github.stream29.kodex.app.mcpsettings.McpDialogToken
+import io.github.stream29.kodex.app.mcpsettings.McpEditorDraft
+import io.github.stream29.kodex.app.mcpsettings.McpManualAuthorization
+import io.github.stream29.kodex.app.mcpsettings.McpSettingsEffect
+import io.github.stream29.kodex.app.mcpsettings.McpSettingsState
+import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
+import io.github.stream29.kodex.app.providerssettings.AcpClientEditorDraft
+import io.github.stream29.kodex.app.providerssettings.ProviderEditorDraft
+import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
+import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
+import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsState
+import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.app.test.*
-import io.github.stream29.kodex.cli.rpc.*
-import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.SubmitKey
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.*
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.io.files.Path
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.openai.ServiceTier
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlin.test.*
 
-/** Backend observations/CAS/auth/reset are exercised in RpcSettingsTest and BackendAccountStateTest. */
-@OptIn(ExperimentalCoroutinesApi::class)
 val settingsViewModelTest by testSuite {
-    test("ACP is a separate page that borrows one stable editor until Settings closes") {
-        withRpcFrontend {
-            val global = RpcGlobalSettings.open(services.global, this, 120)
-            val editor = RpcGlobalEditor(global, services.global, this, root.toString())
-            val session = createSessionSettingsViewModel(
-                SessionSettingsDependencies(UnavailableSessionSettingsDataSource, models), this,
-            )
-            var closes = 0
-            var inventory: StateFlow<List<EnvironmentDescriptor>>? = null
-            val acp = object : AcpConfigViewModel {
-                override val state = MutableStateFlow(AcpConfigState(loading = false))
-                override fun observeEnvironments(environments: StateFlow<List<EnvironmentDescriptor>>) {
-                    inventory = environments
-                }
-                override fun refresh() = Unit
-                override fun add(defaultEnvironmentId: String) = Unit
-                override fun details(clientId: String) = Unit
-                override fun edit(token: Long) = Unit
-                override fun updateDraft(
-                    token: Long, name: String, environmentId: String, command: String, argsText: String,
-                    defaults: Map<String, String>,
-                ) = Unit
-                override fun save(token: Long) = Unit
-                override fun probeOptions(token: Long) = Unit
-                override fun requestDelete(token: Long) = Unit
-                override fun confirmDelete(token: Long) = Unit
-                override fun dismiss(token: Long) = Unit
-                override fun close() { closes++ }
-            }
-            val vm = createSettingsViewModel(SettingsPage.Acp, editor, session, RpcNewSessionSettings(global, this), acp = acp)
-            try {
-                assertEquals(SettingsPage.Acp, vm.selectedPage.value)
-                assertSame(acp, vm.acp)
-                assertSame(editor.environmentSettings.environments, inventory)
-                vm.selectPage(SettingsPage.NewSession)
-                vm.selectPage(SettingsPage.Acp)
-                assertSame(acp, vm.acp)
-                assertEquals(0, closes)
-                vm.close()
-                vm.close()
-                assertEquals(1, closes)
-            } finally { vm.close(); global.close() }
+    test("initial Providers page activates providersSettings once and leaving hides it") {
+        val events = mutableListOf<String>()
+        val global = StubGlobalSettingsViewModel(events)
+        val session = StubSessionSettingsViewModel(events)
+        val defaults = StubNewSessionSettingsViewModel(events)
+        val vm = createSettingsViewModel(SettingsPage.Providers, global, session, defaults)
+        try {
+            assertEquals(SettingsPage.Providers, vm.selectedPage.value)
+            assertEquals(listOf("providers:show"), events)
+            vm.selectPage(SettingsPage.Providers) // same page no-op
+            assertEquals(listOf("providers:show"), events)
+            vm.selectPage(SettingsPage.NewSession)
+            assertEquals(listOf("providers:show", "providers:hide"), events)
+            vm.selectPage(SettingsPage.Providers)
+            assertEquals(listOf("providers:show", "providers:hide", "providers:show"), events)
+            vm.close()
+            for (page in SettingsPage.entries) vm.selectPage(page)
+            assertEquals(SettingsPage.Providers, vm.selectedPage.value)
+        } finally {
+            vm.close()
         }
     }
 
-    test("initial OpenAI refresh is single and closed navigation cannot refresh or retarget children") {
-        withRpcFrontend {
-            val refreshes = MutableStateFlow(0)
-            val catalogStatusReads = MutableStateFlow(0)
-            val catalogRefreshes = MutableStateFlow(0)
-            val rpc = object : io.github.stream29.kodex.rpc.contract.GlobalRpc by services.global {
-                override suspend fun refreshAccountUsage() { refreshes.value++ }
-                override suspend fun getModelCatalogStatus(): ModelCatalogStatus {
-                    catalogStatusReads.value++
-                    return services.global.getModelCatalogStatus()
-                }
-                override suspend fun refreshModelCatalog(): ModelCatalogRefreshResult {
-                    catalogRefreshes.value++
-                    return services.global.refreshModelCatalog()
-                }
-            }
-            val global = RpcGlobalSettings.open(rpc, this, 120)
-            val editor = RpcGlobalEditor(global, rpc, this, root.toString())
-            val view = views.open(create("initial OpenAI").rootAgentId)
-            val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
-            val defaults = RpcNewSessionSettings(global, this)
-            val vm = createSettingsViewModel(SettingsPage.OpenAi, editor, session, defaults)
-            try {
-                refreshes.first { it == 1 }
-                catalogStatusReads.first { it == 1 }
-                assertEquals(0, catalogRefreshes.value)
-                vm.selectPage(SettingsPage.OpenAi)
-                assertEquals(1, refreshes.value)
-                assertEquals(1, catalogStatusReads.value)
-                assertEquals(0, catalogRefreshes.value)
-                assertSame(editor, vm.global)
-                assertSame(session, vm.session)
-                assertSame(defaults, vm.newSession)
-                assertNull(vm.acp)
-                vm.close()
-                for (page in SettingsPage.entries) vm.selectPage(page)
-                vm.close()
-                assertEquals(SettingsPage.OpenAi, vm.selectedPage.value)
-                assertEquals(1, refreshes.value)
-                assertSame(session, vm.session)
-                assertEquals("initial OpenAI", view.current().settings.value.name)
-            } finally { vm.close(); global.close() }
-        }
+    test("close attempts children in order Access -> global -> session -> defaults and propagates last failure") {
+        val events = mutableListOf<String>()
+        val globalFailure = IllegalStateException("global disposal")
+        val sessionFailure = CancellationException("session disposal")
+        val defaultsFailure = IllegalArgumentException("defaults disposal")
+        val global = StubGlobalSettingsViewModel(events, closeFailure = globalFailure)
+        val session = StubSessionSettingsViewModel(events, closeFailure = sessionFailure)
+        val defaults = StubNewSessionSettingsViewModel(events, closeFailure = defaultsFailure)
+        val vm = createSettingsViewModel(SettingsPage.General, global, session, defaults)
+
+        assertSame(defaultsFailure, assertFailsWith<IllegalArgumentException> { vm.close() })
+        assertEquals(listOf("global:close", "session:close", "defaults:close"), events)
+        vm.close()
+        vm.selectPage(SettingsPage.Providers)
+        assertEquals(listOf("global:close", "session:close", "defaults:close"), events)
+        assertEquals(SettingsPage.General, vm.selectedPage.value)
     }
-    test("close attempts real children in original order and propagates the last disposal failure") {
-        withRpcFrontend {
-            val global = RpcGlobalSettings.open(services.global, this, 120)
-            val editor = RpcGlobalEditor(global, services.global, this, root.toString())
-            val view = views.open(create("close order").rootAgentId)
-            val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
-            val defaults = RpcNewSessionSettings(global, this)
-            val order = mutableListOf<String>()
-            val globalFailure = IllegalStateException("global disposal")
-            val sessionFailure = CancellationException("session disposal")
-            val defaultsFailure = IllegalArgumentException("defaults disposal")
-            val vm = createSettingsViewModel(
-                SettingsPage.General,
-                object : GlobalSettingsViewModel by editor {
-                    override fun close() { order += "global"; editor.close(); throw globalFailure }
-                },
-                object : SessionSettingsViewModel by session {
-                    override fun close() { order += "session"; session.close(); throw sessionFailure }
-                },
-                object : NewSessionSettingsViewModel by defaults {
-                    override fun close() { order += "defaults"; defaults.close(); throw defaultsFailure }
-                },
+
+    test("navigation hides only the leaving page child") {
+        val events = mutableListOf<String>()
+        val global = StubGlobalSettingsViewModel(events)
+        val session = StubSessionSettingsViewModel(events)
+        val defaults = StubNewSessionSettingsViewModel(events)
+        val vm = createSettingsViewModel(SettingsPage.General, global, session, defaults)
+        try {
+            vm.selectPage(SettingsPage.ContextSources)
+            vm.selectPage(SettingsPage.Providers)
+            vm.selectPage(SettingsPage.CurrentSession)
+            vm.selectPage(SettingsPage.Hooks)
+            vm.selectPage(SettingsPage.Mcp)
+            vm.selectPage(SettingsPage.NewSession)
+            assertEquals(
+                listOf(
+                    "context:hide",
+                    "providers:show",
+                    "providers:hide",
+                    "session:hide",
+                    "hooks:hide",
+                    "frontendHooks:hide",
+                    "mcp:hide",
+                ),
+                events,
             )
-            try {
-                assertSame(defaultsFailure, assertFailsWith<IllegalArgumentException> { vm.close() })
-                assertEquals(listOf("global", "session", "defaults"), order)
-                assertTrue(editor.applicationPreferences.state.value.closed)
-                assertFalse(defaults.state.value.active)
-                vm.close()
-                vm.selectPage(SettingsPage.OpenAi)
-                assertEquals(listOf("global", "session", "defaults"), order)
-                assertEquals(SettingsPage.General, vm.selectedPage.value)
-                assertNotNull(services.global.getSettings())
-            } finally { editor.close(); session.close(); defaults.close(); global.close() }
+        } finally {
+            vm.close()
         }
     }
-    test("settings root observes independent authorities and closes only its children") {
-        withRpcFrontend {
-            val global = RpcGlobalSettings.open(services.global, this, 120)
-            val view = views.open(create("target").rootAgentId)
-            val editor = RpcGlobalEditor(global, services.global, this, root.toString())
-            val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
-            val vm = createSettingsViewModel(SettingsPage.General, editor, session, RpcNewSessionSettings(global, this))
-            try {
-                vm.global.applicationPreferences.setNewLineKey(NewLineKey.Enter)
-                vm.global.sessionTitleSettings.setEnabled(true)
-                editor.applicationPreferences.state.first { it.newLineKey == NewLineKey.Enter }
-                editor.sessionTitleSettings.state.first { it.enabled }
-                val available = assertIs<SessionSettingsState.Available>(session.state.value)
-                session.updateReasoningEffort(available.snapshot.revision, ReasoningEffort.High)
-                view.current().settings.first { it.reasoning.effort == ReasoningEffort.High }
-                vm.selectPage(SettingsPage.CurrentSession)
-                assertEquals(SettingsPage.CurrentSession, vm.selectedPage.value)
-                vm.close()
-                editor.applicationPreferences.setNewLineKey(NewLineKey.ShiftEnter)
-                assertEquals(NewLineKey.Enter, services.global.getFrontendSettings().newLineKey)
-                assertEquals("target", view.current().settings.value.name)
-                assertNotNull(services.global.getSettings())
-            } finally { vm.close(); global.close() }
-        }
+}
+
+private class StubGlobalSettingsViewModel(
+    private val events: MutableList<String>,
+    private val closeFailure: Throwable? = null,
+) : GlobalSettingsViewModel {
+    override val contextSourceSettings = object : ContextSourceSettingsViewModel {
+        override val state = MutableStateFlow(ContextSourceSettingsState(AgentContextSourceSettings()))
+        override fun setBuiltInEnabled(source: BuiltInContextSource, enabled: Boolean) = Unit
+        override fun add() = Unit
+        override fun updateDraft(token: ContextSourceDialogToken, path: String) = Unit
+        override fun save(token: ContextSourceDialogToken) = Unit
+        override fun setCustomEnabled(path: String, enabled: Boolean) = Unit
+        override fun removeCustom(path: String) = Unit
+        override fun dismiss(token: ContextSourceDialogToken) = Unit
+        override fun hidePage() { events += "context:hide" }
+        override fun dismissFailure() = Unit
+        override fun close() = Unit
     }
-    test("navigation retains component handles and refreshes only on entering OpenAI") {
-        withRpcFrontend {
-            val refreshes = MutableStateFlow(0)
-            val rpc = object : io.github.stream29.kodex.rpc.contract.GlobalRpc by services.global {
-                override suspend fun refreshAccountUsage() { refreshes.value++ }
-            }
-            val global = RpcGlobalSettings.open(rpc, this, 120)
-            val editor = RpcGlobalEditor(global, rpc, this, root.toString())
-            val view = views.open(create("navigation").rootAgentId)
-            val session = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
-            val vm = createSettingsViewModel(SettingsPage.General, editor, session, RpcNewSessionSettings(global, this))
-            try {
-                val sources = vm.global.contextSourceSettings
-                val authentication = vm.global.authenticationSettings
-                val usage = vm.global.accountUsage
-                val reset = vm.global.usageReset
-                assertEquals(0, refreshes.value) // constructors do not refresh.
-                vm.selectPage(SettingsPage.ContextSources)
-                sources.add()
-                val draft = assertIs<io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsDialog.Adding>(
-                    sources.state.value.dialog,
-                )
-                sources.updateDraft(draft.token, "/unaccepted")
-                vm.selectPage(SettingsPage.OpenAi)
-                refreshes.first { it == 1 }
-                assertIs<io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsDialog.Hidden>(
-                    sources.state.value.dialog,
-                )
-                authentication.requestLogout("cred-1", "Primary")
-                assertNotNull(authentication.state.value.confirmation)
-                reset.show()
-                vm.selectPage(SettingsPage.OpenAi) // same page is not re-entry.
-                vm.selectPage(SettingsPage.General)
-                assertNull(authentication.state.value.confirmation)
-                assertEquals(UsageResetState.Hidden, reset.state.value)
-                vm.selectPage(SettingsPage.OpenAi)
-                refreshes.first { it == 2 }
-                assertSame(sources, vm.global.contextSourceSettings)
-                assertSame(authentication, vm.global.authenticationSettings)
-                assertSame(usage, vm.global.accountUsage)
-                assertSame(reset, vm.global.usageReset)
-                vm.close()
-                assertTrue(sources.state.value.closed)
-                assertTrue(authentication.state.value.closed)
-                assertTrue(usage.state.value.closed)
-                assertTrue(vm.global.sessionTitleSettings.state.value.closed)
-                assertTrue(vm.global.applicationPreferences.state.value.closed)
-                assertEquals(UsageResetState.Hidden, reset.state.value)
-                assertNotNull(services.global.getSettings()) // shared backend remains alive.
-            } finally { vm.close(); global.close() }
-        }
+    override val sessionTitleSettings = object : SessionTitleSettingsViewModel {
+        override val state = MutableStateFlow(
+            SessionTitleSettingsState(
+                enabled = true,
+                effectiveModel = OpenAiModelId("gpt-6-luna"),
+                modelOptions = listOf(OpenAiModelId("gpt-6-luna")),
+                reasoningEffort = ReasoningEffort.Low,
+            ),
+        )
+        override fun setEnabled(enabled: Boolean) = Unit
+        override fun setProviderId(providerId: String?) = Unit
+        override fun setModel(model: OpenAiModelId?) = Unit
+        override fun setReasoningEffort(reasoningEffort: ReasoningEffort) = Unit
+        override fun dismissFailure() = Unit
+        override fun close() = Unit
     }
-    test("session settings rejects stale revisions and never retargets") {
-        withRpcFrontend {
-            val a = create("A")
-            val b = create("B")
-            val view = views.open(a.rootAgentId)
-            val editor = createSessionSettingsViewModel(SessionSettingsDependencies(RpcSessionSettingsSource(view, this), models), this)
-            try {
-                val revision = assertIs<SessionSettingsState.Available>(editor.state.value).snapshot.revision
-                editor.requestRename(revision)
-                val firstRename = assertNotNull(editor.rename.value)
-                firstRename.viewModel.updateDraftName("renamed")
-                firstRename.viewModel.rename()
-                editor.dismissRename(firstRename)
-                editor.state.first { (it as? SessionSettingsState.Available)?.snapshot?.sessionName == "renamed" }
-                editor.requestRename(revision)
-                assertNull(editor.rename.value)
-                assertEquals("B", b.settings.value.name)
-                assertEquals("renamed", view.current().settings.value.name)
-                sessions.release(a.rootAgentId)
-                editor.state.first { it == SessionSettingsState.Unavailable }
-                editor.requestRename(revision)
-                assertNull(editor.rename.value)
-            } finally { editor.close() }
-        }
+    override val applicationPreferences = object : ApplicationPreferencesViewModel {
+        override val state = MutableStateFlow(ApplicationPreferencesState(36, 36, NewLineKey.ShiftEnter))
+        override fun setLeftWidth(columns: Int) = Unit
+        override fun setRightWidth(columns: Int) = Unit
+        override fun setNewLineKey(newLineKey: NewLineKey) = Unit
+        override fun setSubmitKey(submitKey: SubmitKey) = Unit
+        override fun dismissFailure() = Unit
+        override fun close() = Unit
     }
-    test("context sources and business hooks use their backend-owned settings projection") {
-        withRpcFrontend {
-            val global = RpcGlobalSettings.open(services.global, this, 120)
-            val editor = RpcGlobalEditor(global, services.global, this, root.toString())
-            try {
-                val customRoot = Path(SystemCoroutineFileSystem.resolve(root), "custom-context")
-                SystemCoroutineFileSystem.createDirectories(customRoot)
-                val contextPath = customRoot.toString()
-                val sources = editor.contextSourceSettings
-                sources.setBuiltInEnabled(BuiltInContextSource.WorkingDirectory, false)
-                sources.add()
-                val add = assertIs<io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsDialog.Adding>(
-                    sources.state.value.dialog,
-                )
-                sources.updateDraft(add.token, contextPath)
-                sources.save(add.token)
-                global.settings.first { !it.contextSources.workingDirectoryEnabled && it.contextSources.customSources.size == 1 }
-                val envId = global.environments.first { it.isNotEmpty() }.first().environmentId.value
-                val hook = NotificationHook("notify", NotificationHookType.entries.toSet(), "echo test", envId)
-                val child = editor.hookSettings
-                child.add()
-                val adding = assertIs<io.github.stream29.kodex.app.hooksettings.HookSettingsDialog.Editing>(child.state.value.dialog)
-                child.updateDraft(adding.token) { io.github.stream29.kodex.app.hooksettings.HookEditorDraft(
-                    hook.name, hook.command, hook.types, hook.environmentId,
-                ) }
-                child.save(adding.token)
-                child.state.first { it.hooks == listOf(hook) }
-                assertEquals(listOf(hook), services.global.getSettings().hooks)
-                assertTrue(services.global.getFrontendSettings().hooks.isEmpty())
-                child.details("notify")
-                val details = assertIs<io.github.stream29.kodex.app.hooksettings.HookSettingsDialog.Details>(child.state.value.dialog)
-                child.requestDelete(details.token)
-                val staleDelete = assertIs<io.github.stream29.kodex.app.hooksettings.HookSettingsDialog.Deleting>(child.state.value.dialog)
-                child.details("notify")
-                val reopened = assertIs<io.github.stream29.kodex.app.hooksettings.HookSettingsDialog.Details>(child.state.value.dialog)
-                child.edit(reopened.token)
-                val editing = assertIs<io.github.stream29.kodex.app.hooksettings.HookSettingsDialog.Editing>(child.state.value.dialog)
-                assertEquals(hook.command, editing.draft.command)
-                child.updateDraft(editing.token) { it.copy(command = "echo changed") }
-                child.save(editing.token)
-                child.state.first { it.hooks.single().command == "echo changed" }
-                child.confirmDelete(staleDelete.token)
-                assertEquals(1, child.state.value.hooks.size)
-                child.details("notify")
-                val current = assertIs<io.github.stream29.kodex.app.hooksettings.HookSettingsDialog.Details>(child.state.value.dialog)
-                child.requestDelete(current.token)
-                val deletion = assertIs<io.github.stream29.kodex.app.hooksettings.HookSettingsDialog.Deleting>(child.state.value.dialog)
-                child.confirmDelete(deletion.token)
-                child.state.first { it.hooks.isEmpty() }
-                assertTrue(services.global.getSettings().hooks.isEmpty())
-                sources.removeCustom(contextPath)
-                global.settings.first { it.contextSources.customSources.isEmpty() }
-            } finally { editor.close(); global.close() }
-        }
+    override val providersSettings = object : ProvidersSettingsViewModel {
+        override val state = MutableStateFlow(ProvidersSettingsState())
+        override val usageReset: StateFlow<UsageResetViewModel?> = MutableStateFlow(null)
+        override fun showPage() { events += "providers:show" }
+        override fun hidePage() { events += "providers:hide" }
+        override fun dismissDialog(token: Long) = Unit
+        override fun dismissFailure() = Unit
+        override fun requestAddChatGptOAuth(label: String?) = Unit
+        override fun requestReloginProvider(providerId: String) = Unit
+        override fun openAddCodexApi() = Unit
+        override fun openProviderDetails(providerId: String) = Unit
+        override fun openEditProvider(providerId: String) = Unit
+        override fun updateProviderDraft(token: Long, transform: (ProviderEditorDraft) -> ProviderEditorDraft) = Unit
+        override fun saveProviderDraft(token: Long) = Unit
+        override fun toggleProviderCapability(providerId: String, capability: ProviderCapability, enabled: Boolean) = Unit
+        override fun setProviderCompactionStrategy(providerId: String, strategy: ProviderCompactionStrategy) = Unit
+        override fun testProviderConnection(providerId: String) = Unit
+        override fun refreshProviderModels(providerId: String) = Unit
+        override fun refreshProviderUsage(providerId: String) = Unit
+        override fun requestProviderUsageReset(providerId: String) = Unit
+        override fun dismissUsageReset() = Unit
+        override fun requestDeleteProvider(providerId: String) = Unit
+        override fun confirmDeleteProvider(token: Long) = Unit
+        override fun refreshAcpClients() = Unit
+        override fun openAddAcpClient(defaultEnvironmentId: String?) = Unit
+        override fun openAcpClientDetails(clientId: String) = Unit
+        override fun openEditAcpClient(clientId: String) = Unit
+        override fun updateAcpClientDraft(token: Long, transform: (AcpClientEditorDraft) -> AcpClientEditorDraft) = Unit
+        override fun saveAcpClientDraft(token: Long) = Unit
+        override fun probeAcpClientOptions(clientId: String) = Unit
+        override fun requestDeleteAcpClient(clientId: String) = Unit
+        override fun confirmDeleteAcpClient(token: Long) = Unit
+        override fun setWebSearchProvider(providerId: String?) = Unit
+        override fun setImageProvider(providerId: String?) = Unit
+        override fun close() = Unit
+    }
+    override val mcpSettings = object : McpSettingsViewModel {
+        override val state = MutableStateFlow(McpSettingsState(emptyList()))
+        override val effects: Flow<McpSettingsEffect> = emptyFlow()
+        override fun manualAuthorizations(): List<McpManualAuthorization> = emptyList()
+        override fun add() = Unit
+        override fun details(serverName: String) = Unit
+        override fun edit(token: McpDialogToken) = Unit
+        override fun requestDelete(token: McpDialogToken) = Unit
+        override fun updateDraft(token: McpDialogToken, update: (McpEditorDraft) -> McpEditorDraft) = Unit
+        override fun save(token: McpDialogToken, environments: List<EnvironmentDescriptor>) = Unit
+        override fun confirmDelete(token: McpDialogToken) = Unit
+        override fun setEnabled(token: McpDialogToken, enabled: Boolean) = Unit
+        override fun reconnect(token: McpDialogToken) = Unit
+        override fun logout(token: McpDialogToken) = Unit
+        override fun login(token: McpDialogToken) = Unit
+        override fun cancelLogin(token: McpDialogToken) = Unit
+        override fun dismiss(token: McpDialogToken) = Unit
+        override fun hidePage() { events += "mcp:hide" }
+        override fun dismissFailure() = Unit
+        override fun close() = Unit
+    }
+    override val hookSettings = stubHook("hooks:hide")
+    override val frontendErrorHooks = stubHook("frontendHooks:hide")
+    override val environmentSettings = object : EnvironmentSettingsViewModel {
+        override val state = MutableStateFlow(EnvironmentSettingsState(emptyList()))
+        override val environments: StateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList())
+        override val revokingEnvironmentIds: StateFlow<Set<EnvironmentId>> = MutableStateFlow(emptySet())
+        override fun details(environmentId: EnvironmentId) = Unit
+        override fun edit(token: String) = Unit
+        override fun updateDisplayName(token: String, displayName: String) = Unit
+        override fun save(token: String) = Unit
+        override fun requestDelete(token: String) = Unit
+        override fun confirmDelete(token: String) = Unit
+        override fun connect() = Unit
+        override fun updateConnectDisplayName(token: String, displayName: String) = Unit
+        override fun setConnectForeground(token: String, foreground: Boolean) = Unit
+        override fun generateConnectCommand(token: String) = Unit
+        override fun dismiss(token: String) = Unit
+        override fun revokeEnvironment(environmentId: EnvironmentId) = Unit
+        override fun close() = Unit
+    }
+    override val effects: Flow<GlobalSettingsEffect> = emptyFlow()
+    override val operationFailure = MutableStateFlow(false)
+    override fun dismissOperationFailure() = Unit
+    override fun close() {
+        events += "global:close"
+        closeFailure?.let { throw it }
+    }
+
+    private fun stubHook(hideEvent: String) = object : HookSettingsViewModel {
+        override val state = MutableStateFlow(HookSettingsState(emptyList()))
+        override fun add() = Unit
+        override fun details(name: String) = Unit
+        override fun edit(token: HookDialogToken) = Unit
+        override fun requestDelete(token: HookDialogToken) = Unit
+        override fun updateDraft(token: HookDialogToken, update: (HookEditorDraft) -> HookEditorDraft) = Unit
+        override fun save(token: HookDialogToken) = Unit
+        override fun confirmDelete(token: HookDialogToken) = Unit
+        override fun dismiss(token: HookDialogToken) = Unit
+        override fun hidePage() { events += hideEvent }
+        override fun dismissFailure() = Unit
+        override fun close() = Unit
+    }
+}
+
+private class StubSessionSettingsViewModel(
+    private val events: MutableList<String>,
+    private val closeFailure: Throwable? = null,
+) : SessionSettingsViewModel {
+    override val state = MutableStateFlow<SessionSettingsState>(SessionSettingsState.Unavailable)
+    override val directoryPicker = MutableStateFlow<SessionWorkingDirectoryPicker?>(null)
+    override val rename = MutableStateFlow<SessionSettingsRename?>(null)
+    override fun updateProvider(expectedRevision: Long, providerId: String?) = Unit
+    override fun updateModel(expectedRevision: Long, model: OpenAiModelId) = Unit
+    override fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort) = Unit
+    override fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier) = Unit
+    override fun updateAutoCompactionTokenLimit(expectedRevision: Long, limit: Long?) = Unit
+    override fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode) = Unit
+    override fun selectAcpClient(expectedRevision: Long, clientConfigId: String) = Unit
+    override fun updateAcpConfigOption(expectedRevision: Long, optionId: String, value: String) = Unit
+    override fun switchRunnerToResponses(
+        expectedRevision: Long,
+        environmentId: String,
+        providerId: String?,
+        model: OpenAiModelId?,
+    ) = Unit
+    override fun switchRunnerToAcp(expectedRevision: Long, clientConfigId: String) = Unit
+    override fun reconfigureExecution(
+        expectedRevision: Long,
+        targetEnvironmentId: String,
+        targetCwd: String,
+        targetRunner: AgentRunnerSettings,
+    ) = Unit
+    override fun requestWorkingDirectory(expectedRevision: Long) = Unit
+    override fun dismissWorkingDirectoryPicker(expected: SessionWorkingDirectoryPicker) = false
+    override fun requestRename(expectedRevision: Long) = Unit
+    override fun dismissRename(expected: SessionSettingsRename) = false
+    override fun dismissReconfigureError() = Unit
+    override fun hidePage() { events += "session:hide" }
+    override fun close() {
+        events += "session:close"
+        closeFailure?.let { throw it }
+    }
+}
+
+private class StubNewSessionSettingsViewModel(
+    private val events: MutableList<String>,
+    private val closeFailure: Throwable? = null,
+) : NewSessionSettingsViewModel {
+    private val defaults = KodexNewSessionSettings()
+    override val state = MutableStateFlow(
+        NewSessionSettingsState(revision = 0, settings = defaults, modelOptions = listOf(defaults.model)),
+    )
+    override val operationFailure = MutableStateFlow(false)
+    override fun updateProvider(expectedRevision: Long, providerId: String?) = Unit
+    override fun updateModel(expectedRevision: Long, model: OpenAiModelId) = Unit
+    override fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort) = Unit
+    override fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier) = Unit
+    override fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode) = Unit
+    override fun dismissOperationFailure() = Unit
+    override fun close() {
+        events += "defaults:close"
+        closeFailure?.let { throw it }
     }
 }

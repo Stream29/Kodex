@@ -9,6 +9,7 @@ import kotlin.time.Duration
 public data class ContextCompactionHistoryItemViewModel(
     public val index: Int,
     public val elapsed: Duration,
+    public val summary: String? = null,
 ) : HistoryItemViewModel {
     init {
         requireHistoryItemIndex(index)

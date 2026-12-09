@@ -13,6 +13,7 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponseResult
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
 import io.github.stream29.kodex.openai.ResponsesApiRequest
@@ -71,19 +72,23 @@ public sealed interface OpenAiModelCatalogFetchResult {
  */
 public interface OpenAiClient : AutoCloseable {
     /**
-     * Lists available model metadata from the selected account.
+     * Lists available model metadata from the selected account or [target].
      *
      * @throws IllegalStateException if authentication is unavailable.
      */
-    public suspend fun listModels(): OpenAiResponseResult<ModelsResponse>
+    public suspend fun listModels(
+        target: ProviderTarget? = null,
+    ): OpenAiResponseResult<ModelsResponse>
 
     /**
-     * Fetches `/models` for the currently selected account with explicit status-first error
-     * classification (auth unavailable, HTTP status + optional `Retry-After`, transport/timeout,
-     * or decode failure).
+     * Fetches `/models` for the currently selected account or [target] with explicit
+     * status-first error classification (auth unavailable, HTTP status + optional
+     * `Retry-After`, transport/timeout, or decode failure).
      */
-    public suspend fun fetchModelCatalog(): OpenAiModelCatalogFetchResult = try {
-        when (val result = listModels()) {
+    public suspend fun fetchModelCatalog(
+        target: ProviderTarget? = null,
+    ): OpenAiModelCatalogFetchResult = try {
+        when (val result = listModels(target)) {
             is OpenAiResult.Success -> OpenAiModelCatalogFetchResult.Success(result.value)
             is OpenAiResult.Failure -> OpenAiModelCatalogFetchResult.HttpFailure(statusCode = 500)
         }
@@ -100,19 +105,22 @@ public interface OpenAiClient : AutoCloseable {
     }
 
     /**
-     * Reads rate-limit usage for the selected Codex account.
+     * Reads rate-limit usage for the selected Codex account or [target].
      *
      * @throws IllegalStateException if authentication is unavailable.
      */
-    public suspend fun getCodexAccountUsage(): OpenAiResponseResult<CodexAccountUsageResponse>
+    public suspend fun getCodexAccountUsage(
+        target: ProviderTarget? = null,
+    ): OpenAiResponseResult<CodexAccountUsageResponse>
 
     /**
-     * Lists the selected account's rate-limit reset credits.
+     * Lists the selected account's rate-limit reset credits for the active account or [target].
      *
      * @throws IllegalStateException if authentication is unavailable.
      */
-    public suspend fun listCodexRateLimitResetCredits():
-        OpenAiResponseResult<CodexRateLimitResetCreditsResponse>
+    public suspend fun listCodexRateLimitResetCredits(
+        target: ProviderTarget? = null,
+    ): OpenAiResponseResult<CodexRateLimitResetCreditsResponse>
 
     /**
      * Consumes one reset for [expectedAccount], failing before submission if
@@ -124,14 +132,17 @@ public interface OpenAiClient : AutoCloseable {
     public suspend fun consumeCodexRateLimitResetCredit(
         request: CodexRateLimitResetConsumeRequest,
         expectedAccount: OpenAiSubscriptionAuthState,
+        target: ProviderTarget? = null,
     ): OpenAiResponseResult<CodexRateLimitResetConsumeResponse>
 
     /**
-     * Reads token activity for the selected Codex account.
+     * Reads token activity for the selected Codex account or [target].
      *
      * @throws IllegalStateException if authentication is unavailable.
      */
-    public suspend fun getCodexTokenUsageProfile(): OpenAiResponseResult<CodexTokenUsageProfile>
+    public suspend fun getCodexTokenUsageProfile(
+        target: ProviderTarget? = null,
+    ): OpenAiResponseResult<CodexTokenUsageProfile>
 
     /**
      * Sends one OpenAI `/responses` operation and yields its protocol events
@@ -218,6 +229,7 @@ public interface OpenAiClient : AutoCloseable {
         turnTrigger: String? = null,
         turnState: String? = null,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
+        target: ProviderTarget? = null,
     ): Flow<ResponsesStreamEvent>
 
     /**
@@ -240,6 +252,7 @@ public interface OpenAiClient : AutoCloseable {
      */
     public suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
+        target: ProviderTarget? = null,
     ): RemoteCompactionV2Response
 
     /**
@@ -247,21 +260,30 @@ public interface OpenAiClient : AutoCloseable {
      *
      * @throws IllegalStateException if authentication is unavailable.
      */
-    public suspend fun generateImage(request: ImageGenerationRequest): OpenAiResponseResult<ImageResponse>
+    public suspend fun generateImage(
+        request: ImageGenerationRequest,
+        target: ProviderTarget? = null,
+    ): OpenAiResponseResult<ImageResponse>
 
     /**
      * Edits an image and returns its structured provider result.
      *
      * @throws IllegalStateException if authentication is unavailable.
      */
-    public suspend fun editImage(request: ImageEditRequest): OpenAiResponseResult<ImageResponse>
+    public suspend fun editImage(
+        request: ImageEditRequest,
+        target: ProviderTarget? = null,
+    ): OpenAiResponseResult<ImageResponse>
 
     /**
-     * Searches using the selected account and returns its structured result.
+     * Searches using the selected account or [target] and returns its structured result.
      *
      * @throws IllegalStateException if authentication is unavailable.
      */
-    public suspend fun search(request: SearchRequest): OpenAiResponseResult<SearchResponse>
+    public suspend fun search(
+        request: SearchRequest,
+        target: ProviderTarget? = null,
+    ): OpenAiResponseResult<SearchResponse>
 
     /** Releases transport resources owned by this client, if any. */
     override fun close(): Unit = Unit

@@ -2,6 +2,15 @@ package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.openai.ContentItem
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+private val DefaultHistoryIndexCanRevertAndForkFlow: StateFlow<Boolean> =
+    MutableStateFlow(true).asStateFlow()
+
+public actual fun defaultHistoryIndexCanRevertAndForkState(): StateFlow<Boolean> =
+    DefaultHistoryIndexCanRevertAndForkFlow
 
 public actual fun StableUserMessage.editableHistoryText(): String? = buildString {
     for (segment in content) when (segment) {

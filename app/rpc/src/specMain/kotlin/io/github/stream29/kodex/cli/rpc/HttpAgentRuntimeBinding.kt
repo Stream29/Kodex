@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -11,8 +12,11 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.OutputSlot
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /** One rendered active-output slot state tracked by [HttpOutput]. */
@@ -59,6 +63,11 @@ public interface HttpAgentRuntimeBinding : AutoCloseable {
     public suspend fun clearPending(): Int
     public suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse)
     public suspend fun compareAndSetSettings(expect: KodexAgentSettings, update: KodexAgentSettings): Boolean
+    public suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
+    public suspend fun renameSession(name: String)
+    public suspend fun getAcpConfigOptions(): List<AcpConfigOption>
+    public fun getAcpConfigOptionsFlow(): Flow<List<AcpConfigOption>>
+    public suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption>
     public suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long)
 }
 

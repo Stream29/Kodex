@@ -17,11 +17,14 @@ public data class SessionSpawnRequest(
     public val launchDirectory: String,
     public val workingDirectory: String? = null,
     public val source: SessionSpawnSource? = null,
+    public val providerId: String? = null,
     public val model: OpenAiModelId? = null,
     public val reasoningEffort: ReasoningEffort? = null,
     public val serviceTier: ServiceTier? = null,
     public val requestUserInputMode: RequestUserInputMode? = null,
     public val environmentId: String? = null,
+    public val acpClientConfigId: String? = null,
+    public val acpConfigOverrides: Map<String, String> = emptyMap(),
 )
 
 @Serializable

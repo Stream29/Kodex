@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
@@ -15,10 +16,7 @@ import kotlinx.serialization.Serializable
  * Business notification Hooks belong to this section.
  * Nested values reuse their existing domain types.
  *
- * All fields are required so clients do not substitute local defaults for backend values.
- * File loading, persistence and migration are not implemented by this model.
- *
- * @property activeCredentialId Selected cloud OpenAI credential id, or null if none selected.
+ * @property toolRouting Global routing for cloud tools (`webSearchProviderId`, `imageProviderId`).
  * @property shell Shell advertised to Agents and used by tools running on the backend.
  * @property contextSources Request-context sources resolved in the backend environment.
  * @property newSession Shared defaults for new Sessions, not a frontend draft or an existing
@@ -28,7 +26,7 @@ import kotlinx.serialization.Serializable
  */
 @Serializable
 public data class BackendSettings(
-    public val activeCredentialId: String?,
+    public val toolRouting: ToolRoutingSettings = ToolRoutingSettings(),
     public val shell: Shell,
     public val contextSources: AgentContextSourceSettings,
     public val newSession: KodexNewSessionSettings,
@@ -37,9 +35,6 @@ public data class BackendSettings(
     public val hooks: List<NotificationHook> = emptyList(),
 ) {
     init {
-        require(activeCredentialId == null || activeCredentialId.isNotBlank()) {
-            "activeCredentialId must be null or non-blank."
-        }
         require(hooks.map { it.name }.distinct().size == hooks.size) { "Backend Hook names must be unique." }
     }
 }

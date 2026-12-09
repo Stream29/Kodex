@@ -2,66 +2,100 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
-import io.github.stream29.kodex.app.settings.contract.SessionSettingsConfiguration
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+@OptIn(ExperimentalCoroutinesApi::class)
 public actual class RpcSessionSettingsSource private constructor(
     private val binding: RpcSessionBinding,
     scope: CoroutineScope,
     currentChanges: Flow<Boolean>,
     private val isCurrent: () -> Boolean,
     private val canRenameSession: Boolean,
+    private val unavailableReasonFlow: Flow<ExecutionUnavailableReason?>,
+    private val currentUnavailableReason: () -> ExecutionUnavailableReason?,
 ) : SessionSettingsDataSource {
     public actual constructor(view: RpcSessionView, scope: CoroutineScope) : this(view, view.current(), scope)
 
     private constructor(view: RpcSessionView, binding: RpcSessionBinding, scope: CoroutineScope) : this(
-        binding, scope, view.binding.map { it === binding }, { view.binding.value === binding }, true,
+        binding = binding,
+        scope = scope,
+        currentChanges = view.binding.map { it === binding },
+        isCurrent = { view.binding.value === binding },
+        canRenameSession = true,
+        unavailableReasonFlow = view.rootAgent.flatMapLatest { it?.executionUnavailable ?: flowOf(null) },
+        currentUnavailableReason = { view.rootAgent.value?.executionUnavailable?.value },
     )
 
     internal constructor(
         agent: RpcAgentViewModel, scope: CoroutineScope, isPageCurrent: () -> Boolean, canRenameSession: Boolean,
     ) : this(
-        agent.binding, scope, agent.lifecycle.map { it == AgentLifecycleState.Open },
-        { agent.lifecycle.value == AgentLifecycleState.Open && isPageCurrent() },
-        canRenameSession,
+        binding = agent.binding,
+        scope = scope,
+        currentChanges = agent.lifecycle.map { it == AgentLifecycleState.Open },
+        isCurrent = { agent.lifecycle.value == AgentLifecycleState.Open && isPageCurrent() },
+        canRenameSession = canRenameSession,
+        unavailableReasonFlow = agent.executionUnavailable,
+        currentUnavailableReason = { agent.executionUnavailable.value },
     )
+
     private val owner = Job(scope.coroutineContext[Job])
     private val local = CoroutineScope(scope.coroutineContext + owner)
     private val lock = Mutex()
-    private val mutable = MutableStateFlow<SessionSettingsDataState>(available(0))
+    private val mutable = MutableStateFlow<SessionSettingsDataState>(
+        available(0, binding.settings.value, binding.acpConfigOptions.value, currentUnavailableReason()),
+    )
     actual override val state: StateFlow<SessionSettingsDataState> = mutable.asStateFlow()
 
     init {
         local.launch {
             try {
-                combine(binding.settings, currentChanges) { _, current -> current }.collect { current ->
+                combine(
+                    binding.settings,
+                    currentChanges,
+                    binding.acpConfigOptions,
+                    unavailableReasonFlow,
+                ) { settings, current, liveOptions, unavailable ->
+                    Quad(settings, current, liveOptions, unavailable)
+                }.collect { (settings, current, liveOptions, unavailable) ->
                     if (!current || !isCurrent()) {
                         mutable.value = SessionSettingsDataState.Unavailable
                         owner.cancel()
                     } else {
                         val previous = mutable.value as? SessionSettingsDataState.Available ?: return@collect
-                        val candidate = available(previous.snapshot.revision)
-                        if (candidate != previous) {
-                            mutable.value = candidate.copy(snapshot = candidate.snapshot.copy(
-                                revision = previous.snapshot.revision + 1,
-                            ))
+                        val candidate = available(previous.snapshot.revision, settings, liveOptions, unavailable)
+                        if (candidate.snapshot.revisionKey() != previous.snapshot.revisionKey()) {
+                            mutable.value = candidate.copy(
+                                snapshot = candidate.snapshot.copy(
+                                    revision = previous.snapshot.revision + 1,
+                                ),
+                            )
+                        } else if (candidate != previous) {
+                            mutable.value = candidate
                         }
                     }
                 }
@@ -71,12 +105,27 @@ public actual class RpcSessionSettingsSource private constructor(
         }
     }
 
-    private fun available(revision: Long): SessionSettingsDataState.Available {
-        val value = binding.settings.value
-        return SessionSettingsDataState.Available(SessionSettingsSnapshot(
-            revision, value.name.ifBlank { "Agent #${binding.agentId}" },
-            value.configuration(), editable = true, canRenameSession = canRenameSession,
-        ))
+    private fun available(
+        revision: Long,
+        value: KodexAgentSettings,
+        liveAcpOptions: List<AcpConfigOption>,
+        unavailableReason: ExecutionUnavailableReason?,
+    ): SessionSettingsDataState.Available {
+        val resolvedEnvId = value.environmentId.ifBlank {
+            binding.initialWorkspace?.environmentId?.ifBlank { "default" } ?: "default"
+        }
+        val normalizedSettings = if (value.environmentId.isBlank()) value.copy(environmentId = resolvedEnvId) else value
+        return SessionSettingsDataState.Available(
+            SessionSettingsSnapshot(
+                revision = revision,
+                sessionName = value.name.ifBlank { "Agent #${binding.agentId}" },
+                settings = normalizedSettings,
+                editable = true,
+                canRenameSession = canRenameSession,
+                unavailableReason = unavailableReason,
+                liveAcpConfigOptions = liveAcpOptions,
+            ),
+        )
     }
 
     private fun checkOwner() {
@@ -85,45 +134,82 @@ public actual class RpcSessionSettingsSource private constructor(
         check(isCurrent()) { "The settings target expired." }
     }
 
-    actual override suspend fun tryUpdateConfiguration(
+    actual override suspend fun tryUpdateSettings(
         expectedRevision: Long,
-        configuration: SessionSettingsConfiguration,
+        settings: KodexAgentSettings,
     ): Boolean = lock.withLock {
         if (!isCurrent()) return false
         val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false
         if (expected.revision != expectedRevision) return false
-        val original = expected.configuration
-        fun select(value: SessionSettingsConfiguration): List<Any?> = buildList {
-            if (original.model != configuration.model) add(value.model)
-            if (original.workingDirectory != configuration.workingDirectory) add(value.workingDirectory)
-            if (original.reasoningEffort != configuration.reasoningEffort) add(value.reasoningEffort)
-            if (original.serviceTier != configuration.serviceTier) add(value.serviceTier)
-            if (original.requestUserInputMode != configuration.requestUserInputMode) add(value.requestUserInputMode)
+        val original = expected.settings
+        fun select(value: KodexAgentSettings): List<Any?> = buildList {
+            if (original.autoCompactionTokenLimit != settings.autoCompactionTokenLimit) {
+                add(value.autoCompactionTokenLimit)
+            }
+            if (original.requestUserInputMode != settings.requestUserInputMode) {
+                add(value.requestUserInputMode)
+            }
         }
         binding.settings.editField(
-            select(original), { select(it.configuration()) },
-            { current -> current.withConfiguration(current.configuration().copy(
-                model = if (original.model != configuration.model) configuration.model else current.model,
-                workingDirectory = if (original.workingDirectory != configuration.workingDirectory)
-                    configuration.workingDirectory else current.cwd,
-                reasoningEffort = if (original.reasoningEffort != configuration.reasoningEffort)
-                    configuration.reasoningEffort else current.reasoning.effort,
-                serviceTier = if (original.serviceTier != configuration.serviceTier)
-                    configuration.serviceTier else current.serviceTier,
-                requestUserInputMode = if (original.requestUserInputMode != configuration.requestUserInputMode)
-                    configuration.requestUserInputMode else current.requestUserInputMode,
-            )) }, ::checkOwner,
+            select(original),
+            ::select,
+            { current ->
+                current.copy(
+                    autoCompactionTokenLimit = if (original.autoCompactionTokenLimit != settings.autoCompactionTokenLimit) {
+                        settings.autoCompactionTokenLimit
+                    } else {
+                        current.autoCompactionTokenLimit
+                    },
+                    requestUserInputMode = if (original.requestUserInputMode != settings.requestUserInputMode) {
+                        settings.requestUserInputMode
+                    } else {
+                        current.requestUserInputMode
+                    },
+                )
+            },
+            ::checkOwner,
         )
+    }
+
+    actual override suspend fun tryReconfigureExecution(
+        expectedRevision: Long,
+        request: ReconfigureAgentExecutionRequest,
+    ): ReconfigureAgentExecutionResult = lock.withLock {
+        if (!isCurrent()) {
+            return ReconfigureAgentExecutionResult.Rejected(
+                ReconfigureAgentExecutionRejection.BaselineMismatch,
+                "The settings target is no longer active.",
+            )
+        }
+        val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot
+            ?: return ReconfigureAgentExecutionResult.Rejected(
+                ReconfigureAgentExecutionRejection.BaselineMismatch,
+                "The settings target is unavailable.",
+            )
+        if (expected.revision != expectedRevision) {
+            return ReconfigureAgentExecutionResult.Rejected(
+                ReconfigureAgentExecutionRejection.BaselineMismatch,
+                "Session settings changed before reconfiguration.",
+            )
+        }
+        checkOwner()
+        val enriched = if (request.expectNonce == null) {
+            request.copy(expectNonce = binding.storage.cacheNonce.value.toString())
+        } else {
+            request
+        }
+        binding.reconfigureExecution(enriched)
     }
 
     actual override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = lock.withLock {
         if (!canRenameSession || !isCurrent()) return false
-        require(sessionName.isNotBlank())
+        val trimmed = sessionName.trim()
+        require(trimmed.isNotBlank())
         val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false
         if (expected.revision != expectedRevision) return false
-        binding.settings.editField(
-            expected.sessionName, { it.name }, { it.copy(name = sessionName) }, ::checkOwner,
-        )
+        checkOwner()
+        binding.renameSession(trimmed)
+        true
     }
 
     actual override fun close() {
@@ -132,12 +218,17 @@ public actual class RpcSessionSettingsSource private constructor(
     }
 }
 
-internal fun KodexAgentSettings.configuration(): SessionSettingsConfiguration = SessionSettingsConfiguration(
-    model, cwd, reasoning.effort, serviceTier, requestUserInputMode,
-)
+private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
-internal fun KodexAgentSettings.withConfiguration(value: SessionSettingsConfiguration): KodexAgentSettings = copy(
-    model = value.model, cwd = value.workingDirectory,
-    reasoning = reasoning.copy(effort = value.reasoningEffort),
-    serviceTier = value.serviceTier, requestUserInputMode = value.requestUserInputMode,
+private fun SessionSettingsSnapshot.revisionKey(): List<Any?> = listOf(
+    sessionName,
+    editable,
+    canRenameSession,
+    unavailableReason,
+    liveAcpConfigOptions,
+    settings.environmentId,
+    settings.cwd,
+    settings.runner,
+    settings.autoCompactionTokenLimit,
+    settings.requestUserInputMode,
 )

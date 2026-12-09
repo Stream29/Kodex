@@ -1,17 +1,16 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
-import io.github.stream29.kodex.acp.contract.AcpSessionStreamEvent
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
-import io.github.stream29.kodex.rpc.contract.http.AcpBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.OutputPresentation
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.jetty.jakarta.Jetty
@@ -50,15 +49,15 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-internal const val localModels = "/api/models/changes"
-internal const val localUnary = "/api/models"
+internal const val localModels = "/api/providers/catalogs/changes"
+internal const val localUnary = "/api/providers/catalogs"
 internal const val localState = "/api/agents/37/state/changes"
 internal val localAgentText = "/api/agents/37/outputs/$FixtureNonce/parts/${FixtureTextKey.value}?offset=0"
-internal const val localAcp = "/api/acp/sessions/37/events/stream?afterSeq=-1"
-internal const val localAcpText = "/api/acp/text/AAAAAAAAAAAAAAAAAAAAAA/follow"
+internal const val localSchedules = "/api/schedules/changes"
+internal const val localFiniteAsk = "/api/agents/37/asks/1/await"
 internal const val localSidebar = "/api/session-groups/changes"
 internal const val localGroup = "/api/session-groups/entries/changes"
-internal const val localAcpCatalog = "/api/acp/catalog/changes"
+internal const val localUnifiedCatalog = "/api/session-catalog/changes"
 
 internal class LocalBusinessSseFixture(
     val subscriptions: CloudBusinessSubscriptions,
@@ -89,15 +88,20 @@ internal class LocalBusinessSseFixture(
     }
 
     fun register(routes: CloudBusinessRoutes) = with(routes) {
-        unary(GlobalBusinessRoutes.getModels) { _, _ -> emptyList() }
-        stream(GlobalBusinessRoutes.getModelsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
+        unary(GlobalBusinessRoutes.getProviderCatalogs) { _, _ -> emptyList() }
+        stream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
         stream(GlobalBusinessRoutes.getSessionGroupsNonceFlow) { _, _ -> tick }
         stream(GlobalBusinessRoutes.getSessionGroupNonceFlow) { _, _ -> tick }
-        stream(AcpBusinessRoutes.streamCatalogNonce) { _, _ -> tick }
-        stream(AcpBusinessRoutes.streamSession) { _, _ ->
-            flow { tick.collect { emit(AcpSessionStreamEvent.StateChanged(AcpSessionStateValue.Idle, true, it.toInt(), 0)) } }
+        stream(GlobalBusinessRoutes.unifiedSessionCatalogNonce) { _, _ -> tick }
+        stream(GlobalBusinessRoutes.getSchedulesFlow) { _, _ ->
+            flow { tick.collect { emit(emptyList()) } }
         }
-        stream(AcpBusinessRoutes.followText) { _, _ -> flow { emit("a中🙂"); emit("\r\n终") } }
+        stream(AgentBusinessRoutes.awaitAskUserAnswer) { _, _ ->
+            flow {
+                emit(RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("a中🙂")))))
+                emit(RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("\r\n终")))))
+            }
+        }
         stream(AgentBusinessRoutes.followText) { _, _ ->
             flow { tick.collect { emit("输出 $it 🙂") } }
         }

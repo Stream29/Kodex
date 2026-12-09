@@ -7,3 +7,9 @@ public expect fun createRuntimeConfigurationViewModel(
     dependencies: RuntimeConfigurationDependencies,
     ownerScope: CoroutineScope,
 ): RuntimeConfigurationViewModel
+
+/** Creates a local joint Target + Environment + Working Directory picker bound to [ownerScope]. */
+public expect fun createExecutionTargetPickerViewModel(
+    dependencies: ExecutionTargetPickerDependencies,
+    ownerScope: CoroutineScope,
+): ExecutionTargetPickerViewModel

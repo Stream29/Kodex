@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
-import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -31,29 +30,6 @@ public data class PendingInvalidToolCall(
             is PendingInvalidToolInvocation.Function -> invalidInvocation.namespace
             is PendingInvalidToolInvocation.Custom -> invalidInvocation.namespace
         }
-
-    override fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
-        listOf(
-            when (val invalidInvocation = invocation) {
-                is PendingInvalidToolInvocation.Function ->
-                    ResponseItem.FunctionCall(
-                        id = itemId,
-                        callId = callId,
-                        name = invalidInvocation.name,
-                        namespace = invalidInvocation.namespace,
-                        arguments = invalidInvocation.arguments,
-                    )
-
-                is PendingInvalidToolInvocation.Custom ->
-                    ResponseItem.CustomToolCall(
-                        id = itemId,
-                        callId = callId,
-                        name = invalidInvocation.name,
-                        namespace = invalidInvocation.namespace,
-                        input = invalidInvocation.input,
-                    )
-            },
-        )
 }
 
 /**

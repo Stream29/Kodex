@@ -1,14 +1,12 @@
 package io.github.stream29.kodex.tool.plan
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTextTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.appendPlanUpdate
-import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.typedTool
-import kotlinx.serialization.json.Json
 
 /**
  * Creates the ordinary `update_plan` tool bound to this Agent.
@@ -26,22 +24,18 @@ public fun KodexAgentState.updatePlanTool(): Tool =
             callId = pending.callId,
             itemId = pending.itemId,
             arguments = pending.arguments,
+            result = StablePlanUpdateResult.Success,
         )
         try {
             appendPlanUpdate(completed)
             completed
         } catch (error: IllegalArgumentException) {
             val message = error.message ?: "update_plan failed"
-            StableTextTool(
+            StablePlanUpdate(
                 callId = pending.callId,
                 itemId = pending.itemId,
-                name = PlanTools.Name,
-                arguments = Json.encodeToJsonElement(
-                    UpdatePlanArgs.serializer(),
-                    pending.arguments,
-                ),
-                result = message,
-                success = false,
+                arguments = pending.arguments,
+                result = StablePlanUpdateResult.Failure(message),
             )
         }
     }

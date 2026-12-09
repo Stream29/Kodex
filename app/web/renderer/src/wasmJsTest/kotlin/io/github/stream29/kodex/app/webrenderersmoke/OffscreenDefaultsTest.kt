@@ -14,6 +14,7 @@ import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
+import kotlin.time.Instant
 
 val offscreenDefaultsTest by testSuite {
     test("four defaults menus preserve canonical choices and typed baselines without optimistic state") { defaultsScene { ports, child ->
@@ -110,14 +111,27 @@ private suspend fun defaultsScene(block: suspend (DefaultsPorts, NewSessionSetti
 
 internal class DefaultsPorts : NewSessionDefaultsDependencies {
     override val defaults = MutableStateFlow(KodexNewSessionSettings(
-        OpenAiModelId("orphan"), ReasoningEffort.Custom("provider-effort"),
+        model = OpenAiModelId("orphan"), reasoningEffort = ReasoningEffort.Custom("provider-effort"),
     ))
-    override val models = MutableStateFlow(listOf(
-        ModelInfo(OpenAiModelId("catalog-a"), "A"), ModelInfo(OpenAiModelId("catalog-b"), "B"),
+    override val providerCatalogs = MutableStateFlow(listOf(
+        ProviderCatalogEntry(
+            provider = ProviderSummary(
+                id = "default-provider",
+                label = "Default",
+                protocol = ProviderProtocol.ChatGptOAuth,
+                capabilities = setOf(ProviderCapability.Llm),
+                compactionStrategy = ProviderCompactionStrategy.RemoteV2,
+                updatedAt = Instant.fromEpochMilliseconds(0),
+            ),
+            models = listOf(ModelInfo(OpenAiModelId("catalog-a"), "A"), ModelInfo(OpenAiModelId("catalog-b"), "B")),
+            catalogStatus = ModelCatalogStatus(ModelCatalogSource.BuiltIn, 2),
+        ),
     ))
     override val operationFailure = MutableStateFlow(false)
     val admissions = mutableListOf<Triple<String, String, String>>()
     var dismissals = 0
+    override fun admitProvider(expected: String?, requested: String?): Boolean =
+        admit("provider", expected.orEmpty(), requested.orEmpty())
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean =
         admit("model", expected.value, requested.value)
     override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort): Boolean =

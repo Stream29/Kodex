@@ -2,11 +2,11 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.wireKind
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
@@ -30,7 +30,7 @@ public fun JdbcTransaction.sessionCatalogGroup(rootAgentId: AgentId): SessionCat
         ?.let { row ->
             SessionCatalogGroup(
                 cwd = row[SessionsTable.cwd],
-                environmentId = checkNotNull(row[SessionsTable.environmentId]),
+                environmentId = row[SessionsTable.environmentId],
             )
         }
 
@@ -42,18 +42,24 @@ internal fun JdbcTransaction.appendSessionCatalog(
     environmentId: String? = null,
 ) {
     val updated = SessionsTable.update({ SessionsTable.rootAgentId eq rootAgentId }) {
-        if (environmentId != null) it[SessionsTable.environmentId] = environmentId
+        val resolvedEnv = environmentId ?: settings?.environmentId?.takeIf(String::isNotBlank)
+        if (resolvedEnv != null) it[SessionsTable.environmentId] = resolvedEnv
         if (commitIndex == 0) it[SessionsTable.createdAt] = timestamp
         it[SessionsTable.updatedAt] = timestamp
         if (settings != null) {
+            it[SessionsTable.runnerKind] = settings.runner.wireKind
+            it[SessionsTable.clientConfigId] = (settings.runner as? AgentRunnerSettings.Acp)?.clientConfigId
             it[SessionsTable.name] = settings.name
             it[SessionsTable.cwd] = settings.cwd
         }
     }
-    check(updated == 1) { "Missing environment binding for root agent $rootAgentId." }
+    check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
 }
 
-/** Rebuilds one existing root's session metadata inside an active Exposed transaction. */
+/**
+ * Rebuilds one existing root's derived session catalog columns from `agent_commits`
+ * inside an active Exposed transaction, without altering `archived` or `manually_renamed`.
+ */
 public fun JdbcTransaction.recomputeSessionCatalog(rootAgentId: AgentId) {
     val id = rootAgentId.value
     val exists = !SessionsTable
@@ -74,13 +80,8 @@ public fun JdbcTransaction.recomputeSessionCatalog(rootAgentId: AgentId) {
         .singleOrNull()
         ?.get(AgentCommitsTable.payloadJson)
 
-    val (name, cwd) = if (settingsPayload == null) {
-        null to null
-    } else {
-        val obj = OpenAiJsonCodec.parseToJsonElement(settingsPayload) as? JsonObject
-        val extractedName = (obj?.get("name") as? JsonPrimitive)?.contentOrNull ?: ""
-        val extractedCwd = (obj?.get("cwd") as? JsonPrimitive)?.contentOrNull ?: "."
-        extractedName to extractedCwd
+    val decodedSettings = settingsPayload?.let {
+        AgentCommitType.SettingsSnapshot.decodePayloadJson(it, OpenAiJsonCodec) as KodexAgentSettings
     }
 
     val createdAt = AgentCommitsTable
@@ -103,8 +104,18 @@ public fun JdbcTransaction.recomputeSessionCatalog(rootAgentId: AgentId) {
         ?.get(AgentCommitsTable.createdAt)
 
     SessionsTable.update({ SessionsTable.rootAgentId eq id }) {
-        it[SessionsTable.name] = name
-        it[SessionsTable.cwd] = cwd
+        if (decodedSettings != null) {
+            if (decodedSettings.environmentId.isNotBlank()) {
+                it[SessionsTable.environmentId] = decodedSettings.environmentId
+            }
+            it[SessionsTable.runnerKind] = decodedSettings.runner.wireKind
+            it[SessionsTable.clientConfigId] = (decodedSettings.runner as? AgentRunnerSettings.Acp)?.clientConfigId
+            it[SessionsTable.name] = decodedSettings.name
+            it[SessionsTable.cwd] = decodedSettings.cwd
+        } else {
+            it[SessionsTable.name] = null
+            it[SessionsTable.cwd] = null
+        }
         it[SessionsTable.createdAt] = createdAt
         it[SessionsTable.updatedAt] = updatedAt
     }
