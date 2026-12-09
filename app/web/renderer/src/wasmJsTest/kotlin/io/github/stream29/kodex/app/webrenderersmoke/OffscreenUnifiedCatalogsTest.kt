@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 
 val offscreenUnifiedCatalogsTest by testSuite {
     val builtIn = AgentId(31)
@@ -34,7 +35,7 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 unifiedFixtureEntry(acp, "Review pending", TaskSessionStatus.AwaitingReply, running = true, online = false, runnerKind = SessionRunnerKind.Acp),
                 unifiedFixtureEntry(builtIn, "Run build", TaskSessionStatus.Running, updatedMinutesAgo = 5),
                 unifiedFixtureEntry(AgentId(32), "Wait for build", TaskSessionStatus.AwaitingEvent),
-                unifiedFixtureEntry(AgentId(33), "Read notes", TaskSessionStatus.Idle),
+                unifiedFixtureEntry(AgentId(33), "Read notes", TaskSessionStatus.Idle, updatedMinutesAgo = 5),
                 unifiedFixtureEntry(AgentId(34), "Retired build", TaskSessionStatus.Idle, archived = true),
                 unifiedFixtureEntry(AgentId(35), "Daily build", TaskSessionStatus.Idle, scheduled = true),
                 unifiedFixtureEntry(AgentId(36), "Retired reminder", TaskSessionStatus.Idle,
@@ -55,12 +56,16 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 assertTrue(scene.hasText("ACP"))
                 assertFalse(scene.hasText("ACP: Review pending"))
                 val review = scene.text("Review pending").boundsInWindow
+                val runRowAllTexts = scene.nodes()
+                    .first { it.config.getOrNull(SemanticsProperties.TestTag) == "session-catalog-row-$builtIn" }
+                    .collectDescendantTexts()
+                assertFalse("5m" in runRowAllTexts, "Running row must hide relative updated time: $runRowAllTexts")
                 val time = scene.text("5m").boundsInWindow
                 assertTrue(scene.nodes().any {
                     it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo) == ProgressBarRangeInfo.Indeterminate &&
                         it.boundsInWindow.right <= review.left && it.boundsInWindow.center.y in review.top..review.bottom
                 })
-                assertTrue(time.left > scene.text("Run build").boundsInWindow.left)
+                assertTrue(time.left > scene.text("Read notes").boundsInWindow.left)
                 assertTrue(review.top < scene.text("Run build").boundsInWindow.top)
                 if (tasks) {
                     val headings = scene.nodes().filter { it.config.getOrNull(SemanticsProperties.Heading) != null }
@@ -239,6 +244,111 @@ val offscreenUnifiedCatalogsTest by testSuite {
             }
         }
     }
+
+    for (tasks in listOf(false, true)) {
+        test("${if (tasks) "Tasks" else "Sessions"} hides row relative time while running, restores latest on stop, and preserves menu timestamps") {
+            offscreenTest {
+                val created = Clock.System.now() - 20.minutes
+                val runningBuiltIn = AgentId(61)
+                val awaitingAcp = AgentId(62)
+                val noTimestamp = AgentId(63)
+                val fixture = UnifiedCatalogFixture(
+                    listOf(
+                        unifiedFixtureEntry(
+                            runningBuiltIn, "Deploy service", TaskSessionStatus.Idle, running = false,
+                            updatedMinutesAgo = 8, createdAt = created,
+                        ),
+                        unifiedFixtureEntry(
+                            awaitingAcp, "ACP review", TaskSessionStatus.AwaitingReply, running = true,
+                            updatedMinutesAgo = 6, createdAt = created, runnerKind = SessionRunnerKind.Acp,
+                        ),
+                        unifiedFixtureEntry(
+                            noTimestamp, "Untimed idle", TaskSessionStatus.Idle, running = false,
+                            updatedMinutesAgo = null, createdAt = null,
+                        ),
+                    ),
+                )
+                val scope = CoroutineScope(currentCoroutineContext())
+                val groups = createSessionGroupsViewModel(scope, fixture, fixture)
+                val taskCatalog = createTasksCatalogViewModel(scope, fixture, fixture)
+                val scene = OffscreenScene.create(width = 220, height = 750) {
+                    if (tasks) ComposeTasksCatalog(taskCatalog, runningBuiltIn, 0.dp) { throw it }
+                    else SessionGroupsContent(
+                        groups,
+                        SessionGroupFocus(SessionGroupKey("fixture-host", "/work/project"), runningBuiltIn),
+                        rememberComposeSessionGroupsRenderer(),
+                        onFailure = { throw it },
+                    )
+                }
+                fun rowTexts(id: AgentId) = scene.nodes()
+                    .first { it.config.getOrNull(SemanticsProperties.TestTag) == "session-catalog-row-$id" }
+                    .collectDescendantTexts()
+                try {
+                    scene.settle(waitForIdle = false) {
+                        scene.hasText("Deploy service") && scene.hasText("ACP review") && scene.hasText("Untimed idle")
+                    }
+                    assertTrue("8m" in rowTexts(runningBuiltIn), "${rowTexts(runningBuiltIn)}")
+                    assertFalse("6m" in rowTexts(awaitingAcp), "${rowTexts(awaitingAcp)}")
+                    assertTrue("ACP" in rowTexts(awaitingAcp), "${rowTexts(awaitingAcp)}")
+                    assertTrue(rowTexts(noTimestamp).none { it.endsWith("m") || it == "Now" }, "${rowTexts(noTimestamp)}")
+
+                    // Running session's context menu still exposes both Created at and Updated at.
+                    scene.contextText("ACP review")
+                    scene.settle(waitForIdle = false) { scene.hasText("Rename") }
+                    assertTrue(
+                        scene.nodes().any {
+                            it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text.startsWith("Created at: ") }
+                        },
+                    )
+                    assertTrue(
+                        scene.nodes().any {
+                            it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text.startsWith("Updated at: ") }
+                        },
+                    )
+                    scene.click("Rename")
+                    scene.settle(waitForIdle = false) { !scene.hasText("Rename") }
+
+                    // Built-in starts running -> hides 8m; ACP stops while still AwaitingReply -> shows latest 2m.
+                    fixture.entries = listOf(
+                        unifiedFixtureEntry(
+                            runningBuiltIn, "Deploy service", TaskSessionStatus.Running, running = true,
+                            updatedMinutesAgo = 8, createdAt = created,
+                        ),
+                        unifiedFixtureEntry(
+                            awaitingAcp, "ACP review", TaskSessionStatus.AwaitingReply, running = false,
+                            updatedMinutesAgo = 2, createdAt = created, runnerKind = SessionRunnerKind.Acp,
+                        ),
+                        unifiedFixtureEntry(
+                            noTimestamp, "Untimed idle", TaskSessionStatus.Idle, running = false,
+                            updatedMinutesAgo = null, createdAt = null,
+                        ),
+                    )
+                    fixture.bumpNonce()
+                    scene.settle(waitForIdle = false) {
+                        "8m" !in rowTexts(runningBuiltIn) && "2m" in rowTexts(awaitingAcp)
+                    }
+
+                    // Built-in finishes with newer timestamp (1m ago) -> restores 1m.
+                    fixture.entries = fixture.entries.map {
+                        if (it.rootAgentId == runningBuiltIn) {
+                            unifiedFixtureEntry(
+                                runningBuiltIn, "Deploy service", TaskSessionStatus.Idle, running = false,
+                                updatedMinutesAgo = 1, createdAt = created,
+                            )
+                        } else {
+                            it
+                        }
+                    }
+                    fixture.bumpNonce()
+                    scene.settle(waitForIdle = false) { "1m" in rowTexts(runningBuiltIn) }
+                } finally {
+                    scene.close()
+                    groups.close()
+                    taskCatalog.close()
+                }
+            }
+        }
+    }
 }
 
 internal suspend fun OffscreenScene.toggleCatalogFilter(panel: String, label: String) {
@@ -255,9 +365,10 @@ internal fun OffscreenScene.descriptionNode(label: String) = nodes().first {
 internal fun unifiedFixtureEntry(
     rootAgentId: AgentId, title: String, status: TaskSessionStatus = TaskSessionStatus.Idle,
     running: Boolean = status == TaskSessionStatus.Running, online: Boolean = true,
-    archived: Boolean = false, scheduled: Boolean = false, updatedMinutesAgo: Int = 0,
+    archived: Boolean = false, scheduled: Boolean = false, updatedMinutesAgo: Int? = 0,
     environmentId: String = "fixture-host", cwd: String = "/work/project",
     runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
+    createdAt: Instant? = null,
 ) = UnifiedSessionEntry(
     rootAgentId = rootAgentId,
     runnerKind = runnerKind,
@@ -271,11 +382,11 @@ internal fun unifiedFixtureEntry(
     awaitingEvent = status == TaskSessionStatus.AwaitingEvent,
     taskStatus = status,
     environmentOnline = online,
-    createdAt = null,
-    updatedAt = Clock.System.now() - updatedMinutesAgo.minutes,
+    createdAt = createdAt,
+    updatedAt = updatedMinutesAgo?.let { Clock.System.now() - it.minutes },
 )
 
-internal class UnifiedCatalogFixture(private val entries: List<UnifiedSessionEntry>) : SessionGroupReads, SessionGroupActions {
+internal class UnifiedCatalogFixture(var entries: List<UnifiedSessionEntry>) : SessionGroupReads, SessionGroupActions {
     override val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
     val opened = mutableListOf<AgentId>()
     val renamed = mutableListOf<AgentId>()
@@ -286,7 +397,7 @@ internal class UnifiedCatalogFixture(private val entries: List<UnifiedSessionEnt
     fun bumpNonce() { nonce.value += 1 }
     override fun unifiedSessionCatalogNonce() = nonce
     override suspend fun listSessionGroups() = entries.groupBy { it.environmentId to it.cwd }.map { (key, rows) ->
-        UnifiedSessionGroupSummary(key.first, key.second, rows.maxOfOrNull { it.updatedAt!! }, rows.any { it.running },
+        UnifiedSessionGroupSummary(key.first, key.second, rows.mapNotNull { it.updatedAt }.maxOrNull(), rows.any { it.running },
             rows.any { !it.archived && !it.hasSchedule }, rows.any { it.archived && !it.hasSchedule },
             rows.any { !it.archived && it.hasSchedule }, rows.any { it.archived && it.hasSchedule })
     }

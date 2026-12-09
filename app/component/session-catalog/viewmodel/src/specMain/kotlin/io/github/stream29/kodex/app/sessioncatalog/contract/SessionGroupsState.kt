@@ -41,6 +41,8 @@ public data class SessionCatalogRow(
     /** For display only. Actions and keys must use [rootAgentId]. */
     public val displayId: Int get() = rootAgentId.value
     public val title: String get() = name?.takeIf { it.isNotBlank() } ?: "Session $displayId"
+    /** Row-only display projection: hides relative updated time while the session is running. */
+    public val visibleUpdatedAt: Instant? get() = if (running) null else updatedAt
 }
 
 public data class SessionGroupFocus(public val key: SessionGroupKey?, public val rootAgentId: AgentId)

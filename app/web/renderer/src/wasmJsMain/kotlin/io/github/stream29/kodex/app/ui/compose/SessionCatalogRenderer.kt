@@ -159,7 +159,7 @@ internal fun CatalogRow(
     taskStatus: TaskSessionStatus?,
     onMenu: (SessionCatalogMenuOrigin) -> Unit,
 ) {
-    val time = entry.updatedAt?.let { sidebarRelativeTime(it, Clock.System.now()) }
+    val time = entry.visibleUpdatedAt?.let { sidebarRelativeTime(it, Clock.System.now()) }
     val awaitingEvent = taskStatus == TaskSessionStatus.AwaitingEvent
     val isAcp = entry.runnerKind == SessionRunnerKind.Acp
     SidebarMenuRow(

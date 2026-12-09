@@ -113,4 +113,43 @@ val sessionCatalogContractTest by testSuite {
         )
         assertEquals(emptyList(), json.decodeFromString(listSerializer, "[]"))
     }
+
+    test("sessionCatalogRowVisibleUpdatedAtHidesTimeOnlyWhileRunningAndPreservesRawTimestamp") {
+        val updatedAt = Instant.parse("2026-12-09T10:00:00Z")
+        val createdAt = Instant.parse("2026-12-09T09:00:00Z")
+        for (runner in SessionRunnerKind.entries) {
+            for (hasPendingAsk in listOf(false, true)) {
+                for (archived in listOf(false, true)) {
+                    for (offline in listOf(false, true)) {
+                        val idleWithTime = SessionCatalogRow(
+                            rootAgentId = AgentId(10),
+                            name = "Work",
+                            cwd = "/repo",
+                            environmentId = "macbook",
+                            archived = archived,
+                            hasSchedule = false,
+                            running = false,
+                            hasPendingAsk = hasPendingAsk,
+                            offline = offline,
+                            updatedAt = updatedAt,
+                            createdAt = createdAt,
+                            runnerKind = runner,
+                        )
+                        assertEquals(updatedAt, idleWithTime.visibleUpdatedAt)
+                        assertEquals(updatedAt, idleWithTime.updatedAt)
+
+                        val runningWithTime = idleWithTime.copy(running = true)
+                        assertNull(runningWithTime.visibleUpdatedAt)
+                        assertEquals(updatedAt, runningWithTime.updatedAt)
+
+                        val idleWithoutTime = idleWithTime.copy(updatedAt = null)
+                        assertNull(idleWithoutTime.visibleUpdatedAt)
+
+                        val runningWithoutTime = idleWithTime.copy(running = true, updatedAt = null)
+                        assertNull(runningWithoutTime.visibleUpdatedAt)
+                    }
+                }
+            }
+        }
+    }
 }

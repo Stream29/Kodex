@@ -7,6 +7,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
 import kotlin.test.*
+import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 val unifiedCatalogViewModelTest by testSuite {
@@ -205,6 +206,64 @@ val unifiedCatalogViewModelTest by testSuite {
                 vm.toggleEnvironment(runningMacKey)
                 runCurrent()
                 assertTrue(vm.state.value.isEnvironmentExpanded(runningMacKey))
+            }
+        }
+    }
+
+    test("running transitions hide and restore visibleUpdatedAt on reload while keeping raw updatedAt and order") {
+        runTest {
+            val t1 = Instant.parse("2026-12-09T10:00:00Z")
+            val t2 = Instant.parse("2026-12-09T10:05:00Z")
+            val reads = CatalogReads()
+            reads.entries = listOf(
+                entry(BuiltIn, "/default", TaskSessionStatus.Idle).copy(running = false, updatedAt = t1),
+                entry(Acp, "/default", TaskSessionStatus.AwaitingReply, runnerKind = SessionRunnerKind.Acp, clientConfigId = "client-1")
+                    .copy(running = true, hasPendingAsk = true, updatedAt = t1),
+            )
+            val key = SessionGroupKey("env", "/default")
+            createSessionGroupsViewModel(backgroundScope, reads, RecordingActions()).use { sessions ->
+                createTasksCatalogViewModel(backgroundScope, reads, RecordingActions()).use { tasks ->
+                    backgroundScope.launch { sessions.observeGroups(flowOf(null)) { throw it } }
+                    backgroundScope.launch { tasks.observeTasks { throw it } }
+                    runCurrent()
+
+                    fun sessionRow(id: AgentId) = sessions.state.value.visibleEntries(key).single { it.rootAgentId == id }
+                    fun taskRow(id: AgentId) = tasks.state.value.groups.orEmpty().flatMap { it.rows }.single { it.rootAgentId == id }
+
+                    assertEquals(t1, sessionRow(BuiltIn).visibleUpdatedAt)
+                    assertEquals(t1, taskRow(BuiltIn).visibleUpdatedAt)
+                    // AwaitingReply with running=true still hides visibleUpdatedAt while keeping raw updatedAt.
+                    assertNull(sessionRow(Acp).visibleUpdatedAt)
+                    assertNull(taskRow(Acp).visibleUpdatedAt)
+                    assertEquals(t1, sessionRow(Acp).updatedAt)
+                    assertEquals(t1, taskRow(Acp).updatedAt)
+
+                    // BuiltIn starts running; Acp stops running while still AwaitingReply (updatedAt advances to t2).
+                    reads.entries = listOf(
+                        entry(BuiltIn, "/default", TaskSessionStatus.Running).copy(running = true, updatedAt = t1),
+                        entry(Acp, "/default", TaskSessionStatus.AwaitingReply, runnerKind = SessionRunnerKind.Acp, clientConfigId = "client-1")
+                            .copy(running = false, hasPendingAsk = true, updatedAt = t2),
+                    )
+                    reads.signal.value++
+                    runCurrent()
+
+                    assertEquals(listOf(BuiltIn, Acp), sessions.state.value.visibleEntries(key).map { it.rootAgentId })
+                    assertNull(sessionRow(BuiltIn).visibleUpdatedAt)
+                    assertNull(taskRow(BuiltIn).visibleUpdatedAt)
+                    assertEquals(t1, sessionRow(BuiltIn).updatedAt)
+                    assertEquals(t2, sessionRow(Acp).visibleUpdatedAt)
+                    assertEquals(t2, taskRow(Acp).visibleUpdatedAt)
+
+                    // BuiltIn stops with latest timestamp t2 -> restores visibleUpdatedAt to t2.
+                    reads.entries = reads.entries.map {
+                        if (it.rootAgentId == BuiltIn) it.copy(running = false, taskStatus = TaskSessionStatus.Idle, updatedAt = t2) else it
+                    }
+                    reads.signal.value++
+                    runCurrent()
+
+                    assertEquals(t2, sessionRow(BuiltIn).visibleUpdatedAt)
+                    assertEquals(t2, taskRow(BuiltIn).visibleUpdatedAt)
+                }
             }
         }
     }

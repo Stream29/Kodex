@@ -19,6 +19,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
 
 val unifiedSessionCatalogTuiTest by testSuite {
     for (tasks in listOf(false, true)) {
@@ -42,6 +44,9 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     assertTrue("[ACP]" in first, first)
                     val reply = first.lines().first { "Review" in it }
                     assertTrue(Regex("[⠋-⠿]Review \\(Offline\\)").containsMatchIn(reply), first)
+                    assertFalse("5m ago" in reply, reply)
+                    val localLine = first.lines().first { "Local draft" in it }
+                    assertTrue("5m ago" in localLine, localLine)
                     if (tasks) {
                         val headings = listOf("Awaiting reply", "Running", "Awaiting event", "Idle")
                         assertEquals(headings, first.lines().map(String::trim).filter { it in headings })
@@ -86,11 +91,16 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     screen { actions.opened.size == 2 }
                     assertEquals(listOf(reads.review.rootAgentId, reads.local.rootAgentId), actions.opened)
 
-                    suspend fun rowAction(title: String, expectedIndex: Int, label: String) {
+                    suspend fun rowAction(title: String, expectedIndex: Int, label: String, expectMenuDates: Boolean = false) {
                         click(screen { title in it }, title, MouseEvent.Button.Right)
-                        click(screen { "Index: $expectedIndex" in it && "Rename" in it }, label)
+                        val menu = screen { "Index: $expectedIndex" in it && "Rename" in it }
+                        if (expectMenuDates) {
+                            assertTrue("Created at:" in menu, menu)
+                            assertTrue("Updated at:" in menu, menu)
+                        }
+                        click(menu, label)
                     }
-                    rowAction("Review", 8, "Rename")
+                    rowAction("Review", 8, "Rename", expectMenuDates = true)
                     screen { actions.renamed.isNotEmpty() && "Rename" !in it }
                     rowAction("Review", 8, "Archive")
                     screen { actions.archived.isNotEmpty() && "Rename" !in it }
@@ -111,9 +121,12 @@ val unifiedSessionCatalogTuiTest by testSuite {
 private class SidebarReads : SessionGroupReads {
     override val environments = MutableStateFlow(emptyList<EnvironmentDescriptor>())
     private val nonce = MutableStateFlow(0L)
-    val local = entry(AgentId(4), "Local draft")
+    private val fiveMinutesAgo = Clock.System.now() - 5.minutes
+    private val tenMinutesAgo = Clock.System.now() - 10.minutes
+    val local = entry(AgentId(4), "Local draft").copy(createdAt = tenMinutesAgo, updatedAt = fiveMinutesAgo)
     val review = entry(AgentId(8), "Review", runnerKind = SessionRunnerKind.Acp).copy(
         running = true, hasPendingAsk = true, environmentOnline = false, taskStatus = TaskSessionStatus.AwaitingReply,
+        createdAt = tenMinutesAgo, updatedAt = fiveMinutesAgo,
     )
     private val rows = listOf(
         review, local,

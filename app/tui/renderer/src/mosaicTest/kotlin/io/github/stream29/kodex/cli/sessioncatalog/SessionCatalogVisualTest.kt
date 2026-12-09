@@ -34,12 +34,17 @@ val sessionCatalogVisualTest by testSuite {
             AgentId(7), "中🙂abcdefghijklmnop",
             updatedAt = Instant.parse("2026-09-28T10:25:00Z"), running = true,
         )
-        val label = running.sessionBrowserLabel(18, now, "⠹")
-        assertTrue(label.text.startsWith("⠹"), label.text)
-        assertTrue(label.text.endsWith(" 5m ago"), label.text)
-        assertEquals(18, label.text.terminalCellWidth())
-        assertTrue(label.spanStyles.isNotEmpty())
+        val runningLabel = running.sessionBrowserLabel(18, now, "⠹")
+        assertTrue(runningLabel.text.startsWith("⠹"), runningLabel.text)
+        assertFalse("5m ago" in runningLabel.text, runningLabel.text)
+        assertEquals(18, runningLabel.text.terminalCellWidth())
         assertTrue(running.sessionBrowserLabel(3, now).text.terminalCellWidth() <= 3)
+
+        val stoppedLabel = running.copy(running = false).sessionBrowserLabel(18, now, "⠹")
+        assertFalse(stoppedLabel.text.startsWith("⠹"), stoppedLabel.text)
+        assertTrue(stoppedLabel.text.endsWith(" 5m ago"), stoppedLabel.text)
+        assertEquals(18, stoppedLabel.text.terminalCellWidth())
+        assertTrue(stoppedLabel.spanStyles.isNotEmpty())
         assertEquals("title now", catalogRow(AgentId(0), "title", updatedAt = now).sessionBrowserLabel(80, now).text)
         assertEquals(
             "Deploy [macbook] now",
@@ -55,6 +60,20 @@ val sessionCatalogVisualTest by testSuite {
             "Review [ACP]",
             catalogRow(AgentId(1), "Review", runnerKind = SessionRunnerKind.Acp)
                 .sessionBrowserLabel(80, now).text,
+        )
+        val runningAcpAwaitingReply = catalogRow(
+            AgentId(2), "Review", runnerKind = SessionRunnerKind.Acp,
+            running = true, updatedAt = Instant.parse("2026-09-28T10:25:00Z"),
+        ).copy(hasPendingAsk = true)
+        assertEquals("⠹Review [ACP]", runningAcpAwaitingReply.sessionBrowserLabel(80, now, "⠹").text)
+        assertEquals(
+            "Review [ACP] 5m ago",
+            runningAcpAwaitingReply.copy(running = false).sessionBrowserLabel(80, now, "⠹").text,
+        )
+        assertEquals(
+            "Review [ACP] 1m ago",
+            runningAcpAwaitingReply.copy(running = false, updatedAt = Instant.parse("2026-09-28T10:29:00Z"))
+                .sessionBrowserLabel(80, now, "⠹").text,
         )
     }
 

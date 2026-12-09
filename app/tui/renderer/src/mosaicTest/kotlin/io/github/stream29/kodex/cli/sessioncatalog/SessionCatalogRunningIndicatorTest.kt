@@ -34,8 +34,12 @@ val sessionCatalogRunningIndicatorTest by testSuite {
         assertEquals("Idle", activeIdle.sessionBrowserLabel(18, now, "⠋").text)
         val label = running.sessionBrowserLabel(18, now, "⠋").text
         assertTrue(label.startsWith("⠋"), label)
-        assertTrue(label.endsWith(" 5m ago"), label)
-        assertEquals(18, label.terminalCellWidth())
+        assertFalse("5m ago" in label, label)
+        assertEquals(17, label.terminalCellWidth())
+        val stoppedLabel = running.copy(running = false).sessionBrowserLabel(18, now, "⠋").text
+        assertFalse(stoppedLabel.startsWith("⠋"), stoppedLabel)
+        assertTrue(stoppedLabel.endsWith(" 5m ago"), stoppedLabel)
+        assertEquals(18, stoppedLabel.terminalCellWidth())
     }
 
     test("catalog row redraws spinner frames for a running entry") {

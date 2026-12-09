@@ -23,7 +23,7 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
     val title = if (running) runningFrame + label.visiblePathText() else label.visiblePathText()
     val acpPart = if (runnerKind == SessionRunnerKind.Acp) " [ACP]" else ""
     val envPart = environmentId.takeIf { showEnvironmentTag && it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-    val timePart = updatedAt?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
+    val timePart = visibleUpdatedAt?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
     val offlinePart = if (offline) " (Offline)" else ""
     val metadata = acpPart + envPart + timePart
     // Reserve room for the offline marker before optional metadata, never at the expense of the title.
