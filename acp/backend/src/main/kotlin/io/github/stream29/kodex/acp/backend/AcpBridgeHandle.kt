@@ -76,11 +76,10 @@ public class AcpBridgeHandle(
     private val agentId: AgentId?,
     private val configService: AcpClientConfigService,
     private val envProvider: AcpEnvironmentBridgeProvider,
-    injectKodexSystemPrompt: Boolean = true,
+    private val injectKodexSystemPrompt: Boolean = true,
+    private val loadAgentPath: suspend () -> List<Int> = { listOfNotNull(agentId?.value) },
 ) : AutoCloseable {
     private val mutex = Mutex()
-    private val systemPromptAppend: String? =
-        if (injectKodexSystemPrompt) renderAcpSystemPromptAppend() else null
 
     private class LiveAttachment(
         val environmentId: String,
@@ -144,6 +143,7 @@ public class AcpBridgeHandle(
 
         closeAttachmentLocked()
 
+        val systemPromptAppend = if (injectKodexSystemPrompt) renderAcpSystemPromptAppend(loadAgentPath()) else null
         val (generation, transport) = try {
             envProvider.openTransport(
                 environmentId = clientConfig.environmentId,

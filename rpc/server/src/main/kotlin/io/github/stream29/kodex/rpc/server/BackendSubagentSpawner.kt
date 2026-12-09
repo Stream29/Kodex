@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedExce
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
+import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -142,7 +143,7 @@ internal class BackendSubagentSpawner(
         lateinit var childOwner: KodexAgentSession
         lateinit var child: StoredAgent
         try {
-            parent.runtime.modify {
+            parent.runtime.withExecutionSettings { currentSettings ->
                 if (parent.runtime.agentId != parentId || parent.runtime.invocationId != request.source.invocationId ||
                     !parent.coroutineContext.job.isActive
                 ) {
@@ -152,7 +153,7 @@ internal class BackendSubagentSpawner(
                     ?.trim()
                     ?.takeIf(String::isNotEmpty)
                     ?: throw ParentEnvironmentMovedException(SubagentSpawnRejection.InvalidSource)
-                if (currentEnvId != sessionEnvId) {
+                if (currentEnvId != sessionEnvId || currentSettings.environmentId != parentSettings.environmentId) {
                     throw ParentEnvironmentMovedException(
                         if (expectedEnvName != null) SubagentSpawnRejection.EnvironmentNameMismatch else SubagentSpawnRejection.InvalidDirectory,
                     )
@@ -162,10 +163,10 @@ internal class BackendSubagentSpawner(
                 }
                 // Remember the allocation inside the closure even if the caller cancels on handoff.
                 child = withContext(NonCancellable) { allocate(parentId, parent).also { allocated = it } }
-                val instructions = subagentHierarchyInstructions(ancestry(child).map { it.value })
-                childOwner = checkNotNull(repository.openAgent(child.agentId))
-                childOwner.runtime.modify { state -> state.initialize(settings.copy(instructions = instructions, name = name)) }
             }
+            val instructions = subagentHierarchyInstructions(repository.getAgentAncestry(child).map { it.value })
+            childOwner = checkNotNull(repository.openAgent(child.agentId))
+            childOwner.runtime.modify { storage -> storage.initialize(settings.copy(instructions = instructions, name = name)) }
         } catch (moved: ParentEnvironmentMovedException) {
             return SubagentSpawnResult.Rejected(moved.rejection)
         } catch (_: AgentResumeNotAdmittedException) {
@@ -196,20 +197,6 @@ internal class BackendSubagentSpawner(
             return SubagentSpawnResult.Partial(child.rootAgentId, parentId, child.agentId, SubagentSpawnStage.Submit)
         }
         return SubagentSpawnResult.Created(child.rootAgentId, parentId, child.agentId)
-    }
-
-    private suspend fun ancestry(child: StoredAgent): List<AgentId> {
-        val childToRoot = mutableListOf(child.agentId)
-        val visited = mutableSetOf(child.agentId)
-        var parentId = child.parentAgentId
-        while (parentId != null) {
-            check(visited.add(parentId)) { "Cyclic Agent ancestry." }
-            val parent = checkNotNull(repository.getAgentRecord(parentId))
-            check(parent.rootAgentId == child.rootAgentId) { "Agent ancestry crossed a Session boundary." }
-            childToRoot += parentId
-            parentId = parent.parentAgentId
-        }
-        return childToRoot.asReversed()
     }
 
     private companion object {

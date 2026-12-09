@@ -38,6 +38,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpTool
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlEnvelope
@@ -93,6 +94,7 @@ public class AcpBridgeTurnDriver(
     injectKodexSystemPrompt: Boolean = true,
     private val onAutoTitleUpdate: suspend (String) -> Unit = {},
     private val clock: Clock = Clock.System,
+    loadAgentPath: suspend () -> List<Int> = { listOfNotNull(agentId?.value) },
 ) : AcpTurnDriver {
     private val handle = AcpBridgeHandle(
         scope = scope,
@@ -100,6 +102,7 @@ public class AcpBridgeTurnDriver(
         configService = configService,
         envProvider = envProvider,
         injectKodexSystemPrompt = injectKodexSystemPrompt,
+        loadAgentPath = loadAgentPath,
     )
     private val normalizedAskCalls = linkedSetOf<String>()
 
@@ -395,30 +398,57 @@ public class AcpBridgeTurnDriver(
                     val hasFinalText = messageBuf.isNotEmpty()
                     flushBuffers(finalMessage = true)
 
+                    val stopReason = result.stopReason
+                    val aborted = when {
+                        stopReason == "cancelled" -> StableTurnAborted(
+                            reason = TurnAbortReason.Cancelled,
+                            message = "ACP turn cancelled.",
+                            rawStopReason = stopReason,
+                        )
+                        !hasFinalText && !emittedFinalAssistant -> StableTurnAborted(
+                            reason = TurnAbortReason.NonMessageStop,
+                            message = "ACP turn stopped with reason: $stopReason",
+                            rawStopReason = stopReason,
+                        )
+                        else -> null
+                    }
+
                     val trailing = mutableListOf<AgentCommit>()
-                    if (effectiveUsage != null) {
+                    // agy reports per-prompt outputTokens, including thoughtTokens. Unlike
+                    // usage_update, this is a generation count, not context-window usage.
+                    val outputTokens = result.outputTokens
+                    val elapsedNanoseconds = result.elapsedNanoseconds
+                    val measuredResponse = if (isAgy && aborted == null && stopReason == "end_turn" &&
+                        outputTokens != null && elapsedNanoseconds != null
+                    ) {
+                        val previousMeta = if (effectiveUsage == null) {
+                            state.storage.getLlmRequestMetaAtOrNull(state.storage.latestIndex())
+                        } else {
+                            null
+                        }
+                        val contextTokens = effectiveUsage?.used ?: previousMeta?.totalTokens
+                        contextTokens?.let {
+                            LlmRequestMeta.Response(
+                                totalTokens = it,
+                                elapsedNanoseconds = elapsedNanoseconds,
+                                outputTokens = outputTokens,
+                                contextWindowTokens = effectiveUsage?.normalizedContextWindowTokens()
+                                    ?: previousMeta?.contextWindowTokens,
+                                timingScope = LlmRequestMeta.ResponseTimingScope.PromptTurn,
+                            )
+                        }
+                    } else {
+                        null
+                    }
+                    if (measuredResponse != null) {
+                        trailing += measuredResponse
+                    } else if (effectiveUsage != null) {
                         trailing += LlmRequestMeta.Usage(
                             totalTokens = effectiveUsage.used,
                             contextWindowTokens = effectiveUsage.normalizedContextWindowTokens(),
                         )
                     }
-                    val stopReason = result.stopReason
-                    when {
-                        stopReason == "cancelled" -> {
-                            trailing += StableTurnAborted(
-                                reason = TurnAbortReason.Cancelled,
-                                message = "ACP turn cancelled.",
-                                rawStopReason = stopReason,
-                            )
-                        }
-                        !hasFinalText && !emittedFinalAssistant -> {
-                            trailing += StableTurnAborted(
-                                reason = TurnAbortReason.NonMessageStop,
-                                message = "ACP turn stopped with reason: $stopReason",
-                                rawStopReason = stopReason,
-                            )
-                        }
-                    }
+                    if (aborted != null) trailing += aborted
                     if (trailing.isNotEmpty()) {
                         turnScope.commitInFlight(trailing)
                     }

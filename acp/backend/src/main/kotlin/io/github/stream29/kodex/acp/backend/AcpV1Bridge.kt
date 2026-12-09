@@ -77,6 +77,8 @@ public data class AcpV1PromptResult(
     public val stopReason: String,
     public val usage: AcpContextUsage?,
     public val rawResultJson: String,
+    public val outputTokens: Long? = null,
+    public val elapsedNanoseconds: Long? = null,
 )
 
 /** Incoming `session/update` notification emitted by `agy acp` v1. */
@@ -98,8 +100,20 @@ public class AcpV1Bridge(
     private val rpcTimeoutMs: Long = 30_000L,
     private val onSessionUpdate: (suspend (AcpV1SessionUpdate) -> Unit)? = null,
 ) : AutoCloseable {
+    private data class RpcResult(
+        val value: JsonObject,
+        val elapsedNanoseconds: Long?,
+    )
+
+    private class PendingRpcCall {
+        val response = CompletableDeferred<RpcResult>()
+
+        @Volatile
+        var sentAtNanos: Long? = null
+    }
+
     private val nextId = AtomicInteger(1)
-    private val pending = ConcurrentHashMap<Int, CompletableDeferred<JsonObject>>()
+    private val pending = ConcurrentHashMap<Int, PendingRpcCall>()
     private val initMutex = Mutex()
     private var systemPromptCapability: AcpSystemPromptCapability? = null
 
@@ -117,8 +131,8 @@ public class AcpV1Bridge(
             AcpBridgeLogger.debug(ex) { "AcpV1Bridge reader ended" }
         } finally {
             val closedError = IllegalStateException("ACP transport closed")
-            for ((_, deferred) in pending) {
-                deferred.completeExceptionally(closedError)
+            for ((_, call) in pending) {
+                call.response.completeExceptionally(closedError)
             }
             pending.clear()
         }
@@ -157,7 +171,7 @@ public class AcpV1Bridge(
                     },
                 )
             }
-            rpcCall("initialize", params).systemPromptCapability().also { systemPromptCapability = it }
+            rpcCall("initialize", params).value.systemPromptCapability().also { systemPromptCapability = it }
         }
 
     public suspend fun newSession(cwd: String, systemPromptAppend: String? = null): AcpV1SessionOpenResult {
@@ -165,7 +179,7 @@ public class AcpV1Bridge(
             put("cwd", cwd)
             put("mcpServers", buildJsonArray {})
         }
-        val result = rpcCall("session/new", withSystemPromptAppend(params, systemPromptAppend))
+        val result = rpcCall("session/new", withSystemPromptAppend(params, systemPromptAppend)).value
         val sid = result["sessionId"]?.jsonPrimitive?.content
             ?: error("ACP session/new returned no sessionId")
         return AcpV1SessionOpenResult(
@@ -177,6 +191,8 @@ public class AcpV1Bridge(
     /**
      * Restores an existing session without replaying history (`session/resume`),
      * falling back to `session/load` if needed (caller discards replayed chunks).
+     * Both requests use the negotiated append field unless a restore request rejects it
+     * with Invalid Params. The retry and any subsequent fallback then use base parameters.
      */
     public suspend fun resumeSession(
         externalSessionId: String,
@@ -190,13 +206,13 @@ public class AcpV1Bridge(
         }
         var request = withSystemPromptAppend(params, systemPromptAppend)
         suspend fun restore(method: String): JsonObject = try {
-            rpcCall(method, request)
+            rpcCall(method, request).value
         } catch (failure: AcpRpcException) {
             if (failure.code != InvalidParams || request == params) throw failure
             AcpBridgeLogger.warn { "ACP $method rejected the request with system prompt append; retrying without it." }
             // Do not reintroduce the rejected extension if this restore also needs session/load.
             request = params
-            rpcCall(method, request)
+            rpcCall(method, request).value
         }
         val result = try {
             restore("session/resume")
@@ -258,7 +274,7 @@ public class AcpV1Bridge(
             put("configId", configId)
             put("value", value)
         }
-        val result = rpcCall("session/set_config_option", params)
+        val result = rpcCall("session/set_config_option", params).value
         return parseConfigOptions(result["configOptions"] as? JsonArray)
     }
 
@@ -303,8 +319,9 @@ public class AcpV1Bridge(
             )
         }
         // Prompt turns can run for many minutes; no short RPC timeout on session/prompt.
-        val result = rpcCall("session/prompt", params, timeoutMs = null, transmit = transmit)
-        val stopReason = result["stopReason"]?.jsonPrimitive?.content ?: "end_turn"
+        val response = rpcCall("session/prompt", params, timeoutMs = null, transmit = transmit)
+        val result = response.value
+        val stopReason = (result["stopReason"] as? JsonPrimitive)?.content
         val usageObj = result["usage"] as? JsonObject
         val usage = usageObj?.let { u ->
             val used = u["totalTokens"]?.jsonPrimitive?.longOrNull
@@ -312,9 +329,14 @@ public class AcpV1Bridge(
             if (used != null) AcpContextUsage(used = used, size = 0L) else null
         }
         return AcpV1PromptResult(
-            stopReason = stopReason,
+            stopReason = stopReason ?: "end_turn",
             usage = usage,
             rawResultJson = AcpContractJson.encodeToString(JsonObject.serializer(), result),
+            outputTokens = (usageObj?.get("outputTokens") as? JsonPrimitive)
+                ?.takeUnless { it.isString }
+                ?.longOrNull
+                ?.takeIf { it >= 0 && stopReason == "end_turn" },
+            elapsedNanoseconds = response.elapsedNanoseconds,
         )
     }
 
@@ -344,10 +366,11 @@ public class AcpV1Bridge(
         params: JsonObject,
         timeoutMs: Long? = rpcTimeoutMs,
         transmit: suspend (send: suspend () -> Unit, awaitingResponse: () -> Boolean) -> Boolean = { send, _ -> send(); true },
-    ): JsonObject {
+    ): RpcResult {
         val id = nextId.getAndIncrement()
-        val deferred = CompletableDeferred<JsonObject>()
-        pending[id] = deferred
+        val call = PendingRpcCall()
+        val deferred = call.response
+        pending[id] = call
         val req = buildJsonObject {
             put("jsonrpc", "2.0")
             put("id", id)
@@ -356,8 +379,13 @@ public class AcpV1Bridge(
         }
         try {
             val line = AcpContractJson.encodeToString(JsonObject.serializer(), req)
-            if (!transmit({ transport.sendLine(line) }, { !deferred.isCompleted })) {
-                return buildJsonObject { put("stopReason", "cancelled") }
+            val send: suspend () -> Unit = {
+                // Start only when the session owner's send fence lets this RPC through.
+                call.sentAtNanos = System.nanoTime()
+                transport.sendLine(line)
+            }
+            if (!transmit(send) { !deferred.isCompleted }) {
+                return RpcResult(buildJsonObject { put("stopReason", "cancelled") }, null)
             }
             return if (timeoutMs != null) {
                 withTimeout(timeoutMs) { deferred.await() }
@@ -370,6 +398,7 @@ public class AcpV1Bridge(
     }
 
     private suspend fun handleIncomingLine(line: String) {
+        val receivedAtNanos = System.nanoTime()
         val obj = runCatching { AcpContractJson.parseToJsonElement(line).jsonObject }.getOrNull() ?: return
         val idElem = obj["id"] as? JsonPrimitive
         val method = (obj["method"] as? JsonPrimitive)?.content
@@ -401,7 +430,8 @@ public class AcpV1Bridge(
         // RPC response
         if (idElem != null && (obj.containsKey("result") || obj.containsKey("error"))) {
             val id = idElem.content.toIntOrNull() ?: return
-            val deferred = pending.remove(id) ?: return
+            val call = pending.remove(id) ?: return
+            val deferred = call.response
             val err = obj["error"] as? JsonObject
             if (err != null) {
                 val msg = (err["message"] as? JsonPrimitive)?.content ?: "ACP RPC error"
@@ -409,7 +439,10 @@ public class AcpV1Bridge(
                 deferred.completeExceptionally(AcpRpcException(code, msg))
             } else {
                 val resultObj = (obj["result"] as? JsonObject) ?: JsonObject(emptyMap())
-                deferred.complete(resultObj)
+                val elapsedNanoseconds = call.sentAtNanos
+                    ?.let { receivedAtNanos - it }
+                    ?.takeIf { it in 1L until Long.MAX_VALUE }
+                deferred.complete(RpcResult(resultObj, elapsedNanoseconds))
             }
             return
         }

@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
+import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -94,7 +95,10 @@ public suspend fun createPostgresBackendPersistence(
     val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments)
     val effectiveDependencies = activeBridge.wrapDependencies(
         dependencies, acpClientConfigService, acpEnvironments, injectKodexSystemPromptForAcp,
-    )
+    ) { agentId ->
+        val agent = checkNotNull(sessions.getAgentRecord(agentId)) { "Missing ACP agent $agentId." }
+        sessions.getAgentAncestry(agent).map { it.value }
+    }
     lateinit var schedules: PostgresScheduleRepository
     sessions = try {
         persistenceScope.PostgresKodexSessionRepository(

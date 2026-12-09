@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -198,6 +199,12 @@ public interface KodexAgentState : CoroutineScope {
     public suspend fun <T> modify(
         block: suspend (MutableKodexAgentStorage) -> T,
     ): T
+
+    /** Keeps execution settings fixed against local writes while [block] runs in a stable or streaming state. */
+    public suspend fun <T> withExecutionSettings(block: suspend (KodexAgentSettings) -> T): T
+
+    /** Appends the delegation's history anchor without changing the current conversation phase. */
+    public suspend fun recordSubagentCreation(event: StableSubagentCreatedEvent)
 
     /**
      * Generic streaming turn primitive shared by both `ResponsesTurnDriver` and `AcpBridgeTurnDriver`.

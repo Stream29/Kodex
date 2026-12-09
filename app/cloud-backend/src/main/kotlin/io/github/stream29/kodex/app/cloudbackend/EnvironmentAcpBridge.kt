@@ -11,6 +11,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.tool.unifiedexec.KodexInvocationIdEnvironmentVariable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -118,6 +119,7 @@ internal class HubAcpEnvironmentBridgeProvider(
                 }
                 mapOf(
                     "KODEX_AGENT_ID" to id.value.toString(),
+                    KodexInvocationIdEnvironmentVariable to invocationId.orEmpty(),
                     "KODEX_BACKEND_URL" to backendUrl,
                     "KODEX_BACKEND_TOKEN" to scopedToken,
                 )

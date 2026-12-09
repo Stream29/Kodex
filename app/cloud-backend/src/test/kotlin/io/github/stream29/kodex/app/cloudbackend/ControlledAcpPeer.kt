@@ -39,7 +39,10 @@ import java.io.File
 import kotlin.test.assertTrue
 
 /** An ACP v1 endpoint with explicitly controlled prompt replies, over the actual environment socket. */
-internal class ControlledAcpPeer(private val trustCertFile: File? = null) {
+internal class ControlledAcpPeer(
+    private val trustCertFile: File? = null,
+    private val supportsSystemPromptAppend: Boolean = false,
+) {
     data class Request(val bridgeId: String, val message: JsonObject) {
         val method get() = message.getValue("method").jsonPrimitive.content
         val params get() = message.getValue("params").jsonObject
@@ -48,6 +51,7 @@ internal class ControlledAcpPeer(private val trustCertFile: File? = null) {
     }
 
     val requests = Channel<Request>(Channel.UNLIMITED)
+    val sessionOpens = Channel<Request>(Channel.UNLIMITED)
     val bridgeOpens = Channel<EnvironmentControlFrame.AcpBridgeOpen>(Channel.UNLIMITED)
     val bridgeCloses = Channel<EnvironmentControlFrame.AcpBridgeClose>(Channel.UNLIMITED)
     private lateinit var socket: DefaultClientWebSocketSession
@@ -110,17 +114,28 @@ internal class ControlledAcpPeer(private val trustCertFile: File? = null) {
         assertTrue(line.endsWith("\n"), "Fixture expects small ACP messages that fit one chunk")
         val request = Request(bridgeId, AcpContractJson.parseToJsonElement(line).jsonObject)
         when (request.method) {
-            "initialize", "session/resume", "session/load", "session/close" -> reply(request, buildJsonObject {})
-            "session/new" -> reply(request, buildJsonObject {
-                put("sessionId", "external-$bridgeId")
-                put("configOptions", buildJsonArray {
-                    add(buildJsonObject {
-                        put("id", "fixture-option")
-                        put("currentValue", "ready")
+            "initialize" -> reply(request, buildJsonObject {
+                if (supportsSystemPromptAppend) put("agentCapabilities", buildJsonObject {
+                    put("sessionCapabilities", buildJsonObject {
+                        put("systemPrompt", buildJsonObject { put("append", true) })
                     })
                 })
             })
-            "session/set_config_option" -> reply(request, buildJsonObject {})
+            "session/new", "session/resume", "session/load" -> {
+                sessionOpens.send(request)
+                reply(request, buildJsonObject {
+                    if (request.method == "session/new") {
+                        put("sessionId", "external-$bridgeId")
+                        put("configOptions", buildJsonArray {
+                            add(buildJsonObject {
+                                put("id", "fixture-option")
+                                put("currentValue", "ready")
+                            })
+                        })
+                    }
+                })
+            }
+            "session/close", "session/set_config_option" -> reply(request, buildJsonObject {})
             "session/prompt", "session/cancel" -> requests.send(request)
             else -> error("Unexpected ACP method ${request.method}")
         }

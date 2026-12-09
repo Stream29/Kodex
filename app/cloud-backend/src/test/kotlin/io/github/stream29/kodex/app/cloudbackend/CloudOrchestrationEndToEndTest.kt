@@ -6,8 +6,14 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
@@ -92,6 +98,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -106,6 +113,7 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import kotlin.random.Random
 import kotlin.test.assertContentEquals
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -398,10 +406,150 @@ private suspend fun HttpResponse.assertAcpRejection(expected: BusinessErrorCode)
     assertEquals(BusinessEffect.NotApplied, error.effect)
 }
 
+private fun ControlledAcpPeer.Request.systemPromptAppend(): String {
+    val prompt = params.getValue("systemPrompt").jsonObject
+    assertEquals("append", prompt.getValue("mode").jsonPrimitive.content)
+    return prompt.getValue("content").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content
+}
+
+private fun EnvironmentControlFrame.AcpBridgeOpen.spawnSource(): SessionSpawnSource =
+    SessionSpawnSource(
+        AgentId(environment.getValue("KODEX_AGENT_ID").toInt()),
+        environment.getValue("KODEX_INVOCATION_ID"),
+    )
+
+private suspend fun <R> LiveTlsCloudContext.withBridgeBusiness(
+    open: EnvironmentControlFrame.AcpBridgeOpen,
+    block: suspend (TestBusinessPorts) -> R,
+): R = withTestBearerBusiness(
+    open.environment.getValue("KODEX_BACKEND_URL"),
+    open.environment.getValue("KODEX_BACKEND_TOKEN"),
+    certFile,
+) { block(it) }
+
 val cloudAcpNewSessionTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (acpSessionCloudEnv == null) TestConfig.disable() else TestConfig,
 ) {
+    test("ACP bridge credentials follow the resident invocation through HTTP delegation and completion") {
+        withTimeout(60.seconds) {
+            withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
+                val environment = EnvironmentId("acp-delegation")
+                val daemon = ctx.tokenStore.createToken("ACP daemon", TokenRole.EnvironmentAgent, environment)
+                val operator = ctx.tokenStore.createToken("ACP operator", TokenRole.FrontendClient).plaintextToken
+                val peer = ControlledAcpPeer(ctx.certFile, supportsSystemPromptAppend = true)
+                val repository = ctx.services.sessionRepository
+
+                peer.connected(ctx.handle, environment, daemon.plaintextToken) {
+                    withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
+                        val profile = api.global.upsertAcpClientConfig(
+                            null, "Fixture ACP", environment.value, "fixture-acp", emptyList(), emptyMap(),
+                        )
+                        val root = api.global.createSession("/fixture", environment.value, acpClientConfigId = profile.id)
+                        api.agent.submit(root, listOf(ContentItem.InputText("First parent turn")))
+                        val firstOpen = peer.bridgeOpens.receive()
+                        val firstOwner = repository.openSessions.value.getValue(root)
+                        assertEquals(SessionSpawnSource(root, firstOwner.runtime.invocationId), firstOpen.spawnSource())
+                        assertEquals(ctx.baseHttps, firstOpen.environment.getValue("KODEX_BACKEND_URL"))
+                        assertTrue(firstOpen.environment.getValue("KODEX_BACKEND_TOKEN").isNotBlank())
+                        val newSession = peer.sessionOpens.receive()
+                        assertEquals(firstOpen.bridgeId, newSession.bridgeId)
+                        assertEquals("session/new", newSession.method)
+                        val rootInstructions = newSession.systemPromptAppend()
+                        assertContains(rootInstructions, """`kodex agent spawn --name "<name>" --message "<task>"`""")
+                        assertFalse("kodex agent complete" in rootInstructions)
+                        val firstPrompt = peer.requests.receive()
+                        peer.finish(firstPrompt)
+                        api.agent.getRunningTurnFlow(root).first { !it }
+
+                        repository.closeSession(root)
+                        assertEquals(firstOpen.bridgeId, peer.bridgeCloses.receive().bridgeId)
+                        // This fixture has no nonresident turn wakeup worker.
+                        api.agent.keepAgentAlive(root)
+                        api.agent.submit(root, listOf(ContentItem.InputText("Delegate a short task")))
+                        val parentOpen = peer.bridgeOpens.receive()
+                        val parentSource = parentOpen.spawnSource()
+                        assertTrue(parentOpen.bridgeId != firstOpen.bridgeId)
+                        assertEquals(firstOpen.generation, parentOpen.generation)
+                        assertEquals(ctx.baseHttps, parentOpen.environment.getValue("KODEX_BACKEND_URL"))
+                        assertEquals(SessionSpawnSource(root, repository.openSessions.value.getValue(root).runtime.invocationId), parentSource)
+                        assertTrue(firstOpen.spawnSource().invocationId != parentSource.invocationId)
+                        assertTrue(firstOpen.environment.getValue("KODEX_BACKEND_TOKEN") != parentOpen.environment.getValue("KODEX_BACKEND_TOKEN"))
+                        val resumed = peer.sessionOpens.receive()
+                        assertEquals(parentOpen.bridgeId, resumed.bridgeId)
+                        assertEquals("session/resume", resumed.method)
+                        assertEquals(firstPrompt.sessionId, resumed.sessionId)
+                        assertEquals(rootInstructions, resumed.systemPromptAppend())
+                        val parentPrompt = peer.requests.receive()
+
+                        val task = "Inspect the fixture and report its status."
+                        val name = "Fixture reviewer"
+                        val request = SubagentSpawnRequest(parentSource, task, name)
+                        val denied = assertFailsWith<BusinessCallException> {
+                            ctx.withBridgeBusiness(firstOpen) { it.agent.spawnSubagent(request.copy(source = firstOpen.spawnSource())) }
+                        }
+                        assertEquals(BusinessErrorCode.UNAUTHENTICATED, denied.reportedError?.code)
+                        val receipt = ctx.withBridgeBusiness(parentOpen) {
+                            assertIs<SubagentSpawnResult.Created>(it.agent.spawnSubagent(request))
+                        }
+                        assertEquals(root, receipt.rootAgentId)
+                        assertEquals(root, receipt.parentAgentId)
+                        val child = receipt.agentId
+                        assertTrue(child != root)
+                        val childRecord = assertNotNull(repository.getAgentRecord(child))
+                        assertEquals(root, childRecord.parentAgentId)
+                        assertEquals(root, childRecord.rootAgentId)
+                        val parentOwner = repository.openSessions.value.getValue(root)
+                        assertIs<KodexAgentStateValue.RequestResponse>(parentOwner.runtime.state.value)
+                        val parentStorage = parentOwner.storage
+                        val created = parentStorage.getCommitsIn(0..parentStorage.latestIndex(), setOf(AgentCommitType.EventSubagentCreated)).single()
+                        assertEquals(StableSubagentCreatedEvent(child, name, task), created.commit)
+
+                        val childOpen = peer.bridgeOpens.receive()
+                        val childOwner = repository.openSessions.value.getValue(child)
+                        assertEquals(SessionSpawnSource(child, childOwner.runtime.invocationId), childOpen.spawnSource())
+                        assertEquals(ctx.baseHttps, childOpen.environment.getValue("KODEX_BACKEND_URL"))
+                        val childSession = peer.sessionOpens.receive()
+                        assertEquals(childOpen.bridgeId, childSession.bridgeId)
+                        assertEquals("session/new", childSession.method)
+                        val childInstructions = childSession.systemPromptAppend()
+                        assertContains(childInstructions, "You are subagent #$child, delegated by Agent #$root.")
+                        assertContains(childInstructions, "Your Agent hierarchy (root to you) is $root → $child.")
+                        assertContains(childInstructions, "run `kodex agent complete`")
+                        val childPrompt = peer.requests.receive()
+                        assertEquals(childOpen.bridgeId, childPrompt.bridgeId)
+                        assertEquals(listOf(task), childPrompt.texts)
+                        val childStorage = childOwner.storage
+                        val input = childStorage.getCommitsIn(0..childStorage.latestIndex(), setOf(AgentCommitType.UserMessage)).single()
+                        assertEquals(StableUserMessage(listOf(ContentItem.InputText(task))), input.commit)
+
+                        peer.finish(parentPrompt)
+                        api.agent.getRunningTurnFlow(root).first { !it }
+                        ctx.withBridgeBusiness(childOpen) {
+                            val source = childOpen.spawnSource()
+                            it.agent.completeAgent(source.agentId, source.invocationId)
+                        }
+                        val completed = StableSubagentCompletedEvent(child)
+                        assertTrue(assertNotNull(repository.getAgentRecord(child)).completed)
+                        assertContains(api.agent.getPendingSteer(root), completed)
+                        // The fixture queues completions without a turn wakeup worker.
+                        assertTrue(api.agent.requestResume(root))
+                        val completionPrompt = peer.requests.receive()
+                        assertEquals(parentOpen.bridgeId, completionPrompt.bridgeId)
+                        assertEquals(listOf("[${completed.notice}]"), completionPrompt.texts)
+                        val completion = parentStorage.getCommitsIn(0..parentStorage.latestIndex(), setOf(AgentCommitType.EventSubagentCompleted)).single()
+                        assertEquals(completed, completion.commit)
+                        assertTrue(completion.index > created.index)
+                        peer.finish(childPrompt)
+                        peer.finish(completionPrompt)
+                        api.agent.getRunningTurnFlow(child).first { !it }
+                        api.agent.getRunningTurnFlow(root).first { !it }
+                    }
+                }
+            }
+        }
+    }
+
     test("a listed and probed ACP client can create a root through G44 and run on the current daemon generation") {
         withTimeout(60.seconds) {
             lateinit var cloud: LiveTlsCloudContext

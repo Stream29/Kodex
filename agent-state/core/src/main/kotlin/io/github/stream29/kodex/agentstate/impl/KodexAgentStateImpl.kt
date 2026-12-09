@@ -32,6 +32,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
@@ -222,6 +223,25 @@ private class KodexAgentStateImpl(
         ) {
             block(modifyStorage)
         }
+
+    override suspend fun <T> withExecutionSettings(block: suspend (KodexAgentSettings) -> T): T =
+        writeMutex.withLock {
+            val current = state.value
+            if (!current.isStableState && current !is KodexAgentStateValue.RequestResponse) {
+                throw KodexAgentStateInvalidTransitionException("read locked execution settings", current)
+            }
+            block(storage.getSettingsAt(storage.latestIndex()))
+        }
+
+    override suspend fun recordSubagentCreation(event: StableSubagentCreatedEvent) {
+        writeMutex.withLock {
+            val current = state.value
+            if (!current.isStableState && current !is KodexAgentStateValue.RequestResponse) {
+                throw KodexAgentStateInvalidTransitionException("record subagent creation", current)
+            }
+            latestIndex.value = storage.commit(listOf(event), now())
+        }
+    }
 
     override suspend fun <T> withStreamingTurn(
         allowEmpty: Boolean,

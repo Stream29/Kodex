@@ -242,6 +242,7 @@ public class CloudEnvironmentRuntimeBridge(
         configService: AcpClientConfigService,
         envProvider: AcpEnvironmentBridgeProvider,
         injectKodexSystemPrompt: Boolean,
+        loadAgentPath: suspend (AgentId) -> List<Int>,
     ): KodexAgentDependencies = KodexAgentDependencies(
         client = base.client,
         modelCatalog = base.modelCatalog,
@@ -256,7 +257,7 @@ public class CloudEnvironmentRuntimeBridge(
         },
         acpDriverFactory = { state, dependencies ->
             base.acpDriverFactory?.invoke(state, dependencies)
-                ?: createAcpTurnDriver(state, dependencies.clock, configService, envProvider, injectKodexSystemPrompt)
+                ?: createAcpTurnDriver(state, dependencies.clock, configService, envProvider, injectKodexSystemPrompt, loadAgentPath)
         },
         remoteContextProvider = { agentId, boundEnvironmentId, cwd, sources ->
             base.remoteContextProvider?.invoke(agentId, boundEnvironmentId, cwd, sources)
@@ -275,6 +276,7 @@ public class CloudEnvironmentRuntimeBridge(
         configService: AcpClientConfigService,
         envProvider: AcpEnvironmentBridgeProvider,
         injectKodexSystemPrompt: Boolean,
+        loadAgentPath: suspend (AgentId) -> List<Int>,
     ): AcpTurnDriver {
         val agentId = state.agentId
         return AcpBridgeTurnDriver(
@@ -294,6 +296,7 @@ public class CloudEnvironmentRuntimeBridge(
                 }
             },
             clock = clock,
+            loadAgentPath = { if (agentId == null) emptyList() else loadAgentPath(agentId) },
         )
     }
 

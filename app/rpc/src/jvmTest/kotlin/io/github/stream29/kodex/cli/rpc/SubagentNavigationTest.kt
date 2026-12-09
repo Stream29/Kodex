@@ -29,13 +29,23 @@ import kotlinx.rpc.RpcClient
 import kotlin.test.*
 
 val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("an open child gains a completion return only when the parent indexes its notice") {
+    test("the History Index opens the child and returns to creation or the consumed completion notice") {
         frontend(response = { awaitCancellation() }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
             val view = application.openSession(root.rootAgentId)
             val parent = assertNotNull(view.rootAgent.value)
             val childId = spawn(root, "named child")
+            enter(view, childId)
+            val creation = parent.historyIndex.window.first { entries ->
+                entries.entries.any { it.createdChildAgentId == childId }
+            }.entries.single { it.createdChildAgentId == childId }
+            application.returnToParent(selectedTarget(), AgentParentAnchor.Creation)
+            assertSame(view, application.navigation.value.selectedTab)
+            val creationEffect = assertNotNull(parent.history.pendingScrollEffect.first { it != null })
+            val origin = assertIs<HistoryScrollTarget.Item>(creationEffect.target)
+            assertEquals(creation.index, assertIs<MessageHistoryItemViewModel>(origin.item).index)
+            parent.history.acknowledgeScrollEffect(creationEffect)
             enter(view, childId)
             val childTab = assertNotNull(application.navigation.value.selectedTab)
             val child = assertIs<RpcAgentViewModel>(childTab.agent.value)

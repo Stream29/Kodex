@@ -3,10 +3,12 @@ package io.github.stream29.kodex.acp.backend
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliInstructions
+import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -47,6 +49,49 @@ class AcpV1BridgeSystemPromptTest {
         val append = """"_meta":{"antigravity":{"systemPrompt":{"append":"Kodex guide"}}}"""
         assertEquals(parse("""{"cwd":"/repo","mcpServers":[],$append}"""), wire.calls[1].second)
         assertEquals(parse("""{"sessionId":"ext","cwd":"/repo","mcpServers":[],$append}"""), wire.calls[2].second)
+    }
+
+    @Test
+    fun childPromptIsDeliveredOnNewResumeAndLoadFallback() = runTest {
+        val prompt = renderAcpSystemPromptAppend(listOf(7, 11, 29))
+        for ((capabilities, appendField) in listOf(
+            """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""" to "systemPrompt",
+            """{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}""" to "_meta",
+        )) {
+            var supportsResume = true
+            val wire = PromptTransport(parse(capabilities)) { method, _ ->
+                if (method == "session/resume" && !supportsResume) -32601 else null
+            }
+            AcpV1Bridge(backgroundScope, wire).use { bridge ->
+                bridge.newSession("/repo", prompt)
+                bridge.resumeSession("ext", "/repo", prompt)
+                supportsResume = false
+                bridge.resumeSession("ext", "/repo", prompt)
+            }
+            assertEquals(
+                listOf("initialize", "session/new", "session/resume", "session/resume", "session/load"),
+                wire.calls.map { it.first },
+            )
+            val append = buildJsonObject {
+                if (appendField == "systemPrompt") {
+                    put(appendField, buildJsonObject {
+                        put("mode", "append")
+                        put("content", buildJsonArray {
+                            add(buildJsonObject { put("type", "text"); put("text", prompt) })
+                        })
+                    })
+                } else {
+                    put(appendField, buildJsonObject {
+                        put("antigravity", buildJsonObject {
+                            put("systemPrompt", buildJsonObject { put("append", prompt) })
+                        })
+                    })
+                }
+            }
+            for ((_, params) in wire.calls.drop(1)) {
+                assertEquals(append.getValue(appendField), params[appendField])
+            }
+        }
     }
 
     @Test
@@ -107,11 +152,12 @@ class AcpV1BridgeSystemPromptTest {
 
     @Test
     fun renderedAcpPromptSharesCliButNeverAdvertisesBuiltInTools() {
-        val prompt = renderAcpSystemPromptAppend()
+        val prompt = renderAcpSystemPromptAppend(listOf(7))
         assertEquals(renderSharedKodexCliInstructions() + "\n\n" + renderAcpSessionRuntimeInstructions(), prompt)
         val runtime = prompt.substringAfter("<acp_session_runtime_instructions>", "").substringBefore("</acp_session_runtime_instructions>")
         for (text in listOf(
-            "KODEX_AGENT_ID", "KODEX_BACKEND_URL", "KODEX_BACKEND_TOKEN",
+            "KODEX_AGENT_ID", "KODEX_INVOCATION_ID", "KODEX_BACKEND_URL", "KODEX_BACKEND_TOKEN",
+            """Create subagents only by running `kodex agent spawn --name "<name>" --message "<task>"` with your shell tool. Give each child a self-contained task. If the command fails, report the CLI error.""",
             "Environments & terminals:", "kodex environment list", "kodex terminal spawn --env",
             "MCP & cloud tools:", "kodex tool list", "kodex search", "kodex image",
             "Session, ask & schedules:", "kodex agent", "kodex ask create --wait", "kodex schedule",
@@ -122,9 +168,21 @@ class AcpV1BridgeSystemPromptTest {
         for (text in listOf("KODEX_ACP_SESSION_ID", "kodex acp")) {
             assertFalse(text in runtime, text)
         }
-        for (text in listOf("await_event", "set_cwd", "read_media", "exec_command", "kodex agent complete", "kodex agent spawn", "kodex terminal await")) {
+        for (text in listOf("await_event", "set_cwd", "read_media", "exec_command", "kodex agent complete", "kodex terminal await")) {
             assertFalse(text in prompt, text)
         }
+    }
+
+    @Test
+    fun childPromptAppendsSharedAncestryAndCompletionInstructions() {
+        val agentPath = listOf(7, 11, 29)
+        val hierarchy = subagentHierarchyInstructions(agentPath)
+        val root = renderAcpSystemPromptAppend(listOf(7))
+        val child = renderAcpSystemPromptAppend(agentPath)
+        assertEquals("$root\n\n$hierarchy", child)
+        assertContains(hierarchy, "subagent #29, delegated by Agent #11")
+        assertContains(hierarchy, "7 → 11 → 29")
+        assertContains(hierarchy, "run `kodex agent complete`")
     }
 }
 

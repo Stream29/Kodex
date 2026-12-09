@@ -197,3 +197,18 @@ public interface KodexSessionRepository : CoroutineScope {
 
 /** Explicit deletion did not start because a child of the Session is running. */
 public class RunningSubagentsPreventDeletion : IllegalStateException("The Session has running subagents.")
+
+/** Resolves the stored Agent's immutable lineage in root-to-self order. */
+public suspend fun KodexSessionRepository.getAgentAncestry(agent: StoredAgent): List<AgentId> {
+    val childToRoot = mutableListOf(agent.agentId)
+    val visited = mutableSetOf(agent.agentId)
+    var parentId = agent.parentAgentId
+    while (parentId != null) {
+        check(visited.add(parentId)) { "Cyclic Agent ancestry." }
+        val parent = checkNotNull(getAgentRecord(parentId))
+        check(parent.rootAgentId == agent.rootAgentId) { "Agent ancestry crossed a Session boundary." }
+        childToRoot += parentId
+        parentId = parent.parentAgentId
+    }
+    return childToRoot.asReversed()
+}

@@ -74,7 +74,7 @@ private class RepositoryAgentEventBus(
     }
 
     override suspend fun recordSubagentCreation(parent: KodexAgentSession, event: StableSubagentCreatedEvent) {
-        parent.runtime.modify { it.commit(event) }
+        parent.runtime.recordSubagentCreation(event)
     }
 
     override suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId) {
