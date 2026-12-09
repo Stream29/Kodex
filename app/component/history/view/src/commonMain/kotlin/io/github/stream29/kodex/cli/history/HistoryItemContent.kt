@@ -49,7 +49,7 @@ private fun WorkGroupContent(
                     if (current is WorkGroupHistoryItemState.Collapsed) group::expand else group::collapse,
                 )
                 if (current is WorkGroupHistoryItemState.Expanded) {
-                    current.children.forEach { HistoryItemContent(it, renderer, shellSessions) }
+                    current.children.asReversed().forEach { HistoryItemContent(it, renderer, shellSessions) }
                 }
             }
         }

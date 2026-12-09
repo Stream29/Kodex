@@ -18,6 +18,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
@@ -35,8 +36,14 @@ import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
+import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import io.github.stream29.kodex.cli.components.ScrollInputSource
 import io.github.stream29.kodex.cli.components.ScrollInteraction
 import io.github.stream29.kodex.openai.ContentItem
@@ -416,6 +423,128 @@ val agentHistoryRendererStateTest by testSuite {
             assertEquals(listOf(group), model.visibleItems)
             assertEquals(1, model.historyItems.value.size)
             assertEquals(2, (group.state.value as WorkGroupHistoryItemState.Expanded).children.size)
+        }
+    }
+
+    test("expanded work group renders children in ascending storage order between adjacent messages and binds original indices") {
+        fun toolItem(storageIndex: Int, title: String, output: String): ToolHistoryItemViewModel {
+            val header = ToolHistoryItemHeader.Summary(title, "completed", Duration.ZERO)
+            val states = MutableStateFlow<ToolHistoryItemState>(ToolHistoryItemState.Collapsed(header))
+            return object : ToolHistoryItemViewModel {
+                override val index = storageIndex
+                override val state = states
+                override fun expand() {
+                    states.value = ToolHistoryItemState.Expanded(
+                        header,
+                        StableFallbackJsonTool(
+                            callId = "call-$storageIndex",
+                            name = title,
+                            arguments = JsonObject(emptyMap()),
+                            result = JsonPrimitive(output),
+                        ),
+                    )
+                }
+                override fun collapse() { states.value = ToolHistoryItemState.Collapsed(header) }
+            }
+        }
+        fun groupItem(range: IntRange, childrenNewestFirst: List<WorkGroupChildHistoryItemViewModel>): WorkGroupHistoryItemViewModel {
+            val states = MutableStateFlow<WorkGroupHistoryItemState>(WorkGroupHistoryItemState.Collapsed(Duration.ZERO))
+            return object : WorkGroupHistoryItemViewModel {
+                override val indexRange = range
+                override val itemCount = childrenNewestFirst.size
+                override val state = states
+                override fun expand() { states.value = WorkGroupHistoryItemState.Expanded(childrenNewestFirst, Duration.ZERO) }
+                override fun collapse() { states.value = WorkGroupHistoryItemState.Collapsed(Duration.ZERO) }
+            }
+        }
+
+        val before = RendererMessage(438)
+        val openPage = toolItem(439, "Open page", "opened-439")
+        val snapshot = toolItem(442, "Take snapshot", "snap-442")
+        val clickBtn = toolItem(445, "Click button", "clicked-445")
+        val fillInput = toolItem(448, "Fill input", "filled-448")
+        val fourGroup = groupItem(439..448, listOf(fillInput, clickBtn, snapshot, openPage))
+        val after = RendererMessage(449)
+        val singleStep = toolItem(450, "Single step", "single-450")
+        val singleGroup = groupItem(450..450, listOf(singleStep))
+        // Window is strictly newest-first; LazyColumn(reverseLayout = true) places older rows above newer rows.
+        val model = RendererHistoryModel(RendererWindow(listOf(singleGroup, after, fourGroup, before)))
+        val menuTargets = mutableListOf<Pair<Int, HistoryItemViewModel>>()
+
+        runMosaicTest {
+            val viewState = AgentHistoryViewState()
+            val initial = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    Column(modifier = Modifier.width(72).height(28)) {
+                        AgentHistoryView(
+                            model = model,
+                            shellSessions = RendererShellSessions,
+                            viewState = viewState,
+                            onOpenEntryContextMenu = { _, storageIndex, item, _, _ ->
+                                menuTargets += storageIndex to item
+                            },
+                        )
+                    }
+                }
+            }
+            val collapsed = settleRendererFrames() ?: initial
+            assertTrue(collapsed.indexOf("row-438") < collapsed.indexOf("> Take 4 actions"), collapsed)
+            assertTrue(collapsed.indexOf("> Take 4 actions") < collapsed.indexOf("row-449"), collapsed)
+            assertTrue(collapsed.indexOf("row-449") < collapsed.indexOf("> Take 1 action"), collapsed)
+
+            fourGroup.expand()
+            singleGroup.expand()
+            val expanded = settleRendererFrames() ?: awaitSnapshot()
+            fun assertAscendingOrder(screen: String) {
+                val markers = listOf(
+                    "row-438",
+                    "v Take 4 actions",
+                    "Open page",
+                    "Take snapshot",
+                    "Click button",
+                    "Fill input",
+                    "row-449",
+                    "v Take 1 action",
+                    "Single step",
+                )
+                val offsets = markers.map { marker ->
+                    val pos = screen.indexOf(marker)
+                    assertTrue(pos >= 0, "Missing '$marker' in:\n$screen")
+                    marker to pos
+                }
+                for ((first, second) in offsets.zipWithNext()) {
+                    assertTrue(first.second < second.second, "Expected ${first.first} before ${second.first} in:\n$screen")
+                }
+            }
+            assertAscendingOrder(expanded)
+
+            // Collapse and re-expand preserves identical ascending order.
+            fourGroup.collapse()
+            settleRendererFrames()
+            fourGroup.expand()
+            val reexpanded = settleRendererFrames() ?: awaitSnapshot()
+            assertAscendingOrder(reexpanded)
+
+            // Right-clicking children targets their exact original storage indices.
+            fun rightClickLabel(screen: String, label: String) {
+                val lines = screen.lines()
+                val y = lines.indexOfFirst { label in it }
+                assertTrue(y >= 0, "Missing '$label' in:\n$screen")
+                val x = lines[y].indexOf(label) + 1
+                sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Press, MouseEvent.Button.Right))
+                sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Release))
+            }
+            rightClickLabel(reexpanded, "Open page")
+            settleRendererFrames()
+            rightClickLabel(reexpanded, "Fill input")
+            settleRendererFrames()
+            assertEquals(listOf<Pair<Int, HistoryItemViewModel>>(439 to openPage, 448 to fillInput), menuTargets)
+
+            // Expanding a child opens its own detail without shifting sibling order.
+            openPage.expand()
+            val withDetail = settleRendererFrames() ?: awaitSnapshot()
+            assertTrue("Tool: Open page" in withDetail, withDetail)
+            assertTrue(withDetail.indexOf("Tool: Open page") < withDetail.indexOf("Take snapshot"), withDetail)
         }
     }
 }

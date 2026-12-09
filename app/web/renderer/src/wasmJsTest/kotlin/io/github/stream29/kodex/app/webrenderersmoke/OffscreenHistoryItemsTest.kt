@@ -24,7 +24,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.item.*
+import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
+import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.utils.applypatch.*
@@ -459,6 +461,11 @@ val offscreenHistoryItemsTest by testSuite {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History group: Take 2 actions") == true &&
                     it.config.getOrNull(SemanticsProperties.StateDescription) == "Expanded"
             })
+            val headingBottom = rendered.text("Take 2 actions").boundsInRoot.bottom
+            val demoTop = rendered.text("demo").boundsInRoot.top
+            val patchTop = rendered.text("Failed to edit new.txt").boundsInRoot.top
+            assertTrue(headingBottom <= demoTop + 1f && demoTop < patchTop,
+                "Expected group heading ($headingBottom) <= older demo ($demoTop) < newer patch ($patchTop)")
             children.forEach { assertSame(it, seen[it.index]) }
             val tool = children.filterIsInstance<ToolHistoryItemViewModel>().single()
             val patch = children.filterIsInstance<PatchHistoryItemViewModel>().single()
@@ -616,6 +623,123 @@ val offscreenHistoryItemsTest by testSuite {
             }
             assertEquals(true, recollapsed.config.getOrNull(SemanticsProperties.Focused))
         } finally { scene.close() }
+    } }
+
+    test("AgentHistoryContent renders expanded work group children in ascending storage order with adjacent messages and exact targets") { offscreenTest {
+        val stored = InMemoryKodexAgentStorage.empty()
+        suspend fun commitOne(commit: AgentCommit, seconds: Long) {
+            stored.commit(commit, timestamp = Instant.fromEpochSeconds(seconds))
+        }
+        commitOne(StableUserMessage(listOf(ContentItem.InputText("Before group message"))), 1)
+        val steps = listOf(
+            "Open page" to "opened-page",
+            "Take snapshot" to "snapshot-data",
+            "Click button" to "clicked-btn",
+            "Fill input" to "filled-input",
+        )
+        steps.forEachIndexed { idx, (name, output) ->
+            commitOne(
+                StableFallbackJsonTool(
+                    callId = "step-$idx",
+                    name = name,
+                    arguments = JsonObject(emptyMap()),
+                    result = JsonPrimitive(output),
+                ),
+                2L + idx,
+            )
+        }
+        commitOne(StableAssistantMessage(content = listOf(ContentItem.OutputText("After group message"))), 10)
+        commitOne(
+            StableFallbackJsonTool(
+                callId = "single",
+                name = "Single follow-up",
+                arguments = JsonObject(emptyMap()),
+                result = JsonPrimitive("single-ok"),
+            ),
+            11,
+        )
+        commitOne(StableAssistantMessage(content = listOf(ContentItem.OutputText("Final answer"))), 12)
+
+        val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
+        val model = createAgentHistoryViewModel(
+            AgentHistorySource(stored, MutableStateFlow(stored.latestIndex()), MutableStateFlow(KodexAgentStateValue.UserMessage)),
+            owner, MutableStateFlow(false),
+        )
+        val menuTargets = mutableListOf<Pair<Int, HistoryItemViewModel>>()
+        var scene: OffscreenScene? = null
+        try {
+            withTimeout(5_000) { model.loadState.first { it == AgentHistoryLoadState.Ready } }
+            val rendered = OffscreenScene.create(width = 560, height = 1400) {
+                AgentHistoryContent(
+                    model,
+                    rememberComposeHistoryListRenderer(
+                        remember { ComposeHistoryViewState() },
+                        onOpenContextMenu = { _, storageIndex, item, _ -> menuTargets += storageIndex to item },
+                    ),
+                )
+            }.also { scene = it }
+
+            rendered.settle {
+                rendered.hasText("Before group message") &&
+                    rendered.hasDescription("History group: Take 4 actions") &&
+                    rendered.hasText("After group message") &&
+                    rendered.hasDescription("History group: Take 1 action") &&
+                    rendered.hasText("Final answer")
+            }
+
+            rendered.clickDescription("History group: Take 4 actions")
+            rendered.clickDescription("History group: Take 1 action")
+            rendered.settle {
+                steps.all { (name, _) -> rendered.hasDescription("Expand History item: $name") } &&
+                    rendered.hasDescription("Expand History item: Single follow-up")
+            }
+
+            fun assertAscendingVisualOrder() {
+                val orderedLabels = listOf(
+                    "Before group message",
+                    "Take 4 actions",
+                    "Open page",
+                    "Take snapshot",
+                    "Click button",
+                    "Fill input",
+                    "After group message",
+                    "Take 1 action",
+                    "Single follow-up",
+                    "Final answer",
+                )
+                val tops = orderedLabels.map { label -> label to rendered.text(label).boundsInRoot.top }
+                for ((first, second) in tops.zipWithNext()) {
+                    assertTrue(
+                        first.second < second.second,
+                        "Expected '${first.first}' (top=${first.second}) above '${second.first}' (top=${second.second})",
+                    )
+                }
+            }
+            assertAscendingVisualOrder()
+
+            // Collapse and re-expand preserves identical ascending order.
+            rendered.clickDescription("History group: Take 4 actions")
+            rendered.settle { !rendered.hasDescription("Expand History item: Open page") }
+            rendered.clickDescription("History group: Take 4 actions")
+            rendered.settle { steps.all { (name, _) -> rendered.hasDescription("Expand History item: $name") } }
+            assertAscendingVisualOrder()
+
+            // Context menus and details bind to each child's original commit index.
+            rendered.contextText("Open page")
+            rendered.contextText("Fill input")
+            rendered.settle { menuTargets.size == 2 }
+            assertEquals(listOf(1, 4), menuTargets.map { it.first })
+
+            rendered.clickDescription("Expand History item: Open page")
+            rendered.settle { rendered.hasDescription("History tool: Open page") && rendered.hasText("Result") }
+            rendered.click("Result")
+            rendered.settle { rendered.hasText("Result: opened-page") }
+            assertTrue(rendered.text("Result: opened-page").boundsInRoot.top < rendered.text("Take snapshot").boundsInRoot.top)
+        } finally {
+            scene?.close()
+            model.close()
+            owner.cancel()
+        }
     } }
 }
 
