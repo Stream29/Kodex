@@ -320,12 +320,18 @@ public class AcpV1Bridge(
 
     public suspend fun cancel(externalSessionId: String) {
         if (!isOpen) return
+        cancelFenced(externalSessionId) { true }
+    }
+
+    internal suspend fun cancelFenced(externalSessionId: String, awaitingResponse: () -> Boolean) {
         val notif = buildJsonObject {
             put("jsonrpc", "2.0")
             put("method", "session/cancel")
             put("params", buildJsonObject { put("sessionId", externalSessionId) })
         }
-        transport.sendLine(AcpContractJson.encodeToString(JsonObject.serializer(), notif))
+        val line = AcpContractJson.encodeToString(JsonObject.serializer(), notif)
+        check(isOpen) { "ACP transport closed" }
+        if (awaitingResponse()) transport.sendLine(line)
     }
 
     override fun close() {

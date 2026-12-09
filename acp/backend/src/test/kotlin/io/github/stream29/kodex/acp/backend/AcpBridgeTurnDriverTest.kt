@@ -38,13 +38,17 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.currentTime
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -62,6 +66,34 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AcpBridgeTurnDriverTest {
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun stalledCancelWriteClosesThePromptAttachmentAndFailsRecoverably() = runTest {
+        var cancelWrites = 0
+        val transport = DriverRecoveryTransport(
+            failResumeNotFound = false,
+            onCancel = {
+                cancelWrites++
+                awaitCancellation()
+            },
+            onPrompt = { _, _, _ -> AcpPromptOutcome.Hang },
+        )
+        val envProvider = ScriptedAcpEnvironmentProvider(onlineProvider = { true }, transportFactory = { transport })
+        val service = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), envProvider)
+        val config = service.upsertClientConfig("test", "ACP fixture", "env-1", "test-acp", emptyList(), emptyMap())
+        AcpBridgeHandle(backgroundScope, null, service, envProvider, injectKodexSystemPrompt = false).use { handle ->
+            handle.ensureAttached(config, "/repo", "external-acp", emptyMap())
+            val before = currentTime
+            assertFailsWith<IllegalStateException> {
+                handle.prompt("external-acp", listOf(AcpPromptPart.Text("A")), flowOf(Unit)) { true }
+            }.also { assertTrue(AcpBridgeHandle.isDisconnectError(it)) }
+            assertEquals(3_000L, currentTime - before)
+            assertEquals(1, cancelWrites)
+            assertFalse(transport.isOpen)
+            assertFalse(handle.isAttached)
+        }
+    }
+
     @Test
     fun contextUsageNormalizesZeroSizeToNull() {
         assertNull(AcpContextUsage(used = 120L, size = 0L).normalizedContextWindowTokens())
@@ -585,7 +617,7 @@ private class ScriptedAcpEnvironmentProvider(
 private class DriverRecoveryTransport(
     private val failResumeNotFound: Boolean,
     private val createdSessionId: String = "ext-created",
-    private val onCancel: (String) -> Unit = {},
+    private val onCancel: suspend (String) -> Unit = {},
     private val onPrompt: suspend (
         sessionId: String,
         texts: List<String>,

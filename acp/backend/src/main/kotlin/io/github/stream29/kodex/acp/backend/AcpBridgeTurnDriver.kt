@@ -37,7 +37,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlEnvelope
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -57,6 +59,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -118,7 +123,7 @@ public class AcpBridgeTurnDriver(
         val steer = state.consumeSteer()
         val indexAfterSteer = state.latestIndex.value
         if (steer.isEmpty()) {
-            handleEmptySteerResume(state, currentSettings, runner, clientConfig, hadResumeControl)
+            handleEmptySteerResume(state, currentSettings, runner, clientConfig, leaseControls, hadResumeControl)
             return
         }
 
@@ -144,6 +149,7 @@ public class AcpBridgeTurnDriver(
             clientConfig = clientConfig,
             externalSessionId = externalSessionId,
             parts = finalParts,
+            leaseControls = leaseControls,
         )
 
         maybeAutoCompact(state, latestUsage)
@@ -156,6 +162,8 @@ public class AcpBridgeTurnDriver(
         // Auto-compaction for ACP ONLY triggers when the user explicitly configured a token threshold.
         val limit = state.currentSettings().autoCompactionTokenLimit
         if (limit != null && latestUsage != null && latestUsage.used >= limit) {
+            // A user handoff continues on this external session. Recheck usage after that prompt.
+            if (state.currentEpochSteers().any { it.hasUserMessage() }) return
             compact(
                 state = state,
                 trigger = CompactionTrigger.Auto,
@@ -170,6 +178,7 @@ public class AcpBridgeTurnDriver(
         settings: KodexAgentSettings,
         runner: AgentRunnerSettings.Acp,
         clientConfig: AcpClientConfig,
+        leaseControls: StateFlow<List<TurnControlEnvelope>>,
         hadResumeControl: Boolean,
     ) {
         val hasUnansweredPrompt = state.state.value == KodexAgentStateValue.UserMessage
@@ -196,6 +205,7 @@ public class AcpBridgeTurnDriver(
                 clientConfig = clientConfig,
                 externalSessionId = externalSessionId,
                 parts = continuationParts,
+                leaseControls = leaseControls,
             )
             maybeAutoCompact(state, latestUsage)
             return
@@ -216,6 +226,7 @@ public class AcpBridgeTurnDriver(
             clientConfig = clientConfig,
             externalSessionId = attached.externalSessionId,
             parts = listOf(AcpPromptPart.Text(seedPrompt)),
+            leaseControls = leaseControls,
         )
         maybeAutoCompact(state, latestUsage)
     }
@@ -275,6 +286,7 @@ public class AcpBridgeTurnDriver(
         clientConfig: AcpClientConfig,
         externalSessionId: String,
         parts: List<AcpPromptPart>,
+        leaseControls: StateFlow<List<TurnControlEnvelope>>,
     ): AcpContextUsage? {
         val isAgy = isAgyCommand(clientConfig.command)
         val turnMutex = Mutex()
@@ -355,7 +367,19 @@ public class AcpBridgeTurnDriver(
             }
 
             try {
-                val result = handle.prompt(externalSessionId, parts)
+                val result = handle.prompt(
+                    externalSessionId,
+                    parts,
+                    leaseControls.map { controls -> controls.filter { it.isUserSteer() } }
+                        .distinctUntilChanged().filter { it.isNotEmpty() }.map { },
+                ) {
+                    // The mirror can still contain inputs just consumed for this prompt.
+                    // Verify the current queue/epoch and the durable ask snapshot before writing.
+                    val queued = state.currentEpochSteers()
+                    queued.any { it.hasUserMessage() } &&
+                        queued.none { steer -> steer.events.any { it is StableAskUserEvent } } &&
+                        state.storage.getAskUsersAt(state.storage.latestIndex()).none { it.answer == null }
+                }
                 turnMutex.withLock {
                     val effectiveUsage = latestUsage ?: result.usage
                     latestUsage = effectiveUsage
@@ -387,7 +411,7 @@ public class AcpBridgeTurnDriver(
                                 rawStopReason = stopReason,
                             )
                         }
-                        stopReason != "end_turn" && !hasFinalText && !emittedFinalAssistant -> {
+                        !hasFinalText && !emittedFinalAssistant -> {
                             trailing += StableTurnAborted(
                                 reason = TurnAbortReason.NonMessageStop,
                                 message = "ACP turn stopped with reason: $stopReason",
@@ -402,7 +426,6 @@ public class AcpBridgeTurnDriver(
                 latestUsage
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
-                    handle.cancel(externalSessionId)
                     turnMutex.withLock {
                         flushBuffers(finalMessage = false)
                         val cleanup = mutableListOf<AgentCommit>()
@@ -723,6 +746,13 @@ public class AcpBridgeTurnDriver(
     private suspend fun KodexAgentState.currentSettings(): KodexAgentSettings =
         storage.getSettingsAt(latestIndex.value)
 
+    private suspend fun KodexAgentState.currentEpochSteers(): List<TurnControl.Steer> {
+        val epoch = storage.currentFrontier().epoch
+        return turnStore.listControls(agentId ?: AgentId(0))
+            .mapNotNull { it.control as? TurnControl.Steer }
+            .filter { it.targetEpoch == epoch }
+    }
+
     private suspend fun persistExternalSessionId(state: KodexAgentState, externalSessionId: String) {
         state.modify { storage ->
             val current = storage.getSettingsAt(storage.latestIndex())
@@ -751,6 +781,11 @@ public class AcpBridgeTurnDriver(
         }
     }
 }
+
+private fun TurnControlEnvelope.isUserSteer(): Boolean =
+    (control as? TurnControl.Steer)?.hasUserMessage() == true
+
+private fun TurnControl.Steer.hasUserMessage(): Boolean = events.any { it is StableUserMessage }
 
 internal fun formatSteerAsPromptParts(events: List<AgentCommit.Steerable>): List<AcpPromptPart> =
     buildList {

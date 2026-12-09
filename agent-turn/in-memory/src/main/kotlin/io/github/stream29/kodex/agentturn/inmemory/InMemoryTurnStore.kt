@@ -285,10 +285,13 @@ public class InMemoryTurnStore(
     public override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean): Unit =
         releaseTurn(agentId, turnId, if (force) ReleaseMode.Force else ReleaseMode.Idle)
 
+    public override suspend fun finishTurnAndWake(agentId: AgentId, turnId: String): Unit =
+        releaseTurn(agentId, turnId, ReleaseMode.Wake)
+
     public override suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String): Unit =
         releaseTurn(agentId, turnId, ReleaseMode.Recover)
 
-    private enum class ReleaseMode { Idle, Force, Recover }
+    private enum class ReleaseMode { Idle, Wake, Force, Recover }
 
     private suspend fun releaseTurn(agentId: AgentId, turnId: String, mode: ReleaseMode) {
         var shouldWakeup = false

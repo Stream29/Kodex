@@ -124,6 +124,12 @@ public interface TurnStore : AutoCloseable {
     )
 
     /**
+     * Releases a normally completed [turnId] and atomically wakes queued controls for a new Turn.
+     * Like non-forced [finishTurn], rejects a Stop that already marked this lease as cancelling.
+     */
+    public suspend fun finishTurnAndWake(agentId: AgentId, turnId: String)
+
+    /**
      * Releases [turnId] and makes its Watchdog entry immediately claimable, even without controls.
      * The Watchdog decides from durable state whether to resume; this operation queues no command.
      *

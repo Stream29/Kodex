@@ -35,7 +35,8 @@ public interface AcpTurnDriver : AutoCloseable {
      * Consumes pending steer via [KodexAgentState.consumeSteer] (or handles stateful Watchdog
      * recovery when [hadResumeControl] is true and steer is empty), streams deltas via
      * [KodexAgentState.withStreamingTurn], commits durable tool/plan/usage/message records, and
-     * never cancels an active `session/prompt` due to queued background events or normal steer.
+     * may cancel an active `session/prompt` for a queued user message in the current epoch.
+     * Background events and structured answers do not interrupt the prompt.
      */
     public suspend fun runTurn(
         state: KodexAgentState,

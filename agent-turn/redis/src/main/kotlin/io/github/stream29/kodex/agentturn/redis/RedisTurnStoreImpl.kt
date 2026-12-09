@@ -270,6 +270,9 @@ internal class RedisTurnStoreImpl(
     override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean) =
         releaseTurn(agentId, turnId, if (force) "force" else "idle", nowMs() + claimTtlMs)
 
+    override suspend fun finishTurnAndWake(agentId: AgentId, turnId: String) =
+        releaseTurn(agentId, turnId, "wake", nowMs() + claimTtlMs)
+
     override suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String) =
         releaseTurn(agentId, turnId, "recover", nowMs())
 

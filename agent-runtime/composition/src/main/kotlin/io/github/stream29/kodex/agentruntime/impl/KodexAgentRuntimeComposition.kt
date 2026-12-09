@@ -32,6 +32,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
@@ -192,6 +193,7 @@ private interface ActiveTurnLease {
     val turnId: String
     val controlMirror: StateFlow<List<TurnControlEnvelope>>
     suspend fun tryFinishIfIdle(): Boolean
+    suspend fun finishAndWake()
 }
 
 @OptIn(ExperimentalAtomicApi::class, ExperimentalCoroutinesApi::class, kotlin.uuid.ExperimentalUuidApi::class)
@@ -416,6 +418,12 @@ private class AgentRuntimeImpl(
                     delegate.clearPending()
                     if (currentRunnerOrNull() is AgentRunnerSettings.Acp) {
                         commitAcpCancelledIfNonTerminal()
+                        val queuedUserInputs = turnStore.listControls(turnAgentId).filter { envelope ->
+                            (envelope.control as? TurnControl.Steer)?.events?.let { events ->
+                                events.isNotEmpty() && events.all { it is StableUserMessage }
+                            } == true
+                        }
+                        turnStore.removeControlsBatch(turnAgentId, queuedUserInputs.map { it.raw })
                     }
                 }
             },
@@ -459,6 +467,10 @@ private class AgentRuntimeImpl(
                                 "ACP turn driver is not configured for this runtime."
                             }
                             driver.runTurn(delegate, lease.controlMirror, hadResumeControl)
+                            // ACP has one remote prompt per turn. Its output/tools have settled;
+                            // queued controls need a new lease, even when the prompt ended naturally.
+                            lease.finishAndWake()
+                            break
                         }
                     }
                     val pending = delegate.state.value as? KodexAgentStateValue.ToolPending
@@ -854,6 +866,18 @@ private class AgentRuntimeImpl(
                 get() = requireNotNull(turnId)
             override val controlMirror: StateFlow<List<TurnControlEnvelope>> = mutableControlMirror.asStateFlow()
 
+            override suspend fun finishAndWake() = withContext(NonCancellable) {
+                val id = requireNotNull(turnId)
+                try {
+                    turnStore.finishTurnAndWake(turnAgentId, id)
+                    releasedTurnStore = true
+                } catch (cancelling: TurnCancellingException) {
+                    throw CancellationException("Turn $id is cancelling.", cancelling)
+                } catch (_: TurnInvalidException) {
+                    releasedTurnStore = true
+                }
+            }
+
             override suspend fun tryFinishIfIdle(): Boolean {
                 val id = turnId ?: return true
                 return try {
@@ -960,8 +984,8 @@ private class AgentRuntimeImpl(
                     }
                 }
             }
-            if (turnId != null) acquiredLease.compareAndSet(turn to turnId, null)
             runningTurnSlot.compareAndSet(turn, null)
+            if (turnId != null) acquiredLease.compareAndSet(turn to turnId, null)
         }
     }
 

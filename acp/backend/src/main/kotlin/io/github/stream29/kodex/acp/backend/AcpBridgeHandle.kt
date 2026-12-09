@@ -7,10 +7,16 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -85,6 +91,7 @@ public class AcpBridgeHandle(
         val bridge: AcpV1Bridge,
     )
 
+    @Volatile
     private var attachment: LiveAttachment? = null
 
     @Volatile
@@ -255,31 +262,93 @@ public class AcpBridgeHandle(
     public suspend fun prompt(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
-    ): AcpV1PromptResult {
-        val active = mutex.withLock {
-            attachment?.takeIf { it.externalSessionId == externalSessionId && it.bridge.isOpen }
-        } ?: error("ACP bridge is not attached to session '$externalSessionId'.")
-        return active.bridge.prompt(externalSessionId, parts)
-    }
+    ): AcpV1PromptResult = prompt(externalSessionId, parts, emptyFlow()) { false }
 
-    public suspend fun cancel(externalSessionId: String) {
+    internal suspend fun prompt(
+        externalSessionId: String,
+        parts: List<AcpPromptPart>,
+        steerChanges: Flow<Unit>,
+        canCancelForSteer: suspend () -> Boolean,
+    ): AcpV1PromptResult = coroutineScope {
         val active = mutex.withLock {
-            attachment?.takeIf { it.externalSessionId == externalSessionId }
-        } ?: return
+            attachment?.takeIf { it.externalSessionId == externalSessionId && isAttachmentCurrent(it) }
+        } ?: throw RecoverableTurnInterruptionException("ACP bridge is not attached to session '$externalSessionId'.")
+
+        var awaitingResponse: (() -> Boolean)? = null
+        var cancelAttempted = false
+        var observer: Job? = null
+
+        fun requireCurrentAttachment() {
+            if (attachment !== active || !isAttachmentCurrent(active)) {
+                if (attachment === active) closeAttachmentLocked()
+                throw RecoverableTurnInterruptionException("ACP bridge disconnected from session '$externalSessionId'.")
+            }
+        }
+
+        // Both callers hold the attachment lock and use the exact prompt's response state.
+        suspend fun cancelPromptLocked() {
+            if (cancelAttempted || awaitingResponse?.invoke() != true || attachment !== active) return
+            if (!isAttachmentCurrent(active)) {
+                closeAttachmentLocked()
+                return
+            }
+            cancelAttempted = true
+            // Once claimed, finish the bounded notification write even if Stop or the prompt result
+            // cancels the observer. The next prompt must never overtake this notification.
+            withContext(NonCancellable) {
+                try {
+                    val sent = withTimeoutOrNull(CancelWriteTimeoutMs) {
+                        active.bridge.cancelFenced(externalSessionId) { awaitingResponse?.invoke() == true }
+                        true
+                    }
+                    if (sent != true) closeAttachmentLocked()
+                } catch (failure: Exception) {
+                    AcpHandleLogger.debug(failure) { "Could not send ACP cancel for $externalSessionId; closing bridge." }
+                    closeAttachmentLocked()
+                }
+            }
+        }
+
         try {
-            val sent = withTimeoutOrNull(CancelWriteTimeoutMs) {
-                active.bridge.cancel(externalSessionId)
+            active.bridge.promptFenced(externalSessionId, parts) { send, waiting ->
+                mutex.withLock {
+                    requireCurrentAttachment()
+                    try {
+                        send()
+                    } catch (failure: Throwable) {
+                        // The prompt may have been partially written. Retire only this attachment.
+                        closeAttachmentLocked()
+                        if (failure is CancellationException) throw failure
+                        throw RecoverableTurnInterruptionException("Could not write ACP prompt.", failure)
+                    }
+                    awaitingResponse = waiting
+                }
+                observer = launch {
+                    steerChanges.collect {
+                        mutex.withLock {
+                            if (!cancelAttempted && awaitingResponse?.invoke() == true &&
+                                attachment === active && canCancelForSteer()
+                            ) {
+                                cancelPromptLocked()
+                            }
+                        }
+                    }
+                }
                 true
             }
-            if (sent != true) {
-                closeBridge()
-            }
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { closeBridge() }
+            withContext(NonCancellable) {
+                observer?.cancelAndJoin()
+                mutex.withLock {
+                    cancelPromptLocked()
+                    // Explicit Stop or local teardown no longer awaits the old RPC. Never reuse
+                    // this transport while the remote prompt might still be running.
+                    if (attachment === active && awaitingResponse?.invoke() == true) closeAttachmentLocked()
+                }
+            }
             throw cancelled
-        } catch (failure: Exception) {
-            AcpHandleLogger.debug(failure) { "Could not send ACP cancel for $externalSessionId; closing bridge." }
-            closeBridge()
+        } finally {
+            withContext(NonCancellable) { observer?.cancelAndJoin() }
         }
     }
 

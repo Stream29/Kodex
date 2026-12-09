@@ -1,0 +1,143 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.env.protocol.AcpBridgeState
+import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentAcpBridgeEnvironmentHeader
+import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
+import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
+import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.plugins.websocket.webSocket
+import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.header
+import io.ktor.websocket.Frame
+import io.ktor.websocket.readText
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.util.Base64
+import kotlin.test.assertTrue
+
+/** An ACP v1 endpoint with explicitly controlled prompt replies, over the actual environment socket. */
+internal class ControlledAcpPeer {
+    data class Request(val bridgeId: String, val message: JsonObject) {
+        val method get() = message.getValue("method").jsonPrimitive.content
+        val params get() = message.getValue("params").jsonObject
+        val sessionId get() = params.getValue("sessionId").jsonPrimitive.content
+        val texts get() = params.getValue("prompt").jsonArray.map { it.jsonObject.getValue("text").jsonPrimitive.content }
+    }
+
+    val requests = Channel<Request>(Channel.UNLIMITED)
+    private lateinit var socket: DefaultClientWebSocketSession
+    private var generation: ConnectionGeneration = ConnectionGeneration(1)
+
+    suspend fun connected(handle: CloudBackendHandle, id: EnvironmentId, token: String, block: suspend () -> Unit) {
+        HttpClient(CIO) { install(WebSockets) }.use { client ->
+            client.webSocket("ws://127.0.0.1:${handle.boundPort}$AgentConnectWebSocketPath", request = {
+                bearerAuth(token)
+                header(EnvironmentAcpBridgeEnvironmentHeader, "1")
+                header(EnvironmentAcpClientProfilesHeader, "1")
+            }) {
+                socket = this
+                sendControl(EnvironmentControlFrame.AgentHello(
+                    EnvironmentControlProtocolVersion, handle.backendInstanceId, id,
+                    "Controlled ACP peer", OsPlatform.Linux, "fixture", EnvironmentCapabilities(agyAcp = true),
+                ))
+                val welcome = receiveControl() as EnvironmentControlFrame.BackendWelcome
+                generation = welcome.connectionGeneration
+                val reader = launch {
+                    while (true) {
+                        when (val frame = receiveControl()) {
+                            is EnvironmentControlFrame.AcpBridgeOpen ->
+                                sendControl(EnvironmentControlFrame.AcpBridgeStatePush(generation, frame.bridgeId, AcpBridgeState.Ready))
+                            is EnvironmentControlFrame.AcpStreamChunk ->
+                                onRequest(frame.bridgeId, Base64.getDecoder().decode(frame.dataBase64).decodeToString())
+                            is EnvironmentControlFrame.DispatchCall -> {
+                                val result = when (val op = frame.operation) {
+                                    is EnvironmentOperation.ScanEnvironmentContext ->
+                                        EnvironmentOperationResult.EnvironmentContextScanned(op.workingDirectory, emptyList())
+                                    is EnvironmentOperation.ValidateDirectory ->
+                                        EnvironmentOperationResult.DirectoryValidation(true, op.path)
+                                    else -> error("Unexpected environment operation $op")
+                                }
+                                sendControl(EnvironmentControlFrame.CallResult(frame.callId, generation, EnvironmentCallOutcome.Succeeded(result)))
+                            }
+                            is EnvironmentControlFrame.Heartbeat -> sendControl(frame)
+                            is EnvironmentControlFrame.AcpBridgeClose, is EnvironmentControlFrame.McpStdioConfigSync -> Unit
+                            else -> error("Unexpected environment frame $frame")
+                        }
+                    }
+                }
+                try {
+                    handle.environmentHub.environments.first { descriptors ->
+                        descriptors.any { it.environmentId == id && it.status == io.github.stream29.kodex.env.protocol.EnvironmentStatus.Online }
+                    }
+                    block()
+                } finally {
+                    reader.cancelAndJoin()
+                }
+            }
+        }
+    }
+
+    private suspend fun onRequest(bridgeId: String, line: String) {
+        assertTrue(line.endsWith("\n"), "Fixture expects small ACP messages that fit one chunk")
+        val request = Request(bridgeId, AcpContractJson.parseToJsonElement(line).jsonObject)
+        when (request.method) {
+            "initialize", "session/resume", "session/load", "session/close" -> reply(request, buildJsonObject {})
+            "session/prompt", "session/cancel" -> requests.send(request)
+            else -> error("Unexpected ACP method ${request.method}")
+        }
+    }
+
+    suspend fun finish(request: Request, reason: String = "end_turn") =
+        reply(request, buildJsonObject { put("stopReason", reason) })
+
+    suspend fun update(request: Request, update: JsonObject) = sendJson(request.bridgeId, buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("method", "session/update")
+        put("params", buildJsonObject {
+            put("sessionId", request.sessionId)
+            put("update", update)
+        })
+    })
+
+    suspend fun disconnect(request: Request) =
+        sendControl(EnvironmentControlFrame.AcpBridgeStatePush(generation, request.bridgeId, AcpBridgeState.Exited(23)))
+
+    private suspend fun reply(request: Request, result: JsonElement) = sendJson(request.bridgeId, buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("id", request.message.getValue("id"))
+        put("result", result)
+    })
+
+    private suspend fun sendJson(bridgeId: String, value: JsonObject) = sendControl(
+        EnvironmentControlFrame.AcpStreamChunk(generation, bridgeId, Base64.getEncoder().encodeToString("$value\n".encodeToByteArray())),
+    )
+
+    private suspend fun sendControl(frame: EnvironmentControlFrame) =
+        socket.send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(frame)))
+
+    private suspend fun receiveControl(): EnvironmentControlFrame =
+        EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>((socket.incoming.receive() as Frame.Text).readText())
+}

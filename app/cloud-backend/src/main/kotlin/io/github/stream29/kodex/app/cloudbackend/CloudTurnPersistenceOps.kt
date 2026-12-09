@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.first
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 
@@ -106,6 +107,14 @@ internal suspend fun handleCloudTurnWakeup(
     if (turnStore.listControls(agentId).isEmpty()) return
 
     val session = sessionRepository.openAgent(agentId) ?: return
+    val localTurn = session.runtime.runningTurn.value
+    if (localTurn != null && session.runtime.acquiredTurnId(localTurn) != null &&
+        turnStore.getTurnState(agentId) == null
+    ) {
+        // A release wakeup can arrive before the previous job clears its local slot.
+        session.runtime.runningTurn.first { it !== localTurn }
+        if (turnStore.getTurnState(agentId) != null || turnStore.listControls(agentId).isEmpty()) return
+    }
     if (session.runtime.runningTurn.value != null) return
     (session.storage as? PostgresAgentStorage)?.refreshObservableState()
     if (session.runtime.runningTurn.value == null) {
