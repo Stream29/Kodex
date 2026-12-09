@@ -20,7 +20,7 @@ import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -127,7 +127,7 @@ internal class ClientAgentAutoUpdater private constructor(
                 }
             }.execute { response ->
                 if (response.status != HttpStatusCode.OK) return@execute null // Includes 304 and dev-backend 404.
-                val bytes = response.bodyAsChannel().readRemaining(MaxManifestBytes + 1).readByteArray()
+                val bytes = response.bodyAsChannel().readBuffer(MaxManifestBytes + 1).readByteArray()
                 if (bytes.size > MaxManifestBytes) return@execute null
                 val manifest = ManifestJson.decodeFromString<EnvironmentCliManifest>(bytes.decodeToString())
                 if (manifest.schemaVersion != EnvironmentCliManifestSchemaVersion) return@execute null

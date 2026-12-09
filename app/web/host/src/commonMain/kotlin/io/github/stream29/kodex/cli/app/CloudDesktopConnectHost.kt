@@ -16,7 +16,7 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -253,7 +253,7 @@ private suspend fun ApplicationCall.readConnectInput(): JsonObject? {
     if (request.contentType().withoutParameters() != ContentType.Application.Json) return null
     return try {
         withTimeoutOrNull(5.seconds) {
-            val bytes = receiveChannel().readRemaining(MaxConnectBodyBytes + 1).use { it.readByteArray() }
+            val bytes = receiveChannel().readBuffer(MaxConnectBodyBytes + 1).readByteArray()
             if (bytes.size > MaxConnectBodyBytes) return@withTimeoutOrNull null
             Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
         }

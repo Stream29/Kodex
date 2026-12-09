@@ -12,7 +12,7 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -158,7 +158,7 @@ internal class CloudDeviceLoginTransport(
             }.execute { response ->
                 val channel = response.bodyAsChannel()
                 val bytes = try {
-                    channel.readRemaining(LoginResponseLimit + 1).use { it.readByteArray() }
+                    channel.readBuffer(LoginResponseLimit + 1).readByteArray()
                 } finally {
                     channel.cancel(null)
                 }

@@ -35,7 +35,7 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.cancel
 import io.ktor.utils.io.readAvailable
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
@@ -244,7 +244,7 @@ private suspend fun ApplicationCall.readRelayBody(limit: Int): ByteArray {
 }
 
 internal suspend fun ByteReadChannel.readBounded(limit: Int): ByteArray? =
-    readRemaining(limit.toLong() + 1).use { it.readByteArray().takeIf { bytes -> bytes.size <= limit } }
+    readBuffer(limit.toLong() + 1).readByteArray().takeIf { it.size <= limit }
 
 private class RelayReply(val response: HttpResponse, val body: ByteReadChannel)
 

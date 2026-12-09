@@ -29,7 +29,7 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
 import io.ktor.server.plugins.origin
-import io.ktor.server.request.receiveNullable
+import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -509,7 +509,7 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                             bodyLimit { MaxJsonBodyBytes.toLong() }
                         }
                         post("/login") {
-                            val req = call.receiveNullable<LoginRequest>()
+                            val req = call.receive<LoginRequest?>()
                             val tok = req?.token?.trim()
                             if (tok.isNullOrEmpty()) {
                                 call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Device token is required."))

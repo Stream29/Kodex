@@ -38,11 +38,6 @@ dependencyResolutionManagement {
                 includeGroup("com.jakewharton.mosaic")
                 includeGroup("io.modelcontextprotocol")
                 includeVersionByRegex(
-                    "io\\.ktor",
-                    "ktor-network-(linuxx64|linuxarm64|macosarm64|mingwx64)",
-                    "[0-9]+\\.[0-9]+\\.[0-9]+-kodex\\.[0-9a-f]{12}",
-                )
-                includeVersionByRegex(
                     "org\\.jetbrains\\.compose\\.ui",
                     "ui-wasm-js",
                     "1\\.11\\.1-kodex\\.[0-9a-f]{12}",

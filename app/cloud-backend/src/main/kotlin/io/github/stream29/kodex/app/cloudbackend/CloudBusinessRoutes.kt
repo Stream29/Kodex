@@ -43,6 +43,7 @@ import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.method
 import io.ktor.server.routing.route
 import io.ktor.util.toMap
+import io.ktor.util.cio.ChannelWriteException
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
@@ -51,6 +52,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -126,6 +128,8 @@ internal class CloudBusinessRoutes(
     fun <P, B, R> unary(spec: BusinessHttpRoute<P, B, R>, handle: suspend CloudBusinessCall.(P, B) -> R) {
         require(spec.response.event == null)
         endpoint(spec) { observation ->
+            val call = this
+            observation.beginUnary(call.businessHttpProtocol())
             val finished = withTimeoutOrNull(spec.wait) {
                 val (context, parameters, body) = prepare(spec, observation)
                 if (spec.recovery == BusinessRecovery.NeverReplay) {
@@ -140,13 +144,16 @@ internal class CloudBusinessRoutes(
                     withClientDisconnectCancellation { context.handle(parameters, body) }
                 }
                 if (spec.response == BusinessHttpResponse.NoContent) {
-                    respond(HttpStatusCode.NoContent)
+                    observation.respond(call, 0) { respond(HttpStatusCode.NoContent) }
                 } else {
                     val json = spec.encodeValue(value)
                     if (BusinessUtf8.byteCount(json) > spec.budget.responseBytes.toUInt()) {
                         throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
                     }
-                    respond(BusinessJsonContent(json.encodeToByteArray(), ::abortBusinessTransport))
+                    val payload = json.encodeToByteArray()
+                    observation.respond(call, payload.size.toLong()) {
+                        respond(BusinessJsonContent(payload, ::abortBusinessTransport, observation::writeCompleted))
+                    }
                 }
                 true
             }
@@ -220,16 +227,24 @@ internal class CloudBusinessRoutes(
                     throw failure
                 } catch (failure: Exception) {
                     val committed = call.response.isCommitted
-                    val error = observation.error(failure, if (committed) call.response.status()?.value else null)
-                    if (!committed) {
-                        call.respondBytes(
-                            BusinessJson.encode(BusinessError.serializer(), error).encodeToByteArray(),
-                            ContentType.Application.Json,
-                            HttpStatusCode.fromValue(error.code.status),
-                        )
+                    val error = observation.classifyBusinessFailure(failure)
+                    if (spec.response.event != null) {
+                        observation.finishFailure(failure, error, if (committed) call.response.status()?.value else error.code.status)
+                    }
+                    try {
+                        if (!committed) {
+                            val payload = BusinessJson.encode(BusinessError.serializer(), error).encodeToByteArray()
+                            observation.respond(call, payload.size.toLong()) {
+                                call.respondBytes(
+                                    payload, ContentType.Application.Json, HttpStatusCode.fromValue(error.code.status),
+                                )
+                            }
+                        }
+                    } finally {
+                        observation.finishFailure(failure, error, call.response.status()?.value ?: error.code.status)
                     }
                 } finally {
-                    observation.finish(BusinessOutcome.Ok, call.response.status()?.value)
+                    observation.finish(observation.responseOutcome(), call.response.status()?.value)
                 }
             }
         }
@@ -315,20 +330,33 @@ private suspend fun <P, B, R> RoutingCall.readBody(spec: BusinessHttpRoute<P, B,
 private class BusinessJsonContent(
     private val payload: ByteArray,
     private val abort: () -> Unit,
+    private val onWriteComplete: (Long, Throwable?) -> Unit,
 ) : OutgoingContent.WriteChannelContent() {
     override val contentType: ContentType = ContentType.Application.Json
     override val contentLength: Long = payload.size.toLong()
     override val status: HttpStatusCode = HttpStatusCode.OK
     override suspend fun writeTo(channel: ByteWriteChannel) {
+        val writeStart = TimeSource.Monotonic.markNow()
+        var writeFailure: Throwable? = null
         try {
             channel.writeBusinessBytes(payload)
         } catch (failure: Exception) {
+            writeFailure = failure
             channel.cancel(failure)
             abort()
             throw failure
+        } finally {
+            onWriteComplete(writeStart.elapsedNow().inWholeMilliseconds, writeFailure)
         }
     }
 }
+
+private fun RoutingCall.businessResponseEncoding(): String =
+    when (response.headers[HttpHeaders.ContentEncoding]?.lowercase()) {
+        "gzip" -> "gzip"
+        "deflate" -> "deflate"
+        else -> "identity"
+    }
 
 internal suspend fun ByteWriteChannel.writeBusinessBytes(bytes: ByteArray, beforeChunk: suspend () -> Unit = {}) {
     // Do not enqueue a complete multi-MiB frame in the engine channel in one writeFully:
@@ -361,6 +389,12 @@ internal data class BusinessObservationEvent(
     val status: Int?,
     val code: BusinessErrorCode?,
     val sseLimit: BusinessSseLimitReason? = null,
+    val proto: String? = null,
+    val enc: String? = null,
+    val responseBytes: Long? = null,
+    val writeToMs: Long? = null,
+    val respondMs: Long? = null,
+    val writeFailure: String? = null,
 )
 
 private val businessLogger = KotlinLogging.logger {}
@@ -369,7 +403,16 @@ internal fun logBusinessObservation(event: BusinessObservationEvent) {
     businessLogger.info {
         "business operation=${event.operation} route=${event.route} requestId=${event.requestId} " +
             "stage=${event.stage} outcome=${event.outcome} elapsedMs=${event.elapsedMs} status=${event.status} code=${event.code}" +
-            (event.sseLimit?.let { " sseLimit=$it" } ?: "")
+            (event.sseLimit?.let { " sseLimit=$it" } ?: "") +
+            if (event.stage == BusinessStage.End && event.proto != null &&
+                (event.outcome != BusinessOutcome.Ok || (event.respondMs ?: 0L) >= 1_000L)
+            ) {
+                " proto=${event.proto} enc=${event.enc ?: "identity"} " +
+                    "responseBytes=${event.responseBytes ?: 0} writeToMs=${event.writeToMs ?: 0} " +
+                    "respondMs=${event.respondMs ?: 0} writeFailure=${event.writeFailure ?: "none"}"
+            } else {
+                ""
+            }
     }
 }
 
@@ -381,6 +424,43 @@ internal class BusinessObservation(
     val start: TimeMark = TimeSource.Monotonic.markNow()
     private var terminal = false
     private var admitted = false
+    private var proto: String? = null
+    private var encoding = "identity"
+    private var responseByteCount: Long? = null
+    private var writeDurationMs: Long? = null
+    private var responseDurationMs: Long? = null
+    private var writerFailure: String? = null
+    private val jettyWriteFailure = AtomicReference<String?>(null)
+    private var observingJettyWrite = false
+
+    fun beginUnary(protocol: String) { proto = protocol }
+
+    fun writeCompleted(durationMs: Long, failure: Throwable?) {
+        writeDurationMs = durationMs
+        writerFailure = failure?.writeFailureName()
+    }
+
+    suspend fun respond(call: RoutingCall, bytes: Long, send: suspend () -> Unit) {
+        if (proto == null) return send()
+        if (!observingJettyWrite) {
+            call.observeJettyWriteFailure { failure -> jettyWriteFailure.compareAndSet(null, failure.writeFailureName()) }
+            observingJettyWrite = true
+        }
+        responseByteCount = bytes
+        val begin = TimeSource.Monotonic.markNow()
+        try {
+            send()
+        } catch (failure: ChannelWriteException) {
+            writerFailure = failure.writeFailureName()
+            throw failure
+        } finally {
+            responseDurationMs = begin.elapsedNow().inWholeMilliseconds
+            encoding = call.businessResponseEncoding()
+        }
+    }
+
+    fun responseOutcome(): BusinessOutcome =
+        if (jettyWriteFailure.get() != null || writerFailure != null) BusinessOutcome.Error else BusinessOutcome.Ok
 
     fun commandAdmitted() { admitted = true }
 
@@ -411,8 +491,17 @@ internal class BusinessObservation(
 
     fun error(failure: Exception, committedStatus: Int? = null): BusinessError {
         val error = classifyBusinessFailure(failure)
-        finish(outcome(failure, error.code), committedStatus ?: error.code.status, error.code, (failure as? BusinessRejected)?.sseLimit)
+        finishFailure(failure, error, committedStatus ?: error.code.status)
         return error
+    }
+
+    fun finishFailure(failure: Exception, error: BusinessError, status: Int?) {
+        finish(
+            outcome(failure, error.code),
+            status,
+            error.code,
+            (failure as? BusinessRejected)?.sseLimit,
+        )
     }
 
     fun terminalWriteLimited(reason: BusinessSseLimitReason) {
@@ -430,15 +519,45 @@ internal class BusinessObservation(
         else -> BusinessOutcome.Error
     }
 
-    private fun classifyBusinessFailure(failure: Exception): BusinessError =
+    fun classifyBusinessFailure(failure: Exception): BusinessError =
         classifyBusinessException(failure, requestId, spec.recovery == BusinessRecovery.NeverReplay && !admitted)
 
     private fun record(
         stage: BusinessStage, outcome: BusinessOutcome, since: TimeMark,
         status: Int? = null, code: BusinessErrorCode? = null, sseLimit: BusinessSseLimitReason? = null,
     ) {
-        observe(BusinessObservationEvent(spec.id, spec.pathTemplate, requestId, stage, outcome, since.elapsedNow().inWholeMilliseconds, status, code, sseLimit))
+        observe(
+            BusinessObservationEvent(
+                operation = spec.id,
+                route = spec.pathTemplate,
+                requestId = requestId,
+                stage = stage,
+                outcome = outcome,
+                elapsedMs = since.elapsedNow().inWholeMilliseconds,
+                status = status,
+                code = code,
+                sseLimit = sseLimit,
+                proto = if (stage == BusinessStage.End) proto else null,
+                enc = if (stage == BusinessStage.End) encoding else null,
+                responseBytes = if (stage == BusinessStage.End) responseByteCount else null,
+                writeToMs = if (stage == BusinessStage.End) writeDurationMs else null,
+                respondMs = if (stage == BusinessStage.End) responseDurationMs else null,
+                writeFailure = if (stage == BusinessStage.End && outcome != BusinessOutcome.Ok) {
+                    jettyWriteFailure.get() ?: writerFailure ?: "none"
+                } else null,
+            ),
+        )
     }
+}
+
+private fun Throwable.writeFailureName(): String {
+    var failure = this
+    repeat(8) {
+        val cause = failure.cause ?: return failure.javaClass.simpleName.ifEmpty { "none" }
+        if (cause === failure) return failure.javaClass.simpleName.ifEmpty { "none" }
+        failure = cause
+    }
+    return failure.javaClass.simpleName.ifEmpty { "none" }
 }
 
 internal fun classifyBusinessException(

@@ -12,7 +12,7 @@ import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.io.readByteArray
@@ -43,7 +43,7 @@ private fun newCloudHttpClient(): HttpClient = HttpClient(Js) {
 private suspend fun readCloudResponseText(response: HttpResponse): String {
     val channel = response.bodyAsChannel()
     val bytes = try {
-        channel.readRemaining(CloudResponseMaxBytes.toLong() + 1).use { it.readByteArray() }
+        channel.readBuffer(CloudResponseMaxBytes.toLong() + 1).readByteArray()
     } finally {
         channel.cancel(null)
     }

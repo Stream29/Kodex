@@ -11,7 +11,7 @@ import io.ktor.server.http.content.staticFiles
 import io.ktor.server.http.content.staticResources
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
 import io.ktor.server.request.queryString
-import io.ktor.server.request.receiveNullable
+import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
@@ -142,7 +142,7 @@ internal fun Routing.installCloudHttpRoutes(
         post("/auth/login") {
             val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
             if (!call.allowAuthFacadeRequest(database, tokenStore, agentCliRegistry, effectiveOrigin)) return@post
-            val token = call.receiveNullable<LoginRequest>()?.token?.trim()
+            val token = call.receive<LoginRequest?>()?.token?.trim()
             if (token.isNullOrEmpty()) {
                 call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Device token is required."))
                 return@post
@@ -238,23 +238,24 @@ internal fun Routing.installCloudStaticWebRoutes(config: CloudBackendServerConfi
             enableAutoHeadResponse()
             preCompressed(CompressedFileType.BROTLI, CompressedFileType.GZIP)
             lastModified { null }
-            contentType { file ->
-                val baseName = file.name.removeSuffix(".br").removeSuffix(".gz")
-                if (baseName.endsWith(".wasm", ignoreCase = true)) ApplicationWasm else null
-            }
+            contentType { file -> cloudStaticAssetContentType(file.name) }
         }
     } else {
         staticResources("/", "static/web") {
             enableAutoHeadResponse()
             preCompressed(CompressedFileType.BROTLI, CompressedFileType.GZIP)
             lastModified { null }
-            contentType { url ->
-                val basePath = url.path.removeSuffix(".br").removeSuffix(".gz")
-                if (basePath.endsWith(".wasm", ignoreCase = true)) ApplicationWasm else null
-            }
+            contentType { url -> cloudStaticAssetContentType(url.path) }
         }
     }
 }
+
+private fun cloudStaticAssetContentType(path: String): ContentType? =
+    when (path.removeSuffix(".br").removeSuffix(".gz").substringAfterLast('.').lowercase()) {
+        "wasm" -> ApplicationWasm
+        "ttf" -> ContentType.Font.Ttf
+        else -> null
+    }
 
 private val OAuthCallbackSuccessHtml: String = """
     <!doctype html>

@@ -12,6 +12,7 @@ import io.ktor.utils.io.ReaderJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
+import org.eclipse.jetty.http.MetaData
 import org.eclipse.jetty.http.HttpVersion
 import org.eclipse.jetty.io.AbstractEndPoint
 import org.eclipse.jetty.server.HttpStream
@@ -26,6 +27,7 @@ import org.eclipse.jetty.util.Callback
 import java.io.IOException
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
 
@@ -89,6 +91,35 @@ internal fun ApplicationCall.jettyResponseOrNull(): Response? {
 }
 
 internal fun ApplicationCall.jettyRequestOrNull(): Request? = jettyResponseOrNull()?.request
+
+internal fun ApplicationCall.businessHttpProtocol(): String =
+    when (jettyRequestOrNull()?.connectionMetaData?.httpVersion) {
+        HttpVersion.HTTP_2 -> "h2"
+        HttpVersion.HTTP_1_0, HttpVersion.HTTP_1_1 -> "h1"
+        else -> "unknown"
+    }
+
+internal fun ApplicationCall.observeJettyWriteFailure(observe: (Throwable) -> Unit) {
+    jettyRequestOrNull()?.addHttpStreamWrapper { stream ->
+        object : HttpStream.Wrapper(stream) {
+            // Jetty may fail the socket write after the content producer has already returned.
+            private fun observeFailure(callback: Callback): Callback = object : Callback.Nested(callback) {
+                override fun failed(failure: Throwable) {
+                    observe(failure)
+                    super.failed(failure)
+                }
+            }
+
+            override fun send(
+                request: MetaData.Request?, response: MetaData.Response?, last: Boolean,
+                content: ByteBuffer?, callback: Callback,
+            ) = super.send(request, response, last, content, observeFailure(callback))
+
+            override fun cancelSend(cause: Throwable, appCallback: Callback): Runnable =
+                super.cancelSend(cause, observeFailure(appCallback))
+        }
+    }
+}
 
 internal suspend fun <T> ApplicationCall.withClientDisconnectCancellation(
     block: suspend () -> T,

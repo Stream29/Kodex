@@ -12,7 +12,7 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.utils.io.ByteReadChannel
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.IOException
@@ -48,7 +48,7 @@ internal class LauncherHttp : AutoCloseable {
                     when (response.status) {
                         HttpStatusCode.NotModified -> ManifestReply(null, etag)
                         HttpStatusCode.OK -> {
-                            val bytes = response.bodyAsChannel().readRemaining(MaxManifestBytes + 1).readByteArray()
+                            val bytes = response.bodyAsChannel().readBuffer(MaxManifestBytes + 1).readByteArray()
                             check(bytes.size <= MaxManifestBytes) { "CLI manifest is too large." }
                             val model = try {
                                 LauncherJson.decodeFromString<EnvironmentCliManifest>(bytes.decodeToString())

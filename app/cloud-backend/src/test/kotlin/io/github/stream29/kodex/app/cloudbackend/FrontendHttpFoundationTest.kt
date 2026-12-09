@@ -707,8 +707,9 @@ val frontendHttpFoundationTest by testSuite(
                     withTimeout(3.seconds) { recheckEntered.await() }
                     assertTrue(f.registry.revokeByCredentialId(f.cli.credentialId))
                     assertError(BusinessErrorCode.UNAUTHENTICATED, withTimeout(3.seconds) { response.await() })
-                    assertTrue(f.observations.none { it.operation == "G18" && it.stage == BusinessStage.FirstSse })
-                    assertTrue(f.observations.any { it.operation == "G18" && it.outcome == BusinessOutcome.Revoked })
+                    val operation = GlobalBusinessRoutes.getProviderCatalogsFlow.id
+                    assertTrue(f.observations.none { it.operation == operation && it.stage == BusinessStage.FirstSse })
+                    assertTrue(f.observations.any { it.operation == operation && it.outcome == BusinessOutcome.Revoked })
                 }
             }
         }
@@ -1005,7 +1006,7 @@ private fun newNonce(millis: Long = System.currentTimeMillis()) = "$millis.${UUI
 private fun FrontendHttpFixture.seedScheduleSessions() {
     database.transaction {
         exec("INSERT INTO agents (agent_id, root_agent_id) VALUES (37, 37), (38, 38)")
-        exec("INSERT INTO sessions (kind, root_agent_id, environment_id) VALUES ('built_in', 37, 'fixture'), ('built_in', 38, 'fixture')")
+        exec("INSERT INTO sessions (runner_kind, root_agent_id, environment_id) VALUES ('responses', 37, 'fixture'), ('responses', 38, 'fixture')")
     }
 }
 private const val nonEmptySubmit = """{"content":[{"type":"input_text","text":"isolated"}]}"""

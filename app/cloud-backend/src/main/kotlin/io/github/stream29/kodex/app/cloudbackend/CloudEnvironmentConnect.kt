@@ -27,7 +27,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
-import io.ktor.server.request.receiveNullable
+import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
@@ -550,7 +550,7 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
                 bodyLimit { MaxJsonBodyBytes.toLong() }
             }
             post {
-                val request = call.receiveNullable<EnvironmentEnrollmentRedeemRequest>()
+                val request = call.receive<EnvironmentEnrollmentRedeemRequest?>()
                     ?: return@post call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Invalid JSON body."))
                 val clientIp = clientIpRateLimitKey(call, trustedProxies)
                 when (val result = connectStore.redeem(clientIp, request)) {

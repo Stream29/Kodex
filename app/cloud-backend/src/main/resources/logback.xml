@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <configuration>
     <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
-        <filter class="io.github.stream29.kodex.app.cloudbackend.KtorWriteChannelCompressionWarningFilter"/>
         <encoder>
             <pattern>%d{yyyy-MM-dd'T'HH:mm:ss.SSS'Z', UTC} [%thread] %-5level [req=%X{requestId:--}] %logger{36} - %msg%n</pattern>
         </encoder>

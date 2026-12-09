@@ -3,7 +3,6 @@ plugins {
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-host")
     id("kodex.kmp-jvm")
-    id("kodex.ktor-native-network-override")
     alias(libs.plugins.kotlin.serialization)
     id("kodex.kmp-tests")
 }
