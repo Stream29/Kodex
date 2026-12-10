@@ -3,12 +3,9 @@ package io.github.stream29.kodex.cli.history
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.openai.ContentItem
@@ -31,8 +28,7 @@ val historyPagingReadinessTest by testSuite {
         test("accepts immediate $direction demand after publishing Ready") {
             coroutineScope {
                 val itemCount = 400
-                val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-                val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+                val runtime = HistoryTestBinding()
                 runtime.modify { storage ->
                     storage.initialize(
                         KodexAgentSettings(
@@ -97,7 +93,6 @@ val historyPagingReadinessTest by testSuite {
                     }
                 } finally {
                     model.close()
-                    repository.cancelAndJoin()
                 }
             }
         }

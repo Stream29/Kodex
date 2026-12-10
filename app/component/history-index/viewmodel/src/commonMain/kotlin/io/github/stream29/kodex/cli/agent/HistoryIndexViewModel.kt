@@ -17,6 +17,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryDetail
@@ -65,8 +67,9 @@ internal class HistoryIndexViewModelImpl(
     private val olderScanInProgress = MutableStateFlow(false)
     // Local invalidation guard, never sent as or substituted for a backend cache nonce.
     private val readRevision = MutableStateFlow(0L)
+    private val generation: Long? get() = dependencies.head?.value?.revertClock?.value ?: dependencies.cacheNonce?.value
     private val mutableWindow = MutableStateFlow(
-        HistoryIndexWindow(dependencies.cacheNonce?.value ?: 0, emptyList()),
+        HistoryIndexWindow(generation ?: 0, emptyList()),
     )
 
     override val window: StateFlow<HistoryIndexWindow> = mutableWindow.asStateFlow()
@@ -77,13 +80,18 @@ internal class HistoryIndexViewModelImpl(
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { advanceRevision() }
         }
-        dependencies.cacheNonce?.let { nonce ->
-            scope.launch { nonce.collect { sync(dependencies.latestIndex.value, forceInvalidate = true) } }
+        val head = dependencies.head
+        if (head != null) scope.launch {
+            head.collect { sync(it.headIndex, forceInvalidate = false) }
+        } else {
+            dependencies.cacheNonce?.let { nonce ->
+                scope.launch { nonce.collect { sync(dependencies.latestIndex.value, forceInvalidate = true) } }
+            }
+            scope.launch {
+                dependencies.latestIndex.collect { latest -> sync(latest, forceInvalidate = false) }
+            }
         }
-        scope.launch {
-            dependencies.latestIndex.collect { latest -> sync(latest, forceInvalidate = false) }
-        }
-        scope.launch {
+        if (head == null) scope.launch {
             var externalWriteStart: Int? = null
             dependencies.externalWrite.collect { writing ->
                 if (writing) {
@@ -102,7 +110,7 @@ internal class HistoryIndexViewModelImpl(
     override fun contains(generation: Long, index: Int): Boolean {
         val current = mutableWindow.value
         return isActive && current.generation == generation && current.revision == readRevision.value &&
-            (dependencies.cacheNonce?.value?.let { it == generation } != false) &&
+            (this.generation?.let { it == generation } != false) &&
             current.indexes.binarySearch(index) >= 0
     }
 
@@ -122,6 +130,12 @@ internal class HistoryIndexViewModelImpl(
         return true
     }
 
+    override fun checkOut(generation: Long, index: Int, ordinal: Int): Boolean {
+        if (!contains(generation, index) || mutableWindow.value.entryAtOrNull(index, ordinal) == null) return false
+        dependencies.requestScrollToStorageRow(index, ordinal)
+        return true
+    }
+
     override fun close() {
         advanceRevision()
         job.cancel()
@@ -134,14 +148,16 @@ internal class HistoryIndexViewModelImpl(
     private suspend fun sync(latest: Int, forceInvalidate: Boolean) {
         scanMutex.withLock {
             val current = mutableWindow.value
-            val nonce = dependencies.cacheNonce?.value
-            val target = if (dependencies.cacheNonce != null) dependencies.latestIndex.value else latest
+            val head = dependencies.head?.value
+            val nonce = head?.revertClock?.value ?: generation
+            val target = head?.headIndex ?: if (dependencies.cacheNonce != null) dependencies.latestIndex.value else latest
             try {
                 when {
-                    forceInvalidate || target < scannedThrough || (nonce != null && nonce != current.generation) -> {
+                    forceInvalidate || (head == null && target < scannedThrough) ||
+                        (nonce != null && nonce != current.generation) -> {
                         advanceRevision()
-                        val page = loadLatestPage(target)
-                        if (nonce != dependencies.cacheNonce?.value) return
+                        val page = loadLatestPage(target, head?.revertClock)
+                        if (nonce != generation) return
                         oldestScannedFrom = page.oldestScannedFrom
                         mutableWindow.value = HistoryIndexWindow(
                             generation = nonce ?: (current.generation + 1),
@@ -151,15 +167,15 @@ internal class HistoryIndexViewModelImpl(
                     }
                     target > scannedThrough -> {
                         if (scannedThrough < 0) {
-                            val page = loadLatestPage(target)
-                            if (nonce != dependencies.cacheNonce?.value) return
+                            val page = loadLatestPage(target, head?.revertClock)
+                            if (nonce != generation) return
                             oldestScannedFrom = page.oldestScannedFrom
                             if (page.entries.isNotEmpty()) {
                                 mutableWindow.value = current.copy(entries = page.entries)
                             }
                         } else {
-                            val appended = loadAppendedEntries(scannedThrough + 1, target)
-                            if (nonce != dependencies.cacheNonce?.value) return
+                            val appended = loadAppendedEntries(scannedThrough + 1, target, head?.revertClock)
+                            if (nonce != generation) return
                             if (appended.isNotEmpty()) {
                                 val latestWindow = mutableWindow.value
                                 mutableWindow.value = latestWindow.copy(entries = latestWindow.entries + appended)
@@ -167,7 +183,9 @@ internal class HistoryIndexViewModelImpl(
                         }
                     }
                 }
-                scannedThrough = target
+                if (head == null || nonce != current.generation || target >= scannedThrough) scannedThrough = target
+            } catch (_: RevertClockMismatchException) {
+                // The next Head carries the new clock and index together.
             } catch (failure: CacheNonceMismatch) {
                 if (dependencies.cacheNonce == null) throw failure
                 // Wait for subscribed nonce metadata; do not replay the stale query.
@@ -190,7 +208,7 @@ internal class HistoryIndexViewModelImpl(
     private suspend fun loadOlder(expectedGeneration: Long) {
         scanMutex.withLock {
             val current = mutableWindow.value
-            val nonce = dependencies.cacheNonce?.value
+            val nonce = generation
             val upperExclusive = oldestScannedFrom
             if (
                 !isActive ||
@@ -202,10 +220,10 @@ internal class HistoryIndexViewModelImpl(
                 return
             }
             try {
-                val page = loadLatestPage(upperExclusive - 1)
+                val page = loadLatestPage(upperExclusive - 1, dependencies.head?.value?.revertClock)
                 if (
                     !isActive ||
-                    nonce != dependencies.cacheNonce?.value ||
+                    nonce != generation ||
                     mutableWindow.value.generation != current.generation ||
                     mutableWindow.value.revision != current.revision
                 ) {
@@ -218,6 +236,8 @@ internal class HistoryIndexViewModelImpl(
                         entries = page.entries + latestWindow.entries,
                     )
                 }
+            } catch (_: RevertClockMismatchException) {
+                // Superseded by a newer Head.
             } catch (failure: CacheNonceMismatch) {
                 if (dependencies.cacheNonce == null) throw failure
             }
@@ -229,7 +249,7 @@ internal class HistoryIndexViewModelImpl(
         val oldestScannedFrom: Int,
     )
 
-    private suspend fun loadLatestPage(toInclusive: Int): LoadedIndexPage =
+    private suspend fun loadLatestPage(toInclusive: Int, clock: RevertClock?): LoadedIndexPage =
         withContext(Dispatchers.Default) {
             if (toInclusive < 0) {
                 LoadedIndexPage(emptyList(), 0)
@@ -237,15 +257,19 @@ internal class HistoryIndexViewModelImpl(
                 val commits = dependencies.storage.getLastCommitsIn(
                     range = 0..toInclusive,
                     types = AgentCommitType.IndexTypes,
-                    limit = HistoryIndexPageSize,
+                    limit = HistoryIndexPageSize + 1,
+                    expectedRevertClock = clock,
                 )
-                val oldestFrom = if (commits.size < HistoryIndexPageSize) 0 else commits.first().index
-                val entries = commits.mapNotNull { it.toHistoryIndexEntryOrNull() }
+                val indexes = commits.map { it.index }.distinct()
+                val oldestFrom = if (indexes.size <= HistoryIndexPageSize) 0 else indexes[1]
+                val entries = commits.asSequence().filter { it.index >= oldestFrom }.mapNotNull { it.toHistoryIndexEntryOrNull() }.toList()
                 LoadedIndexPage(entries, oldestFrom)
             }
         }
 
-    private suspend fun loadAppendedEntries(fromInclusive: Int, toInclusive: Int): List<HistoryIndexEntry> =
+    private suspend fun loadAppendedEntries(
+        fromInclusive: Int, toInclusive: Int, clock: RevertClock?,
+    ): List<HistoryIndexEntry> =
         withContext(Dispatchers.Default) {
             if (toInclusive < fromInclusive || toInclusive < 0) {
                 emptyList()
@@ -253,6 +277,7 @@ internal class HistoryIndexViewModelImpl(
                 dependencies.storage.getLastCommitsIn(
                     range = fromInclusive.coerceAtLeast(0)..toInclusive,
                     types = AgentCommitType.IndexTypes,
+                    expectedRevertClock = clock,
                 ).mapNotNull { it.toHistoryIndexEntryOrNull() }
             }
         }
@@ -270,6 +295,7 @@ private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
     )
     return HistoryIndexEntry(
         index = index,
+        ordinal = ordinal,
         kind = kind,
         summary = summary,
         detail = detail,

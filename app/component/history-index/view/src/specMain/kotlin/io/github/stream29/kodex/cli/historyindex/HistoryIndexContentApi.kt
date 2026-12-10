@@ -17,6 +17,7 @@ public data class HistoryIndexRowKey(public val generation: Long, public val rev
 public class HistoryIndexTarget(
     public val viewModel: HistoryIndexViewModel, public val generation: Long,
     public val index: Int, public val revision: Long,
+    public val ordinal: Int? = null,
 )
 
 public expect fun HistoryIndexTarget.isCurrent(): Boolean
@@ -80,6 +81,7 @@ public expect fun historyIndexDetailPresentation(
 ): HistoryIndexDetailPresentation
 
 public interface HistoryIndexListScope {
+    /** Render each distinct index from [HistoryIndexWindow.indexes] once, oldest first. */
     public fun Rows(window: HistoryIndexWindow, content: @Composable (index: Int) -> Unit)
     public fun ParentRow(anchor: HistoryIndexParentAnchor, content: @Composable () -> Unit)
 }

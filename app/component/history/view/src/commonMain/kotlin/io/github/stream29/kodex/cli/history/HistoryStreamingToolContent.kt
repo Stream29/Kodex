@@ -2,9 +2,13 @@ package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
 import kotlinx.coroutines.flow.SharedFlow
 
@@ -15,7 +19,32 @@ public actual fun HistoryStreamingContent(
     CompositionLocalProvider(LocalHistoryRenderer provides renderer) { with(item) { when (this) {
         HistoryStreamingItem.Started -> WrappedHistoryText("Starting response…", TextStyle.Dim)
         HistoryStreamingItem.Compacting -> WrappedHistoryText("Compacting context…", TextStyle.Dim)
-        is HistoryStreamingItem.Output -> when (kind) {
+        is HistoryStreamingItem.Output -> if (typed != null) {
+            val output = checkNotNull(typed)
+            LaunchedEffect(output) { onContentChange() }
+            for (part in output.parts) key(output.stream, part.partIndex) {
+                when (part) {
+                    is HistoryStreamingPart.Reasoning -> {
+                        WrappedHistoryText("Thinking", TextStyle.Dim)
+                        renderer.Markdown(part.text)
+                    }
+                    is HistoryStreamingPart.Message -> {
+                        val label = if (part.phase == MessagePhase.Commentary) "Commentary" else "Assistant"
+                        WrappedHistoryText(label, TextStyle.Bold)
+                        renderer.AssistantText(part.text)
+                    }
+                    is HistoryStreamingPart.ToolCall -> ToolEvent(
+                        summary = functionToolOngoingSummary(part.toolName, null),
+                        rawName = part.toolName,
+                        status = "streaming",
+                        expansionKey = part.callId,
+                        detailStyle = TextStyle.Dim,
+                    ) {
+                        section("Input") { WrappedHistoryText(part.args, TextStyle.Dim) }
+                    }
+                }
+            }
+        } else when (kind) {
             HistoryStreamingKind.Message,
             HistoryStreamingKind.AgentMessage,
             HistoryStreamingKind.Reasoning -> HistoryStreamingTextContent(

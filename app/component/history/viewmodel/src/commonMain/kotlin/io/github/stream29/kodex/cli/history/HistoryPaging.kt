@@ -1,7 +1,9 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+
 /**
- * Top-level items, not storage indexes or terminal rows. A Work Group counts as one item.
+ * Page limits count distinct logical indexes; viewport budgets count rendered rows.
  * The retention budget includes both prefetch directions and at least one loading page.
  */
 internal object HistoryPaging {
@@ -25,4 +27,10 @@ internal val HistoryProjectionItem.newestStorageIndex: Int
     get() = when (this) {
         is HistoryProjectionItem.Stable -> descriptor.index
         is HistoryProjectionItem.WorkGroup -> indexRange.last
+    }
+
+internal val HistoryProjectionItem.rowKey: HistoryRowKey
+    get() = when (this) {
+        is HistoryProjectionItem.Stable -> descriptor.key
+        is HistoryProjectionItem.WorkGroup -> HistoryRowKey(anchorIndex, -1)
     }

@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
@@ -18,6 +17,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaR
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryResult
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
@@ -198,16 +201,18 @@ val historyItemHeaderFactoryTest by testSuite {
                 error("A materialized command must not read storage")
             }
             val storage = object : KodexAgentStorage {
+                override suspend fun currentHead() = unexpectedRead()
+                override suspend fun currentMainTrackFrontier() = unexpectedRead()
                 override suspend fun latestIndex() = unexpectedRead()
                 override suspend fun cacheNonce() = unexpectedRead()
-                override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>) = unexpectedRead()
-                override suspend fun getFirstCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int) =
+                override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?) = unexpectedRead()
+                override suspend fun getFirstCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?) =
                     unexpectedRead()
-                override suspend fun getLastCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int) =
+                override suspend fun getLastCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?) =
                     unexpectedRead()
             }
             val context = HistoryItemLoadContext(
-                AgentHistorySource(storage, MutableStateFlow(6), MutableStateFlow(KodexAgentStateValue.ToolCompleted)),
+                AgentHistorySource(storage, MutableStateFlow(6), MutableStateFlow(false)),
                 this,
             ) { true }
             for (name in listOf("Run a command", "Inspect fixture output")) {

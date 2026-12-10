@@ -6,9 +6,6 @@ package io.github.stream29.kodex.cli.history
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -18,7 +15,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJs
 import kotlinx.serialization.json.JsonPrimitive
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -61,8 +58,7 @@ import kotlin.time.Duration.Companion.seconds
 val historyViewportAndScrollEffectTest by testSuite {
     test("a published exact anchor becomes ineligible before its renderer consumes it") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(navigationMessage("anchor"))
@@ -90,15 +86,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                 assertTrue(model.awaitEffect().isCurrent(), "Ordinary Locate has no Agent-tab guard.")
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
     for (latest in listOf(false, true)) {
         test("blocked original structural read plus 256 navigations retains newest ${if (latest) "latest" else "exact item"}") {
             coroutineScope {
-                val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-                val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+                val runtime = HistoryTestBinding()
                 runtime.modify { storage ->
                     storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                     for (index in 1..20) storage.commit(navigationMessage("$index"))
@@ -112,12 +106,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                         range: IntRange,
                         types: Set<AgentCommitType>,
                         limit: Int,
+                        expectedRevertClock: RevertClock?,
                     ): List<IndexedAgentCommit> {
                         if (range == 7..7 && types == AgentCommitType.IndexTypes && armed.compareAndSet(true, false)) {
                             entered.complete(Unit)
                             release.await()
                         }
-                        return original.getFirstCommitsIn(range, types, limit)
+                        return original.getFirstCommitsIn(range, types, limit, expectedRevertClock)
                     }
                 }
                 val model = createAgentHistoryViewModel(
@@ -151,15 +146,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                 } finally {
                     release.complete(Unit)
                     model.close()
-                    repository.cancelAndJoin()
                 }
             }
         }
     }
     test("saturated navigation followed by nonce withdrawal preserves new Latest after queued invalidation drains") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 // UpdateLatestTurn's duration is a FIFO barrier after Invalidate, not a transient effect probe.
@@ -175,12 +168,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                     range: IntRange,
                     types: Set<AgentCommitType>,
                     limit: Int,
+                    expectedRevertClock: RevertClock?,
                 ): List<IndexedAgentCommit> {
                     if (range == 7..7 && types == AgentCommitType.IndexTypes && armed.compareAndSet(true, false)) {
                         entered.complete(Unit)
                         release.await()
                     }
-                    return original.getFirstCommitsIn(range, types, limit)
+                    return original.getFirstCommitsIn(range, types, limit, expectedRevertClock)
                 }
             }
             val nonce = MutableStateFlow(40L)
@@ -252,7 +246,6 @@ val historyViewportAndScrollEffectTest by testSuite {
                 owner.cancel()
                 settleUntil { owner.isCompleted }
                 owner.join()
-                repository.cancelAndJoin()
             }
         }
     }
@@ -260,8 +253,7 @@ val historyViewportAndScrollEffectTest by testSuite {
         for (appendAfterCompletion in listOf(false, true)) {
             test("delayed ${if (rewrite) "rewrite" else "revert"} completion retains new nonce Latest${if (appendAfterCompletion) " beyond captured end" else ""}") {
                 coroutineScope {
-                    val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-                    val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+                    val runtime = HistoryTestBinding()
                     runtime.modify { storage ->
                         storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                         storage.commit(navigationMessage("1"), Clock.System.now())
@@ -276,18 +268,19 @@ val historyViewportAndScrollEffectTest by testSuite {
                             range: IntRange,
                             types: Set<AgentCommitType>,
                             limit: Int,
+                            expectedRevertClock: RevertClock?,
                         ): List<IndexedAgentCommit> {
                             if (range == 7..7 && types == AgentCommitType.IndexTypes && armed.compareAndSet(true, false)) {
                                 entered.complete(Unit)
                                 release.await()
                             }
-                            return original.getFirstCommitsIn(range, types, limit)
+                            return original.getFirstCommitsIn(range, types, limit, expectedRevertClock)
                         }
                     }
                     // Control delivery, not History behavior: real storage/runtime mutation below,
                     // actual VM nonce/state collectors and bounded command channel throughout.
                     val latest = MutableStateFlow(20)
-                    val state = MutableStateFlow<KodexAgentStateValue>(KodexAgentStateValue.UserMessage)
+                    val state = MutableStateFlow<Boolean>(false)
                     val nonce = MutableStateFlow(40L)
                     val running = MutableStateFlow(false)
                     val scheduler = TestCoroutineScheduler()
@@ -319,7 +312,7 @@ val historyViewportAndScrollEffectTest by testSuite {
                             if (number % 2 == 0) model.requestScrollToLatest()
                             else model.requestScrollToStorageIndex(3)
                         }
-                        state.value = KodexAgentStateValue.ExternalWrite
+                        state.value = true
                         scheduler.runCurrent() // Capture the operation's start cursor, before mutation.
                         val endIndex = if (rewrite) 20 else 3
                         runtime.modify {
@@ -330,7 +323,7 @@ val historyViewportAndScrollEffectTest by testSuite {
                         latest.value = endIndex
                         nonce.value = 41
                         scheduler.runCurrent() // Refresh/Invalidate senders wait behind saturated wakes.
-                        state.value = KodexAgentStateValue.UserMessage
+                        state.value = false
                         scheduler.runCurrent() // Actual state collector queues ExternalWriteFinished.
                         if (appendAfterCompletion) {
                             runtime.modify { it.commit(navigationMessage("appended")) }
@@ -387,7 +380,6 @@ val historyViewportAndScrollEffectTest by testSuite {
                         owner.cancel()
                         settleUntil { owner.isCompleted }
                         owner.join()
-                        repository.cancelAndJoin()
                     }
                 }
             }
@@ -396,15 +388,14 @@ val historyViewportAndScrollEffectTest by testSuite {
 
     test("no nonce same cursor destructive rewrite releases old child and withdraws its exact effect") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify {
                 it.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 it.commit(navigationMessage("1"), Clock.System.now())
                 for (index in 2..8) it.commit(navigationMessage("$index"))
             }
             val latest = MutableStateFlow(8)
-            val state = MutableStateFlow<KodexAgentStateValue>(KodexAgentStateValue.UserMessage)
+            val state = MutableStateFlow<Boolean>(false)
             val running = MutableStateFlow(false)
             val scheduler = TestCoroutineScheduler()
             val owner = Job(coroutineContext[Job])
@@ -426,7 +417,7 @@ val historyViewportAndScrollEffectTest by testSuite {
                 val old = model.historyItems.value
                 val oldChild = assertIs<MessageHistoryItemViewModel>(assertIs<HistoryScrollTarget.Item>(effect.target).item)
                 assertIs<MessageHistoryItemState.Ready>(oldChild.state.value)
-                state.value = KodexAgentStateValue.ExternalWrite
+                state.value = true
                 scheduler.runCurrent()
                 runtime.modify {
                     it.revert(8)
@@ -434,7 +425,7 @@ val historyViewportAndScrollEffectTest by testSuite {
                 }
                 assertEquals(8, runtime.latestIndex.value)
                 // No cursor/nonce notification can perform this invalidation for the completion.
-                state.value = KodexAgentStateValue.UserMessage
+                state.value = false
                 scheduler.runCurrent()
                 running.value = true
                 scheduler.runCurrent()
@@ -468,15 +459,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                 owner.cancel()
                 settleUntil { owner.isCompleted }
                 owner.join()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("unmounted repeated exact targets persist and stale acknowledgments cannot consume them") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (index in 1..20) {
@@ -522,15 +511,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                 assertSame(latestAgain, model.pendingScrollEffect.value)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("nonce invalidation and close withdraw pending destinations and reject old windows") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (index in 1..8) storage.commit(navigationMessage("$index"))
@@ -578,15 +565,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                 assertFalse(model.followsLatest.value)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("revert withdraws the exact pending target without retargeting its old child") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (index in 1..8) storage.commit(navigationMessage("$index"))
@@ -608,15 +593,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                 assertEquals(3, assertIs<MessageHistoryItemViewModel>(model.historyItems.value.peek(0)).index)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("sparse paging protects the latest valid visible chunks and rejects stale or foreign reports") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (i in 1..1_200) {
@@ -659,15 +642,13 @@ val historyViewportAndScrollEffectTest by testSuite {
                 assertTrue(newer.hasOlder)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("visible Work Group identity protects its structural chunk rather than its child count") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(navigationMessage("one"))
@@ -693,7 +674,6 @@ val historyViewportAndScrollEffectTest by testSuite {
                 assertEquals(1, assertIs<MessageHistoryItemViewModel>(bounded.peek(11)).index)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.historyindex
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.agent.contract.*
+import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.cli.history.HistoryPlanModel
 import io.github.stream29.kodex.cli.history.requestUserInputHistoryRows
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
@@ -12,7 +13,8 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
 public actual fun HistoryIndexTarget.isCurrent(): Boolean =
-    viewModel.window.value.revision == revision && viewModel.contains(generation, index)
+    viewModel.window.value.revision == revision && viewModel.contains(generation, index) &&
+        viewModel.window.value.entryAtOrNull(index, ordinal) != null
 
 @Composable
 public actual fun HistoryIndexContent(
@@ -44,39 +46,38 @@ public actual fun HistoryIndexContent(
             }
         }
         if (hasParent) addParentAction(HistoryIndexParentAnchor.Creation)
-        list.Rows(window) { index ->
-            val target = remember(viewModel, window.generation, window.revision, index) {
-                HistoryIndexTarget(viewModel, window.generation, index, window.revision)
-            }
-            val interaction = renderer.rememberInteraction(target, side)
-            LaunchedEffect(target) {
-                viewModel.onRowVisible(target.generation, target.index)
-            }
-            DisposableEffect(interaction) {
-                onDispose {
-                    interaction.emitHover(false)
-                }
-            }
-            val position = window.indexes.binarySearch(index)
-            if (position >= 0) {
-                val entry = window.entries[position]
-                val row = historyIndexRowPresentation(entry, historyIndexRowPosition(position, window.entries.size))
-                val childId = entry.createdChildAgentId
-                renderer.Row(
-                    interaction, row,
-                    onHoverChanged = { hovered -> if (!hovered || target.isCurrent()) interaction.emitHover(hovered) },
-                    onOpenMenu = { if (target.isCurrent()) interaction.emitMenu() },
-                    onEnterChild = if (owned != null && childId != null) {
-                        {
-                            if (mounted && currentNavigation.value === owned && interaction.isPlaced &&
-                                target.isCurrent() &&
-                                viewModel.window.value.entryAtOrNull(index)?.createdChildAgentId == childId
-                            ) {
-                                owned.enterChild(target, childId)
+        // Existing hosts allocate one lazy slot per entry. Give them a single slot per group;
+        // interactions still resolve against the full snapshot below.
+        val groupWindow = if (window.entries.size == window.indexes.size) window else
+            window.copy(entries = window.indexes.map { checkNotNull(window.entryAtOrNull(it)) })
+        list.Rows(groupWindow) { index ->
+            UiColumn {
+                for (entry in window.entriesAt(index)) key(index, entry.ordinal) {
+                    val target = remember(viewModel, window.generation, window.revision, index, entry.ordinal) {
+                        HistoryIndexTarget(viewModel, window.generation, index, window.revision, entry.ordinal)
+                    }
+                    val interaction = renderer.rememberInteraction(target, side)
+                    LaunchedEffect(target) { viewModel.onRowVisible(target.generation, target.index) }
+                    DisposableEffect(interaction) { onDispose { interaction.emitHover(false) } }
+                    val position = checkNotNull(window.positionOf(index, entry.ordinal))
+                    val row = historyIndexRowPresentation(entry, historyIndexRowPosition(position, window.entries.size))
+                    val childId = entry.createdChildAgentId
+                    renderer.Row(
+                        interaction, row,
+                        onHoverChanged = { hovered -> if (!hovered || target.isCurrent()) interaction.emitHover(hovered) },
+                        onOpenMenu = { if (target.isCurrent()) interaction.emitMenu() },
+                        onEnterChild = if (owned != null && childId != null) {
+                            {
+                                if (mounted && currentNavigation.value === owned && interaction.isPlaced &&
+                                    target.isCurrent() &&
+                                    viewModel.window.value.entryAtOrNull(index, entry.ordinal)?.createdChildAgentId == childId
+                                ) {
+                                    owned.enterChild(target, childId)
+                                }
                             }
-                        }
-                    } else null,
-                )
+                        } else null,
+                    )
+                }
             }
         }
         if (hasCompletion) addParentAction(HistoryIndexParentAnchor.Completion)
@@ -91,7 +92,7 @@ public actual fun HistoryIndexHoverContent(
     val current = interaction ?: return
     val target = current.target
     val window = target.viewModel.window.collectAsState().value
-    val entry = window.entryAtOrNull(target.index)
+    val entry = window.entryAtOrNull(target.index, target.ordinal)
     val valid = window.revision == target.revision && target.isCurrent() && current.isPlaced && entry != null
     LaunchedEffect(current, valid) { if (!valid) onDismiss() }
     if (!valid || !renderer.canShowHover) return
@@ -114,7 +115,7 @@ public actual fun HistoryIndexMenuContent(
     val origin = current.interaction
     val target = origin.target
     val window = target.viewModel.window.collectAsState().value
-    val entry = window.entryAtOrNull(target.index)
+    val entry = window.entryAtOrNull(target.index, target.ordinal)
     val valid = window.revision == target.revision && target.isCurrent() && origin.isPlaced && entry != null
     LaunchedEffect(current, valid) { if (!valid) onDismiss() }
     if (!valid) return
@@ -133,11 +134,13 @@ public actual fun HistoryIndexMenuContent(
             if (!mounted || !origin.isPlaced || !target.isCurrent() || !currentAdmission()) return@callback
             if (command != HistoryIndexCommand.GoTo && (!editable || !target.viewModel.canRevertAndFork.value)) return@callback
             if (command == HistoryIndexCommand.RevertAndEdit &&
-                target.viewModel.window.value.entryAtOrNull(target.index)?.editableUserText != text
+                target.viewModel.window.value.entryAtOrNull(target.index, target.ordinal)?.editableUserText != text
             ) return@callback
             if (command == HistoryIndexCommand.GoTo) {
                 onDismiss()
-                target.viewModel.checkOut(target.generation, target.index)
+                val ordinal = target.ordinal
+                if (ordinal == null) target.viewModel.checkOut(target.generation, target.index)
+                else target.viewModel.checkOut(target.generation, target.index, ordinal)
             } else currentEdit(command, target, text)
         }
     val actions = buildList {

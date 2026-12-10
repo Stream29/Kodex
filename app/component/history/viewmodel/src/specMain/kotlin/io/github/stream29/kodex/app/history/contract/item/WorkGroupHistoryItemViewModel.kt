@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
@@ -65,13 +66,16 @@ public sealed interface WorkGroupHistoryItemState {
     public data class Expanded(
         public val children: List<WorkGroupChildHistoryItemViewModel>,
         public val elapsed: Duration,
+        public val childKeys: List<HistoryRowKey> = children.map { HistoryRowKey(it.index, 0) },
     ) : WorkGroupHistoryItemState {
         init {
             require(children.isNotEmpty()) {
                 "An expanded history work group must contain at least one child."
             }
-            require(children.zipWithNext().all { (newer, older) ->
-                newer.index > older.index
+            require(childKeys.size == children.size && childKeys.indices.all { childKeys[it].commitIndex == children[it].index })
+            require(childKeys.zipWithNext().all { (newer, older) ->
+                newer.commitIndex > older.commitIndex ||
+                    (newer.commitIndex == older.commitIndex && newer.ordinal > older.ordinal)
             }) {
                 "History work group children must be strictly newest-first."
             }

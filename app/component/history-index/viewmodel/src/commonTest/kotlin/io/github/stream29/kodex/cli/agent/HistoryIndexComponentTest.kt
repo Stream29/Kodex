@@ -16,6 +16,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborte
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
@@ -317,18 +321,22 @@ private class IndexPorts(
     val timeline = FakeTimeline<IndexCommit>()
     val timestamp = FakeTimeline<Instant>()
     override val storage: KodexAgentStorage = object : KodexAgentStorage {
+        override suspend fun currentHead() = TimelineHead(RevertClock(cacheNonce()), latestIndex())
+        override suspend fun currentMainTrackFrontier() = MainTrackFrontier(RevertClock(cacheNonce()), TurnClock(0), latestIndex())
         override suspend fun latestIndex(): Int = latestIndex.value
         override suspend fun cacheNonce(): Long = 1L
-        override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>): Int = 0
+        override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int = 0
         override suspend fun getFirstCommitsIn(
             range: IntRange,
             types: Set<AgentCommitType>,
             limit: Int,
+            expectedRevertClock: RevertClock?,
         ): List<IndexedAgentCommit> = emptyList()
         override suspend fun getLastCommitsIn(
             range: IntRange,
             types: Set<AgentCommitType>,
             limit: Int,
+            expectedRevertClock: RevertClock?,
         ): List<IndexedAgentCommit> =
             when (types) {
                 AgentCommitType.IndexTypes -> timeline.indexesIn(range).mapNotNull { idx ->

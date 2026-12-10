@@ -2,6 +2,8 @@ package io.github.stream29.kodex.app.history.contract
 
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -12,6 +14,9 @@ public expect fun defaultHistoryEnvironmentNamesState(): StateFlow<Map<String, S
 
 /** Default revert/fork capability flow used by callers and fakes that do not gate on runner kind. */
 public expect fun defaultHistoryCanRevertAndForkState(): StateFlow<Boolean>
+
+/** Stable committed-row identity within a history generation. Ordinal -1 denotes a virtual Work Group. */
+public data class HistoryRowKey(public val commitIndex: Int, public val ordinal: Int)
 
 /**
  * One immutable newest-first snapshot of the materialized history-item window.
@@ -41,6 +46,9 @@ public interface HistoryItemWindow {
      * @throws IndexOutOfBoundsException if [index] is outside this snapshot's visible rows.
      */
     public fun peek(index: Int): HistoryItemViewModel
+
+    /** Use as the lazy row key; older renderers may still use [peek] for viewport identity. */
+    public fun keyAt(index: Int): Any = peek(index)
 
     /**
      * Returns that same child and submits an access hint for two-sided prefetch.
@@ -96,11 +104,31 @@ public sealed interface HistoryStreamingItem {
     public data class Output(
         public val kind: HistoryStreamingKind,
         public val events: SharedFlow<AgentStreamEvent>,
+        /** Typed v0.15 snapshots; [events] is used only by the legacy adapter. */
+        public val typed: HistoryStreamingOutput? = null,
     ) : HistoryStreamingItem
 
     /** Render the transient compaction indicator. */
     public data object Compacting : HistoryStreamingItem
 }
+
+/** Complete accumulated parts of one flow, in part-index order. */
+public data class HistoryStreamingOutput(public val stream: TurnStream, public val parts: List<HistoryStreamingPart>)
+
+public sealed interface HistoryStreamingPart {
+    public val partIndex: UInt
+
+    public data class Reasoning(override val partIndex: UInt, public val text: String) : HistoryStreamingPart
+    public data class Message(
+        override val partIndex: UInt, public val phase: MessagePhase, public val text: String,
+    ) : HistoryStreamingPart
+    public data class ToolCall(
+        override val partIndex: UInt, public val callId: String, public val toolName: String, public val args: String,
+    ) : HistoryStreamingPart
+}
+
+/** Committed and transient rows are replaced in the same renderer-facing publication. */
+public data class HistoryPresentation(public val window: HistoryItemWindow, public val streaming: HistoryStreamingItem?)
 
 /** Portable destination; it carries no widget offset, transient-prefix count or storage resolver. */
 public sealed interface HistoryScrollTarget {
@@ -174,6 +202,9 @@ public interface AgentHistoryViewModel : AutoCloseable {
     /** Transient newest row, or null when no streaming presentation is active. */
     public val streamingItem: StateFlow<HistoryStreamingItem?>
 
+    /** Atomic committed/transient frame. Null for older renderer fixtures. */
+    public val presentation: StateFlow<HistoryPresentation>? get() = null
+
     /** Elapsed duration of the currently active turn, rendered by the composer. */
     public val activeTurnDuration: StateFlow<Duration?>
 
@@ -245,6 +276,9 @@ public interface AgentHistoryViewModel : AutoCloseable {
      * scroll. No-op after close; no synchronous throws.
      */
     public fun requestScrollToStorageIndex(storageIndex: Int)
+
+    /** Navigate to the exact ordinal within an index group. */
+    public fun requestScrollToRow(key: HistoryRowKey): Unit = requestScrollToStorageIndex(key.commitIndex)
 
     /** A borrowed cross-page anchor must never seek in a replacement generation or after leaving its selection. */
     public fun requestScrollToAnchor(storageIndex: Int, generation: Long, isCurrent: () -> Boolean) {

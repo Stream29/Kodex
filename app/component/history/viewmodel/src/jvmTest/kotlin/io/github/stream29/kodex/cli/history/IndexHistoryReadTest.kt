@@ -17,9 +17,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborte
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.history.testing.HistoryTestStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import kotlinx.serialization.json.JsonObject
@@ -149,7 +150,8 @@ val indexHistoryReadTest by testSuite {
             assertIs<HistoryProjectionItem.Stable>(page.items[2]).descriptor.kind,
         )
         assertEquals(0, counted.workTimeline.valuesReturned)
-        assertEquals(2, counted.summarizeWorkIntervalsCalls)
+        // Each anchor checks its own index too: the compaction group may also contain Work.
+        assertEquals(3, counted.summarizeWorkIntervalsCalls)
     }
 
     test("one sealed work interval is one top-level item without payload reads") {
@@ -340,8 +342,9 @@ private class CountingHistoryStorage(
         range: IntRange,
         types: Set<AgentCommitType>,
         limit: Int,
+        expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> =
-        delegate.getFirstCommitsIn(range, types, limit).also { commits ->
+        delegate.getFirstCommitsIn(range, types, limit, expectedRevertClock).also { commits ->
             record(range, types, limit, commits.size)
         }
 
@@ -349,8 +352,9 @@ private class CountingHistoryStorage(
         range: IntRange,
         types: Set<AgentCommitType>,
         limit: Int,
+        expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> =
-        delegate.getLastCommitsIn(range, types, limit).also { commits ->
+        delegate.getLastCommitsIn(range, types, limit, expectedRevertClock).also { commits ->
             record(range, types, limit, commits.size)
         }
 
@@ -369,8 +373,8 @@ private class CountingHistoryStorage(
     }
 }
 
-private fun historyStorage(): InMemoryKodexAgentStorage =
-    InMemoryKodexAgentStorage(
+private fun historyStorage(): HistoryTestStorage =
+    HistoryTestStorage(
         KodexAgentSettings(
             cwd = AgentCwd("env-test", "."),
             runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),

@@ -181,6 +181,8 @@ internal fun StreamingResponseSnapshot.reduce(event: AgentStreamEvent): Streamin
     is AgentStreamEvent.UnknownItem -> copy(
         unknownDiagnostic = event.diagnostic,
     )
+
+    AgentStreamEvent.PartEnded -> this
 }
 
 private fun List<StreamingTextPart>.append(key: String, delta: String): List<StreamingTextPart> =

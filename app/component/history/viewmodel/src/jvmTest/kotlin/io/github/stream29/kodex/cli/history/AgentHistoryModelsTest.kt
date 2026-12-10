@@ -2,12 +2,9 @@
 
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -29,7 +26,6 @@ import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
-import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
@@ -87,15 +83,14 @@ import kotlin.time.Instant
 val agentHistoryModelsTest by testSuite {
     test("message timestamp reads are exact and reject stale generations without changing content") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             try {
-                val session = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))))
+                val session = initializedHistoryTestBinding()
                 val time = Instant.parse("2026-09-08T01:02:03Z")
                 val userMsg = StableUserMessage(listOf(ContentItem.InputText("readable")))
                 session.storage.commit(listOf(userMsg), time + 1.seconds)
                 var current = true
                 val context = HistoryItemLoadContext(
-                    AgentHistorySource(session.storage, session.runtime.latestIndex, session.runtime.state),
+                    AgentHistorySource(session.storage, session.latestIndex, session.state),
                     this, { current },
                 )
                 val item = MessageHistoryItemViewModelImpl(
@@ -117,16 +112,14 @@ val agentHistoryModelsTest by testSuite {
                 kotlin.test.assertFailsWith<IllegalStateException> { item.readTimestamp() }
                 assertSame(ready, item.state.value)
             } finally {
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("invalid ask_user event payload becomes a load failure") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             try {
-                val session = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))))
+                val session = initializedHistoryTestBinding()
                 val descriptor = HistoryItemDescriptor(
                     99,
                     HistoryItemSource.Index,
@@ -135,22 +128,20 @@ val agentHistoryModelsTest by testSuite {
                     StableUserMessage(listOf(ContentItem.InputText("unexpected"))),
                 )
                 val context = HistoryItemLoadContext(
-                    AgentHistorySource(session.storage, session.runtime.latestIndex, session.runtime.state),
+                    AgentHistorySource(session.storage, session.latestIndex, session.state),
                     this, { true },
                 )
                 val item = RequestUserInputHistoryItemViewModelImpl(99, descriptor, context)
                 assertEquals(RequestUserInputHistoryItemState.Failed, item.state.value)
             } finally {
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("persisted ask_user events load as independent readonly items between work groups") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             try {
-                val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+                val runtime = HistoryTestBinding()
                 val event = StableAskUserEvent(
                     askId = AskId(1),
                     arguments = RequestUserInputArgs(
@@ -182,15 +173,13 @@ val agentHistoryModelsTest by testSuite {
                     model.close()
                 }
             } finally {
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("loads sparse history items newest-first and retains item state") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (i in 1..9) {
@@ -220,15 +209,13 @@ val agentHistoryModelsTest by testSuite {
                 assertSame(message, model.historyItems.value.peek(0))
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("folded groups load headers first and details only on expansion") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), Instant.fromEpochSeconds(0))
@@ -277,15 +264,13 @@ val agentHistoryModelsTest by testSuite {
                 assertNotSame(newestTool, expandedAgain.children[0])
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("work group Reasoning projects readable summary parts without exposing encrypted content") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(StableReasoning(ResponseItem.Reasoning(
@@ -319,16 +304,14 @@ val agentHistoryModelsTest by testSuite {
                 assertTrue(reasoning.expanded.value)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("await completion, terminal exit, and ACP tool stay in the same work run, while schedule splits it") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             try {
-                val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+                val runtime = HistoryTestBinding()
                 val terminal = StableTerminalExitedEvent(37, name = "Check fixture exit", command = "./fixture", exitCode = 1)
                 val acpTool = StableAcpToolCall(toolCallId = "tc-7", title = "Run external task", status = "completed", summary = "Done")
                 val schedule = StableScheduleEvent(8, "next task")
@@ -376,15 +359,13 @@ val agentHistoryModelsTest by testSuite {
                     model.close()
                 }
             } finally {
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("expands a singleton sealed work group") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(userMessage("prompt"))
@@ -406,15 +387,13 @@ val agentHistoryModelsTest by testSuite {
                 assertEquals(listOf(2), expanded.children.map { child -> child.index })
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("sealing the newest run releases its previously materialized item VMs") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), Instant.fromEpochSeconds(0))
@@ -456,7 +435,6 @@ val agentHistoryModelsTest by testSuite {
                 assertNotSame(newestTool, expanded.children.first())
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
@@ -464,8 +442,7 @@ val agentHistoryModelsTest by testSuite {
     test("publishes a new index event without a following work event") {
         coroutineScope {
             val workCount = 2_000
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 repeat(workCount) { position ->
@@ -488,15 +465,13 @@ val agentHistoryModelsTest by testSuite {
                 assertIs<MessageHistoryItemViewModel>(window.peek(0))
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("unmeasured History retains recent pages only up to its budget") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
             }
@@ -517,15 +492,13 @@ val agentHistoryModelsTest by testSuite {
                 }
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("keeps a newly appended work event materialized in the open prefix") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(userMessage("previous"))
@@ -545,15 +518,13 @@ val agentHistoryModelsTest by testSuite {
                 assertFalse(window.hasOlder)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("a large append never joins ranges across unread history") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (index in 1..20) storage.commit(userMessage("$index"))
@@ -579,15 +550,13 @@ val agentHistoryModelsTest by testSuite {
                 )
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("uses zero for the first item and exact non-negative elapsed values") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(userMessage("one"), Instant.fromEpochSeconds(100))
@@ -617,22 +586,20 @@ val agentHistoryModelsTest by testSuite {
                 assertEquals(Duration.ZERO, messageReady(oldest).elapsed)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("attaches a completed turn footer to its final assistant message") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 val firstTurn = KodexAgentSettings(
                     cwd = AgentCwd("env-test", "."),
                     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
                 )
                 storage.initialize(firstTurn)
-                val turnStart = storage.getCommitExact(0)!!.createdAt
+                val turnStart = storage.getCommitExact(0).first().createdAt
                 storage.commit(userMessage("first"), turnStart + 10.seconds)
                 storage.commit(textTool("first-tool"), turnStart + 30.seconds)
                 storage.commit(
@@ -666,18 +633,16 @@ val agentHistoryModelsTest by testSuite {
                 assertEquals(30.seconds, messageReady(firstFinal).turnDuration)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("consecutive steer messages do not create an extra turn footer") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
-                val turnStart = storage.getCommitExact(0)!!.createdAt
+                val turnStart = storage.getCommitExact(0).first().createdAt
                 storage.commit(userMessage("first"), turnStart + 1.seconds)
                 storage.commit(
                     StableAssistantMessage(
@@ -715,15 +680,13 @@ val agentHistoryModelsTest by testSuite {
                 )
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("invalidates the old window and item generation after revert") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 repeat(20) { position ->
@@ -750,7 +713,6 @@ val agentHistoryModelsTest by testSuite {
                 repeat(oldWindow.size) { position -> oldWindow.peek(position) }
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
@@ -758,8 +720,7 @@ val agentHistoryModelsTest by testSuite {
     test("retains stable item identity while portable viewport demands older items") {
         coroutineScope {
             val itemCount = 320
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 repeat(itemCount) { position ->
@@ -785,7 +746,6 @@ val agentHistoryModelsTest by testSuite {
                 assertEquals(1, model.historyItems.value.peek(itemCount - 1).storageIndex)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
@@ -797,8 +757,7 @@ val agentHistoryModelsTest by testSuite {
                 title = "pending-tool",
                 kind = "execute",
             )
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 val settings = KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))))
                 storage.initialize(settings)
@@ -808,7 +767,7 @@ val agentHistoryModelsTest by testSuite {
             }
             val latest = MutableStateFlow(runtime.storage.latestIndex())
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(runtime.storage, latest, MutableStateFlow(KodexAgentStateValue.UserMessage)),
+                AgentHistorySource(runtime.storage, latest, MutableStateFlow(false)),
                 supervisorChildScope(),
                 MutableStateFlow(false),
             )
@@ -832,15 +791,13 @@ val agentHistoryModelsTest by testSuite {
                 assertFalse(pending.toolCallId in checkNotNull(model.pendingAcpExpansion).value)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("ACP history supports revert and fork and projects summary compaction, plan update, and turn aborted") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(
                     KodexAgentSettings(
@@ -873,15 +830,13 @@ val agentHistoryModelsTest by testSuite {
                 assertEquals("Window handoff summary", compaction.summary)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("owns portable follow-latest intent") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             val model = createAgentHistoryViewModel(runtime, supervisorChildScope())
             try {
                 model.awaitReady(itemCount = 0, hasOlder = false)
@@ -894,15 +849,13 @@ val agentHistoryModelsTest by testSuite {
                 assertTrue(model.followsLatest.value)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("checks out index entries as pure bounded History navigation") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(userMessage("one"))
@@ -939,15 +892,13 @@ val agentHistoryModelsTest by testSuite {
                 assertTrue(model.followsLatest.value)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
 
     test("checks out a compaction entry at its visible compaction result") {
         coroutineScope {
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+            val runtime = HistoryTestBinding()
             runtime.modify { storage ->
                 storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(userMessage("prompt"))
@@ -968,7 +919,6 @@ val agentHistoryModelsTest by testSuite {
                 assertFalse(model.followsLatest.value)
             } finally {
                 model.close()
-                repository.cancelAndJoin()
             }
         }
     }
@@ -1055,6 +1005,7 @@ private val HistoryItemViewModel.storageIndex: Int
         is ContextCompactionHistoryItemViewModel -> index
         is TurnStatusHistoryItemViewModel -> index
         is WorkGroupHistoryItemViewModel -> indexRange.last
+        is io.github.stream29.kodex.app.history.contract.item.ObservationHistoryItemViewModel -> index
     }
 
 private fun userMessage(text: String): StableUserMessage =

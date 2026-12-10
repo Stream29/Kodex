@@ -12,10 +12,11 @@ import io.github.stream29.kodex.app.history.contract.item.*
 public actual fun AgentHistoryContent(
     model: AgentHistoryViewModel, renderer: HistoryListRenderer, shellSessions: AgentShellSessionRegistry?,
 ) {
-    val window = model.historyItems.collectAsState().value
+    val frame = model.presentation?.collectAsState()?.value
+    val window = if (frame != null) frame.window else model.historyItems.collectAsState().value
     val load = model.loadState.collectAsState().value
     val pendingTools = model.pendingTools.collectAsState().value
-    val streaming = model.streamingItem.collectAsState().value
+    val streaming = if (frame != null) frame.streaming else model.streamingItem.collectAsState().value
     val follows = model.followsLatest.collectAsState().value
     val effect = model.pendingScrollEffect.collectAsState().value
     val pending = pendingTools.asReversed()
@@ -94,6 +95,7 @@ private fun HistoryItemViewModel.historyContentType(): HistoryContentType = when
     is PatchHistoryItemViewModel -> HistoryContentType.Patch
     is ContextCompactionHistoryItemViewModel -> HistoryContentType.Context
     is TurnStatusHistoryItemViewModel -> HistoryContentType.TurnStatus
+    is ObservationHistoryItemViewModel -> HistoryContentType.TurnStatus
     is WorkGroupHistoryItemViewModel -> HistoryContentType.WorkGroup
 }
 
@@ -110,7 +112,7 @@ private fun PendingRecord.historyIdentity(position: Int): String = when (this) {
 
 private fun HistoryStreamingItem.historyIdentity(): Any = when (this) {
     HistoryStreamingItem.Started -> StreamingStartedHistoryKey
-    is HistoryStreamingItem.Output -> StreamingHistoryKey(events)
+    is HistoryStreamingItem.Output -> typed?.stream ?: StreamingHistoryKey(events)
     HistoryStreamingItem.Compacting -> CompactingHistoryKey
 }
 

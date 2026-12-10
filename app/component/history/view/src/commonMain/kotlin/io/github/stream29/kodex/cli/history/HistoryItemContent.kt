@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.history
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,7 +50,9 @@ private fun WorkGroupContent(
                     if (current is WorkGroupHistoryItemState.Collapsed) group::expand else group::collapse,
                 )
                 if (current is WorkGroupHistoryItemState.Expanded) {
-                    current.children.asReversed().forEach { HistoryItemContent(it, renderer, shellSessions) }
+                    for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
+                        HistoryItemContent(current.children[index], renderer, shellSessions)
+                    }
                 }
             }
         }
@@ -107,6 +110,17 @@ private fun StoredContent(
                     } else {
                         renderer.Text(detail, HistoryTextStyle.Dim)
                     }
+                }
+            }
+        }
+        is ObservationHistoryItemViewModel -> {
+            val attempt = item.retryAttempt
+            if (attempt == null) {
+                renderer.Alert("Execution error") { renderer.Text(item.message, HistoryTextStyle.Normal) }
+            } else {
+                renderer.Frame {
+                    renderer.ItemHeading("Retry $attempt", kotlin.time.Duration.ZERO, HistoryTextStyle.Dim)
+                    renderer.Text(item.message, HistoryTextStyle.Dim)
                 }
             }
         }
@@ -208,5 +222,6 @@ private fun HistoryItemViewModel.storageIndex(): Int = when (this) {
     is PlanUpdateHistoryItemViewModel -> index
     is ContextCompactionHistoryItemViewModel -> index
     is TurnStatusHistoryItemViewModel -> index
+    is ObservationHistoryItemViewModel -> index
     is WorkGroupHistoryItemViewModel -> error("A virtual history item has no context-menu storage index")
 }

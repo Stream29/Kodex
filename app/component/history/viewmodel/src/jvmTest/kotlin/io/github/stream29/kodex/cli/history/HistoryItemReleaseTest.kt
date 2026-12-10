@@ -5,8 +5,6 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
@@ -31,12 +29,11 @@ val historyItemReleaseTest by testSuite {
     )) {
         test("leaf $kind initializes synchronously without spawning background jobs") {
             coroutineScope {
-                val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
                 val itemOwner = supervisorChildScope()
                 try {
-                    val session = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))))
+                    val session = initializedHistoryTestBinding()
                     val context = HistoryItemLoadContext(
-                        AgentHistorySource(session.storage, session.runtime.latestIndex, session.runtime.state),
+                        AgentHistorySource(session.storage, session.latestIndex, session.state),
                         itemOwner, { true },
                     )
                     val event = when (kind) {
@@ -66,7 +63,6 @@ val historyItemReleaseTest by testSuite {
                     assertEquals(0, ownerJob.children.count())
                 } finally {
                     itemOwner.cancelAndJoin()
-                    repository.cancelAndJoin()
                 }
             }
         }

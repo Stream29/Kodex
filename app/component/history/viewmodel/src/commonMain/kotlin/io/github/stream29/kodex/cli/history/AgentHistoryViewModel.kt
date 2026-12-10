@@ -1,15 +1,11 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
-import io.github.stream29.kodex.agentstorage.contract.getCommitExact
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
@@ -18,7 +14,6 @@ import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
-import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
@@ -26,6 +21,17 @@ import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewMo
 import io.github.stream29.kodex.app.history.contract.item.PlanUpdateHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryPresentation
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.app.history.contract.item.ObservationHistoryItemViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
@@ -72,10 +78,14 @@ internal class AgentHistoryViewModelImpl(
     private val newerDemandPending = MutableStateFlow(false)
     private val accessedItem = MutableStateFlow<HistoryItemViewModel?>(null)
     private val turnDurationResolver = HistoryTurnDurationResolver(agentState.storage)
-    private var activeGeneration: Long = agentState.cacheNonce?.value ?: 0
+    private val observedGeneration: Long? get() = agentState.head?.value?.revertClock?.value ?: agentState.cacheNonce?.value
+    private val latestIndex: Int get() = agentState.head?.value?.headIndex ?: agentState.latestIndex.value
+    private var activeGeneration: Long = observedGeneration ?: 0
+    private val sourceGeneration: Long get() = observedGeneration ?: activeGeneration
+    private fun expectedClock(generation: Long): RevertClock? = agentState.head?.let { RevertClock(generation) }
     private var closed = false
 
-    private val itemCache = mutableMapOf<Int, HistoryItemViewModel>()
+    private val itemCache = mutableMapOf<HistoryRowKey, HistoryItemViewModel>()
     private val groupCache = mutableMapOf<GroupKey, WorkGroupHistoryItemViewModelImpl>()
     private val mutableHistoryItems = MutableStateFlow(
         HistoryItemWindowImpl(
@@ -93,7 +103,7 @@ internal class AgentHistoryViewModelImpl(
     override val pendingAcpExpansion: StateFlow<Set<String>> = mutablePendingAcpExpansion.asStateFlow()
 
     override fun setPendingAcpExpanded(generation: Long, toolCallId: String, expanded: Boolean) {
-        if (closed || activeGeneration != generation || (agentState.cacheNonce?.value ?: generation) != generation) return
+        if (closed || activeGeneration != generation || sourceGeneration != generation) return
         if (mutablePendingTools.value.none { it is PendingAcpToolCall && it.toolCallId == toolCallId }) return
         mutablePendingAcpExpansion.update { ids -> if (expanded) ids + toolCallId else ids - toolCallId }
         itemCache.values.forEach { item ->
@@ -109,6 +119,8 @@ internal class AgentHistoryViewModelImpl(
         }
     }
     private val mutableStreamingItem = MutableStateFlow<HistoryStreamingItem?>(null)
+    private val mutablePresentation = MutableStateFlow(HistoryPresentation(mutableHistoryItems.value, null))
+    override val presentation: StateFlow<HistoryPresentation> = mutablePresentation.asStateFlow()
     private val mutableActiveTurnDuration = MutableStateFlow<Duration?>(null)
 
     override val historyItems: StateFlow<HistoryItemWindow> =
@@ -132,7 +144,10 @@ internal class AgentHistoryViewModelImpl(
 
     init {
         scope.launch { runHistoryLoop() }
-        scope.launch {
+        val atomicHead = agentState.head
+        if (atomicHead != null) scope.launch {
+            atomicHead.collect { head -> commands.send(HistoryCommand.Refresh(head.headIndex)) }
+        } else scope.launch {
             agentState.latestIndex.collect { latestIndex ->
                 commands.send(HistoryCommand.Refresh(latestIndex))
             }
@@ -140,11 +155,11 @@ internal class AgentHistoryViewModelImpl(
         agentState.readEpoch?.let { epochs ->
             scope.launch {
                 epochs.drop(1).filterNotNull().collect {
-                    commands.send(HistoryCommand.Refresh(agentState.latestIndex.value))
+                    commands.send(HistoryCommand.Refresh(latestIndex))
                 }
             }
         }
-        agentState.cacheNonce?.let { nonce ->
+        agentState.cacheNonce?.takeIf { atomicHead == null }?.let { nonce ->
             scope.launch {
                 nonce.collect { generation ->
                     withdrawNavigation(preserveGeneration = generation)
@@ -154,7 +169,8 @@ internal class AgentHistoryViewModelImpl(
         }
         scope.launch {
             val observable = agentState.storage as? ObservableKodexAgentStorage
-            val timeline = if (observable == null) agentState.latestIndex.map { it to null }
+            val timeline = atomicHead?.map { it.headIndex to it.revertClock.value }
+                ?: if (observable == null) agentState.latestIndex.map { it to null }
                 else combine(agentState.latestIndex, observable.cacheNonce) { index, nonce -> index to nonce }
             val changes = agentState.readEpoch?.let { epochs ->
                 combine(timeline, epochs.filterNotNull()) { position, epoch -> position to epoch }
@@ -162,17 +178,28 @@ internal class AgentHistoryViewModelImpl(
             changes.collect { (position, epoch) ->
                 val (latestIndex, nonce) = position
                 try {
-                    val pending = loadPendingTools(latestIndex)
-                    if (nonce == observable?.cacheNonce?.value &&
+                    val pending = loadPendingTools(latestIndex, nonce)
+                    if (nonce == (atomicHead?.value?.revertClock?.value ?: observable?.cacheNonce?.value) &&
                         epoch === agentState.readEpoch?.value
                     ) publishPendingTools(pending)
                 } catch (failure: CacheNonceMismatch) {
-                    if (observable == null) throw failure
+                    if (observable == null && atomicHead == null) throw failure
+                } catch (failure: RevertClockMismatchException) {
+                    if (atomicHead == null) throw failure
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
                     if (agentState.readEpoch == null) throw failure
                 }
+            }
+        }
+        val typedSource = agentState.streaming
+        if (typedSource != null) {
+            scope.launch {
+                typedSource.turnState.collect { commands.send(HistoryCommand.TurnChanged) }
+            }
+            scope.launch {
+                typedSource.collectOutput { output -> commands.send(HistoryCommand.StreamOutput(output)) }
             }
         }
         scope.launch {
@@ -201,11 +228,11 @@ internal class AgentHistoryViewModelImpl(
                 ticker?.cancel()
             }
         }
-        scope.launch {
+        val externalWrite = agentState.externalWrite
+        if (atomicHead == null && externalWrite != null) scope.launch {
             var externalWriteStart: Int? = null
-            agentState.state.collect { state ->
-                publishStreamingItem(state.toStreamingItem())
-                if (state == KodexAgentStateValue.ExternalWrite) {
+            externalWrite.collect { writing ->
+                if (writing) {
                     if (externalWriteStart == null) {
                         externalWriteStart = agentState.latestIndex.value
                     }
@@ -280,13 +307,13 @@ internal class AgentHistoryViewModelImpl(
     override fun contains(generation: Long, storageIndex: Int): Boolean {
         val window = mutableHistoryItems.value
         return !closed && generation == window.generation &&
-            (agentState.cacheNonce?.value?.let { it == generation } != false) &&
+            sourceGeneration == generation &&
             window.containsStableIndex(storageIndex)
     }
 
     private fun isCurrent(window: HistoryItemWindow): Boolean =
         !closed && mutableHistoryItems.value === window &&
-            (agentState.cacheNonce?.value?.let { it == window.generation } != false)
+            sourceGeneration == window.generation
 
     override fun reportViewport(
         window: HistoryItemWindow,
@@ -323,7 +350,7 @@ internal class AgentHistoryViewModelImpl(
     private fun isCurrent(intent: HistoryNavigationIntent): Boolean =
         !closed && navigationIntent === intent && intent.isTargetCurrent() &&
             activeGeneration == intent.generation &&
-            intent.generation == (agentState.cacheNonce?.value ?: activeGeneration)
+            intent.generation == sourceGeneration
 
     private fun publishScrollEffect(intent: HistoryNavigationIntent, target: HistoryScrollTarget) {
         val window = mutableHistoryItems.value
@@ -335,7 +362,7 @@ internal class AgentHistoryViewModelImpl(
     override fun requestScrollToLatest() {
         if (closed) return
         mutableFollowsLatest.value = true
-        val intent = HistoryNavigationIntent(agentState.cacheNonce?.value ?: activeGeneration)
+        val intent = HistoryNavigationIntent(sourceGeneration)
         navigationIntent = intent
         mutablePendingScrollEffect.value = null
         pendingNavigation.value = PendingNavigation.JumpToLatest(intent)
@@ -343,10 +370,13 @@ internal class AgentHistoryViewModelImpl(
     }
 
     override fun requestScrollToStorageIndex(storageIndex: Int) =
-        seek(storageIndex, HistoryNavigationIntent(agentState.cacheNonce?.value ?: activeGeneration))
+        seek(storageIndex, HistoryNavigationIntent(sourceGeneration))
+
+    override fun requestScrollToRow(key: HistoryRowKey) =
+        seek(key.commitIndex, HistoryNavigationIntent(sourceGeneration, ordinal = key.ordinal))
 
     override fun requestScrollToAnchor(storageIndex: Int, generation: Long, isCurrent: () -> Boolean) {
-        if ((agentState.cacheNonce?.value ?: activeGeneration) != generation) return
+        if (sourceGeneration != generation) return
         seek(storageIndex, HistoryNavigationIntent(generation, exactAnchor = true, isTargetCurrent = isCurrent))
     }
 
@@ -374,7 +404,7 @@ internal class AgentHistoryViewModelImpl(
             scope = scope,
             isGenerationCurrent = {
                 !closed && activeGeneration == generation &&
-                    (agentState.cacheNonce?.value?.let { it == generation } != false)
+                    sourceGeneration == generation
             },
             environmentNames = environmentNames,
             isAcpExpanded = { it in mutablePendingAcpExpansion.value },
@@ -385,9 +415,9 @@ internal class AgentHistoryViewModelImpl(
         descriptor: HistoryItemDescriptor,
         generation: Long = activeGeneration,
     ): HistoryItemViewModel {
-        itemCache[descriptor.index]?.let { return it }
+        itemCache[descriptor.key]?.let { return it }
         return createItem(descriptor, generation).also { item ->
-            itemCache[descriptor.index] = item
+            itemCache[descriptor.key] = item
         }
     }
 
@@ -435,6 +465,11 @@ internal class AgentHistoryViewModelImpl(
                     event = descriptor.event as StableTurnAborted,
                     elapsed = descriptor.elapsed,
                 )
+            HistoryItemKind.Observation -> when (val event = descriptor.event) {
+                is StableRetry -> ObservationHistoryItemViewModel(descriptor.index, event.message, event.attempt)
+                is StableError -> ObservationHistoryItemViewModel(descriptor.index, event.message, null)
+                else -> error("Expected a history observation")
+            }
         }
     }
 
@@ -444,16 +479,13 @@ internal class AgentHistoryViewModelImpl(
     ): HistoryItemViewModel = when (item) {
         is HistoryProjectionItem.Stable -> materialize(item.descriptor, generation)
         is HistoryProjectionItem.WorkGroup -> {
-            val disclosesLiveTool = itemCache.any { (index, child) ->
-                index in item.indexRange && when (child) {
+            val disclosesLiveTool = itemCache.any { (key, child) ->
+                key.commitIndex in item.indexRange && when (child) {
                     is ToolHistoryItemViewModelImpl -> child.historyCallId in mutablePendingAcpExpansion.value
                     is PatchHistoryItemViewModelImpl -> child.historyCallId in mutablePendingAcpExpansion.value
                     else -> false
                 }
             }
-            itemCache.keys
-                .filter { index -> index in item.indexRange }
-                .forEach { index -> itemCache.remove(index)?.release() }
             val key = GroupKey(
                 oldestIndex = item.indexRange.first,
                 newestIndex = item.indexRange.last,
@@ -475,8 +507,10 @@ internal class AgentHistoryViewModelImpl(
     private suspend fun materializeGroupChildren(
         group: HistoryProjectionItem.WorkGroup,
         generation: Long,
-    ): List<WorkGroupChildHistoryItemViewModel> = withContext(Dispatchers.Default) {
-        val values = agentState.storage.getCommitsIn(group.indexRange, AgentCommitType.WorkTypes)
+    ): List<Pair<HistoryRowKey, WorkGroupChildHistoryItemViewModel>> = withContext(Dispatchers.Default) {
+        val values = agentState.storage.getFirstCommitsIn(
+            group.indexRange, AgentCommitType.WorkTypes, expectedRevertClock = expectedClock(generation),
+        )
         check(values.size == group.itemCount) {
             "History work group ${group.indexRange} expected ${group.itemCount} values, " +
                 "but storage returned ${values.size}."
@@ -489,13 +523,14 @@ internal class AgentHistoryViewModelImpl(
         } else {
             null
         }
-        val descriptors = values.map { (index, commit, createdAt) ->
+        val descriptors = values.map { (index, commit, createdAt, ordinal) ->
             val event = commit as WorkCommit
             event.toHistoryItemDescriptor(
                 index = index,
                 source = HistoryItemSource.Work,
                 elapsed = elapsedBetween(previousTimestamp, createdAt),
                 createdAt = createdAt,
+                ordinal = ordinal,
             ).also {
                 previousTimestamp = createdAt
             }
@@ -504,13 +539,13 @@ internal class AgentHistoryViewModelImpl(
             check(descriptor.isFoldable()) {
                 "Only foldable work events can be nested in a History work group."
             }
-            createItem(descriptor, generation) as WorkGroupChildHistoryItemViewModel
+            descriptor.key to (createItem(descriptor, generation) as WorkGroupChildHistoryItemViewModel)
         }
     }
 
     private fun pruneCaches(items: List<HistoryProjectionItem>) {
         val retainedIndexes = items.mapNotNullTo(mutableSetOf()) { item ->
-            (item as? HistoryProjectionItem.Stable)?.descriptor?.index
+            (item as? HistoryProjectionItem.Stable)?.descriptor?.key
         }
         itemCache.keys
             .filterNot(retainedIndexes::contains)
@@ -540,24 +575,42 @@ internal class AgentHistoryViewModelImpl(
         fromInclusive: Int,
         page: LoadedHistoryChunk,
         generation: Long,
-    ): List<HistoryWindowChunk> = page.items.chunked(HistoryPaging.PageSize).mapIndexed { index, items ->
+    ): List<HistoryWindowChunk> = page.items.groupBy { it.rowKey.commitIndex }.values.toList()
+        .chunked(HistoryPaging.PageSize).mapIndexed { index, groups ->
+        val items = groups.flatten()
         materializeChunk(
-            if (index == 0) fromInclusive else items.first().newestStorageIndex,
+            if (index == 0) fromInclusive else items.first().rowKey.commitIndex,
             LoadedHistoryChunk(items, null),
             generation,
         )
     }
 
     /** Clip overlap at item boundaries; a new sealed group may replace an open-work suffix. */
-    private fun List<HistoryWindowChunk>.olderThan(index: Int): List<HistoryWindowChunk> = mapNotNull { chunk ->
-        val start = chunk.projections.indexOfFirst { it.newestStorageIndex < index }
-        when {
-            start < 0 -> null
-            start == 0 -> chunk
-            else -> HistoryWindowChunk(
-                chunk.projections[start].newestStorageIndex,
-                chunk.projections.drop(start),
-                chunk.items.drop(start),
+    /** Remove only work that is now represented by a virtual group; keep interleaved observations. */
+    private fun List<HistoryWindowChunk>.before(pages: List<HistoryWindowChunk>): List<HistoryWindowChunk> {
+        val firstNewIndex = pages.last().projections.last().rowKey.commitIndex
+        val sealed = pages.flatMap { it.projections }.filterIsInstance<HistoryProjectionItem.WorkGroup>()
+        if (sealed.isEmpty()) return mapNotNull { chunk ->
+            val start = chunk.projections.indexOfFirst { it.rowKey.commitIndex < firstNewIndex }
+            when (start) {
+                -1 -> null
+                0 -> chunk
+                else -> HistoryWindowChunk(
+                    chunk.projections[start].rowKey.commitIndex, chunk.projections.drop(start), chunk.items.drop(start),
+                )
+            }
+        }
+        return mapNotNull { chunk ->
+            val retained = chunk.projections.indices.filter { position ->
+                val row = chunk.projections[position]
+                val key = row.rowKey
+                key.commitIndex < firstNewIndex && !(row is HistoryProjectionItem.Stable &&
+                    row.descriptor.source == HistoryItemSource.Work && sealed.any { key.commitIndex in it.indexRange })
+            }
+            if (retained.isEmpty()) null else if (retained.size == chunk.items.size) chunk else HistoryWindowChunk(
+                chunk.projections[retained.first()].rowKey.commitIndex,
+                retained.map(chunk.projections::get),
+                retained.map(chunk.items::get),
             )
         }
     }
@@ -601,6 +654,39 @@ internal class AgentHistoryViewModelImpl(
         var activeTurn = runningTurn.value
         var activeTurnStart: Instant? = null
         var chunks: List<HistoryWindowChunk> = emptyList()
+        var typedOutput: HistoryStreamingOutput? = null
+        var lastInvalidatingIndex = -1
+
+        fun visibleStream(generation: Long): HistoryStreamingItem? {
+            val source = agentState.streaming ?: return mutableStreamingItem.value
+            val phase = (source.turnState.value as? TurnState.Active)?.phase
+            val current = typedOutput
+            if (current != null && current.stream.revertClock.value == generation &&
+                current.stream.mainTrackIndex >= lastInvalidatingIndex
+            ) {
+                return HistoryStreamingItem.Output(
+                    typedStreamingKind(current), noLegacyStreamEvents, current,
+                )
+            }
+            return when (phase) {
+                is TurnPhase.RequestLlm -> {
+                    val stream = phase.stream
+                    if (stream == null || (stream.revertClock.value == generation &&
+                            stream.mainTrackIndex >= lastInvalidatingIndex)
+                    ) HistoryStreamingItem.Started else null
+                }
+                TurnPhase.Compacting -> HistoryStreamingItem.Compacting
+                else -> null
+            }
+        }
+
+        suspend fun invalidatingIndex(fromExclusive: Int, through: Int, generation: Long): Int? =
+            if (agentState.streaming == null || fromExclusive >= through) null
+            else readInCurrentEpoch {
+                agentState.storage.getLastCommitsIn(
+                    (fromExclusive + 1)..through, StreamInvalidatingTypes, 1, expectedClock(generation),
+                ).lastOrNull()?.index
+            }
 
         fun publishActiveTurnDuration() {
             mutableActiveTurnDuration.value = if (activeTurn) {
@@ -643,7 +729,7 @@ internal class AgentHistoryViewModelImpl(
             accessedItem.value = null
             visibleItems = emptyList()
             val currentGeneration = mutableHistoryItems.value.generation
-            val replacementGeneration = agentState.cacheNonce?.value ?: if (invalidate) {
+            val replacementGeneration = observedGeneration ?: if (invalidate) {
                 check(currentGeneration < Long.MAX_VALUE) {
                     "History generations are exhausted."
                 }
@@ -657,11 +743,13 @@ internal class AgentHistoryViewModelImpl(
             if (invalidate) {
                 mutablePendingAcpExpansion.value = emptySet()
                 withdrawNavigation(preserveGeneration = replacementGeneration.takeIf {
-                    agentState.cacheNonce != null && it != currentGeneration
+                    observedGeneration != null && it != currentGeneration
                 })
                 visibleItems = emptyList()
                 activeGeneration = replacementGeneration
                 initialized = false
+                typedOutput = null
+                lastInvalidatingIndex = -1
                 releaseAllCachedItems()
                 chunks = emptyList()
                 publishHistoryItems(
@@ -669,6 +757,7 @@ internal class AgentHistoryViewModelImpl(
                     generation = replacementGeneration,
                     hasOlder = false,
                     hasNewer = false,
+                    streaming = visibleStream(replacementGeneration),
                 )
             } else {
                 activeGeneration = replacementGeneration
@@ -679,9 +768,12 @@ internal class AgentHistoryViewModelImpl(
                     fromInclusive = latestIndex,
                     snapshotIndex = latestIndex,
                     size = HistoryPaging.InitialLoadSize,
+                    clock = expectedClock(replacementGeneration),
                 )
             }
-            if (closed || agentState.cacheNonce?.value?.let { it != replacementGeneration } == true) return
+            val invalidating = invalidatingIndex(-1, latestIndex, replacementGeneration)
+            if (closed || sourceGeneration != replacementGeneration) return
+            if (invalidating != null) lastInvalidatingIndex = invalidating
             observedLatestIndex = latestIndex
             nextOlderIndex = batch.nextOlderIndex
             hasNewer = false
@@ -693,6 +785,7 @@ internal class AgentHistoryViewModelImpl(
                 generation = replacementGeneration,
                 hasOlder = nextOlderIndex != null,
                 hasNewer = false,
+                streaming = visibleStream(replacementGeneration),
             )
             mutableLoadState.value = AgentHistoryLoadState.Ready
             refreshActiveTurnStart(force = invalidate)
@@ -704,18 +797,23 @@ internal class AgentHistoryViewModelImpl(
                 return
             }
             if (latestIndex < observedLatestIndex) {
+                if (agentState.head != null) return
                 lastInvalidation = observedLatestIndex to latestIndex
                 replaceWindow(latestIndex, invalidate = true)
                 return
             }
             if (latestIndex == observedLatestIndex) return
+            val invalidating = invalidatingIndex(observedLatestIndex, latestIndex, activeGeneration)
+            if (closed || sourceGeneration != activeGeneration) return
             if (!mutableFollowsLatest.value || hasNewer) {
+                if (invalidating != null) lastInvalidatingIndex = invalidating
                 observedLatestIndex = latestIndex
                 hasNewer = chunks.isNotEmpty()
                 publishHistoryItems(
                     chunks = chunks,
                     hasOlder = nextOlderIndex != null,
                     hasNewer = hasNewer,
+                    streaming = visibleStream(activeGeneration),
                 )
                 mutableLoadState.value = AgentHistoryLoadState.Ready
                 refreshActiveTurnStart()
@@ -732,11 +830,14 @@ internal class AgentHistoryViewModelImpl(
                     snapshotIndex = latestIndex,
                     newerThan = chunks.first().newestStorageIndex,
                     size = HistoryPaging.InitialLoadSize,
+                    clock = expectedClock(activeGeneration),
                 )
             }
-            if (closed || agentState.cacheNonce?.value?.let { it != activeGeneration } == true) return
+            if (closed || sourceGeneration != activeGeneration) return
+            if (invalidating != null) lastInvalidatingIndex = invalidating
             observedLatestIndex = latestIndex
             if (batch.items.isEmpty()) {
+                publishStreamingItem(visibleStream(activeGeneration))
                 refreshActiveTurnStart()
                 return
             }
@@ -745,7 +846,7 @@ internal class AgentHistoryViewModelImpl(
             // the missing interval must remain reachable through the older cursor.
             val retained = if (batch.nextOlderIndex != null &&
                 batch.nextOlderIndex > chunks.first().newestStorageIndex
-            ) emptyList() else chunks.olderThan(newPages.last().oldestStorageIndex)
+            ) emptyList() else chunks.before(newPages)
             val all = newPages + retained
             val combined = trimPages(all, dropNewer = false)
             val removedOlder = all.drop(combined.size)
@@ -761,6 +862,7 @@ internal class AgentHistoryViewModelImpl(
                 chunks = chunks,
                 hasOlder = nextOlderIndex != null,
                 hasNewer = false,
+                streaming = visibleStream(activeGeneration),
             )
             mutableLoadState.value = AgentHistoryLoadState.Ready
             refreshActiveTurnStart()
@@ -778,9 +880,10 @@ internal class AgentHistoryViewModelImpl(
                     agentState.storage.readHistoryPage(
                         fromInclusive = fromInclusive,
                         snapshotIndex = observedLatestIndex,
+                        clock = expectedClock(activeGeneration),
                     )
                 }
-                if (closed || agentState.cacheNonce?.value?.let { it != activeGeneration } == true) return
+                if (closed || sourceGeneration != activeGeneration) return
                 if (batch.items.isEmpty()) {
                     nextOlderIndex = batch.nextOlderIndex
                 } else {
@@ -816,15 +919,16 @@ internal class AgentHistoryViewModelImpl(
                     agentState.storage.readNewerHistoryPage(
                         afterExclusive = head.newestStorageIndex,
                         snapshotIndex = observedLatestIndex,
+                        clock = expectedClock(activeGeneration),
                     )
                 }
-                if (closed || agentState.cacheNonce?.value?.let { it != activeGeneration } == true) return
+                if (closed || sourceGeneration != activeGeneration) return
                 if (batch == null || batch.items.isEmpty()) {
                     hasNewer = false
                 } else {
-                    val fromInclusive = batch.items.maxOf { item -> item.newestStorageIndex }
+                    val fromInclusive = batch.items.first().rowKey.commitIndex
                     val loaded = materializePages(fromInclusive, batch, activeGeneration)
-                    val retained = chunks.olderThan(loaded.last().oldestStorageIndex)
+                    val retained = chunks.before(loaded)
                     val all = loaded + retained
                     val combined = trimPages(all, dropNewer = false)
                     val removedOlder = all.drop(combined.size)
@@ -848,10 +952,12 @@ internal class AgentHistoryViewModelImpl(
 
         suspend fun seekToStorageIndex(storageIndex: Int, intent: HistoryNavigationIntent) {
             if (!isCurrent(intent)) return
-            val snapshotIndex = agentState.latestIndex.value
+            val snapshotIndex = latestIndex
             val epoch = readableEpoch()
             val indexEntry = readInCurrentEpoch(epoch) {
-                agentState.storage.getCommitExact(storageIndex, AgentCommitType.IndexTypes)?.commit as? IndexCommit
+                agentState.storage.getFirstCommitsIn(
+                    storageIndex..storageIndex, AgentCommitType.IndexTypes, 1, expectedClock(intent.generation),
+                ).firstOrNull { intent.ordinal == null || it.ordinal == intent.ordinal }
             }
             if (!isCurrent(intent)) return
             if (intent.exactAnchor && indexEntry == null) return
@@ -866,6 +972,7 @@ internal class AgentHistoryViewModelImpl(
                 agentState.storage.readHistoryPage(
                     fromInclusive = displayIndex,
                     snapshotIndex = snapshotIndex,
+                    clock = expectedClock(intent.generation),
                 )
             }
             if (!isCurrent(intent) || (intent.exactAnchor && batch.items.isEmpty())) return
@@ -874,13 +981,17 @@ internal class AgentHistoryViewModelImpl(
             }
             val newer = readInCurrentEpoch(epoch) {
                 agentState.storage.readNewerHistoryChunk(
-                    afterExclusive = batch.items.first().newestStorageIndex,
+                    afterExclusive = batch.items.first().rowKey.commitIndex,
                     snapshotIndex = snapshotIndex,
+                    clock = expectedClock(intent.generation),
                 )
             } != null
             if (!isCurrent(intent)) return
             val loaded = materializePages(displayIndex, batch, activeGeneration)
-            val exact = loaded.flatMap { it.items }.firstOrNull { it.storageIndex == displayIndex }
+            val targetKey = HistoryRowKey(displayIndex, indexEntry.ordinal)
+            val exact = loaded.firstNotNullOfOrNull { chunk ->
+                chunk.projections.indexOfFirst { it.rowKey == targetKey }.takeIf { it >= 0 }?.let { chunk.items[it] }
+            }
             if (intent.exactAnchor && exact == null) return
             accessedItem.value = null
             visibleItems = emptyList()
@@ -904,9 +1015,9 @@ internal class AgentHistoryViewModelImpl(
 
         suspend fun synchronizeGeneration() {
             while (!closed) {
-                val generation = agentState.cacheNonce?.value ?: return
+                val generation = observedGeneration ?: return
                 if (activeGeneration == generation) return
-                replaceWindow(agentState.latestIndex.value, invalidate = true)
+                replaceWindow(latestIndex, invalidate = true)
             }
         }
 
@@ -915,7 +1026,7 @@ internal class AgentHistoryViewModelImpl(
             synchronizeGeneration()
             when (navigation) {
                 is PendingNavigation.JumpToLatest -> if (isCurrent(navigation.intent)) {
-                    replaceWindow(agentState.latestIndex.value, invalidate = false)
+                    replaceWindow(latestIndex, invalidate = false)
                     publishScrollEffect(navigation.intent, HistoryScrollTarget.Latest)
                 }
                 is PendingNavigation.SeekToStorageIndex -> seekToStorageIndex(navigation.storageIndex, navigation.intent)
@@ -929,12 +1040,12 @@ internal class AgentHistoryViewModelImpl(
                 synchronizeGeneration()
                 when (command) {
                     is HistoryCommand.Invalidate -> {
-                        if (command.generation == agentState.cacheNonce?.value &&
+                        if (command.generation == observedGeneration &&
                             (!initialized || activeGeneration != command.generation)
-                        ) replaceWindow(agentState.latestIndex.value, invalidate = true)
+                        ) replaceWindow(latestIndex, invalidate = true)
                     }
                     is HistoryCommand.Refresh -> refresh(
-                        if (agentState.cacheNonce == null) command.latestIndex else agentState.latestIndex.value,
+                        if (observedGeneration == null) command.latestIndex else latestIndex,
                     )
                     is HistoryCommand.LoadOlder -> {
                         if (isCurrent(command.window) && needsOlder(command.window)) loadOlder()
@@ -945,6 +1056,30 @@ internal class AgentHistoryViewModelImpl(
                         else newerDemandPending.value = false
                     }
                     HistoryCommand.Navigate -> Unit
+                    HistoryCommand.TurnChanged -> {
+                        val phase = (agentState.streaming?.turnState?.value as? TurnState.Active)?.phase
+                        val stream = (phase as? TurnPhase.RequestLlm)?.stream
+                        if (stream != null && typedOutput?.stream != stream) typedOutput = null
+                        if (stream == null && typedOutput != null) {
+                            // The phase notification can precede the Head notification. Read the
+                            // durable boundary before removing this flow so a committed row can
+                            // replace it in the same frame.
+                            val durable = readInCurrentEpoch { agentState.storage.currentHead() }
+                            if (durable.revertClock.value == activeGeneration) refresh(durable.headIndex)
+                            typedOutput = null
+                        }
+                        publishStreamingItem(visibleStream(activeGeneration))
+                    }
+                    is HistoryCommand.StreamOutput -> {
+                        val stream = command.output.stream
+                        val phase = (agentState.streaming?.turnState?.value as? TurnState.Active)?.phase
+                        if ((phase as? TurnPhase.RequestLlm)?.stream == stream &&
+                            stream.revertClock.value == activeGeneration && stream.mainTrackIndex >= lastInvalidatingIndex
+                        ) {
+                            typedOutput = command.output
+                            publishStreamingItem(visibleStream(activeGeneration))
+                        }
+                    }
 
                     is HistoryCommand.UpdateLatestTurn -> {
                         val changed = activeTurn != command.active
@@ -1003,9 +1138,14 @@ internal class AgentHistoryViewModelImpl(
         }
     }
 
-    private suspend fun loadPendingTools(latestIndex: Int): List<PendingRecord> =
+    private suspend fun loadPendingTools(latestIndex: Int, generation: Long?): List<PendingRecord> =
         readInCurrentEpoch {
-            if (latestIndex >= 0) {
+            if (latestIndex >= 0 && generation != null && agentState.head != null) {
+                val pending = agentState.storage.getLastCommitsIn(
+                    0..latestIndex, AgentCommitType.UnstableTypes, 1, RevertClock(generation),
+                ).lastOrNull()?.commit as? UnstableSnapshot
+                pending?.events.orEmpty()
+            } else if (latestIndex >= 0) {
                 agentState.storage.getUnstableAtOrNull(latestIndex).orEmpty()
             } else {
                 emptyList()
@@ -1028,8 +1168,9 @@ internal class AgentHistoryViewModelImpl(
         generation: Long = mutableHistoryItems.value.generation,
         hasOlder: Boolean,
         hasNewer: Boolean,
+        streaming: HistoryStreamingItem? = mutableStreamingItem.value,
     ) {
-        if (closed || agentState.cacheNonce?.value?.let { it != generation } == true) return
+        if (closed || sourceGeneration != generation) return
         val items = chunks.flatMap { chunk -> chunk.items }
         val current = mutableHistoryItems.value
         if (
@@ -1038,16 +1179,20 @@ internal class AgentHistoryViewModelImpl(
             current.hasOlder == hasOlder &&
             current.hasNewer == hasNewer
         ) {
+            publishStreamingItem(streaming)
             return
         }
         activeGeneration = generation
         mutableHistoryItems.value = HistoryItemWindowImpl(
             generation = generation,
             items = items,
+            keys = chunks.flatMap { chunk -> chunk.projections.map { it.rowKey } },
             hasOlder = hasOlder,
             hasNewer = hasNewer,
             onAccess = ::registerAccess,
         )
+        mutablePresentation.value = HistoryPresentation(mutableHistoryItems.value, streaming)
+        mutableStreamingItem.value = streaming
         visibleItems = visibleItems.filter { visible -> items.any { it === visible } }
         accessedItem.value?.let { accessed ->
             if (items.none { it === accessed }) accessedItem.compareAndSet(accessed, null)
@@ -1068,6 +1213,8 @@ internal class AgentHistoryViewModelImpl(
     }
 
     private fun publishStreamingItem(item: HistoryStreamingItem?) {
+        if (closed) return
+        mutablePresentation.update { it.copy(streaming = item) }
         if (mutableStreamingItem.value == item) return
         mutableStreamingItem.value = item
     }
@@ -1081,27 +1228,6 @@ public actual fun createAgentHistoryViewModel(
     canRevertAndFork: StateFlow<Boolean>,
 ): AgentHistoryViewModel = AgentHistoryViewModelImpl(source, ownerScope, running, environmentNames, canRevertAndFork)
 
-private fun KodexAgentStateValue.toStreamingItem(): HistoryStreamingItem? = when (this) {
-    KodexAgentStateValue.RequestResponse.Started -> HistoryStreamingItem.Started
-    is KodexAgentStateValue.RequestResponse.Message ->
-        HistoryStreamingItem.Output(HistoryStreamingKind.Message, events)
-
-    is KodexAgentStateValue.RequestResponse.AgentMessage ->
-        HistoryStreamingItem.Output(HistoryStreamingKind.AgentMessage, events)
-
-    is KodexAgentStateValue.RequestResponse.Reasoning ->
-        HistoryStreamingItem.Output(HistoryStreamingKind.Reasoning, events)
-
-    is KodexAgentStateValue.RequestResponse.ToolCall ->
-        HistoryStreamingItem.Output(HistoryStreamingKind.ToolCall, events)
-
-    is KodexAgentStateValue.RequestResponse.Unknown ->
-        HistoryStreamingItem.Output(HistoryStreamingKind.Unknown, events)
-
-    KodexAgentStateValue.Compacting -> HistoryStreamingItem.Compacting
-    else -> null
-}
-
 private val HistoryItemViewModel.storageIndex: Int
     get() = when (this) {
         is MessageHistoryItemViewModel -> index
@@ -1112,6 +1238,7 @@ private val HistoryItemViewModel.storageIndex: Int
         is PlanUpdateHistoryItemViewModel -> index
         is ContextCompactionHistoryItemViewModel -> index
         is TurnStatusHistoryItemViewModel -> index
+        is ObservationHistoryItemViewModel -> index
         is WorkGroupHistoryItemViewModel -> indexRange.last
     }
 
@@ -1126,6 +1253,8 @@ private sealed interface HistoryCommand {
     data class LoadOlder(val window: HistoryItemWindowImpl) : HistoryCommand
     data class LoadNewer(val window: HistoryItemWindowImpl) : HistoryCommand
     data object Navigate : HistoryCommand
+    data object TurnChanged : HistoryCommand
+    data class StreamOutput(val output: HistoryStreamingOutput) : HistoryCommand
     data class UpdateLatestTurn(val active: Boolean) : HistoryCommand
     data class ExternalWriteFinished(
         val startIndex: Int,
@@ -1144,6 +1273,7 @@ private class HistoryNavigationIntent(
     val generation: Long,
     val exactAnchor: Boolean = false,
     val isTargetCurrent: () -> Boolean = { true },
+    val ordinal: Int? = null,
 )
 
 private class HistoryItemWindowImpl(
@@ -1152,10 +1282,12 @@ private class HistoryItemWindowImpl(
     override val hasOlder: Boolean,
     override val hasNewer: Boolean,
     private val onAccess: (HistoryItemWindowImpl, Int) -> Unit,
+    private val keys: List<HistoryRowKey> = emptyList(),
 ) : HistoryItemWindow {
     override val size: Int = items.size
 
     override fun peek(index: Int): HistoryItemViewModel = items[index]
+    override fun keyAt(index: Int): HistoryRowKey = keys[index]
 
     override fun get(index: Int): HistoryItemViewModel {
         val item = items[index]
@@ -1182,8 +1314,7 @@ private data class HistoryWindowChunk(
         require(projections.size == items.size)
     }
 
-    val newestStorageIndex: Int = projections.first().newestStorageIndex
-    val oldestStorageIndex: Int = projections.last().oldestStorageIndex
+    val newestStorageIndex: Int = projections.first().rowKey.commitIndex
 }
 
 private fun List<HistoryItemViewModel>.sameIdentities(

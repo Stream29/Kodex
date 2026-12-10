@@ -36,7 +36,7 @@ internal class MessageHistoryItemViewModelImpl(
     override suspend fun readSubagentCreation(): IndexedAgentCommit? {
         val event = descriptor.event as? StableSubagentCompletedEvent ?: return null
         return try {
-            context.findSubagentCreation(index, event)
+            context.findSubagentCreation(descriptor.key, event)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {

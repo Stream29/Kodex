@@ -10,8 +10,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessa
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -21,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.defaultHistoryEnvironmentNamesState
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -41,7 +44,10 @@ internal data class HistoryItemDescriptor(
     val event: AgentCommit,
     val createdAt: Instant = Instant.DISTANT_PAST,
     val turnDuration: Duration? = null,
-)
+    val ordinal: Int = 0,
+) {
+    val key: HistoryRowKey get() = HistoryRowKey(index, ordinal)
+}
 
 internal enum class HistoryItemSource {
     Index,
@@ -57,6 +63,7 @@ internal enum class HistoryItemKind {
     PlanUpdate,
     ContextCompaction,
     TurnStatus,
+    Observation,
 }
 
 internal fun AgentCommit.toHistoryItemDescriptor(
@@ -65,6 +72,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
     elapsed: Duration,
     createdAt: Instant = Instant.DISTANT_PAST,
     turnDuration: Duration? = null,
+    ordinal: Int = 0,
 ): HistoryItemDescriptor = HistoryItemDescriptor(
     index = index,
     source = source,
@@ -72,6 +80,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
     event = this,
     createdAt = createdAt,
     turnDuration = turnDuration,
+    ordinal = ordinal,
     kind = when (this) {
         is StableUserMessage,
         is StableAssistantMessage,
@@ -87,6 +96,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
         is StableReasoning -> HistoryItemKind.Reasoning
         is CompactionCheckpoint -> HistoryItemKind.ContextCompaction
         is StableTurnAborted -> HistoryItemKind.TurnStatus
+        is StableRetry, is StableError -> HistoryItemKind.Observation
         is StablePatch -> HistoryItemKind.Patch
         is PlanCommit -> HistoryItemKind.PlanUpdate
         is ExpandableToolCommit -> HistoryItemKind.Tool
@@ -118,17 +128,18 @@ internal class HistoryItemLoadContext(
 
     fun isCurrent(): Boolean = isGenerationCurrent()
 
-    suspend fun findSubagentCreation(beforeIndex: Int, completion: StableSubagentCompletedEvent): IndexedAgentCommit? {
-        var end = beforeIndex - 1
+    suspend fun findSubagentCreation(before: HistoryRowKey, completion: StableSubagentCompletedEvent): IndexedAgentCommit? {
+        var end = before.commitIndex
         while (end >= 0 && isCurrent()) {
             val rows = agentState.storage.getLastCommitsIn(0..end, setOf(AgentCommitType.EventSubagentCreated), 32)
             if (!isCurrent()) return null
-            for (row in rows) {
+            for (row in rows.asReversed()) {
+                if (row.index == before.commitIndex && row.ordinal >= before.ordinal) continue
                 val creation = row.commit as? StableSubagentCreatedEvent ?: continue
                 if (creation.childAgentId == completion.childAgentId) return row
             }
-            if (rows.size < 32) break
-            end = rows.minOf { it.index } - 1
+            if (rows.isEmpty()) break
+            end = rows.first().index - 1
         }
         return null
     }

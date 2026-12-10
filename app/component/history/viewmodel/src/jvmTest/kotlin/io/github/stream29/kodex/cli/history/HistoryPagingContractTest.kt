@@ -5,13 +5,10 @@ package io.github.stream29.kodex.cli.history
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -93,8 +90,7 @@ val historyPagingContractTest by testSuite {
 }
 
 private suspend fun withPagingModel(block: suspend (AgentHistoryViewModel) -> Unit) = coroutineScope {
-    val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-    val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
+    val runtime = HistoryTestBinding()
     runtime.modify { storage ->
         storage.initialize(
             KodexAgentSettings(
@@ -118,7 +114,6 @@ private suspend fun withPagingModel(block: suspend (AgentHistoryViewModel) -> Un
         }
     } finally {
         model.close()
-        repository.cancelAndJoin()
     }
 }
 

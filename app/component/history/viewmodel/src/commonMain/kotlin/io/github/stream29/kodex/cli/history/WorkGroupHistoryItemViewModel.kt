@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
@@ -19,7 +20,7 @@ internal class WorkGroupHistoryItemViewModelImpl(
     override val itemCount: Int,
     groupElapsed: kotlin.time.Duration,
     private val context: HistoryItemLoadContext,
-    private val childFactory: suspend () -> List<WorkGroupChildHistoryItemViewModel>,
+    private val childFactory: suspend () -> List<Pair<HistoryRowKey, WorkGroupChildHistoryItemViewModel>>,
 ) : WorkGroupHistoryItemViewModel {
     init {
         require(!indexRange.isEmpty())
@@ -38,7 +39,8 @@ internal class WorkGroupHistoryItemViewModelImpl(
             var children: List<WorkGroupChildHistoryItemViewModel> = emptyList()
             var retainedByExpandedState = false
             try {
-                children = childFactory()
+                val keyed = childFactory()
+                children = keyed.map { it.second }
                 check(children.size == itemCount) {
                     "History work group $indexRange expected $itemCount children, " +
                         "but loaded ${children.size}."
@@ -47,6 +49,7 @@ internal class WorkGroupHistoryItemViewModelImpl(
                     mutableState.value = WorkGroupHistoryItemState.Expanded(
                         children = children,
                         elapsed = collapsed.elapsed,
+                        childKeys = keyed.map { it.first },
                     )
                     retainedByExpandedState = true
                 }

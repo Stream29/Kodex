@@ -11,7 +11,7 @@ public val LocalHistoryCwd: androidx.compose.runtime.ProvidableCompositionLocal<
 /** Declares lazy rows, not composed/flattened content. Keys and reuse classes are opaque renderer tokens. */
 public interface HistoryListScope {
     public fun Row(key: Any, contentType: Any, content: @Composable () -> Unit)
-    /** The renderer calls window[index] only while composing that lazy row; keys use peek. */
+    /** Use window.keyAt(index) for lazy keys, peek for viewport identity and get only in row content. */
     public fun Committed(
         window: HistoryItemWindow, contentType: (HistoryItemViewModel) -> Any,
         content: @Composable (HistoryItemViewModel) -> Unit,

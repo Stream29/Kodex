@@ -24,8 +24,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.history.testing.HistoryTestStorage
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
@@ -61,8 +60,44 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val historyIndexViewModelTest by testSuite {
+    test("index pages retain every ordinal and Go to forwards the selected storage row") {
+        val storage = HistoryTestStorage(testIndexSettings("grouped"))
+        repeat(70) { storage.commit(StableUserMessage(listOf(ContentItem.InputText("row $it")))) }
+        val group = storage.commit(List(70) { StableUserMessage(listOf(ContentItem.InputText("part $it"))) })
+        val requests = mutableListOf<Pair<Int, Int>>()
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val model = createHistoryIndexViewModel(object : HistoryIndexDependencies {
+            override val storage = storage
+            override val head = storage.head
+            override val latestIndex = storage.latestIndexFlow
+            override val cacheNonce = null
+            override val externalWrite = MutableStateFlow(false)
+            override fun requestScrollToStorageIndex(index: Int) = error("Expected an exact row request")
+            override fun requestScrollToStorageRow(index: Int, ordinal: Int) { requests += index to ordinal }
+        }, scope)
+        try {
+            val first = withContext(Dispatchers.Default) {
+                withTimeout(5_000) { model.window.first { it.indexes.size == HistoryIndexPageSize } }
+            }
+            assertEquals((0..69).toList(), first.entriesAt(group).map { it.ordinal })
+            assertTrue(model.checkOut(first.generation, group, 69))
+            assertFalse(model.checkOut(first.generation, group, 70))
+            assertEquals(listOf(group to 69), requests)
+            model.onRowVisible(first.generation, first.indexes.first())
+            val full = withContext(Dispatchers.Default) { withTimeout(5_000) { model.window.first { it.indexes.size == 71 } } }
+            assertEquals(70, full.entriesAt(group).size)
+            storage.revert(group + 1)
+            val replacement = withContext(Dispatchers.Default) { withTimeout(5_000) { model.window.first { it.generation == 1L } } }
+            assertFalse(model.checkOut(first.generation, group, 69))
+            assertEquals(70, replacement.entriesAt(group).size)
+        } finally {
+            model.close()
+            scope.cancelAndJoin()
+        }
+    }
+
     test("completion is independently locatable in the parent index without making other Work a boundary") {
-        val storage = InMemoryKodexAgentStorage(testIndexSettings("fixture"))
+        val storage = HistoryTestStorage(testIndexSettings("fixture"))
         val entered = storage.commit(StableSubagentCreatedEvent(AgentId(90), "Reviewer", "inspect the output"))
         val legacy = storage.commit(StableSubagentCreatedEvent(AgentId(91)))
         storage.commit(StableTerminalExitedEvent(18, name = "Run index fixture", command = "./fixture", exitCode = 0))
@@ -71,7 +106,7 @@ val historyIndexViewModelTest by testSuite {
         val scrolled = mutableListOf<Int>()
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         val model = storageIndex(
-            storage, MutableStateFlow(completed), MutableStateFlow(KodexAgentStateValue.Empty), scope,
+            storage, MutableStateFlow(completed), MutableStateFlow(false), scope,
             requestScroll = { scrolled.add(it) },
         )
         try {
@@ -99,19 +134,19 @@ val historyIndexViewModelTest by testSuite {
     }
 
     test("exact entry timestamps replace missing values after invalidation") {
-        val storage = InMemoryKodexAgentStorage(testIndexSettings("test"))
+        val storage = HistoryTestStorage(testIndexSettings("test"))
         val time = kotlin.time.Instant.parse("2026-09-08T01:02:03Z")
         storage.commit(StableUserMessage(listOf(ContentItem.InputText("message"))), kotlin.time.Instant.DISTANT_PAST)
         storage.commit(StableContextCompaction(encryptedContent = "enc"), kotlin.time.Instant.DISTANT_PAST)
         val latest = MutableStateFlow(2)
-        val state = MutableStateFlow<KodexAgentStateValue>(KodexAgentStateValue.Empty)
+        val state = MutableStateFlow<Boolean>(false)
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         val model = storageIndex(storage, latest, state, scope)
         try {
             val initialWindow = model.awaitIndexes(listOf(1, 2))
             assertNull(assertNotNull(initialWindow.entryAtOrNull(1)).timestamp)
             assertNull(assertNotNull(initialWindow.entryAtOrNull(2)).timestamp)
-            state.value = KodexAgentStateValue.ExternalWrite
+            state.value = true
             storage.revert(1)
             storage.commit(
                 StableUserMessage(listOf(ContentItem.InputText("message"))),
@@ -121,7 +156,7 @@ val historyIndexViewModelTest by testSuite {
                 StableContextCompaction(encryptedContent = "enc"),
                 time + 2.seconds,
             )
-            state.value = KodexAgentStateValue.Empty
+            state.value = false
             val refreshed = withContext(Dispatchers.Default.limitedParallelism(1)) {
                 withTimeout(5.seconds) {
                     model.window.first { it.revision > initialWindow.revision }
@@ -139,13 +174,13 @@ val historyIndexViewModelTest by testSuite {
     }
 
     test("an Index user message with an image does not offer editable text") {
-        val storage = InMemoryKodexAgentStorage(testIndexSettings("test"))
+        val storage = HistoryTestStorage(testIndexSettings("test"))
         storage.commit(StableUserMessage(listOf(ContentItem.InputText("  line\n"), ContentItem.OutputText(" next "))))
         storage.commit(StableUserMessage(listOf(ContentItem.InputText("caption"), ContentItem.InputImage("https://example.invalid/image"))))
         val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         try {
             val model = storageIndex(
-                storage, MutableStateFlow(2), MutableStateFlow<KodexAgentStateValue>(KodexAgentStateValue.Empty), scope,
+                storage, MutableStateFlow(2), MutableStateFlow<Boolean>(false), scope,
             )
             val window = model.awaitIndexes(listOf(1, 2))
             assertEquals("  line\n next ", window.entryAtOrNull(1)?.editableUserText)
@@ -159,11 +194,11 @@ val historyIndexViewModelTest by testSuite {
 
     test("tracks sparse index entries incrementally and invalidates on revert") {
         coroutineScope {
-            val storage = InMemoryKodexAgentStorage(
+            val storage = HistoryTestStorage(
                 testIndexSettings("test"),
             )
             val latestIndex = MutableStateFlow(0)
-            val agentState = MutableStateFlow<KodexAgentStateValue>(KodexAgentStateValue.Empty)
+            val agentState = MutableStateFlow<Boolean>(false)
             val cacheNonce = MutableStateFlow(11L)
             val childScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
             val viewModel = storageIndex(
@@ -239,11 +274,11 @@ val historyIndexViewModelTest by testSuite {
 
     test("projects summaries and complete hover details") {
         coroutineScope {
-            val storage = InMemoryKodexAgentStorage(
+            val storage = HistoryTestStorage(
                 testIndexSettings("test"),
             )
             val latestIndex = MutableStateFlow(8)
-            val agentState = MutableStateFlow<KodexAgentStateValue>(KodexAgentStateValue.Empty)
+            val agentState = MutableStateFlow<Boolean>(false)
             storage.commit(StableContextCompaction(encryptedContent = "enc"))
             storage.commit(
                 StableDeveloperMessage(
@@ -384,7 +419,7 @@ private suspend fun HistoryIndexViewModel.awaitGenerationAtLeast(
 private fun storageIndex(
     storage: KodexAgentStorage,
     latestIndex: StateFlow<Int>,
-    agentState: StateFlow<KodexAgentStateValue>,
+    agentState: StateFlow<Boolean>,
     scope: CoroutineScope,
     cacheNonce: StateFlow<Long>? = null,
     requestScroll: (Int) -> Unit = {},
@@ -392,8 +427,7 @@ private fun storageIndex(
     override val storage = storage
     override val latestIndex = latestIndex
     override val cacheNonce = cacheNonce
-    override val externalWrite = agentState.map { it == KodexAgentStateValue.ExternalWrite }
-        .stateIn(scope, SharingStarted.Eagerly, agentState.value == KodexAgentStateValue.ExternalWrite)
+    override val externalWrite = agentState
     override fun requestScrollToStorageIndex(index: Int) = requestScroll(index)
 }, scope)
 

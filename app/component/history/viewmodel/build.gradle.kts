@@ -12,6 +12,7 @@ kotlin {
             api(project(":agent-storage-clean-models"))
             api(project(":agent-storage-core"))
             api(project(":agent-state-contract"))
+            api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
         }
         commonMain.dependencies {
@@ -24,8 +25,9 @@ kotlin {
             implementation(libs.kotlinx.coroutines.test)
             implementation(project(":openai-json-codec"))
         }
+        commonTest { kotlin.srcDir("src/historyTestFixtures/kotlin") }
         jvmTest.dependencies {
-            implementation(project(":agent-session-test"))
+            runtimeOnly(libs.slf4j.simple)
         }
     }
 }

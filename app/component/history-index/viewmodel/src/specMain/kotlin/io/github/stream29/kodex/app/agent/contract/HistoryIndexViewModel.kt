@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Instant
@@ -30,11 +31,30 @@ public data class HistoryIndexWindow(
      */
     public val revision: Long = 0,
 ) {
-    public val indexes: List<Int> = entries.map(HistoryIndexEntry::index)
+    /** Distinct group indexes used by the existing lazy renderers. */
+    public val indexes: List<Int> = entries.map(HistoryIndexEntry::index).distinct()
 
-    public fun entryAtOrNull(index: Int): HistoryIndexEntry? {
-        val position = indexes.binarySearch(index)
-        return if (position >= 0) entries[position] else null
+    public fun entryAtOrNull(index: Int, ordinal: Int? = null): HistoryIndexEntry? =
+        entriesAt(index).firstOrNull { ordinal == null || it.ordinal == ordinal }
+
+    public fun entriesAt(index: Int): List<HistoryIndexEntry> =
+        positions[index]?.let { entries.subList(it.first, it.last + 1) }.orEmpty()
+
+    public fun positionOf(index: Int, ordinal: Int): Int? = positions[index]?.let { range ->
+        val offset = entriesAt(index).binarySearchBy(ordinal) { it.ordinal }
+        if (offset < 0) null else range.first + offset
+    }
+
+    private val positions: Map<Int, IntRange> = buildMap {
+        val rows = this@HistoryIndexWindow.entries
+        var start = 0
+        while (start < rows.size) {
+            val index = rows[start].index
+            var end = start + 1
+            while (end < rows.size && rows[end].index == index) end++
+            put(index, start until end)
+            start = end
+        }
     }
 }
 
@@ -74,6 +94,7 @@ public data class HistoryIndexEntry(
     /** Present only on a committed subagent creation row; not derived from the summary. */
     public val createdChildAgentId: AgentId? = null,
     public val editableUserText: String? = null,
+    public val ordinal: Int = 0,
 )
 
 /** Text content only, preserving whitespace and segment boundaries without separators. */
@@ -88,6 +109,8 @@ public expect fun StableUserMessage.editableHistoryText(): String?
 public interface HistoryIndexDependencies {
     /** Ascending sparse queries and exact reads; no store, mutations, or history commands. */
     public val storage: KodexAgentStorage
+    /** Authoritative atomic head; null for pre-v0.15 adapters. */
+    public val head: StateFlow<TimelineHead>? get() = null
     /** Index timeline's own latest position; -1 means empty. */
     public val latestIndex: StateFlow<Int>
     /**
@@ -111,6 +134,8 @@ public interface HistoryIndexDependencies {
      * @throws Exception if the host's scroll request fails.
      */
     public fun requestScrollToStorageIndex(index: Int): Unit
+    /** v0.15 hosts forward both coordinates to History. */
+    public fun requestScrollToStorageRow(index: Int, ordinal: Int): Unit = requestScrollToStorageIndex(index)
 }
 
 /**
@@ -143,6 +168,8 @@ public interface HistoryIndexViewModel : AutoCloseable {
      * @throws Exception if synchronous port delivery fails.
      */
     public fun checkOut(generation: Long, index: Int): Boolean
+    public fun checkOut(generation: Long, index: Int, ordinal: Int): Boolean =
+        window.value.entryAtOrNull(index, ordinal) != null && checkOut(generation, index)
     /** Idempotently cancel child jobs only; never closes borrowed sources. */
     override fun close(): Unit
 }

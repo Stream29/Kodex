@@ -17,10 +17,9 @@ kotlin {
             implementation(project(":utils-rpc-exception"))
         }
         commonTest.dependencies {
-            implementation(project(":agent-storage-in-memory"))
-            implementation(project(":agent-state-contract"))
             implementation(project(":utils-coroutines"))
             implementation(libs.kotlinx.coroutines.test)
         }
+        commonTest { kotlin.srcDir("../../history/viewmodel/src/historyTestFixtures/kotlin") }
     }
 }
