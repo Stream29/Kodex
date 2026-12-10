@@ -1,14 +1,17 @@
 package io.github.stream29.kodex.app.pathpicker
 
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerEffect
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerBrowser
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
+import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerEffect
+import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerFailure
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadResult
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerState
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerValidationResult
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.parentDirectory
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
@@ -110,26 +113,21 @@ internal class DirectoryPickerViewModelImpl(
         scope.launch {
             try {
                 when (val validated = browser.validate(current.requestedDirectory)) {
-                    is DirectoryPickerValidationResult.Success -> {
-                        if (scope.isActive && stampFor(mutableState.value.loadState.requestId) == stamp) {
+                    is DirectoryValidationResult.Directory -> {
+                        if (!validated.path.isRepresentablePath()) {
+                            publish(stamp, current.failed(unsupportedPathSpelling))
+                        } else if (scope.isActive && stampFor(mutableState.value.loadState.requestId) == stamp) {
                             effectChannel.trySend(
-                                DirectoryPickerEffect.DirectorySelected(validated.directory),
+                                DirectoryPickerEffect.DirectorySelected(validated.path),
                             )
                         }
                     }
 
-                    is DirectoryPickerValidationResult.Failure -> mutableState.update { latest ->
-                        if (!scope.isActive || stampFor(latest.loadState.requestId) != stamp) latest
-                        else latest.copy(
-                            loadState = DirectoryPickerLoadState.Failed(
-                                requestId = current.requestId,
-                                requestedDirectory = current.requestedDirectory,
-                                failure = validated.failure,
-                                parentDirectory = validated.parentDirectory,
-                            ),
-                        )
-                    }
+                    is DirectoryValidationResult.Failure ->
+                        publish(stamp, current.failed(validated.reason, validated.parentDirectory))
                 }
+            } catch (_: BusinessCallException) {
+                publish(stamp, current.failed(directoryCallFailed))
             } finally {
                 confirmingRequestStamp.compareAndSet(stamp, null)
             }
@@ -170,31 +168,37 @@ internal class DirectoryPickerViewModelImpl(
     private fun launchLoad(request: DirectoryPickerLoadState.Loading) {
         val stamp = stampFor(request.requestId)
         scope.launch {
-            val completed = when (val result = browser.load(request.requestedDirectory)) {
-                is DirectoryPickerLoadResult.Success ->
-                    DirectoryPickerLoadState.Ready(
-                        requestId = request.requestId,
-                        requestedDirectory = request.requestedDirectory,
-                        directory = result.listing.directory,
-                        children = result.listing.children,
-                        parentDirectory = result.listing.parentDirectory,
-                        childNames = result.listing.childNames,
-                    )
+            val completed = try {
+                when (val result = browser.load(request.requestedDirectory)) {
+                    is DirectoryListResult.Directories ->
+                        if (!result.directory.isRepresentablePath() ||
+                            result.parentDirectory?.isRepresentablePath() == false ||
+                            result.children.any { !it.path.isRepresentablePath() }
+                        ) request.failed(unsupportedPathSpelling)
+                        else DirectoryPickerLoadState.Ready(
+                            requestId = request.requestId,
+                            requestedDirectory = request.requestedDirectory,
+                            directory = result.directory,
+                            children = result.children.map { it.path },
+                            parentDirectory = result.parentDirectory,
+                            childNames = result.children.associate { it.path to it.name },
+                        )
 
-                is DirectoryPickerLoadResult.Failure ->
-                    DirectoryPickerLoadState.Failed(
-                        requestId = request.requestId,
-                        requestedDirectory = request.requestedDirectory,
-                        failure = result.failure,
-                        parentDirectory = result.parentDirectory,
-                    )
-            }
-            mutableState.update { current ->
-                if (scope.isActive && stampFor(current.loadState.requestId) == stamp) {
-                    current.copy(loadState = completed)
-                } else {
-                    current
+                    is DirectoryListResult.Failure -> request.failed(result.reason, result.parentDirectory)
                 }
+            } catch (_: BusinessCallException) {
+                request.failed(directoryCallFailed)
+            }
+            publish(stamp, completed)
+        }
+    }
+
+    private fun publish(stamp: DirectoryPickerRequestStamp, completed: DirectoryPickerLoadState) {
+        mutableState.update { current ->
+            if (scope.isActive && stampFor(current.loadState.requestId) == stamp) {
+                current.copy(loadState = completed)
+            } else {
+                current
             }
         }
     }
@@ -203,6 +207,39 @@ internal class DirectoryPickerViewModelImpl(
         const val InitialRequestId: Long = 1
     }
 }
+
+private val unsupportedPathSpelling =
+    DirectoryPickerFailure.FileSystem("Backend path spelling cannot be represented by this frontend.")
+private val directoryCallFailed = DirectoryPickerFailure.FileSystem("Could not reach the directory service.")
+
+private fun String.isRepresentablePath(): Boolean = isNotEmpty() && '\u0000' !in this
+
+private fun DirectoryPickerLoadState.failed(
+    reason: DirectoryQueryFailure,
+    parentDirectory: String?,
+): DirectoryPickerLoadState.Failed =
+    if (parentDirectory?.isRepresentablePath() == false) failed(unsupportedPathSpelling)
+    else failed(
+        when (reason) {
+            DirectoryQueryFailure.HomeDirectoryUnavailable -> DirectoryPickerFailure.HomeDirectoryUnavailable
+            DirectoryQueryFailure.NotDirectory -> DirectoryPickerFailure.NotDirectory(requestedDirectory)
+            DirectoryQueryFailure.InvalidPath -> DirectoryPickerFailure.FileSystem("Invalid directory path.")
+            DirectoryQueryFailure.InvalidLaunchBase -> DirectoryPickerFailure.FileSystem("Invalid launch directory.")
+            DirectoryQueryFailure.FileSystem -> DirectoryPickerFailure.FileSystem("Daemon filesystem query failed.")
+            DirectoryQueryFailure.LimitExceeded -> DirectoryPickerFailure.FileSystem("Directory query limit exceeded.")
+            DirectoryQueryFailure.EnvironmentRequired -> DirectoryPickerFailure.FileSystem("Select an online kodex daemon first.")
+            DirectoryQueryFailure.UnknownEnvironment -> DirectoryPickerFailure.FileSystem("The selected daemon is not registered.")
+            DirectoryQueryFailure.EnvironmentOffline -> DirectoryPickerFailure.FileSystem("The selected daemon is offline.")
+            DirectoryQueryFailure.EnvironmentRevoked -> DirectoryPickerFailure.FileSystem("The selected daemon has been revoked.")
+        },
+        parentDirectory,
+    )
+
+private fun DirectoryPickerLoadState.failed(
+    failure: DirectoryPickerFailure,
+    parentDirectory: String? = null,
+): DirectoryPickerLoadState.Failed =
+    DirectoryPickerLoadState.Failed(requestId, requestedDirectory, failure, parentDirectory)
 
 public actual fun createDirectoryPickerViewModel(
     initialDirectory: String,

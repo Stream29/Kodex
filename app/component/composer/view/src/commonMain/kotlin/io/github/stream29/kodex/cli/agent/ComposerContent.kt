@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerMode
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
+import io.github.stream29.kodex.app.agent.contract.ComposerQueueStatus
 import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentation
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
@@ -48,7 +49,10 @@ public actual fun ComposerContent(
 
     frame {
         UiColumn {
-            statusLine?.let { UiText(it, UiTextRole.Supporting, maximumLines = 1) }
+            statusLine?.let {
+                val role = if (state.mode == ComposerMode.Error) UiTextRole.Error else UiTextRole.Supporting
+                UiText(it, role, maximumLines = 1)
+            }
             key(viewModel, state.ownerId) {
                 UiEditor(
                     text = state.text,
@@ -77,23 +81,25 @@ internal fun composerSubmissionRevision(
     current.submitEnabled && current.ownerId == renderedOwner && current.text == text && current.cursorOffset == cursor
 }
 
-public actual fun composerStatusLine(state: ComposerState): String? = when {
-    !state.submitEnabled -> null
-    state.mode == ComposerMode.Closed || state.mode == ComposerMode.Error -> null
-
-    state.mode == ComposerMode.RequestInput -> {
-        val pending = state.requestInput as ComposerRequestInputPresentation.Pending
-        "Input requested: ${pending.title} (${pending.questionCount})"
+public actual fun composerStatusLine(state: ComposerState): String? {
+    if (state.mode == ComposerMode.Closed) return null
+    val request = state.requestInput
+    return when (val status = state.submission) {
+        is ComposerSubmissionState.Failed -> status.failure.message.singleLine()
+        is ComposerSubmissionState.Submitting -> "Submitting…"
+        is ComposerSubmissionState.Accepted, ComposerSubmissionState.Editing -> when {
+            request is ComposerRequestInputPresentation.Pending ->
+                "Input requested: ${request.title} (${request.questionCount})"
+            state.submitEnabled && state.running && state.text.isNotBlank() -> "Submit to steer"
+            status is ComposerSubmissionState.Accepted -> when (status.queue) {
+                ComposerQueueStatus.Unobserved -> "Input accepted for processing"
+                ComposerQueueStatus.Queued -> "Input queued"
+                ComposerQueueStatus.OutcomeUnknown -> "Input no longer queued; result unknown"
+            }
+            else -> null
+        }
     }
-
-    state.submission is ComposerSubmissionState.Submitting -> "Submitting…"
-    state.running ->
-        submitToSteerHint(state.running, state.text)
-    else -> null
 }
-
-private fun submitToSteerHint(running: Boolean, draft: String): String? =
-    "Submit to steer".takeIf { running && draft.isNotBlank() }
 
 public actual fun pendingSteerPreviewContent(
     pending: List<AgentCommit.Steerable>,
@@ -124,8 +130,7 @@ private fun AgentCommit.Steerable.previewText(): String = when (this) {
     is StableAskUserEvent -> "Answer for ask #$askId"
     is StableScheduleEvent -> "Schedule #$scheduleId: ${description.singleLine()}"
     is StableSubagentCompletedEvent -> notice
-    is StableTerminalExitedEvent ->
-        "Terminal ${name.takeIf(String::isNotBlank) ?: "#$sessionId"} exited ($exitCode): ${command.singleLine()}"
+    is StableTerminalExitedEvent -> "Terminal $name exited ($exitCode): ${command.singleLine()}"
 }.ifBlank { "[empty message]" }
 
 private fun List<ContentItem>.previewContentText(): String =

@@ -1,8 +1,12 @@
 package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /** Exact Agent or New Session address bound to one Composer child. */
@@ -25,23 +29,41 @@ public enum class ComposerOperation {
 public data class ComposerFailure(
     public val operation: ComposerOperation,
     public val message: String,
+    /** A rejection received on the live stream, not a transport failure. */
+    public val turnError: TurnError? = null,
 ) {
     init {
         require(message.isNotBlank()) { "A Composer failure message must not be blank." }
     }
 }
 
-/** Submission lifecycle of the current draft; the renderer owns no copy of this state. */
+/** What the owner has observed in the authoritative control queue, not an execution result. */
+public enum class ComposerQueueStatus {
+    Unobserved,
+    Queued,
+    OutcomeUnknown,
+}
+
+/** Submission feedback for the latest attempt; the renderer owns no copy of this state. */
 public sealed interface ComposerSubmissionState {
     /** The draft can be edited and an explicit command may be admitted. */
     public data object Editing : ComposerSubmissionState
 
-    /** One admitted command is awaiting its caller-owned dependency operation. */
-    public data object Submitting : ComposerSubmissionState
+    /** A command is awaiting its HTTP admission receipt. */
+    public data class Submitting(
+        public val commandId: String,
+        public val queue: ComposerQueueStatus = ComposerQueueStatus.Unobserved,
+    ) : ComposerSubmissionState
+
+    /** The command was accepted for processing, not confirmed to have executed. */
+    public data class Accepted(
+        public val commandId: String,
+        public val queue: ComposerQueueStatus,
+    ) : ComposerSubmissionState
 
     /**
-     * The last dependency operation failed and the exact draft is retained for an explicit edit.
-     * Editing the draft returns to [Editing]; no automatic retry is implied.
+     * Admission failed or the live stream reported a rejection. An admission failure retains the
+     * draft; a rejection after admission never overwrites the current editor contents.
      */
     public data class Failed(
         public val failure: ComposerFailure,
@@ -96,8 +118,7 @@ public enum class ComposerLifecycle {
  *
  * [text], [cursorOffset] and [revision] are the component's editable projection. Selection,
  * focus, widget buffer, scroll viewport and layout remain renderer-local.
- * [pendingSteer] is a backend projection, not a second queue: the component only admits one
- * exact submission command through [ComposerSubmitPort].
+ * [pendingSteer] is derived from the backend's [ControlsSnapshot], never from optimistic submissions.
  *
  * @throws IllegalArgumentException if [revision] is negative or [ownerId] is invalid.
  */
@@ -140,8 +161,8 @@ public data class ComposerState(
 /**
  * Unified port for submitting user input to the exact Agent or New Session owner.
  *
- * Implementations bind [ownerId] to the exact Agent/New Session instance and delegate to
- * the backend's unified `submit` (`steer` when running, `steer + resume` when idle).
+ * Bind [ownerId] to the exact owner and preserve the request's `commandId` through transport
+ * retries and the 202 receipt. The adapter may supply its owner-specific epoch/invocation fence.
  *
  * @throws CancellationException when the caller or owner cancels the operation.
  * @throws Exception when submission fails; the component reports the failure without claiming
@@ -150,14 +171,16 @@ public data class ComposerState(
 public fun interface ComposerSubmitPort {
     public suspend fun submit(
         ownerId: ComposerOwnerId,
-        content: List<ContentItem>,
-    ): Unit
+        request: TurnControlRequests.Submit,
+    ): TurnControlAccepted
 }
 
-/** Backend observations used to choose Running/Steer branches; no command authority is exposed. */
+/** Owner-scoped backend observations; no command authority is exposed. */
 public interface ComposerRuntimePort {
     public val running: StateFlow<Boolean>
-    public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
+    public val controlsSnapshot: StateFlow<ControlsSnapshot>
+    /** Live, non-replaying errors for this exact agent. The adapter owns reconnection. */
+    public val turnErrors: Flow<TurnError>
     public val submitEnabled: StateFlow<Boolean>? get() = null
 }
 
@@ -197,8 +220,8 @@ public interface ComposerDependencies {
  * The renderer may keep a widget buffer and cursor, but it must send accepted text here and read
  * [state] directly. [update] advances revision only for admitted text/cursor edits;
  * [submit] captures the owner and revision, trims only the command payload, chooses submit versus
- * steer from the fixed runtime's current value (not a delayed renderer projection), and clears
- * only after the matching port returns.
+ * steer failure wording from the fixed runtime's current value, and clears only after a matching
+ * 202 receipt. The queue projection and live errors do not establish any durable success.
  */
 public interface ComposerViewModel : AutoCloseable {
     /** Atomic component state; no Mosaic or terminal type is exposed. */
@@ -226,10 +249,10 @@ public interface ComposerViewModel : AutoCloseable {
     public fun clear(expectedRevision: Long): Boolean
 
     /**
-     * Admits one exact draft, calls [ComposerSubmitPort], and clears the draft after submission.
+     * Sends one exact draft through [ComposerSubmitPort] and clears it after a matching 202 receipt.
      * Stale, empty, submitting, or closed drafts are ignored without side effects.
      *
-     * Accepted/persisted work is never retried, compensated or rolled back. Caller and dependency
+     * The component never retries, compensates or rolls back accepted work. Caller and dependency
      * cancellation propagate as [CancellationException]. Non-cancellation failures retain the draft
      * as [ComposerSubmissionState.Failed] when the captured owner/revision is still current.
      * Late success/failure after close cannot publish local state; successful work still uses

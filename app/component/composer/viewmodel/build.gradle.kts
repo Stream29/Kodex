@@ -10,7 +10,8 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":agent-storage-clean-models"))
-            api(project(":openai-models"))
+            api(project(":agent-turn-contract"))
+            api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
         }
         commonTest.dependencies {

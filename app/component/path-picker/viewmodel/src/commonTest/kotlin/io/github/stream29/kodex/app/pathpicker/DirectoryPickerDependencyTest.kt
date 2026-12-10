@@ -4,12 +4,19 @@ package io.github.stream29.kodex.app.pathpicker
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.pathpicker.contract.*
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val directoryPickerDependencyTest by testSuite {
@@ -21,18 +28,18 @@ val directoryPickerDependencyTest by testSuite {
             val requests = mutableListOf<String>()
             val dependencies = object : DirectoryPickerDependencies {
                 override val browser = object : DirectoryPickerBrowser {
-                    override suspend fun load(directory: String): DirectoryPickerLoadResult {
+                    override suspend fun load(directory: String): DirectoryListResult {
                         requests += directory
                         return if (directory == parent) {
-                            DirectoryPickerLoadResult.Failure(DirectoryPickerFailure.FileSystem("Unavailable"), child)
+                            DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline, child)
                         } else {
-                            DirectoryPickerLoadResult.Success(DirectoryPickerListing(
-                                directory, listOf(child), parent, mapOf(child to "Display name"),
-                            ))
+                            DirectoryListResult.Directories(
+                                directory, parent, listOf(BackendChildDirectory(child, "Display name")),
+                            )
                         }
                     }
-                    override suspend fun validate(directory: String): DirectoryPickerValidationResult =
-                        DirectoryPickerValidationResult.Failure(DirectoryPickerFailure.NotDirectory(directory), child)
+                    override suspend fun validate(directory: String): DirectoryValidationResult =
+                        DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, child)
                 }
             }
             val picker = createDirectoryPickerViewModel(directory, dependencies, this)
@@ -46,9 +53,17 @@ val directoryPickerDependencyTest by testSuite {
                 runCurrent()
                 assertEquals(listOf(directory, parent), requests)
                 assertEquals(child, picker.state.value.parentDirectory)
+                assertEquals(
+                    DirectoryPickerFailure.FileSystem("The selected daemon is offline."),
+                    assertIs<DirectoryPickerLoadState.Failed>(picker.state.value.loadState).failure,
+                )
                 picker.confirm()
                 runCurrent()
                 assertEquals(child, picker.state.value.parentDirectory)
+                assertEquals(
+                    DirectoryPickerFailure.NotDirectory(parent),
+                    assertIs<DirectoryPickerLoadState.Failed>(picker.state.value.loadState).failure,
+                )
                 picker.navigateUp()
                 runCurrent()
                 assertEquals(listOf(directory, parent, child), requests)
@@ -64,18 +79,18 @@ val directoryPickerDependencyTest by testSuite {
             var validations = 0
             val dependencies = object : DirectoryPickerDependencies {
                 override val browser = object : DirectoryPickerBrowser {
-                    override suspend fun load(directory: String): DirectoryPickerLoadResult {
+                    override suspend fun load(directory: String): DirectoryListResult {
                         loads++
                         return if (loads == 1) {
-                            DirectoryPickerLoadResult.Failure(DirectoryPickerFailure.NotDirectory(directory))
+                            DirectoryListResult.Failure(DirectoryQueryFailure.NotDirectory)
                         } else {
-                            DirectoryPickerLoadResult.Success(DirectoryPickerListing(directory, listOf(child), null, mapOf(child to "Alpha")))
+                            DirectoryListResult.Directories(directory, null, listOf(BackendChildDirectory(child, "Alpha")))
                         }
                     }
 
-                    override suspend fun validate(directory: String): DirectoryPickerValidationResult {
+                    override suspend fun validate(directory: String): DirectoryValidationResult {
                         validations++
-                        return DirectoryPickerValidationResult.Success(directory)
+                        return DirectoryValidationResult.Directory(directory)
                     }
                 }
             }
@@ -109,11 +124,11 @@ val directoryPickerDependencyTest by testSuite {
     test("close cancels child work and later interactions do not change state") {
         runTest {
             val started = CompletableDeferred<Unit>()
-            val pending = CompletableDeferred<DirectoryPickerLoadResult>()
+            val pending = CompletableDeferred<DirectoryListResult>()
             var cancelled = false
             val dependencies = object : DirectoryPickerDependencies {
                 override val browser = object : DirectoryPickerBrowser {
-                    override suspend fun load(directory: String): DirectoryPickerLoadResult {
+                    override suspend fun load(directory: String): DirectoryListResult {
                         started.complete(Unit)
                         return try {
                             pending.await()
@@ -123,7 +138,7 @@ val directoryPickerDependencyTest by testSuite {
                     }
 
                     override suspend fun validate(directory: String) =
-                        DirectoryPickerValidationResult.Success(directory)
+                        DirectoryValidationResult.Directory(directory)
                 }
             }
             val picker = createDirectoryPickerViewModel("/picker", dependencies, this)
@@ -140,6 +155,49 @@ val directoryPickerDependencyTest by testSuite {
             runCurrent()
             assertTrue(cancelled)
             assertEquals(before, picker.state.value)
+        }
+    }
+
+    test("transport and unrepresentable backend paths become recoverable failures") {
+        runTest {
+            var loads = 0
+            val dependencies = object : DirectoryPickerDependencies {
+                override val browser = object : DirectoryPickerBrowser {
+                    override suspend fun load(directory: String): DirectoryListResult = when (++loads) {
+                        1 -> throw BusinessCallException(BusinessCallFailure.Transient)
+                        2 -> DirectoryListResult.Directories(directory, null, listOf(BackendChildDirectory("", "Invalid")))
+                        else -> DirectoryListResult.Directories(directory, null, emptyList())
+                    }
+
+                    override suspend fun validate(directory: String): DirectoryValidationResult =
+                        DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, "\u0000")
+                }
+            }
+            val picker = createDirectoryPickerViewModel("/picker", dependencies, this)
+            try {
+                runCurrent()
+                assertEquals(
+                    DirectoryPickerFailure.FileSystem("Could not reach the directory service."),
+                    assertIs<DirectoryPickerLoadState.Failed>(picker.state.value.loadState).failure,
+                )
+                picker.retry()
+                runCurrent()
+                val unsupported = assertIs<DirectoryPickerLoadState.Failed>(picker.state.value.loadState).failure
+                assertEquals(
+                    DirectoryPickerFailure.FileSystem("Backend path spelling cannot be represented by this frontend."),
+                    unsupported,
+                )
+                picker.retry()
+                runCurrent()
+                assertIs<DirectoryPickerLoadState.Ready>(picker.state.value.loadState)
+                picker.confirm()
+                runCurrent()
+                val failed = assertIs<DirectoryPickerLoadState.Failed>(picker.state.value.loadState)
+                assertEquals(unsupported, failed.failure)
+                assertNull(failed.parentDirectory)
+            } finally {
+                picker.close()
+            }
         }
     }
 }

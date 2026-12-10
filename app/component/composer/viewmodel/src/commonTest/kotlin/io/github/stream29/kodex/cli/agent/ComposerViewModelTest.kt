@@ -2,12 +2,16 @@ package io.github.stream29.kodex.cli.agent
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.agent.contract.ComposerDependencies
 import io.github.stream29.kodex.app.agent.contract.ComposerFailure
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
 import io.github.stream29.kodex.app.agent.contract.ComposerMode
 import io.github.stream29.kodex.app.agent.contract.ComposerOperation
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
+import io.github.stream29.kodex.app.agent.contract.ComposerQueueStatus
 import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPort
 import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentation
 import io.github.stream29.kodex.app.agent.contract.ComposerRuntimePort
@@ -16,10 +20,13 @@ import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmitPort
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -78,7 +85,7 @@ val composerViewModelTest by testSuite {
         }
     }
 
-    test("idle submit persists before clear for the exact owner") {
+    test("idle submit clears on a matching 202 without claiming durable success") {
         runTest {
             val ports = ComposerPorts()
             val model = createComposerViewModel(ComposerOwnerId("agent-a"), ports, backgroundScope)
@@ -88,16 +95,28 @@ val composerViewModelTest by testSuite {
             assertEquals(listOf("submit:agent-a:hello"), ports.order)
             assertEquals("", model.state.value.text)
             assertEquals(2, model.state.value.revision)
+            assertEquals(
+                ComposerSubmissionState.Accepted(ports.requests.single().commandId, ComposerQueueStatus.Unobserved),
+                model.state.value.submission,
+            )
+            assertTrue(model.state.value.pendingSteer.isEmpty())
             model.close()
         }
     }
 
-    test("running submit uses the submit port and projects pending steer") {
+    test("running submit projects only Steer contents in FIFO order from the full snapshot") {
         runTest {
             val ports = ComposerPorts().apply { running.value = true }
-            ports.submitAction = { _, content ->
-                ports.pendingSteer.value =
-                    ports.pendingSteer.value + StableUserMessage(content)
+            val earlier = StableUserMessage(listOf(ContentItem.InputText("earlier")))
+            val last = StableUserMessage(listOf(ContentItem.InputText("last")))
+            ports.submitAction = { _, request ->
+                ports.controlsSnapshot.value = ControlsSnapshot(1, listOf(
+                    TurnControl.Steer("earlier", events = listOf(earlier)),
+                    TurnControl.Compact("compact", null),
+                    TurnControl.Steer(request.commandId, events = listOf(StableUserMessage(request.content), last)),
+                    TurnControl.Resume("resume"),
+                ))
+                TurnControlAccepted(request.commandId)
             }
             val model = createComposerViewModel(ComposerOwnerId("agent-a"), ports, backgroundScope)
             val revision = model.update("steer this")
@@ -107,7 +126,79 @@ val composerViewModelTest by testSuite {
             assertEquals(listOf("submit:agent-a:steer this"), ports.order)
             assertTrue(model.state.value.text.isEmpty())
             assertEquals(ComposerMode.Steer, model.state.value.mode)
-            assertTrue(model.state.value.pendingSteer.single() is StableUserMessage)
+            assertEquals(
+                listOf(earlier, StableUserMessage(ports.requests.single().content), last),
+                model.state.value.pendingSteer,
+            )
+            assertEquals(ComposerQueueStatus.Queued, assertIs<ComposerSubmissionState.Accepted>(model.state.value.submission).queue)
+
+            ports.controlsSnapshot.value = ControlsSnapshot(2, listOf(TurnControl.Resume("resume")))
+            runCurrent()
+            assertTrue(model.state.value.pendingSteer.isEmpty())
+            assertEquals(
+                ComposerQueueStatus.OutcomeUnknown,
+                assertIs<ComposerSubmissionState.Accepted>(model.state.value.submission).queue,
+            )
+            model.close()
+        }
+    }
+
+    test("a receipt for a different command cannot clear the draft") {
+        runTest {
+            val ports = ComposerPorts().apply { submitAction = { _, _ -> TurnControlAccepted("other") } }
+            val model = createComposerViewModel(ComposerOwnerId("agent-a"), ports, backgroundScope)
+            model.submit(model.update("keep this"))
+
+            assertEquals("keep this", model.state.value.text)
+            assertIs<ComposerSubmissionState.Failed>(model.state.value.submission)
+            assertEquals(1, ports.requests.size)
+            model.close()
+        }
+    }
+
+    test("a live rejection before its 202 retains the draft and is not overwritten by the receipt") {
+        runTest {
+            val ports = ComposerPorts().apply {
+                submitAction = { _, request ->
+                    turnErrors.emit(TurnError(request.commandId, "steer", "INVALID_STATE", "rejected"))
+                    runCurrent()
+                    TurnControlAccepted(request.commandId)
+                }
+            }
+            val model = createComposerViewModel(ComposerOwnerId("agent-a"), ports, backgroundScope)
+            model.submit(model.update("rejected input"))
+            runCurrent()
+
+            assertEquals("rejected input", model.state.value.text)
+            val failure = assertIs<ComposerSubmissionState.Failed>(model.state.value.submission).failure
+            assertEquals("INVALID_STATE", failure.turnError?.code)
+            assertEquals(failure, ports.reportedFailures.single().second)
+            model.close()
+        }
+    }
+
+    test("only owner commands correlate and an earlier rejection does not replace newer feedback") {
+        runTest {
+            val ports = ComposerPorts()
+            val model = createComposerViewModel(ComposerOwnerId("agent-a"), ports, backgroundScope)
+            model.submit(model.update("first"))
+            model.submit(model.update("second"))
+            val (first, second) = ports.requests
+            val latest = model.state.value.submission
+            ports.turnErrors.emit(TurnError("unrelated", "steer", "REJECTED", "not ours"))
+            ports.turnErrors.emit(TurnError(first.commandId, "steer", "REJECTED", "first rejected"))
+            runCurrent()
+            assertEquals(latest, model.state.value.submission)
+            assertEquals(listOf("first rejected"), ports.reportedFailures.map { it.second.message })
+
+            val newRevision = model.update("new draft", cursorOffset = 3)
+            val rejection = TurnError(second.commandId, "steer", "REJECTED", "second rejected")
+            ports.turnErrors.emit(rejection)
+            runCurrent()
+            assertEquals("new draft", model.state.value.text)
+            assertEquals(3, model.state.value.cursorOffset)
+            assertEquals(newRevision, model.state.value.revision)
+            assertEquals(rejection, assertIs<ComposerSubmissionState.Failed>(model.state.value.submission).failure.turnError)
             model.close()
         }
     }
@@ -132,8 +223,9 @@ val composerViewModelTest by testSuite {
         runTest {
             val gate = CompletableDeferred<Unit>()
             val ports = ComposerPorts().apply {
-                submitAction = { _, _ ->
+                submitAction = { _, request ->
                     gate.await()
+                    TurnControlAccepted(request.commandId)
                 }
             }
             val model = createComposerViewModel(ComposerOwnerId("agent-a"), ports, backgroundScope)
@@ -154,8 +246,9 @@ val composerViewModelTest by testSuite {
         runTest {
             val gate = CompletableDeferred<Unit>()
             val ports = ComposerPorts().apply {
-                submitAction = { _, _ ->
+                submitAction = { _, request ->
                     gate.await()
+                    TurnControlAccepted(request.commandId)
                 }
             }
             val model = createComposerViewModel(ComposerOwnerId("agent-a"), ports, backgroundScope)
@@ -176,8 +269,9 @@ val composerViewModelTest by testSuite {
         runTest {
             val gate = CompletableDeferred<Unit>()
             val ports = ComposerPorts().apply {
-                submitAction = { _, _ ->
+                submitAction = { _, request ->
                     gate.await()
+                    TurnControlAccepted(request.commandId)
                 }
             }
             val model = createComposerViewModel(ComposerOwnerId("agent-a"), ports, backgroundScope)
@@ -243,23 +337,26 @@ private fun createComposerViewModel(
 
 private class ComposerPorts : ComposerDependencies {
     val running = MutableStateFlow(false)
-    val pendingSteer = MutableStateFlow<List<io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit.Steerable>>(
-        emptyList(),
-    )
+    val controlsSnapshot = MutableStateFlow(ControlsSnapshot(0, emptyList()))
+    val turnErrors = MutableSharedFlow<TurnError>()
     val requestInputState = MutableStateFlow<ComposerRequestInputPresentation>(
         ComposerRequestInputPresentation.None,
     )
     val order = mutableListOf<String>()
+    val requests = mutableListOf<TurnControlRequests.Submit>()
     val reportedFailures = mutableListOf<Pair<ComposerOwnerId, ComposerFailure>>()
-    var submitAction: suspend (ComposerOwnerId, List<ContentItem>) -> Unit = { _, _ -> }
+    var submitAction: suspend (ComposerOwnerId, TurnControlRequests.Submit) -> TurnControlAccepted =
+        { _, request -> TurnControlAccepted(request.commandId) }
 
     override val runtime: ComposerRuntimePort = object : ComposerRuntimePort {
         override val running = this@ComposerPorts.running
-        override val pendingSteer = this@ComposerPorts.pendingSteer
+        override val controlsSnapshot = this@ComposerPorts.controlsSnapshot
+        override val turnErrors = this@ComposerPorts.turnErrors
     }
-    override val submit: ComposerSubmitPort = ComposerSubmitPort { owner, content ->
-        order += "submit:${owner.value}:${content.singleText()}"
-        submitAction(owner, content)
+    override val submit: ComposerSubmitPort = ComposerSubmitPort { owner, request ->
+        order += "submit:${owner.value}:${request.content.singleText()}"
+        requests += request
+        submitAction(owner, request)
     }
     override val requestInput: ComposerRequestInputPort = object : ComposerRequestInputPort {
         override val presentation = this@ComposerPorts.requestInputState

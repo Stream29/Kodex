@@ -1,13 +1,17 @@
 package io.github.stream29.kodex.cli.agent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDependencies
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDraftAnswer
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputSubmissionState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
 import io.github.stream29.kodex.app.agent.contract.allowsOtherAnswer
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -21,30 +25,36 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 public actual fun createRequestUserInputViewModel(
     dependencies: RequestUserInputDependencies,
     ownerScope: CoroutineScope,
 ): RequestUserInputViewModel = RequestUserInputViewModelImpl(
-    dependencies::submitAnswer,
+    dependencies,
     ownerScope,
 ).also { view ->
     view.observation = ownerScope.launch {
         try {
-            dependencies.pending.collect(view::synchronize)
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                dependencies.turnErrors.collect(view::reject)
+            }
+            dependencies.askUserUpdates.collect(view::synchronize)
         } finally {
             view.close()
         }
     }
 }
 
-/** Revision-bound answer drafts for one Agent's live `AskUserSnapshot` interaction. */
+/** Revision-bound answer drafts for one Agent's parallel AskUser track. */
 internal class RequestUserInputViewModelImpl(
-    private val submitAnswer: suspend (AskId, RequestUserInputResponse) -> Unit,
+    private val dependencies: RequestUserInputDependencies,
     private val ownerScope: CoroutineScope,
 ) : RequestUserInputViewModel {
     internal var observation: Job? = null
     private var pendingEntry: AskUserEntry? = null
+    private var nextPendingRevision = 0L
     private val mutableState = MutableStateFlow<RequestUserInputState>(RequestUserInputState.Idle)
     private var closed: Boolean = false
 
@@ -137,6 +147,7 @@ internal class RequestUserInputViewModelImpl(
         }
     }
 
+    @OptIn(ExperimentalUuidApi::class)
     override suspend fun submit(
         askId: AskId,
         expectedRevision: Long,
@@ -144,54 +155,80 @@ internal class RequestUserInputViewModelImpl(
         start = CoroutineStart.UNDISPATCHED,
     ) {
         if (closed) return@async
-        val entry = pendingEntry
-            ?.takeIf { pending -> pending.askId == askId }
-            ?: return@async
         val captured = state.value as? RequestUserInputState.Pending
             ?: return@async
         if (
             captured.askId != askId ||
             captured.revision != expectedRevision ||
-            captured.submission is RequestUserInputSubmissionState.Submitting ||
             !captured.canSubmit
         ) {
             return@async
         }
         val response = captured.arguments.toResponse(captured.answers)
+        val commandId = (captured.submission as? RequestUserInputSubmissionState.Failed)?.retryCommandId
+            ?: Uuid.generateV7().toString()
         val submitting = captured.copy(
             revision = captured.nextRevision(),
-            submission = RequestUserInputSubmissionState.Submitting,
+            submission = RequestUserInputSubmissionState.Submitting(commandId),
         )
         if (!mutableState.compareAndSet(captured, submitting)) return@async
         try {
-            submitAnswer(entry.askId, response)
-            if (pendingEntry?.askId == entry.askId) {
-                pendingEntry = null
-            }
-            mutableState.compareAndSet(submitting, RequestUserInputState.Idle)
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (failure: Throwable) {
-            val message = failure.message ?: failure.toString()
+            val receipt = dependencies.submitAnswer(askId, TurnControlRequests.SubmitAskUserAnswer(commandId, response))
+            check(receipt.commandId == commandId) { "The answer receipt did not match its command ID." }
             mutableState.compareAndSet(
                 submitting,
                 submitting.copy(
                     revision = submitting.nextRevision(),
-                    submission = RequestUserInputSubmissionState.Failed(message),
+                    submission = RequestUserInputSubmissionState.Accepted(receipt.commandId),
                 ),
             )
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Throwable) {
+            fail(submitting, failure.message.orElse(failure.toString()), retryCommandId = commandId)
         }
     }.await()
 
-    internal fun synchronize(pending: AskUserEntry?) {
-        if (closed || pendingEntry?.askId == pending?.askId) return
+    internal fun synchronize(snapshot: AskUserSnapshot?) {
+        if (closed) return
+        val pending = snapshot?.entries?.asSequence()?.filter { it.answer == null }?.minByOrNull { it.askId }
+        if (pendingEntry?.askId == pending?.askId && pendingEntry?.createdAt == pending?.createdAt) return
+        val previous = state.value as? RequestUserInputState.Pending
+        if (previous != null) nextPendingRevision = previous.nextRevision()
         pendingEntry = pending
         mutableState.value = pending?.let { entry ->
             RequestUserInputState.Pending(
                 askId = entry.askId,
                 arguments = entry.questions,
+                waitForAnswer = entry.deliveryMode == AskUserDeliveryMode.SynchronousCli,
+                revision = nextPendingRevision,
             )
         } ?: RequestUserInputState.Idle
+    }
+
+    internal fun reject(error: TurnError) {
+        val current = state.value as? RequestUserInputState.Pending ?: return
+        val commandId = when (val phase = current.submission) {
+            is RequestUserInputSubmissionState.Submitting -> phase.commandId
+            is RequestUserInputSubmissionState.Accepted -> phase.commandId
+            is RequestUserInputSubmissionState.Failed -> phase.retryCommandId
+            RequestUserInputSubmissionState.Editing -> null
+        }
+        if (commandId == error.commandId) fail(current, error.message.orElse(error.code))
+    }
+
+    private fun fail(
+        current: RequestUserInputState.Pending,
+        message: String,
+        retryCommandId: String? = null,
+    ) {
+        mutableState.compareAndSet(
+            current,
+            current.copy(
+                revision = current.nextRevision(),
+                submission = RequestUserInputSubmissionState.Failed(message, retryCommandId),
+            ),
+        )
     }
 
     override fun close() {
@@ -216,7 +253,7 @@ internal class RequestUserInputViewModelImpl(
             val current = state.value as? RequestUserInputState.Pending ?: return false
             if (
                 current.askId != askId ||
-                current.submission is RequestUserInputSubmissionState.Submitting
+                !current.canEdit
             ) {
                 return false
             }
@@ -227,6 +264,9 @@ internal class RequestUserInputViewModelImpl(
         }
     }
 }
+
+private fun String?.orElse(fallback: String): String =
+    this?.takeIf(String::isNotBlank) ?: fallback.ifBlank { "Answer submission failed." }
 
 internal fun RequestUserInputState.Pending.nextRevision(): Long {
     check(revision < Long.MAX_VALUE) { "Request-user-input revisions are exhausted." }

@@ -10,10 +10,12 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":env-control-protocol"))
+            api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
         }
         commonMain.dependencies {
+            implementation(project(":app-rpc-protocol"))
             implementation(project(":utils-coroutines"))
         }
         commonTest.dependencies {

@@ -1,10 +1,12 @@
 package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -51,8 +53,11 @@ public sealed interface RequestUserInputSubmissionState {
     /** Render editable questions and enable Submit only when every answer is valid. */
     public data object Editing : RequestUserInputSubmissionState
 
-    /** Render the frozen draft with editing and repeat submission disabled. */
-    public data object Submitting : RequestUserInputSubmissionState
+    /** The answer is in flight; editing and repeat submission are disabled. */
+    public data class Submitting(public val commandId: String) : RequestUserInputSubmissionState
+
+    /** HTTP 202 received. The answer is not confirmed until the parallel AskUser track updates. */
+    public data class Accepted(public val commandId: String) : RequestUserInputSubmissionState
 
     /**
      * Render the message and retained draft; editing clears the failure, retry is explicit.
@@ -60,6 +65,8 @@ public sealed interface RequestUserInputSubmissionState {
      */
     public data class Failed(
         public val message: String,
+        /** Preserve the command identity for an unchanged retry if admission could not be confirmed. */
+        public val retryCommandId: String? = null,
     ) : RequestUserInputSubmissionState {
         init {
             require(message.isNotBlank()) {
@@ -69,19 +76,21 @@ public sealed interface RequestUserInputSubmissionState {
     }
 }
 
-/** Atomic ask-user interaction state for one Agent, projected from `AskUserSnapshot`. */
+/** Atomic answer-draft state for one Agent, projected from the parallel AskUser track. */
 public sealed interface RequestUserInputState {
-    /** This Agent has no unanswered `AskUserEntry` (`answer == null`). */
+    /** No unanswered AskUser entry is currently projected. */
     public data object Idle : RequestUserInputState
 
     /**
      * One exact unanswered `AskUserEntry` and all of its answer drafts; render options plus Other,
      * or direct text for option-less questions. A text draft must be nonblank to enable Submit.
-     * @throws IllegalArgumentException for negative askId, negative revision or unknown answer keys.
+     * @throws IllegalArgumentException for a negative revision or unknown answer keys.
      */
     public data class Pending(
         public val askId: AskId,
         public val arguments: RequestUserInputArgs,
+        /** True for `ask create --wait`; false for answers that can wake or resume an offline Agent. */
+        public val waitForAnswer: Boolean,
         public val answers: Map<String, RequestUserInputDraftAnswer> = emptyMap(),
         public val revision: Long = 0,
         public val submission: RequestUserInputSubmissionState =
@@ -95,9 +104,14 @@ public sealed interface RequestUserInputState {
             }
         }
 
-        /** Whether every question has a valid answer and no submission is active. */
+        /** False during the request and after admission while awaiting the AskUser update. */
+        public val canEdit: Boolean
+            get() = submission is RequestUserInputSubmissionState.Editing ||
+                submission is RequestUserInputSubmissionState.Failed
+
+        /** Whether every question has a valid answer and editing/submitting is available. */
         public val canSubmit: Boolean
-            get() = submission !is RequestUserInputSubmissionState.Submitting &&
+            get() = canEdit &&
                 arguments.questions.all { question ->
                     answers[question.id].isValidFor(question)
                 }
@@ -105,16 +119,15 @@ public sealed interface RequestUserInputState {
 }
 
 /**
- * Answer-draft owner for one Agent's live `AskUserSnapshot` interaction.
+ * Answer-draft owner for one Agent's live parallel AskUser interaction.
  *
- * Every edit includes an explicit [askId] so a delayed frontend event cannot modify a
+ * Every edit includes an explicit `askId` so a delayed frontend event cannot modify a
  * replacement ask entry. Commands and pending projection are confined to the owner's
  * interaction dispatcher. Render Idle without a panel and Pending in question order;
  * keep focus, scrolling and input buffers in the renderer, not another answer authority.
  *
- * New [askId]s reset drafts; repeated projections of the same [askId] are ignored,
- * even if their arguments changed. The host projects the earliest unanswered `AskUserEntry`
- * (`answer == null`) in real time, even while the Agent continues executing shell commands.
+ * The earliest unanswered AskUser entry is projected independently of Turn activity.
+ * Repeated projections of the same entry retain drafts; replacement or removal clears them.
  * Hiding a panel or switching tabs must not close this Agent-owned child.
  */
 public interface RequestUserInputViewModel : AutoCloseable {
@@ -123,7 +136,7 @@ public interface RequestUserInputViewModel : AutoCloseable {
 
     /**
      * Selects a declared option (or toggles it for a multi-select question) and increments
-     * revision, even for a repeated selection. False for closed/stale/submitting entries,
+     * revision, even for a repeated selection. False for closed/stale/frozen entries,
      * absent question or undeclared label. Clears Failed on an admitted edit.
      * @throws IllegalStateException if an admitted edit exhausts the revision counter.
      * @throws IllegalArgumentException if the pending arguments declare a blank option label.
@@ -136,7 +149,7 @@ public interface RequestUserInputViewModel : AutoCloseable {
 
     /**
      * Selects an empty free-form draft (or toggles Other for a multi-select question) for a
-     * question allowing Other, and increments revision. False for closed/stale/submitting entries,
+     * question allowing Other, and increments revision. False for closed/stale/frozen entries,
      * absent question or disallowed Other. Clears Failed; option-less questions instead accept
      * direct [updateFreeForm].
      * @throws IllegalStateException if an admitted edit exhausts the revision counter.
@@ -148,7 +161,7 @@ public interface RequestUserInputViewModel : AutoCloseable {
 
     /**
      * Updates raw text; with options, Other must already be selected. False for
-     * closed/stale/submitting entries or absent/ineligible question. Unchanged text in
+     * closed/stale/frozen entries or absent/ineligible question. Unchanged text in
      * Editing returns true without advancing revision; other admitted edits clear Failed.
      * @throws IllegalStateException if an admitted change exhausts the revision counter.
      */
@@ -162,17 +175,16 @@ public interface RequestUserInputViewModel : AutoCloseable {
      * Checks [askId], revision, active submission, and completeness before freezing an answer snapshot.
      * Executes [RequestUserInputDependencies.submitAnswer] in the supplied owner scope.
      * Free-form text is trimmed and prefixed with `user_note: `; options pass unchanged.
-     * No retry or rollback is automatic.
+     * HTTP 202 freezes the draft until a parallel AskUser update or a matching live error.
+     * This never waits for a Turn or for a queued Steer to settle.
      *
      * Cancelling the caller only stops awaiting accepted work. Owner/dependency cancellation
      * propagates and retains Submitting until projection replacement or close. Ordinary
-     * failure retains the exact draft as Failed if still current; late success/failure
-     * cannot replace a newer state's snapshot.
+     * failure retains the exact draft as Failed if still current; late receipts/errors
+     * cannot replace a newer state's snapshot. There is no automatic retry.
      *
      * @throws CancellationException if the caller, owner or dependency is cancelled.
      * @throws IllegalStateException if an admitted transition exhausts revisions.
-     * @throws IllegalArgumentException if a dependency supplies a blank failure message
-     * that cannot be represented by Failed.
      */
     public suspend fun submit(
         askId: AskId,
@@ -180,7 +192,7 @@ public interface RequestUserInputViewModel : AutoCloseable {
     ): Unit
 
     /**
-     * Idempotently rejects edits, publishes Idle and releases the owned pending observer.
+     * Idempotently rejects edits, publishes Idle and releases the owned observers.
      * Does not cancel accepted submissions, the owner scope, Agent or backend pending.
      */
     override fun close(): Unit
@@ -191,17 +203,26 @@ public interface RequestUserInputViewModel : AutoCloseable {
  * Observation neither authorizes execution nor resumes the Agent.
  */
 public interface RequestUserInputDependencies {
-    /** Earliest unanswered `AskUserEntry` (`answer == null`) from `AskUserSnapshot`; same-askId updates are deduplicated. */
-    public val pending: Flow<AskUserEntry?>
+    /**
+     * Initial snapshot and subsequent updates to the parallel AskUser track, including while
+     * a Turn is idle or an ACP peer is offline. A null snapshot means the track has no entries.
+     */
+    public val askUserUpdates: Flow<AskUserSnapshot?>
+
+    /** Live non-replayed errors for this Agent, not a durable settlement stream. */
+    public val turnErrors: Flow<TurnError>
 
     /**
-     * Submits the user's answer for [askId] via `AgentRuntimeRpc.submitAskUserAnswer`, which
-     * updates `AskUserSnapshot` in durable storage, enqueues `StableAskUserEvent` into `TurnStore`,
-     * and wakes/steers the Agent.
+     * Submits via v0.15 `submitAskUserAnswer` without requiring an active Turn or online ACP peer.
+     * The backend selects delivery from the stored ask: release a synchronous waiter without
+     * a Steer, or record an async answer with durable wakeup. The receipt is admission only.
      * @throws CancellationException if the bound wait/operation is cancelled.
      * @throws Exception if submission fails.
      */
-    public suspend fun submitAnswer(askId: AskId, response: RequestUserInputResponse): Unit
+    public suspend fun submitAnswer(
+        askId: AskId,
+        request: TurnControlRequests.SubmitAskUserAnswer,
+    ): TurnControlAccepted
 }
 
 /** Whether the host must offer a free-form answer for this question. */

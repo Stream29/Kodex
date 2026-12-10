@@ -1,14 +1,18 @@
 package io.github.stream29.kodex.cli.agent
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.app.agent.contract.ComposerFailure
+import io.github.stream29.kodex.app.agent.contract.ComposerOperation
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
+import io.github.stream29.kodex.app.agent.contract.ComposerQueueStatus
+import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentation
 import io.github.stream29.kodex.app.agent.contract.ComposerState
+import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.openai.ContentItem
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
-import kotlin.time.Instant
 
 val composerPresentationTest by testSuite {
     test("submit uses the acknowledged revision before its renderer echo") {
@@ -29,11 +33,11 @@ val composerPresentationTest by testSuite {
         assertEquals(emptyList(), pendingSteerPreviewContent(pending, 0))
         assertEquals(listOf("Pending steer (1)"), pendingSteerPreviewContent(pending, 1))
     }
-    test("ACP stop preview identifies the session and keeps the reason on one line") {
-        val stop = StableAcpSessionStoppedEvent(7, "turn", "Turn failed\nConnection lost", timestamp = Instant.DISTANT_PAST)
+    test("terminal exit preview identifies the intent and keeps the command on one line") {
+        val exit = StableTerminalExitedEvent(7, "build", "compile\n --offline", 1)
         assertEquals(
-            listOf("Pending steer (1)", "  ↳ ACP session #7 stopped: Turn failed Connection lost"),
-            pendingSteerPreviewContent(listOf(stop), 2),
+            listOf("Pending steer (1)", "  ↳ Terminal build exited (1): compile --offline"),
+            pendingSteerPreviewContent(listOf(exit), 2),
         )
     }
     test("preview reports omitted entries only when there is room") {
@@ -49,5 +53,27 @@ val composerPresentationTest by testSuite {
         assertNull(composerStatusLine(state))
         assertEquals("Submit to steer", composerStatusLine(state.copy(text = "继续", cursorOffset = 2)))
         assertNull(composerStatusLine(state.copy(running = false)))
+    }
+    test("admission, queue evidence and rejection are distinct even while submission is disabled") {
+        val state = ComposerState(ComposerOwnerId("fixture"), submitEnabled = false)
+        fun status(queue: ComposerQueueStatus) =
+            composerStatusLine(state.copy(submission = ComposerSubmissionState.Accepted("command", queue)))
+
+        assertEquals("Input accepted for processing", status(ComposerQueueStatus.Unobserved))
+        assertEquals("Input queued", status(ComposerQueueStatus.Queued))
+        assertEquals("Input no longer queued; result unknown", status(ComposerQueueStatus.OutcomeUnknown))
+        assertEquals(
+            "Input rejected",
+            composerStatusLine(state.copy(submission = ComposerSubmissionState.Failed(
+                ComposerFailure(ComposerOperation.Steer, "Input\nrejected"),
+            ))),
+        )
+        assertEquals(
+            "Input requested: Pick one (1)",
+            composerStatusLine(state.copy(
+                requestInput = ComposerRequestInputPresentation.Pending("Pick one", 1),
+                submission = ComposerSubmissionState.Accepted("command", ComposerQueueStatus.OutcomeUnknown),
+            )),
+        )
     }
 }
