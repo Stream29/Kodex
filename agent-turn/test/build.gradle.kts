@@ -4,4 +4,5 @@ plugins {
 
 dependencies {
     api(project(":agent-turn-contract"))
+    implementation(kotlin("test"))
 }

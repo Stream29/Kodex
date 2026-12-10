@@ -4,8 +4,23 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.withTimeout
+import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 private class FakeClock(var currentMs: Long = 1_000_000L) {
     fun now(): Long = currentMs
@@ -17,111 +32,145 @@ private class FakeClock(var currentMs: Long = 1_000_000L) {
 val inMemoryTurnStoreTest by testSuite(
     testConfig = TestConfig.testScope(isEnabled = false),
 ) {
-    test("FIFO claims, lease-bound Stop, crash recovery and release") {
+    test("fingerprint deduplication ignores queue observations and survives dequeue") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testAdmissionFingerprint(it) }
+    }
+
+    test("fingerprint deduplication expires") {
         val clock = FakeClock()
-        InMemoryTurnStore(nowMs = clock::now).use { store ->
-            TurnStoreContractTests.testFifoClaimsAndScopedStop(store) { clock.advance(it) }
+        val dedupTtl = 1_000L
+        InMemoryTurnStore(nowMs = clock::now, dedupTtlMs = dedupTtl).use {
+            TurnStoreContractTests.testDeduplicationExpires(it, dedupTtl, clock::advance)
         }
     }
 
-    test("startTurn uniqueness and heartbeatTurn renewal") {
+    test("dequeue checks lease, selected command and version; only one contender wins") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testDequeueCas(it) }
+    }
+
+    test("Resume bypasses only a leading Steer prefix") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testResumeBehindSteers(it) }
+    }
+
+    test("Stop parks the FIFO without moving or restoring commands") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testPureStop(it) }
+    }
+
+    test("controls subscription preserves the version across an observation gap") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testVersionedControls(it) }
+    }
+
+    test("prune is one versioned mutation and keeps admission fingerprints") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testPruneControls(it) }
+    }
+
+    test("TurnState CAS fences lease, phase and durable clock") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testTurnStateCas(it) }
+    }
+
+    test("Head merges monotonically by revert clock and index") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testHeadMerge(it) }
+    }
+
+    test("Head delivery never regresses under reentrant publication") {
+        coroutineScope {
+            InMemoryTurnStore().use { store ->
+                val agent = AgentId(17)
+                val first = TimelineHead(RevertClock(1), 9)
+                val second = TimelineHead(RevertClock(2), 0)
+                val publisher = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                    assertEquals(first, store.subscribeHead(agent).first())
+                    store.publishHead(agent, second)
+                }
+                val observer = async(start = CoroutineStart.UNDISPATCHED) { store.subscribeHead(agent).toList() }
+                store.publishHead(agent, first)
+                publisher.await()
+                store.close()
+                assertEquals(second, observer.await().last())
+            }
+        }
+    }
+
+    test("TurnError delivers live without replay") {
+        InMemoryTurnStore().use { TurnStoreContractTests.testLiveTurnErrors(it) }
+    }
+
+    test("lease is exclusive and heartbeat renews it") {
         val clock = FakeClock()
-        val store = InMemoryTurnStore(leaseTtlMs = 5_000L, claimTtlMs = 10_000L, nowMs = clock::now)
-        try {
-            TurnStoreContractTests.testStartTurnAndHeartbeat(store) { delta -> clock.advance(delta) }
-        } finally {
-            store.close()
+        InMemoryTurnStore(nowMs = clock::now).use {
+            TurnStoreContractTests.testStartTurnAndHeartbeat(it, clock::advance)
         }
     }
 
-    test("enqueueControl idempotency and control/steer subscriptions") {
-        val store = InMemoryTurnStore()
-        try {
-            TurnStoreContractTests.testEnqueueControlIdempotencyAndSubscriptions(store)
-        } finally {
-            store.close()
-        }
-    }
-
-    test("enqueueControlIfIdle only enqueues when no active turn") {
-        val store = InMemoryTurnStore()
-        try {
-            TurnStoreContractTests.testEnqueueControlIfIdle(store)
-        } finally {
-            store.close()
-        }
-    }
-
-    test("signalCancel checks exact turnId and finishTurn(false) rejects cancelling") {
-        val store = InMemoryTurnStore()
-        try {
-            TurnStoreContractTests.testSignalCancelWithExactTurnId(store)
-        } finally {
-            store.close()
-        }
-    }
-
-    test("finishTurn pending-controls guard and force re-arm") {
+    test("Watchdog fences expired claims, recovers and discards through the versioned FIFO") {
         val clock = FakeClock()
-        val store = InMemoryTurnStore(leaseTtlMs = 5_000L, claimTtlMs = 10_000L, nowMs = clock::now)
-        try {
-            TurnStoreContractTests.testFinishTurnPendingControlsAndForceRearm(store) { delta -> clock.advance(delta) }
-        } finally {
-            store.close()
+        InMemoryTurnStore(nowMs = clock::now).use {
+            TurnStoreContractTests.testWatchdogRecovery(it, clock::advance)
         }
     }
 
-    test("recovery handoff is immediately claimable and respects explicit Stop") {
+    test("Watchdog preserves stopped work unless fresh admission supersedes the claim") {
         val clock = FakeClock()
-        InMemoryTurnStore(nowMs = clock::now).use { store ->
-            TurnStoreContractTests.testReleaseTurnForRecovery(store) { clock.advance(it) }
+        InMemoryTurnStore(nowMs = clock::now).use {
+            TurnStoreContractTests.testStoppedWatchdogAndReadmission(it, clock::advance)
         }
     }
 
-    test("ackControlHead, removeControlMatching, removeControlsBatch, lossless 64-bit pruneControls, clearControls") {
-        val store = InMemoryTurnStore()
-        try {
-            TurnStoreContractTests.testControlQueueAckRemoveBatchPruneClear(store)
-        } finally {
-            store.close()
-        }
-    }
-
-    test("claimExpiredWatchdog eviction and removeWatchdogIfClaimed conditional cleanup") {
+    test("idle wakeups are coalesced; conflicts, active enqueues, and Stop do not wake") {
         val clock = FakeClock()
-        val store = InMemoryTurnStore(leaseTtlMs = 5_000L, claimTtlMs = 10_000L, nowMs = clock::now)
-        try {
-            TurnStoreContractTests.testWatchdogClaimAndConditionalRemove(store) { delta -> clock.advance(delta) }
-        } finally {
+        val wakes = mutableListOf<AgentId>()
+        val agent = AgentId(1)
+        val command = TurnControl.Resume("first")
+        InMemoryTurnStore(nowMs = clock::now, onWakeup = { wakes.add(it) }).use { store ->
+            store.enqueueControl(agent, command)
+            store.enqueueControl(agent, command)
+            assertEquals(listOf(agent), wakes)
+            store.clearPendingWakeup(agent)
+            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, command.copy(targetEpoch = RevertClock(1))))
+            assertEquals(listOf(agent), wakes, "conflict did not wake")
+            store.enqueueControl(agent, command)
+            assertEquals(listOf(agent, agent), wakes, "an idempotent retry can wake outstanding work")
+            clock.advance(10_000L)
+            store.enqueueControl(agent, command)
+            assertEquals(3, wakes.size, "the marker is not permanent if the wakeup consumer disappears")
+
+            val firstLease = store.startTurn(agent, TurnLeaseId("running")).leaseId
+            store.enqueueControl(agent, TurnControl.Resume("second"))
+            assertEquals(3, wakes.size)
+            store.releaseAndWake(agent, firstLease)
+            assertEquals(4, wakes.size)
+
+            val stopped = store.startTurn(agent, TurnLeaseId("stopped")).leaseId
+            store.signalCancel(agent, stopped)
+            store.releaseAndWake(agent, stopped)
+            assertEquals(4, wakes.size)
+            clock.advance(10_000L)
+            assertTrue(store.claimExpiredWatchdog().isEmpty(), "clean Stop disarms Watchdog")
+            assertEquals(listOf("first", "second"), store.listControlsWithVersion(agent).commands.map { it.commandId })
+
+            val cleanup = store.startTurn(agent, TurnLeaseId("cleanup")).leaseId
+            repeat(2) { assertTrue(store.dequeueHead(agent, cleanup, assertNotNull(store.claimHead(agent, cleanup)))) }
+            assertTrue(store.finishTurnIfIdle(agent, cleanup))
+            store.enqueueControl(agent, command)
+            assertEquals(4, wakes.size, "a deduplicated retry does not wake an empty queue")
+        }
+    }
+
+    test("close ends all subscriptions, is idempotent, and rejects further operations") {
+        coroutineScope {
+            val store = InMemoryTurnStore()
+            val agent = AgentId(2)
+            val collectors = listOf(
+                async(start = CoroutineStart.UNDISPATCHED) { store.subscribeTurnState(agent).toList() },
+                async(start = CoroutineStart.UNDISPATCHED) { store.subscribeControls(agent).toList() },
+                async(start = CoroutineStart.UNDISPATCHED) { store.subscribeHead(agent).toList() },
+                async(start = CoroutineStart.UNDISPATCHED) { store.subscribeTurnErrors(agent).toList() },
+            )
             store.close()
-        }
-    }
-
-    test("terminal watchdog cleanup discards both work queues only under the current idle claim") {
-        val clock = FakeClock()
-        InMemoryTurnStore(leaseTtlMs = 5_000L, claimTtlMs = 10_000L, nowMs = clock::now).use { store ->
-            TurnStoreContractTests.testWatchdogDiscardFencesStaleClaims(store) { clock.advance(it) }
-        }
-    }
-
-    test("subscribeActiveTurnAgents, cancelling stays active, queued-only stays idle, deleteAgentState") {
-        val store = InMemoryTurnStore()
-        try {
-            TurnStoreContractTests.testActiveTurnAgentsSubscriptionAndDelete(store)
-        } finally {
             store.close()
-        }
-    }
-
-    test("closed InMemoryTurnStore rejects subsequent operations") {
-        val store = InMemoryTurnStore()
-        store.close()
-        store.close()
-        assertFailsWith<IllegalStateException> {
-            store.getTurnState(AgentId(1))
-        }
-        assertFailsWith<IllegalStateException> {
-            store.startTurn(AgentId(1), "t")
+            withTimeout(5_000L) { collectors.forEach { it.await() } }
+            assertFailsWith<IllegalStateException> { store.getTurnState(agent) }
+            assertFailsWith<IllegalStateException> { store.startTurn(agent, TurnLeaseId("closed")) }
         }
     }
 }
