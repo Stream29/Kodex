@@ -5,6 +5,7 @@ import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.request.accept
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
@@ -19,16 +20,22 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.serializer
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
-private val LoginJson = Json { ignoreUnknownKeys = true }
+@OptIn(ExperimentalSerializationApi::class)
+private val LoginJson = Json {
+    ignoreUnknownKeys = true
+    exceptionsWithDebugInfo = false
+}
 private const val LoginResponseLimit = 16 * 1024L
 private val LoginTimeout = 5.minutes
 private val UserCodePattern = Regex("[A-Z2-9]{4}-[A-Z2-9]{4}")
@@ -92,14 +99,14 @@ internal class CloudDeviceLoginTransport(
         val reply = post("device/start", LoginStartRequest(validated.wireRole, validated.label, validated.environmentId))
         if (reply.status != 200) reply.reject()
         val grant = reply.decode<LoginStartReply>()
-        check(UserCodePattern.matches(grant.userCode) && PollCodePattern.matches(grant.deviceCode) &&
-            grant.intervalSeconds in 1..60
-        ) { "The backend returned invalid device authorization details." }
+        if (!UserCodePattern.matches(grant.userCode)) reply.fail("invalid user_code format")
+        if (!PollCodePattern.matches(grant.deviceCode)) reply.fail("invalid device_code format")
+        if (grant.intervalSeconds !in 1..60) reply.fail("interval_seconds must be between 1 and 60")
         // The login UI is a single exact route of the backend the user selected. Never launch
         // an arbitrary URL returned from a proxy or forward the private device code to a browser.
         val expectedUri = "$backendUrl/auth/device?user_code=${grant.userCode}"
-        check(grant.verificationUri == expectedUri) {
-            "Device approval URL does not match this backend. Connect using its public backend URL."
+        if (grant.verificationUri != expectedUri) {
+            reply.fail("Device approval URL does not match this backend. Connect using its public backend URL.")
         }
         return CloudDeviceLoginChallenge(
             grant.userCode, expectedUri, backendUrl, validated, grant.deviceCode, grant.intervalSeconds, started,
@@ -117,17 +124,25 @@ internal class CloudDeviceLoginTransport(
         var waitSeconds = challenge.pollIntervalSeconds
         while (true) {
             sleep(waitSeconds.seconds)
-            val reply = post("device/poll", LoginPollRequest(challenge.pollingCode))
+            val reply = post(
+                "device/poll",
+                LoginPollRequest(challenge.pollingCode),
+                listOf(challenge.pollingCode, challenge.userCode),
+            )
             when (reply.status) {
                 200 -> return reply.issuedToken(challenge.target)
-                400 -> when (reply.decode<LoginErrorReply>().error) {
-                    "pending" -> Unit
-                    "denied" -> error("Device authorization was denied.")
-                    "expired" -> error(ExpiredLoginMessage)
-                    else -> reply.reject()
+                400 -> {
+                    val rejected = reply.decode<LoginErrorReply>()
+                    when (rejected.error) {
+                        "pending" -> Unit
+                        "denied" -> reply.reject(rejected, "Device authorization was denied.")
+                        "expired" -> reply.reject(rejected, ExpiredLoginMessage)
+                        else -> reply.reject(rejected)
+                    }
                 }
                 429 -> {
-                    if (reply.decode<LoginErrorReply>().error != "slow_down") reply.reject()
+                    val rejected = reply.decode<LoginErrorReply>()
+                    if (rejected.error != "slow_down") reply.reject(rejected)
                     waitSeconds = maxOf(waitSeconds + 5, reply.retryAfter ?: 0).coerceAtMost(300)
                 }
                 else -> reply.reject()
@@ -144,36 +159,48 @@ internal class CloudDeviceLoginTransport(
         val reply = post(
             "cli/login/password",
             LoginPasswordRequest(username, password, validated.wireRole, validated.label, validated.environmentId),
+            listOf(password),
         )
         if (reply.status != 201) reply.reject()
         return reply.issuedToken(validated)
     }
 
-    private suspend inline fun <reified T : Any> post(path: String, payload: T): CloudLoginReply {
+    private suspend inline fun <reified T : Any> post(
+        path: String,
+        payload: T,
+        secrets: List<String> = emptyList(),
+    ): CloudLoginReply {
+        val endpoint = "$backendUrl/api/v1/auth/$path"
+        var status: Int? = null
         try {
-            return http.preparePost("$backendUrl/api/v1/auth/$path") {
+            return http.preparePost(endpoint) {
+                expectSuccess = false
                 accept(ContentType.Application.Json)
                 contentType(ContentType.Application.Json)
                 setBody(LoginJson.encodeToString(payload))
             }.execute { response ->
+                status = response.status.value
                 val channel = response.bodyAsChannel()
                 val bytes = try {
                     channel.readBuffer(LoginResponseLimit + 1).readByteArray()
                 } finally {
                     channel.cancel(null)
                 }
-                check(bytes.size <= LoginResponseLimit) { "Login response is too large." }
+                check(bytes.size <= LoginResponseLimit) { "Login response exceeds the $LoginResponseLimit-byte limit." }
                 CloudLoginReply(
+                    endpoint,
                     response.status.value,
                     response.headers[HttpHeaders.RetryAfter]?.toIntOrNull(),
                     bytes.decodeToString(throwOnInvalidSequence = true),
+                    secrets,
                 )
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            // Exceptions from HTTP runtimes or proxies may include captured request/response data.
-            error("Could not complete the login request. Check the backend URL and TLS connection.")
+        } catch (failure: Exception) {
+            val stage = if (status == null) "request failed" else "could not read response (HTTP $status)"
+            val diagnostic = failure.safeClientAgentCause(secrets, authTransport = true)
+            throw IllegalStateException("Login $stage at $endpoint: $diagnostic")
         }
     }
 }
@@ -196,30 +223,52 @@ private fun CloudDeviceLoginTarget.validated(): CloudDeviceLoginTarget {
 private val CloudDeviceLoginTarget.wireRole: String
     get() = if (role == CloudDeviceLoginRole.Frontend) "frontend" else "agent"
 
-private class CloudLoginReply(val status: Int, val retryAfter: Int?, val body: String) {
+private class CloudLoginReply(
+    private val endpoint: String,
+    val status: Int,
+    val retryAfter: Int?,
+    private val body: String,
+    private val secrets: List<String>,
+) {
+    fun fail(reason: String, cause: Throwable? = null): Nothing =
+        throw IllegalStateException("Login at $endpoint (HTTP $status): $reason", cause)
+
     inline fun <reified T> decode(): T = try {
         LoginJson.decodeFromString(body)
-    } catch (_: SerializationException) {
-        error("The backend returned an invalid login response.")
+    } catch (failure: SerializationException) {
+        val cause = safeClientAgentJsonCause(failure, diagnosticFieldNames(serializer<T>().descriptor))
+        fail("invalid login response: ${cause.message}", cause)
     }
 
     fun issuedToken(target: CloudDeviceLoginTarget): String {
         val issued = decode<LoginTokenReply>()
         val expected = if (target.role == CloudDeviceLoginRole.Frontend) TokenRole.FrontendClient else TokenRole.EnvironmentAgent
-        check(issued.record.role == expected && issued.record.boundEnvironmentId == target.environmentId &&
-            DeviceTokenPattern.matches(issued.token)
-        ) { "The backend returned a credential that does not match the requested device." }
+        if (issued.record.role != expected) fail("issued credential does not match the requested device (record.role)")
+        if (issued.record.boundEnvironmentId != target.environmentId) {
+            fail("issued credential does not match the requested device (record.bound_environment_id)")
+        }
+        if (!DeviceTokenPattern.matches(issued.token)) fail("issued credential has an invalid token format")
         return issued.token
     }
 
-    fun reject(): Nothing = error(
-        when (status) {
+    fun reject(rejection: LoginErrorReply? = null, reason: String? = null): Nothing {
+        val summary = reason ?: when (status) {
             401 -> "The username or password was not accepted."
             403 -> "The backend refused access to the login service."
             429 -> "Too many login attempts. Try again later."
-            else -> "The backend could not complete device login (HTTP $status)."
-        },
-    )
+            else -> "The backend rejected the login request."
+        }
+        // Only the structured error fields are diagnostics. A successful or non-JSON
+        // response (including one mislabelled with an error status) is never echoed.
+        val error = rejection ?: try {
+            decode<LoginErrorReply>()
+        } catch (invalid: IllegalStateException) {
+            fail("$summary ${invalid.cause?.message ?: "Invalid login error response."}", invalid.cause)
+        }
+        val detail = listOfNotNull(error.error, error.description).filter(String::isNotBlank)
+            .joinToString(": ").redactClientAgentCredentials(secrets)
+        fail(if (detail.isBlank()) summary else "$summary $detail")
+    }
 }
 
 @Serializable
@@ -250,7 +299,10 @@ private class LoginStartReply(
 private class LoginPollRequest(@SerialName("device_code") val deviceCode: String)
 
 @Serializable
-private class LoginErrorReply(val error: String)
+private class LoginErrorReply(
+    val error: String,
+    @SerialName("error_description") val description: String? = null,
+)
 
 @Serializable
 private class LoginTokenReply(val token: String, val record: Record) {

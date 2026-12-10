@@ -31,7 +31,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
 import kotlinx.io.files.Path
 import kotlinx.io.readByteArray
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import org.kotlincrypto.hash.sha2.SHA256
 import kotlin.random.Random
@@ -50,6 +52,7 @@ internal class ClientAgentAutoUpdater private constructor(
     private val runLauncher: suspend (ProcessCommand) -> LauncherUpdateResult,
     private val pollDelayMillis: () -> Long,
     private val reconnectJitterMillis: () -> Long,
+    private val reportFailure: (String) -> Unit,
 ) {
     private val mutex = Mutex()
     private var etag: String? = null
@@ -78,7 +81,11 @@ internal class ClientAgentAutoUpdater private constructor(
         }
         // A failed or cooled-down candidate must be reconsidered even if the manifest doesn't change.
         etag = null
-        if (!Sha256.matches(sha256) || !recordAttempt(sha256)) return@withLock false
+        if (!Sha256.matches(sha256)) {
+            reportFailure("CLI manifest target '$target' has an invalid core SHA-256")
+            return@withLock false
+        }
+        if (!recordAttempt(sha256)) return@withLock false
 
         val result = try {
             withTimeoutOrNull(LauncherTimeoutMillis) {
@@ -97,16 +104,16 @@ internal class ClientAgentAutoUpdater private constructor(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            UpdateLogger.warn { "Could not run launcher update; keeping the current core" }
+        } catch (failure: Exception) {
+            reportFailure("Could not run launcher update '$launcherBin'; keeping the current core: ${failure.safeClientAgentCause()}")
             return@withLock false
         }
         when {
-            result == null -> UpdateLogger.warn { "Launcher update timed out; keeping the current core" }
+            result == null -> reportFailure("Launcher update timed out after ${LauncherTimeoutMillis}ms; keeping the current core")
             result.exitCode != 0 ->
-                UpdateLogger.warn { "Launcher update exited ${result.exitCode}; keeping the current core" }
+                reportFailure("Launcher update exited ${result.exitCode}; keeping the current core${result.diagnosticOutput()}")
             LauncherOutput.matchEntire(result.stdout.trim())?.groupValues?.get(1) != sha256 ->
-                UpdateLogger.warn { "Launcher update did not report the expected SHA-256; keeping the current core" }
+                reportFailure("Launcher update did not report SHA-256 $sha256; keeping the current core${result.diagnosticOutput()}")
             else -> {
                 staged = true
                 UpdateLogger.info { "Launcher staged core $sha256; draining for automatic restart" }
@@ -115,30 +122,51 @@ internal class ClientAgentAutoUpdater private constructor(
         staged
     }
 
-    private suspend fun fetchManifest(force: Boolean): ManifestReply? = try {
-        withTimeoutOrNull(ManifestTimeoutMillis) {
-            http.prepareGet("${backend.httpBaseUrl}$EnvironmentCliManifestPath") {
-                expectSuccess = false
-                header(HttpHeaders.Accept, "application/json")
-                if (force) {
-                    header(HttpHeaders.CacheControl, "no-cache")
-                } else {
-                    etag?.let { header(HttpHeaders.IfNoneMatch, it) }
-                }
-            }.execute { response ->
-                if (response.status != HttpStatusCode.OK) return@execute null // Includes 304 and dev-backend 404.
-                val bytes = response.bodyAsChannel().readBuffer(MaxManifestBytes + 1).readByteArray()
-                if (bytes.size > MaxManifestBytes) return@execute null
-                val manifest = ManifestJson.decodeFromString<EnvironmentCliManifest>(bytes.decodeToString())
-                if (manifest.schemaVersion != EnvironmentCliManifestSchemaVersion) return@execute null
-                ManifestReply(manifest, response.headers[HttpHeaders.ETag]?.takeIf(ManifestTag::matches))
+    private suspend fun fetchManifest(force: Boolean): ManifestReply? {
+        val endpoint = "${backend.httpBaseUrl}$EnvironmentCliManifestPath"
+        return try {
+            val result = withTimeoutOrNull(ManifestTimeoutMillis) {
+                http.prepareGet(endpoint) {
+                    expectSuccess = false
+                    header(HttpHeaders.Accept, "application/json")
+                    if (force) {
+                        header(HttpHeaders.CacheControl, "no-cache")
+                    } else {
+                        etag?.let { header(HttpHeaders.IfNoneMatch, it) }
+                    }
+                }.execute { response ->
+                    when (response.status) {
+                        HttpStatusCode.NotModified, HttpStatusCode.NotFound -> return@execute null
+                        HttpStatusCode.OK -> Unit
+                        else -> error("unexpected HTTP status ${response.status.value}")
+                    }
+                    val channel = response.bodyAsChannel()
+                    val bytes = try {
+                        channel.readBuffer(MaxManifestBytes + 1).readByteArray()
+                    } finally {
+                        channel.cancel(null)
+                    }
+                    check(bytes.size <= MaxManifestBytes) { "manifest exceeds the $MaxManifestBytes-byte limit" }
+                    val manifest = ManifestJson.decodeFromString<EnvironmentCliManifest>(
+                        bytes.decodeToString(throwOnInvalidSequence = true),
+                    )
+                    check(manifest.schemaVersion == EnvironmentCliManifestSchemaVersion) {
+                        "unsupported manifest schema ${manifest.schemaVersion} (expected $EnvironmentCliManifestSchemaVersion)"
+                    }
+                    ManifestReply(manifest, response.headers[HttpHeaders.ETag]?.takeIf(ManifestTag::matches))
+                }.let { TimedManifestResult(it) }
             }
+            if (result == null) reportFailure("CLI manifest request to $endpoint timed out after ${ManifestTimeoutMillis}ms")
+            result?.reply
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            val cause = if (failure is SerializationException) safeClientAgentJsonCause(
+                failure, diagnosticFieldNames(EnvironmentCliManifest.serializer().descriptor),
+            ) else failure
+            reportFailure("CLI manifest request to $endpoint failed: ${cause.safeClientAgentCause()}")
+            null
         }
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        // A backend may still be down during a reconnect; the WebSocket loop owns connection diagnostics.
-        null
     }
 
     private suspend fun recordAttempt(sha256: String): Boolean {
@@ -160,8 +188,11 @@ internal class ClientAgentAutoUpdater private constructor(
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            UpdateLogger.warn { "Could not maintain the daemon auto-update cooldown guard; keeping the current core" }
+        } catch (failure: Exception) {
+            val cause = if (failure is SerializationException) safeClientAgentJsonCause(
+                failure, diagnosticFieldNames(UpgradeAttempt.serializer().descriptor),
+            ) else failure
+            reportFailure("Could not maintain auto-update cooldown guard $guardPath: ${cause.safeClientAgentCause()}")
             false
         }
     }
@@ -175,6 +206,7 @@ internal class ClientAgentAutoUpdater private constructor(
             runLauncher: suspend (ProcessCommand) -> LauncherUpdateResult = ::runLauncherUpdate,
             pollDelayMillis: () -> Long = { Random.nextLong(270_000L, 330_001L) },
             reconnectJitterMillis: () -> Long = { Random.nextLong(0L, 2_001L) },
+            reportFailure: (String) -> Unit = { message -> UpdateLogger.warn { message } },
         ): ClientAgentAutoUpdater? {
             if (env("KODEX_NO_AUTO_UPDATE") == "1") return null
             val launcherBin = env("KODEX_LAUNCHER_BIN")?.takeIf(String::isNotBlank) ?: return null
@@ -186,36 +218,49 @@ internal class ClientAgentAutoUpdater private constructor(
             val backend = parseNormalizedBackendEndpoint(backendUrl, stripAgentConnectSuffix = true)
             return ClientAgentAutoUpdater(
                 backend, http, target, currentSha256, launcherBin, cacheDir, nowEpochMillis, runLauncher,
-                pollDelayMillis, reconnectJitterMillis,
+                pollDelayMillis, reconnectJitterMillis, reportFailure,
             )
         }
     }
 }
 
 private data class ManifestReply(val manifest: EnvironmentCliManifest, val etag: String?)
+private data class TimedManifestResult(val reply: ManifestReply?)
 
 @Serializable
 private data class UpgradeAttempt(val backendOriginHash: String, val targetSha256: String, val attemptedAtEpochMs: Long)
 
-internal data class LauncherUpdateResult(val exitCode: Int, val stdout: String)
+internal data class LauncherUpdateResult(val exitCode: Int, val stdout: String, val stderr: String = "") {
+    fun diagnosticOutput(): String = listOf("stderr" to stderr, "stdout" to stdout)
+        .filter { (_, output) -> output.isNotBlank() }
+        .joinToString("") { (stream, output) ->
+            "; $stream tail: ${output.redactClientAgentCredentials().takeLast(LauncherDiagnosticBytes.toInt()).trim()}"
+        }
+
+    override fun toString(): String = "LauncherUpdateResult(exitCode=$exitCode${diagnosticOutput()})"
+}
 
 internal suspend fun runLauncherUpdate(command: ProcessCommand): LauncherUpdateResult = coroutineScope {
     ProcessClient().use { client ->
         val process = client.start(command)
         try {
             process.stdin.close()
-            // The launcher writes progress to stderr. Drain it concurrently without retaining its contents.
+            val stderrTail = Buffer()
             val stderr = launch {
-                val discard = Buffer()
-                while (process.stderr.readAtMostTo(discard, 4096) != -1L) discard.clear()
+                while (process.stderr.readAtMostTo(stderrTail, LauncherDiagnosticBytes) != -1L) {
+                    if (stderrTail.size > LauncherDiagnosticBytes) stderrTail.skip(stderrTail.size - LauncherDiagnosticBytes)
+                }
             }
             val stdout = Buffer()
             while (process.stdout.readAtMostTo(stdout, 1024) != -1L) {
-                check(stdout.size <= 1024) { "Unexpected launcher output size" }
+                check(stdout.size <= 1024) {
+                    "Launcher stdout exceeded 1024 bytes; stdout tail: " +
+                        stdout.readByteArray().decodeToString().redactClientAgentCredentials().takeLast(1024)
+                }
             }
             val exitCode = process.exitCode.await()
             stderr.join()
-            LauncherUpdateResult(exitCode, stdout.readByteArray().decodeToString())
+            LauncherUpdateResult(exitCode, stdout.readByteArray().decodeToString(), stderrTail.readByteArray().decodeToString())
         } finally {
             process.closeAndJoin()
         }
@@ -223,11 +268,16 @@ internal suspend fun runLauncherUpdate(command: ProcessCommand): LauncherUpdateR
 }
 
 private val UpdateLogger = KotlinLogging.logger {}
-private val ManifestJson = Json { ignoreUnknownKeys = true }
+@OptIn(ExperimentalSerializationApi::class)
+private val ManifestJson = Json {
+    ignoreUnknownKeys = true
+    exceptionsWithDebugInfo = false
+}
 private val ManifestTag = Regex("""(?:W/)?"[!#-~]*"""")
 private val Sha256 = Regex("[0-9a-f]{64}")
 private val LauncherOutput = Regex("""[0-9A-Za-z][0-9A-Za-z._-]{0,63}[ \t]+([0-9a-f]{64})""")
 private const val MaxManifestBytes = 64L * 1024
 private const val ManifestTimeoutMillis = 5_000L
 private const val LauncherTimeoutMillis = 120_000L
+private const val LauncherDiagnosticBytes = 4096L
 private const val CooldownMillis = 10 * 60_000L

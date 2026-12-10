@@ -120,9 +120,11 @@ public actual class McpManagerImpl internal constructor(
                 authenticationOverrides.value -= serverName
                 throw cancellation
             } catch (failure: Throwable) {
+                val diagnostic = failure.asMcpDiagnosticException("Authorization preparation failed", configuration.diagnosticSecrets())
                 authenticationOverrides.value +=
-                    serverName to McpAuthenticationState.Failed("Authorization could not start.")
-                throw failure
+                    serverName to McpAuthenticationState.Failed(checkNotNull(diagnostic.message))
+                if (failure is IllegalArgumentException) throw IllegalArgumentException(diagnostic.message)
+                throw diagnostic
             }
             val prepared = preparedLogin.preparedConfiguration
             try {
@@ -149,19 +151,31 @@ public actual class McpManagerImpl internal constructor(
                 authenticationOverrides.value -= serverName
                 throw cancellation
             } catch (failure: Throwable) {
+                val diagnostic = failure.asMcpDiagnosticException(
+                    "Saving prepared authorization failed",
+                    configuration.diagnosticSecrets() + listOfNotNull(prepared.client.clientSecret?.value),
+                )
                 authenticationOverrides.value +=
-                    serverName to McpAuthenticationState.Failed("Authorization could not start.")
-                throw failure
+                    serverName to McpAuthenticationState.Failed(checkNotNull(diagnostic.message))
+                if (failure is IllegalArgumentException) throw IllegalArgumentException(diagnostic.message)
+                throw diagnostic
             }
             val job = currentCoroutineContext().job
             activeLoginJobs[serverName] = job
-            LoginOperation(configuration.url, prepared, preparedLogin, job)
+            LoginOperation(configuration, prepared, preparedLogin, job)
         }
+        var authorizationCode: String? = null
+        var exchanged: McpOAuthConfiguration.Initialized? = null
+        var phase = "Waiting for browser authorization"
         try {
             val code = awaitAuthorizationCode(operation.preparedLogin)
+            authorizationCode = code
             currentCoroutineContext().ensureActive()
+            phase = "Exchanging authorization code"
             val initialized = operation.preparedLogin.exchangeCode(code)
+            exchanged = initialized
             currentCoroutineContext().ensureActive()
+            phase = "Saving authorized MCP configuration"
             command {
                 store.update { current ->
                     val latest = current[serverName]
@@ -170,7 +184,7 @@ public actual class McpManagerImpl internal constructor(
                             "MCP server '$serverName' changed during authorization.",
                         )
                     require(
-                        latest.url == operation.serverUrl &&
+                        latest.url == operation.configuration.url &&
                             latest.oauth?.loginIdentity() == operation.uninitialized.loginIdentity(),
                     ) {
                         "MCP server '$serverName' changed during authorization."
@@ -183,9 +197,18 @@ public actual class McpManagerImpl internal constructor(
             authenticationOverrides.value -= serverName
             throw cancellation
         } catch (failure: Throwable) {
+            val secrets = operation.configuration.diagnosticSecrets() + listOfNotNull(
+                authorizationCode,
+                operation.preparedLogin.state,
+                operation.uninitialized.client.clientSecret?.value,
+                exchanged?.accessToken?.value,
+                exchanged?.refreshToken?.value,
+            ).withUrlEncodings()
+            val diagnostic = failure.asMcpDiagnosticException(phase, secrets)
             authenticationOverrides.value +=
-                serverName to McpAuthenticationState.Failed("Authorization failed.")
-            throw failure
+                serverName to McpAuthenticationState.Failed(checkNotNull(diagnostic.message))
+            if (failure is IllegalArgumentException) throw IllegalArgumentException(diagnostic.message)
+            throw diagnostic
         } finally {
             withContext(NonCancellable) {
                 commandMutex.withLock {
@@ -317,7 +340,7 @@ private data class ManagerSnapshot(
 )
 
 private data class LoginOperation(
-    val serverUrl: String,
+    val configuration: McpServerConfiguration.StreamableHttp,
     val uninitialized: McpOAuthConfiguration.Uninitialized,
     val preparedLogin: PreparedMcpOAuthLogin,
     val job: Job,

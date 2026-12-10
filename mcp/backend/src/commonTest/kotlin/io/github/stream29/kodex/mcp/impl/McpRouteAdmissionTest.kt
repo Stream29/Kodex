@@ -14,10 +14,12 @@ import io.modelcontextprotocol.kotlin.sdk.shared.TransportSendOptions
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.InitializeResult
 import io.modelcontextprotocol.kotlin.sdk.types.JSONRPCMessage
+import io.modelcontextprotocol.kotlin.sdk.types.JSONRPCError
 import io.modelcontextprotocol.kotlin.sdk.types.JSONRPCRequest
 import io.modelcontextprotocol.kotlin.sdk.types.JSONRPCResponse
 import io.modelcontextprotocol.kotlin.sdk.types.ListToolsResult
 import io.modelcontextprotocol.kotlin.sdk.types.RequestResult
+import io.modelcontextprotocol.kotlin.sdk.types.RPCError
 import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -26,11 +28,15 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.withTimeout
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertContains
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -64,8 +70,31 @@ val mcpRouteAdmissionTest by testSuite(compartment = { TestCompartment.RealTime 
             }
             val result = tool.call(JsonObject(emptyMap()))
             assertEquals(true, result.isError)
-            assertFalse(result.content.toString().contains("offline fixture failure"))
+            assertContains(result.content.toString(), "IllegalStateException")
+            assertContains(result.content.toString(), "offline fixture failure")
             assertEquals(1, attempts)
+        }
+    }
+
+    test("tool call preserves provider JSON-RPC error message and data but not credential values") {
+        withOfflineOwners(listOf("server" to listOf("echo"))) { owners, catalogs, transports ->
+            owners.single().reconnect()
+            transports.getValue("server").single().toolError = RPCError(
+                code = RPCError.ErrorCode.INTERNAL_ERROR,
+                message = "provider quota denied",
+                data = buildJsonObject {
+                    put("retry_after", 15)
+                    put("access_token", "fixture-private-token")
+                },
+            )
+            val result = catalogs.getValue("server").listTools().single().call(JsonObject(emptyMap()))
+            val detail = result.content.single().jsonObject.getValue("text").jsonPrimitive.content
+            assertEquals(true, result.isError)
+            assertContains(detail, "provider quota denied")
+            assertContains(detail, "retry_after")
+            assertContains(detail, "15")
+            assertFalse("fixture-private-token" in detail)
+            assertEquals(McpClientState.Healthy, owners.single().state.value)
         }
     }
 
@@ -116,7 +145,9 @@ val mcpRouteAdmissionTest by testSuite(compartment = { TestCompartment.RealTime 
         withOfflineOwners(listOf("bad" to listOf("dup", "dup"), "healthy" to listOf("x.y"))) { owners, catalogs, transports ->
             owners.forEach { it.reconnect() }
             val bad = owners.first()
-            assertEquals(McpClientState.Failed(McpClientFailureReason.ToolCatalog), bad.state.value)
+            val failed = assertIs<McpClientState.Failed>(bad.state.value)
+            assertEquals(McpClientFailureReason.ToolCatalog, failed.reason)
+            assertContains(checkNotNull(failed.diagnostic), "MCP tool names must be unique")
             assertFalse("bad" in catalogs)
             assertTrue(transports.getValue("bad").single().closed)
 
@@ -137,10 +168,11 @@ val mcpRouteAdmissionTest by testSuite(compartment = { TestCompartment.RealTime 
             transports.getValue("server").single().toolNames = listOf("dup", "dup")
             owner.reconnect()
             assertSame(previous, catalogs.getValue("server"))
-            assertEquals(McpClientState.Failed(McpClientFailureReason.ToolCatalog), owner.state.value)
+            assertEquals(McpClientFailureReason.ToolCatalog, assertIs<McpClientState.Failed>(owner.state.value).reason)
             assertTrue(transports.getValue("server").last().closed)
             val unavailable = previous.listTools().single().call(JsonObject(emptyMap()))
             assertTrue(unavailable.isError == true)
+            assertContains(unavailable.content.toString(), "MCP tool names must be unique")
             assertTrue(transports.getValue("server").last().calledNames.isEmpty())
             transports.getValue("server").last().toolNames = listOf("echo")
             owner.reconnect()
@@ -190,6 +222,7 @@ internal class OfflineSdkTransport(var toolNames: List<String>) : Transport {
         private set
     var beforeToolsResponse: suspend () -> Unit = {}
     var beforeToolCall: suspend () -> Unit = {}
+    var toolError: RPCError? = null
     private var receive: suspend (JSONRPCMessage) -> Unit = {}
     private var closedCallback: () -> Unit = {}
 
@@ -210,6 +243,10 @@ internal class OfflineSdkTransport(var toolNames: List<String>) : Transport {
             "tools/call" -> {
                 beforeToolCall()
                 calledNames += requireNotNull(message.params).jsonObject.getValue("name").jsonPrimitive.content
+                toolError?.let {
+                    receive(JSONRPCError(id = message.id, error = it))
+                    return
+                }
                 SdkCallToolResult(content = emptyList(), isError = false)
             }
             else -> error("Unexpected offline MCP request: ${message.method}")

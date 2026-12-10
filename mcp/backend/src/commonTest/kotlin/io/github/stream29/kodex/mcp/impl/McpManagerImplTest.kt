@@ -57,6 +57,8 @@ val mcpManagerImplTest by testSuite {
         assertFalse("trace-secret" in snapshotText)
         assertFalse("access-token" in snapshotText)
         assertFalse("client-secret" in snapshotText)
+        assertFalse("fixture-inline-secret" in snapshotText)
+        assertTrue("stdio-mcp" in snapshotText)
 
         val alpha = manager.servers.value.single { it.serverName == "alpha" }
         assertEquals(listOf("Authorization", "X-Trace"), alpha.headerNames)
@@ -68,6 +70,33 @@ val mcpManagerImplTest by testSuite {
         assertEquals("A_TOKEN=fixture-inline-secret stdio-mcp", beta.stdioCommand)
         assertEquals(McpAuthenticationState.NotConfigured, beta.authentication)
         manager.close()
+    }
+
+    test("login preparation publishes the safe underlying failure in runtime authentication state") {
+        val configuration = McpServerConfiguration.StreamableHttp(
+            url = "https://example.test/mcp",
+            headers = mapOf("X-Custom" to McpSecret("fixture-header-value")),
+            oauth = McpOAuthConfiguration.Uninitialized(McpOAuthClient(clientId = "fixture")),
+        )
+        val manager = testScope.backgroundScope.McpManagerImpl(
+            store = TestMcpConfigurationStore(mapOf("oauth" to configuration)),
+            service = TestMcpService(),
+            loginPreparer = {
+                throw IllegalStateException("discovery failed", IllegalArgumentException("TLS failure: fixture-header-value"))
+            },
+        )
+        try {
+            val failure = assertFailsWith<IllegalStateException> {
+                manager.loginWithPreparedCallback("oauth") { error("No callback should be installed") }
+            }
+            testScope.runCurrent()
+            val authentication = assertIs<McpAuthenticationState.Failed>(manager.servers.value.single().authentication)
+            assertEquals(failure.message, authentication.message)
+            assertTrue("TLS failure" in authentication.message)
+            assertFalse("fixture-header-value" in authentication.message)
+        } finally {
+            manager.close()
+        }
     }
 
     test("loginWithPreparedCallback persists dynamic registration commits credentials and logs out") {

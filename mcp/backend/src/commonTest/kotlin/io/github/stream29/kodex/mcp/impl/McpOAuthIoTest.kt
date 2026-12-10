@@ -8,6 +8,9 @@ import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
 import io.github.stream29.kodex.mcp.pkceS256CodeChallenge
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
 import io.ktor.client.request.get
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -26,6 +29,8 @@ import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -44,6 +49,97 @@ import kotlinx.serialization.json.jsonPrimitive
 val mcpOAuthIoTest by testSuite(
     compartment = { TestCompartment.RealTime },
 ) {
+    test("OAuth discovery keeps transport and advertised metadata errors without leaking request credentials") {
+        val configuration = McpServerConfiguration.StreamableHttp(
+            url = "https://mcp.example.test/mcp",
+            headers = mapOf("X-Auth" to McpSecret("fixture-discovery-secret")),
+            oauth = McpOAuthConfiguration.Uninitialized(McpOAuthClient()),
+        )
+        val brokenTransport = HttpClient(MockEngine {
+            throw IllegalStateException("DNS lookup failed for mcp.example.test: fixture-discovery-secret")
+        })
+        try {
+            val failure = assertFailsWith<IllegalStateException> {
+                DefaultMcpOAuthClient(brokenTransport).prepare(configuration)
+            }
+            val detail = checkNotNull(failure.message)
+            assertContains(detail, "authorization challenge")
+            assertContains(detail, "DNS lookup failed")
+            assertFalse("fixture-discovery-secret" in detail)
+        } finally {
+            brokenTransport.close()
+        }
+        val malformedMetadata = HttpClient(MockEngine { request ->
+            when (request.url.encodedPath) {
+                "/mcp" -> respond(
+                    "",
+                    HttpStatusCode.Unauthorized,
+                    io.ktor.http.headersOf(
+                        HttpHeaders.WWWAuthenticate,
+                        """Bearer resource_metadata="https://mcp.example.test/metadata"""",
+                    ),
+                )
+                else -> respond("""{"client_secret":"unexpected-metadata-secret","resource":""")
+            }
+        })
+        try {
+            val failure = assertFailsWith<IllegalStateException> {
+                DefaultMcpOAuthClient(malformedMetadata).prepare(configuration)
+            }
+            val detail = checkNotNull(failure.message)
+            assertContains(detail, "protected-resource discovery")
+            assertContains(detail, "/metadata")
+            assertContains(detail, "HTTP 200")
+            assertContains(detail, "malformed JSON")
+            assertFalse("unexpected-metadata-secret" in detail)
+        } finally {
+            malformedMetadata.close()
+        }
+    }
+
+    test("OAuth refresh preserves status and OAuth error fields while withholding credentials") {
+        val configuration = McpOAuthConfiguration.Initialized(
+            client = McpOAuthClient(clientId = "fixture", clientSecret = McpSecret("fixture-client-secret")),
+            resolvedAuthorizationEndpoint = "https://mcp.example.test/authorize",
+            resolvedTokenEndpoint = "https://mcp.example.test/token",
+            accessToken = McpSecret("fixture-access-token"),
+            refreshToken = McpSecret("fixture-refresh-token"),
+        )
+        val rejected = HttpClient(MockEngine {
+            respond(
+                """{"error":"invalid_grant","error_description":"Session revoked: fixture-refresh-token, unexpected-value",
+                      "access_token":"unexpected-value","client_secret":"other-field-secret"}""",
+                HttpStatusCode.BadRequest,
+            )
+        })
+        try {
+            val failure = assertFailsWith<IllegalStateException> {
+                DefaultMcpOAuthClient(rejected).refresh(configuration)
+            }
+            val detail = checkNotNull(failure.message)
+            assertContains(detail, "HTTP 400")
+            assertContains(detail, "error=invalid_grant")
+            assertContains(detail, "Session revoked")
+            assertFalse(listOf("fixture-refresh-token", "unexpected-value", "other-field-secret").any { it in detail })
+        } finally {
+            rejected.close()
+        }
+        val malformed = HttpClient(MockEngine {
+            respond("""{"access_token":"opaque-success-credential","token_type":""")
+        })
+        try {
+            val failure = assertFailsWith<IllegalStateException> {
+                DefaultMcpOAuthClient(malformed).refresh(configuration)
+            }
+            val detail = checkNotNull(failure.message)
+            assertContains(detail, "HTTP 200")
+            assertContains(detail, "malformed JSON")
+            assertFalse("opaque-success-credential" in detail)
+        } finally {
+            malformed.close()
+        }
+    }
+
     test("real loopback OAuth login prepares PKCE exchanges code and refreshes tokens") {
         val fixture = McpOAuthFixture().start()
         val scope = CoroutineScope(currentCoroutineContext())

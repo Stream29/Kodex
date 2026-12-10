@@ -8,18 +8,18 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthTokenEndpointAuthMethod
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
 import io.github.stream29.kodex.mcp.pkceS256CodeChallenge
 import io.ktor.client.HttpClient
-import io.ktor.client.request.forms.submitForm
-import io.ktor.client.request.get
+import io.ktor.client.request.forms.FormDataContent
 import io.ktor.client.request.header
 import io.ktor.client.request.headers
-import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
+import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
-import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -33,15 +33,16 @@ import io.ktor.http.contentType
 import io.ktor.http.encodeURLParameter
 import io.ktor.http.isSuccess
 import io.ktor.util.generateNonceBlocking
+import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.io.readByteArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -65,12 +66,14 @@ public actual class DefaultMcpOAuthClient internal constructor(
                 "An MCP OAuth login requires an uninitialized configuration.",
             )
         val challenge = discoverAuthorizationChallenge(configuration)
+        val secrets = configuration.diagnosticSecrets()
         val metadata = resolveMetadata(
             serverUrl = configuration.url,
             oauth = configuredOAuth,
             challenge = challenge,
+            secrets = secrets,
         )
-        val registeredClient = resolveClient(configuredOAuth.client, metadata)
+        val registeredClient = resolveClient(configuredOAuth.client, metadata, secrets)
         val oauth = configuredOAuth.copy(
             client = registeredClient.client,
             resource = metadata.resource,
@@ -99,13 +102,19 @@ public actual class DefaultMcpOAuthClient internal constructor(
     ): McpOAuthConfiguration.Initialized {
         val refreshToken = configuration.refreshToken
             ?: throw IllegalStateException("The MCP OAuth token cannot be refreshed.")
-        val response = httpClient.submitTokenRequest(
+        val secrets = configuration.client.tokenRequestSecrets(
+            configuration.tokenEndpointAuthMethod,
+            listOf(refreshToken.value, configuration.accessToken.value),
+        )
+        val tokens = httpClient.submitTokenRequest(
+            phase = "MCP OAuth token refresh",
             endpoint = configuration.resolvedTokenEndpoint,
             method = configuration.tokenEndpointAuthMethod,
             clientId = requireNotNull(configuration.client.clientId) {
                 "The initialized MCP OAuth client has no client id."
             },
             clientSecret = configuration.client.clientSecret,
+            secrets = secrets,
         ) {
             append("grant_type", "refresh_token")
             append("refresh_token", refreshToken.value)
@@ -114,7 +123,6 @@ public actual class DefaultMcpOAuthClient internal constructor(
                 append("scope", configuration.scopes.joinToString(" "))
             }
         }
-        val tokens = response.requireTokenResponse()
         val tokenType = tokens.tokenType ?: configuration.tokenType
         tokenType.requireBearerTokenType()
         return configuration.copy(
@@ -129,9 +137,11 @@ public actual class DefaultMcpOAuthClient internal constructor(
 
     private suspend fun discoverAuthorizationChallenge(
         configuration: McpServerConfiguration.StreamableHttp,
-    ): OAuthChallenge? =
-        try {
-            val response = httpClient.post(configuration.url) {
+    ): OAuthChallenge? {
+        val phase = "MCP OAuth authorization challenge at ${configuration.url}"
+        val secrets = configuration.diagnosticSecrets()
+        return oauthRequest(phase, secrets) {
+            httpClient.preparePost(configuration.url) {
                 headers {
                     configuration.headers.forEach { (name, value) -> set(name, value.value) }
                 }
@@ -141,37 +151,30 @@ public actual class DefaultMcpOAuthClient internal constructor(
                 )
                 contentType(ContentType.Application.Json)
                 setBody(OAuthChallengeRequest)
-            }
-            try {
-                if (
-                    response.status == HttpStatusCode.Unauthorized ||
-                    response.status == HttpStatusCode.Forbidden
-                ) {
-                    response.oauthChallenge()
-                } else {
-                    null
+            }.execute { response ->
+                when {
+                    response.status == HttpStatusCode.Unauthorized || response.status == HttpStatusCode.Forbidden ->
+                        response.oauthChallenge(phase, secrets)
+                    response.status.isSuccess() || response.status == HttpStatusCode.NotFound ||
+                        response.status == HttpStatusCode.MethodNotAllowed -> null
+                    else -> throw response.oauthResponseFailure(phase, secrets)
                 }
-            } finally {
-                response.bodyAsChannel().cancel(
-                    CancellationException("MCP OAuth challenge response is no longer needed."),
-                )
             }
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Throwable) {
-            null
         }
+    }
 
     private suspend fun resolveMetadata(
         serverUrl: String,
         oauth: McpOAuthConfiguration.Uninitialized,
         challenge: OAuthChallenge?,
+        secrets: List<String>,
     ): ResolvedOAuthMetadata {
         val explicitAuthorization = oauth.client.authorizationEndpoint
         val explicitToken = oauth.client.tokenEndpoint
         val resourceMetadata = discoverResourceMetadata(
             serverUrl = serverUrl,
             advertisedUrl = challenge?.resourceMetadataUrl,
+            secrets = secrets,
         )
         val resourceMetadataDocument = resourceMetadata?.document
         val discoveredResource = resourceMetadata?.resource
@@ -189,9 +192,9 @@ public actual class DefaultMcpOAuthClient internal constructor(
                 explicitToken == null ||
                 oauth.client.clientId == null
         val authorizationMetadata = authorizationServer
-            ?.let { server -> discoverAuthorizationMetadata(server) }
+            ?.let { server -> discoverAuthorizationMetadata(server, secrets) }
             ?: if (requiresAuthorizationMetadata) {
-                discoverAuthorizationMetadata(serverUrl.origin())
+                discoverAuthorizationMetadata(serverUrl.origin(), secrets, required = true)
             } else {
                 null
             }
@@ -247,12 +250,11 @@ public actual class DefaultMcpOAuthClient internal constructor(
     private suspend fun discoverResourceMetadata(
         serverUrl: String,
         advertisedUrl: String?,
+        secrets: List<String>,
     ): ProtectedResourceMetadata? {
         if (advertisedUrl != null) {
-            val document = getJsonOrNull(advertisedUrl)
-                ?: throw IllegalStateException(
-                    "MCP OAuth protected-resource discovery failed.",
-                )
+            val document = getMetadata(advertisedUrl, "protected-resource", secrets, optional = false)
+                ?: error("Required protected-resource metadata is absent.")
             return document.toProtectedResourceMetadata(serverUrl.canonicalResource())
         }
         val url = Url(serverUrl)
@@ -267,15 +269,17 @@ public actual class DefaultMcpOAuthClient internal constructor(
                 serverUrl.canonicalResource(),
             "$origin/.well-known/oauth-protected-resource" to origin,
         ).distinct()
-        for ((candidate, expectedResource) in candidates) {
-            getJsonOrNull(candidate)?.let { document ->
-                return document.toProtectedResourceMetadata(expectedResource)
-            }
+        return tryMetadataCandidates(candidates) { (candidate, expectedResource) ->
+            getMetadata(candidate, "protected-resource", secrets, optional = true)
+                ?.toProtectedResourceMetadata(expectedResource)
         }
-        return null
     }
 
-    private suspend fun discoverAuthorizationMetadata(server: String): JsonObject? {
+    private suspend fun discoverAuthorizationMetadata(
+        server: String,
+        secrets: List<String>,
+        required: Boolean = false,
+    ): JsonObject? {
         val normalized = server.trimEnd('/')
         val url = Url(normalized)
         val origin = normalized.origin()
@@ -285,33 +289,27 @@ public actual class DefaultMcpOAuthClient internal constructor(
             "$origin/.well-known/openid-configuration$path",
             "$normalized/.well-known/openid-configuration",
         ).distinct()
-        return candidates.firstNotNullOfOrNull { candidate ->
-            getJsonOrNull(candidate)?.also { metadata ->
+        return tryMetadataCandidates(candidates) { candidate ->
+            getMetadata(candidate, "authorization-server", secrets, optional = !required)?.also { metadata ->
                 metadata.requiredString("issuer").requireSameOAuthIssuer(normalized)
             }
         }
     }
 
-    private suspend fun getJsonOrNull(url: String): JsonObject? {
-        val response = httpClient.get(url)
-        if (!response.status.isSuccess()) {
-            response.bodyAsChannel().cancel(
-                CancellationException("MCP OAuth discovery response is no longer needed."),
-            )
-            return null
-        }
-        return try {
-            OAuthJson.parseToJsonElement(response.bodyAsText()).jsonObject
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Throwable) {
-            null
+    private suspend fun getMetadata(url: String, kind: String, secrets: List<String>, optional: Boolean): JsonObject? {
+        val phase = "MCP OAuth $kind discovery at $url"
+        return oauthRequest(phase, secrets) {
+            httpClient.prepareGet(url).execute { response ->
+                if (optional && (response.status == HttpStatusCode.NotFound || response.status == HttpStatusCode.Gone)) null
+                else response.requireOAuthDocument(phase, secrets)
+            }
         }
     }
 
     private suspend fun resolveClient(
         client: McpOAuthClient,
         metadata: ResolvedOAuthMetadata,
+        secrets: List<String>,
     ): RegisteredOAuthClient {
         if (client.clientId != null) {
             return RegisteredOAuthClient(
@@ -334,17 +332,13 @@ public actual class DefaultMcpOAuthClient internal constructor(
             put("redirect_uris", buildJsonArray { add(JsonPrimitive(client.redirectUri)) })
             put("token_endpoint_auth_method", requestedMethod.serializedName)
         }
-        val response = httpClient.post(registrationEndpoint) {
-            contentType(ContentType.Application.Json)
-            setBody(body.toString())
+        val phase = "MCP OAuth client registration at $registrationEndpoint"
+        val registered = oauthRequest(phase, secrets) {
+            httpClient.preparePost(registrationEndpoint) {
+                contentType(ContentType.Application.Json)
+                setBody(body.toString())
+            }.execute { response -> response.requireOAuthDocument(phase, secrets) }
         }
-        if (!response.status.isSuccess()) {
-            response.bodyAsChannel().cancel(
-                CancellationException("MCP OAuth registration response is no longer needed."),
-            )
-            throw IllegalStateException("The MCP OAuth client registration was rejected.")
-        }
-        val registered = OAuthJson.parseToJsonElement(response.bodyAsText()).jsonObject
         val registeredClientId = registered.requiredString("client_id")
         val registeredSecret = registered["client_secret"]
             ?.jsonPrimitive
@@ -400,13 +394,17 @@ private suspend fun exchangeMcpAuthorizationCode(
     verifier: String,
     code: String,
 ): McpOAuthConfiguration.Initialized {
-    val response = httpClient.submitTokenRequest(
+    val phase = "MCP OAuth authorization code exchange"
+    val secrets = oauth.client.tokenRequestSecrets(metadata.tokenEndpointAuthMethod, listOf(code, verifier))
+    val tokens = httpClient.submitTokenRequest(
+        phase = phase,
         endpoint = metadata.tokenEndpoint,
         method = metadata.tokenEndpointAuthMethod,
         clientId = requireNotNull(oauth.client.clientId) {
             "The prepared MCP OAuth client has no client id."
         },
         clientSecret = oauth.client.clientSecret,
+        secrets = secrets,
     ) {
         append("grant_type", "authorization_code")
         append("code", code)
@@ -414,7 +412,6 @@ private suspend fun exchangeMcpAuthorizationCode(
         append("code_verifier", verifier)
         append("resource", requireNotNull(oauth.resource))
     }
-    val tokens = response.requireTokenResponse()
     val tokenType = tokens.tokenType ?: "Bearer"
     tokenType.requireBearerTokenType()
     return McpOAuthConfiguration.Initialized(
@@ -491,12 +488,14 @@ private fun authorizationUrl(
     }.buildString()
 
 private suspend fun HttpClient.submitTokenRequest(
+    phase: String,
     endpoint: String,
     method: McpOAuthTokenEndpointAuthMethod,
     clientId: String,
     clientSecret: McpSecret?,
+    secrets: List<String>,
     parameters: ParametersBuilder.() -> Unit,
-): HttpResponse {
+): OAuthTokenResponse {
     val values = Parameters.build {
         parameters()
         when (method) {
@@ -509,45 +508,136 @@ private suspend fun HttpClient.submitTokenRequest(
             McpOAuthTokenEndpointAuthMethod.None -> append("client_id", clientId)
         }
     }
-    return submitForm(endpoint, values) {
-        if (method == McpOAuthTokenEndpointAuthMethod.ClientSecretBasic) {
-            val secret = clientSecret?.value.orEmpty()
-            header(HttpHeaders.Authorization, basicAuthorization(clientId, secret))
-        }
+    val authorization = if (method == McpOAuthTokenEndpointAuthMethod.ClientSecretBasic) {
+        basicAuthorization(clientId, clientSecret?.value.orEmpty())
+    } else null
+    return oauthRequest("$phase at $endpoint", secrets) {
+        preparePost(endpoint) {
+            setBody(FormDataContent(values))
+            authorization?.let { header(HttpHeaders.Authorization, it) }
+        }.execute { response -> response.requireTokenResponse("$phase at $endpoint", secrets) }
     }
 }
 
-private suspend fun HttpResponse.requireTokenResponse(): OAuthTokenResponse {
-    if (!status.isSuccess()) {
-        bodyAsChannel().cancel(
-            CancellationException("MCP OAuth token response is no longer needed."),
-        )
-        throw IllegalStateException("The MCP OAuth token endpoint rejected the request.")
-    }
-    val body = OAuthJson.parseToJsonElement(bodyAsText()).jsonObject
-    body["error"]?.let {
-        throw IllegalStateException("The MCP OAuth token endpoint returned an error.")
-    }
+private fun McpOAuthClient.tokenRequestSecrets(
+    method: McpOAuthTokenEndpointAuthMethod,
+    parameters: List<String>,
+): List<String> {
+    val basic = if (method == McpOAuthTokenEndpointAuthMethod.ClientSecretBasic && clientId != null) {
+        basicAuthorization(checkNotNull(clientId), clientSecret?.value.orEmpty()).substringAfter(' ')
+    } else null
+    return (parameters + listOfNotNull(clientSecret?.value, basic)).withUrlEncodings()
+}
+
+private suspend fun HttpResponse.requireTokenResponse(phase: String, secrets: List<String>): OAuthTokenResponse {
+    val body = requireOAuthDocument(phase, secrets)
+    val access = body.stringOrNull("access_token") ?: throw McpDiagnosticException(
+        redactMcpDiagnostic("$phase (HTTP ${status.value}): missing or invalid 'access_token'.", secrets),
+    )
     return OAuthTokenResponse(
-        accessToken = body.requiredString("access_token"),
-        refreshToken = body["refresh_token"]?.jsonPrimitive?.content,
-        tokenType = body["token_type"]?.jsonPrimitive?.content,
-        expiresInSeconds = body["expires_in"]?.jsonPrimitive?.longOrNull,
+        accessToken = access,
+        refreshToken = body.stringOrNull("refresh_token"),
+        tokenType = body.stringOrNull("token_type"),
+        expiresInSeconds = (body["expires_in"] as? JsonPrimitive)?.longOrNull,
     )
 }
 
-private fun JsonObject.requiredString(name: String): String =
-    this[name]?.jsonPrimitive?.content?.takeIf(String::isNotBlank)
-        ?: throw IllegalStateException("MCP OAuth metadata is missing '$name'.")
+private suspend inline fun <T> oauthRequest(phase: String, secrets: List<String>, block: () -> T): T =
+    try {
+        block()
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (diagnostic: McpDiagnosticException) {
+        throw diagnostic
+    } catch (failure: Exception) {
+        throw failure.asMcpDiagnosticException(redactMcpDiagnostic(phase, secrets), secrets)
+    }
 
-private fun HttpResponse.oauthChallenge(): OAuthChallenge? =
+private suspend inline fun <Candidate, Value : Any> tryMetadataCandidates(
+    candidates: List<Candidate>,
+    read: (Candidate) -> Value?,
+): Value? {
+    val failures = mutableListOf<McpDiagnosticException>()
+    for (candidate in candidates) {
+        try {
+            read(candidate)?.let { return it }
+        } catch (failure: McpDiagnosticException) {
+            failures += failure
+        }
+    }
+    failures.firstOrNull()?.let { first ->
+        failures.drop(1).forEach(first::addSuppressed)
+        throw first
+    }
+    return null
+}
+
+private suspend fun HttpResponse.requireOAuthDocument(phase: String, secrets: List<String>): JsonObject {
+    val context = redactMcpDiagnostic("$phase (HTTP ${status.value})", secrets)
+    val bytes = oauthRequest(context, secrets) {
+        val channel = bodyAsChannel()
+        try {
+            val buffer = channel.readBuffer(MaxOAuthResponseBytes + 1L)
+            if (buffer.size <= MaxOAuthResponseBytes) channel.closedCause?.let { throw it }
+            buffer.readByteArray()
+        } finally {
+            channel.cancel(CancellationException("Finished reading MCP OAuth diagnostics response."))
+        }
+    }
+    if (bytes.size > MaxOAuthResponseBytes) {
+        throw McpDiagnosticException("$context: response exceeded $MaxOAuthResponseBytes bytes.")
+    }
+    val document = try {
+        OAuthJson.parseToJsonElement(bytes.decodeToString()) as? JsonObject
+            ?: throw McpDiagnosticException("$context: expected a JSON object.")
+    } catch (failure: kotlinx.serialization.SerializationException) {
+        // Serialization exceptions can quote the input, including credentials from a 2xx body.
+        val position = OAuthJsonOffset.find(failure.message.orEmpty())?.value
+        throw McpDiagnosticException(
+            "$context: ${failure::class.simpleName}: malformed JSON${position?.let { " ($it)" }.orEmpty()}.",
+        )
+    }
+    if (!status.isSuccess() || "error" in document) throw oauthResponseFailure(context, document, secrets)
+    return document
+}
+
+private suspend fun HttpResponse.oauthResponseFailure(phase: String, secrets: List<String>): McpDiagnosticException =
+    try {
+        requireOAuthDocument(phase, secrets)
+        error("An OAuth failure response unexpectedly succeeded.")
+    } catch (failure: McpDiagnosticException) {
+        failure
+    }
+
+private fun oauthResponseFailure(phase: String, document: JsonObject, secrets: List<String>): McpDiagnosticException {
+    val responseSecrets = OAuthResponseSecretFields.mapNotNull(document::stringOrNull).withUrlEncodings()
+    val diagnostic = listOf("error", "error_description").mapNotNull { field ->
+        document.stringOrNull(field)?.let { "$field=$it" }
+    }.joinToString("; ").ifEmpty { "OAuth response contained no error description." }
+    return McpDiagnosticException(redactMcpDiagnostic("$phase: $diagnostic", secrets + responseSecrets))
+}
+
+private fun JsonObject.stringOrNull(name: String): String? =
+    (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank)
+
+private fun JsonObject.requiredString(name: String): String =
+    stringOrNull(name)
+        ?: throw IllegalStateException("MCP OAuth metadata is missing or has an invalid '$name'.")
+
+private fun HttpResponse.oauthChallenge(phase: String, secrets: List<String>): OAuthChallenge? =
     headers
         .getAll(HttpHeaders.WWWAuthenticate)
         .orEmpty()
         .flatMap(String::splitAuthorizationChallenges)
         .firstNotNullOfOrNull { value ->
-            val parsed = runCatching { parseAuthorizationHeader(value) }.getOrNull()
-                as? HttpAuthHeader.Parameterized
+            val parsed = try {
+                parseAuthorizationHeader(value) as? HttpAuthHeader.Parameterized
+            } catch (failure: Exception) {
+                if (!value.substringBefore(' ').equals("Bearer", ignoreCase = true)) return@firstNotNullOfOrNull null
+                val context = redactMcpDiagnostic("$phase (HTTP ${status.value})", secrets)
+                // Header parsing failures may quote the raw challenge and its credentials.
+                throw McpDiagnosticException("$context: ${failure::class.simpleName}: malformed Bearer challenge.")
+            }
             parsed
                 ?.takeIf { header -> header.authScheme.equals("Bearer", ignoreCase = true) }
                 ?.parameters
@@ -735,6 +825,11 @@ private fun basicAuthorization(clientId: String, clientSecret: String): String {
 }
 
 private val OAuthJson = Json { ignoreUnknownKeys = true }
+private const val MaxOAuthResponseBytes = 64 * 1024
+private val OAuthJsonOffset = Regex("""\boffset \d+""")
+private val OAuthResponseSecretFields = listOf(
+    "access_token", "refresh_token", "id_token", "client_secret", "registration_access_token", "code", "code_verifier",
+)
 
 private val Whitespace = Regex("\\s+")
 private const val AuthorizationTokenPunctuation: String = "!#$%&'*+-.^_`|~"

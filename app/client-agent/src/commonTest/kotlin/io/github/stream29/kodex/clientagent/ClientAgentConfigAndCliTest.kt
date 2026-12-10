@@ -17,6 +17,42 @@ import kotlin.test.assertTrue
 class ClientAgentConfigAndCliTest {
 
     @Test
+    fun malformedAuthConfigIsNotOverwrittenOrEchoed(): Unit = runBlocking {
+        val directory = createTempTestDirectory("malformed-auth")
+        val auth = Path(directory, "auth.yml")
+        val secret = "existing-private-fixture-token"
+        val malformed = """
+            backend_url: https://example.test
+            client_token: $secret
+            daemon:
+              token: existing-daemon-token
+              environment_id: runner
+              display_name: Runner
+              max_frame_bytes: not-an-integer
+        """.trimIndent()
+        try {
+            SystemCoroutineFileSystem.writeString(auth, malformed)
+            val config = ClientAgentConfig("https://example.test", "new-daemon-token", EnvironmentId("runner"), "Runner")
+            val readFailure = assertFailsWith<IllegalArgumentException> { ClientAgentConfigStore.loadAuth(auth) }
+            val saveFailure = assertFailsWith<IllegalArgumentException> { ClientAgentConfigStore.save(auth, config) }
+            val mergeFailure = assertFailsWith<IllegalArgumentException> {
+                ClientAgentConfigStore.mergeClientAuth(malformed, config.backendUrl, "new-client-token", auth)
+            }
+            for (failure in listOf(readFailure, saveFailure, mergeFailure)) {
+                val diagnostic = failure.stackTraceToString()
+                assertTrue(auth.toString() in diagnostic, diagnostic)
+                assertTrue("max_frame_bytes" in diagnostic, diagnostic)
+                assertTrue("line " in diagnostic, diagnostic)
+                assertFalse(secret in diagnostic)
+                assertFalse("existing-daemon-token" in diagnostic)
+            }
+            assertEquals(malformed, SystemCoroutineFileSystem.readString(auth))
+        } finally {
+            deleteRecursively(directory)
+        }
+    }
+
+    @Test
     fun configYamlRoundTripPreservesFieldsAndRedactsSecretsInToString() = runBlocking {
         val tempDir = createTempTestDirectory("kodex-agent-config")
         val configFile = Path(tempDir, "nested/agent.yml")

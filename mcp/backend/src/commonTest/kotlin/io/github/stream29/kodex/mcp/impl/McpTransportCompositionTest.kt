@@ -3,6 +3,7 @@ package io.github.stream29.kodex.mcp.impl
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpSettings
@@ -31,7 +32,8 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotSame
-import kotlin.test.assertNull
+import kotlin.test.assertContains
+import kotlin.test.assertFalse
 import kotlin.time.Duration.Companion.seconds
 
 val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -42,7 +44,7 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
             override val coroutineContext: CoroutineContext = EmptyCoroutineContext
             override suspend fun start(command: ProcessCommand): ProcessSession {
                 captured.complete(command)
-                throw ProcessException("Cannot start with ${command.arguments.last()}")
+                throw ProcessException("Cannot start with ${command.arguments.last()}", IllegalStateException("OS denied startup"))
             }
             override fun close() {
                 closes++
@@ -54,7 +56,7 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
         val owner = Job()
         val configuration = McpServerConfiguration.Stdio(
             environmentId = "dev",
-            command = "SENTINEL=secret-value sentinel-stdio 'literal arg'",
+            command = "SENTINEL_TOKEN=secret-value sentinel-stdio 'literal arg'",
         )
         val settings = MutableStateFlow(transportSettings(configuration))
         val service = McpServiceImpl(
@@ -75,10 +77,15 @@ val mcpTransportCompositionTest by testSuite(compartment = { TestCompartment.Rea
                 withTimeout(5.seconds) { captured.await() },
             )
             val client = service.clients.value.getValue("sentinel")
-            assertIs<McpClientState.Failed>(
+            val failed = assertIs<McpClientState.Failed>(
                 withTimeout(5.seconds) { client.state.first { it is McpClientState.Failed } },
             )
-            assertNull(assertIs<McpClientImpl>(client).diagnosticCause(ProcessException(configuration.command)))
+            assertEquals(McpClientFailureReason.Transport, failed.reason)
+            val detail = checkNotNull(failed.diagnostic)
+            assertContains(detail, "ProcessException")
+            assertContains(detail, "sentinel-stdio")
+            assertContains(detail, "OS denied startup")
+            assertFalse("secret-value" in detail)
             settings.value = transportSettings(configuration.copy(environmentId = "other-dev"))
             val rebound = withTimeout(5.seconds) {
                 service.clients.first { it["sentinel"] != null && it["sentinel"] !== client }.getValue("sentinel")

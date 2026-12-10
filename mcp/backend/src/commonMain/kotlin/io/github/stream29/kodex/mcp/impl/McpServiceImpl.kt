@@ -11,6 +11,7 @@ import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.mcp.stdio.openMcpStdioTransport
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
 import io.github.stream29.kodex.mcp.streamablehttp.openMcpStreamableHttpTransport
@@ -242,8 +243,10 @@ public actual class McpServiceImpl internal constructor(
         }
 
         updateAuthentication(serverName, McpAuthenticationState.Refreshing)
+        var refreshedCredentials: McpOAuthConfiguration.Initialized? = null
         return try {
             val refreshed = refresher.refresh(initialized)
+            refreshedCredentials = refreshed
             val persisted = store.update { configurations ->
                 val latest = configurations[serverName]
                     as? McpServerConfiguration.StreamableHttp
@@ -267,11 +270,16 @@ public actual class McpServiceImpl internal constructor(
             updateAuthentication(serverName, McpAuthenticationState.Authorized)
             throw cancellation
         } catch (failure: Throwable) {
+            val secrets = current.diagnosticSecrets() + listOfNotNull(
+                refreshedCredentials?.accessToken?.value,
+                refreshedCredentials?.refreshToken?.value,
+            ).withUrlEncodings()
+            val diagnostic = failure.asMcpDiagnosticException("Token refresh failed", secrets)
             updateAuthentication(
                 serverName,
-                McpAuthenticationState.Failed("Token refresh failed."),
+                McpAuthenticationState.Failed(checkNotNull(diagnostic.message)),
             )
-            throw failure
+            throw diagnostic
         }
     }
 
@@ -364,7 +372,7 @@ private sealed interface McpConnectionIdentity {
         val environmentId: String,
         val command: String,
     ) : McpConnectionIdentity {
-        override fun toString(): String = "Stdio(environmentId=$environmentId, command=<redacted>)"
+        override fun toString(): String = "Stdio(environmentId=$environmentId, command=${redactMcpDiagnostic(command)})"
     }
 
     data class OAuth(

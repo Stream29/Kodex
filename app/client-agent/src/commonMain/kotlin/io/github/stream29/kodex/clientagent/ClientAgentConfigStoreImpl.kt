@@ -2,10 +2,18 @@
 
 package io.github.stream29.kodex.clientagent
 
+import com.charleskorn.kaml.DuplicateKeyException
+import com.charleskorn.kaml.IncorrectTypeException
+import com.charleskorn.kaml.InvalidPropertyValueException
+import com.charleskorn.kaml.MalformedYamlException
+import com.charleskorn.kaml.MissingRequiredPropertyException
 import com.charleskorn.kaml.PolymorphismStyle
 import com.charleskorn.kaml.SingleLineStringStyle
 import com.charleskorn.kaml.Yaml
 import com.charleskorn.kaml.YamlConfiguration
+import com.charleskorn.kaml.YamlException
+import com.charleskorn.kaml.YamlPathSegment
+import com.charleskorn.kaml.YamlScalarFormatException
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxConcurrentCalls
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
@@ -23,6 +31,7 @@ import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 
 public actual fun defaultKodexAuthFile(
     env: ((String) -> String?)?,
@@ -55,7 +64,16 @@ public actual object ClientAgentConfigStore {
 
     public actual fun decodeAuth(yamlText: String, sourcePath: Path?): KodexAuthSnapshot {
         if (yamlText.isBlank()) return KodexAuthSnapshot()
-        val parsed = KodexAuthYaml.decodeFromString(KodexAuthYamlFile.serializer(), yamlText)
+        val parsed = try {
+            KodexAuthYaml.decodeFromString(KodexAuthYamlFile.serializer(), yamlText)
+        } catch (failure: SerializationException) {
+            val cause = (failure as? YamlException)?.safeAuthYamlCause()
+                ?: IllegalArgumentException("${failure::class.simpleName}: invalid authentication YAML")
+            throw IllegalArgumentException(
+                "Could not decode authentication YAML${sourcePath?.let { " in $it" }.orEmpty()}: ${cause.message}",
+                cause,
+            )
+        }
         val rawUrl = parsed.backendUrl?.trim()?.takeIf(String::isNotEmpty)
         val rawClientToken = parsed.clientToken?.trim()?.takeIf(String::isNotEmpty)
             ?.also(::validateAuthTokenValue)
@@ -114,11 +132,9 @@ public actual object ClientAgentConfigStore {
         val cleanUrl = backendUrl.trim()
         require(cleanUrl.isNotEmpty()) { "Backend URL must not be blank." }
         val cleanToken = validateAuthTokenValue(clientToken)
-        val existing = existingYaml?.takeIf(String::isNotBlank)?.let {
-            runCatching { decodeAuth(it, sourcePath) }.getOrNull()
-        }
+        val existing = existingYaml?.let { decodeAuth(it, sourcePath) }
         val preservedDaemon = existing?.daemon?.takeIf { daemon ->
-            sameNormalizedEndpoint(daemon.backendUrl, cleanUrl)
+            sameNormalizedEndpoint(daemon.backendUrl, cleanUrl, sourcePath)
         }
         return encodeAuth(
             KodexAuthSnapshot(
@@ -165,14 +181,10 @@ public actual object ClientAgentConfigStore {
         config: ClientAgentConfig,
         fileSystem: CoroutineFileSystem,
     ) {
-        val existing = if (fileSystem.exists(path)) {
-            runCatching { decodeAuth(fileSystem.readString(path), path) }.getOrNull()
-        } else {
-            null
-        }
+        val existing = loadAuthFromFileSystem(path, fileSystem)
         val preservedClientToken = existing?.clientToken?.takeIf {
             val existingUrl = existing.backendUrl
-            existingUrl != null && sameNormalizedEndpoint(existingUrl, config.backendUrl)
+            existingUrl != null && sameNormalizedEndpoint(existingUrl, config.backendUrl, path)
         }
         val contents = encodeAuth(
             KodexAuthSnapshot(
@@ -211,10 +223,39 @@ private fun validateAuthTokenValue(raw: String): String {
     return trimmed
 }
 
-private fun sameNormalizedEndpoint(firstUrl: String, secondUrl: String): Boolean {
-    val first = runCatching { parseNormalizedBackendEndpoint(firstUrl, stripAgentConnectSuffix = true).httpBaseUrl }.getOrNull()
-    val second = runCatching { parseNormalizedBackendEndpoint(secondUrl, stripAgentConnectSuffix = true).httpBaseUrl }.getOrNull()
-    return first != null && first == second
+private fun sameNormalizedEndpoint(firstUrl: String, secondUrl: String, sourcePath: Path?): Boolean =
+    normalizeAuthEndpoint(firstUrl, sourcePath) == normalizeAuthEndpoint(secondUrl, sourcePath)
+
+private fun normalizeAuthEndpoint(url: String, sourcePath: Path?): String = try {
+    parseNormalizedBackendEndpoint(url, stripAgentConnectSuffix = true).httpBaseUrl
+} catch (failure: IllegalArgumentException) {
+    // A malformed authority/port can contain unrecognized credential material.
+    // Keep the validator's reason, not the input fragment it quotes.
+    val reason = failure.message?.substringBefore(" '") ?: "Invalid endpoint"
+    throw IllegalArgumentException("Invalid backend_url${sourcePath?.let { " in $it" }.orEmpty()}: $reason")
+}
+
+private val AuthYamlFields by lazy { diagnosticFieldNames(KodexAuthYamlFile.serializer().descriptor) }
+
+private fun YamlException.safeAuthYamlCause(): Throwable {
+    fun String.asField() = takeIf { it in AuthYamlFields } ?: "<unknown field>"
+    val fieldPath = path.segments.filterIsInstance<YamlPathSegment.MapElementKey>()
+        .joinToString(".") { it.key.asField() }.ifEmpty { "<root>" }
+    val reason = when (this) {
+        is MissingRequiredPropertyException -> "missing required field '${propertyName.asField()}'"
+        is DuplicateKeyException -> "duplicate key '${key.asField()}' (first declared at line ${originalLocation.line})"
+        is YamlScalarFormatException, is InvalidPropertyValueException -> when (fieldPath.substringAfterLast('.')) {
+            "reconnect_delay_millis", "max_frame_bytes", "max_concurrent_calls" -> "expected an integer in range"
+            "allow_insecure_loopback" -> "expected a boolean"
+            "os_platform" -> "expected a supported OS platform"
+            else -> "invalid scalar value"
+        }
+        is IncorrectTypeException -> "unexpected YAML node type for this field"
+        is MalformedYamlException -> "invalid YAML syntax"
+        else -> "invalid YAML value"
+    }
+    // Kaml/SnakeYAML exception messages and causes can embed full source lines or scalar values.
+    return IllegalArgumentException("${this::class.simpleName} at $fieldPath (line $line, column $column): $reason")
 }
 
 private fun ClientAgentConfig.toYamlSection(): DaemonAuthYamlSection = DaemonAuthYamlSection(

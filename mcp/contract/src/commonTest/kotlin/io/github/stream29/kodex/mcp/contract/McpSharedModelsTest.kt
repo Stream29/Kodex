@@ -4,6 +4,10 @@ import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertIs
+import kotlin.test.assertContains
+import kotlin.test.assertFalse
 
 val mcpSharedModelsTest by testSuite {
     val http = McpManagedServerState(
@@ -32,6 +36,26 @@ val mcpSharedModelsTest by testSuite {
         states.forEach { assertEquals(it, Json.decodeFromString<McpManagedServerState>(Json.encodeToString(it))) }
         assertFailsWith<IllegalArgumentException> { stdio.copy(stdioEnvironmentId = null) }
         assertFailsWith<IllegalArgumentException> { http.copy(stdioEnvironmentId = "dev") }
+    }
+
+    test("connection diagnostic round trips and pre-diagnostic payloads still decode") {
+        val detailed: McpClientState = McpClientState.Failed(McpClientFailureReason.Transport, "Executable not found")
+        assertEquals(detailed, Json.decodeFromString<McpClientState>(Json.encodeToString(detailed)))
+        val legacy = Json.encodeToString<McpClientState>(McpClientState.Failed(McpClientFailureReason.Transport))
+        assertNull(assertIs<McpClientState.Failed>(Json.decodeFromString<McpClientState>(legacy)).diagnostic)
+    }
+
+    test("process tail retains split UTF-8 and withholds an echoed configured credential") {
+        val tail = McpDiagnosticTail(maxBytes = 48)
+        val secret = "fixture-secret"
+        val text = ("x".repeat(100) + "\nCould not open ß: $secret").encodeToByteArray()
+        val split = text.indexOf(0xc3.toByte()) + 1
+        tail.append(text.copyOfRange(0, split))
+        tail.append(text.copyOfRange(split, text.size))
+        val rendered = checkNotNull(tail.render(listOf(secret)))
+        assertContains(rendered, "[earlier output omitted]")
+        assertContains(rendered, "Could not open ß: <redacted>")
+        assertFalse(secret in rendered)
     }
 
     test("shared managed state round trips authentication and connection states") {

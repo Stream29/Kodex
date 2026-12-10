@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -12,6 +13,8 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
+import io.github.stream29.kodex.mcp.contract.mcpCommandDiagnosticSecrets
 import io.github.stream29.kodex.mcp.impl.McpServiceImpl
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
@@ -30,6 +33,8 @@ import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
+
+private val StdioMcpHostLogger = KotlinLogging.logger {}
 
 /** Persists hosted stdio MCP servers across WebSocket reconnects for the daemon's lifetime. */
 internal class ClientAgentStdioMcpHost(
@@ -61,9 +66,16 @@ internal class ClientAgentStdioMcpHost(
                     activeSession.value === session &&
                     applied.value === config
                 ) {
-                    session.sendState(push)
-                    lastSentSyncNonce = config.syncNonce
-                    lastPush = push
+                    try {
+                        session.sendState(push)
+                        lastSentSyncNonce = config.syncNonce
+                        lastPush = push
+                    } catch (failure: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        StdioMcpHostLogger.warn {
+                            "Failed sending MCP stdio state for revision ${config.revision}: ${formatMcpDiagnostic(failure)}"
+                        }
+                    }
                 }
             }
         }
@@ -168,15 +180,15 @@ internal class ClientAgentStdioMcpHost(
         init {
             scope.launch {
                 val configuration = try {
-                    require(name.isNotBlank())
+                    require(name.isNotBlank()) { "MCP server name must not be blank." }
                     McpServerConfiguration.Stdio(
                         command = spec.command,
                         environmentId = environmentId.value,
                     )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
-                    publish(state.value.copy(state = McpClientState.Failed(McpClientFailureReason.Transport)))
+                } catch (failure: Exception) {
+                    reportFailure(name, failure)
                     return@launch
                 }
                 val settings = MutableStateFlow<McpSettings>(SessionMcpSettings(mapOf(name to configuration)))
@@ -212,11 +224,22 @@ internal class ClientAgentStdioMcpHost(
                             }
                         }
                     }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    reportFailure(name, failure)
                 } finally {
                     service.value = null
                     settings.value = SessionMcpSettings(emptyMap())
                 }
             }
+        }
+
+        private fun reportFailure(name: String, failure: Exception) {
+            val detail = "Failed hosting MCP server '$name' ($spec): " +
+                formatMcpDiagnostic(failure, mcpCommandDiagnosticSecrets(spec.command))
+            StdioMcpHostLogger.warn { detail }
+            publish(state.value.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, detail)))
         }
 
         private fun publish(status: RemoteStdioMcpState) {

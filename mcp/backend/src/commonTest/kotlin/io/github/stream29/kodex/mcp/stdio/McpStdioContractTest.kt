@@ -3,6 +3,9 @@ package io.github.stream29.kodex.mcp.stdio
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
+import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.impl.McpClientOwner
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.processclient.ProcessClient
@@ -21,8 +24,10 @@ import kotlinx.io.readByteArray
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -72,6 +77,54 @@ val mcpStdioContractTest by testSuite(compartment = { TestCompartment.RealTime }
             client.openMcpStdioTransport(McpServerConfiguration.Stdio("sentinel", "dev"))
         }
         assertSame(failure, observed)
+    }
+
+    test("child exit during initialization keeps a bounded credential-safe stderr tail and exit status") {
+        val drained = CompletableDeferred<Unit>()
+        val stderrBytes = Buffer().apply {
+            write(("discarded-head\n" + "x".repeat(9_000) + "\nstartup failed: fixture-private-value\n").encodeToByteArray())
+        }
+        val session = object : ProcessSession by RecordingRawSession() {
+            override val exitCode: Deferred<Int> = CompletableDeferred(42)
+            override val stderr = object : CoroutineRawSource {
+                override suspend fun readAtMostTo(sink: Buffer, byteCount: Long): Long =
+                    stderrBytes.readAtMostTo(sink, byteCount).also { if (it == -1L) drained.complete(Unit) }
+                override suspend fun close(): Unit = Unit
+            }
+            override val stdout = object : CoroutineRawSource {
+                override suspend fun readAtMostTo(sink: Buffer, byteCount: Long): Long {
+                    drained.await()
+                    return -1
+                }
+                override suspend fun close(): Unit = Unit
+            }
+        }
+        val clientScope = CoroutineScope(currentCoroutineContext())
+        val processClient = object : ProcessClient, CoroutineScope by clientScope {
+            override suspend fun start(command: ProcessCommand): ProcessSession = session
+            override fun close(): Unit = Unit
+        }
+        val configuration = McpServerConfiguration.Stdio("MCP_TOKEN=fixture-private-value example-mcp", "dev")
+        val owner = McpClientOwner(
+            scope = clientScope,
+            serverName = "fixture",
+            initialConfiguration = configuration,
+            openTransport = { processClient.openMcpStdioTransport(configuration) },
+            publishCatalog = { _, _ -> error("Startup did not complete") },
+        )
+        try {
+            withTimeout(5.seconds) { owner.reconnect() }
+            val failed = assertIs<McpClientState.Failed>(owner.state.value)
+            assertEquals(McpClientFailureReason.Initialization, failed.reason)
+            val detail = checkNotNull(failed.diagnostic)
+            assertContains(detail, "Process exit code: 42")
+            assertContains(detail, "earlier output omitted")
+            assertContains(detail, "startup failed: <redacted>")
+            assertFalse("discarded-head" in detail)
+            assertFalse("fixture-private-value" in detail)
+        } finally {
+            owner.close()
+        }
     }
 
     test("transport construction failure closes the already acquired raw session") {

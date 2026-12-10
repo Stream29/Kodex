@@ -11,6 +11,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.Headers
 import io.ktor.http.headersOf
 import kotlinx.coroutines.CompletableDeferred
@@ -28,6 +29,44 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ClientAgentAutoUpdaterTest {
+
+    @Test
+    fun distinguishesQuietManifestStatusesAndReportsSafeFailureDetails(): Unit = runBlocking {
+        val cacheDir = createTempTestDirectory("daemon-update-diagnostics")
+        val secret = "fixture-launcher-secret"
+        val diagnostics = mutableListOf<String>()
+        var responseIndex = 0
+        try {
+            HttpClient(MockEngine {
+                when (++responseIndex) {
+                    1 -> respond("", HttpStatusCode.NotModified)
+                    2 -> respond("", HttpStatusCode.NotFound)
+                    3 -> respond("proxy unavailable", HttpStatusCode.ServiceUnavailable)
+                    4 -> respond("a".repeat(65_537))
+                    5 -> respond("""{"schema_version":{}}""")
+                    6 -> throw IllegalStateException("DNS lookup failed for example.test")
+                    else -> respond(autoUpdateTestManifest(TestNextSha256))
+                }
+            }).use { http ->
+                val updater = assertNotNull(ClientAgentAutoUpdater.create(
+                    "https://example.test", http, autoUpdateTestEnv(cacheDir)::get,
+                    runLauncher = { LauncherUpdateResult(2, "", "permission denied: /fixture/core\nAPI_KEY=$secret") },
+                    reportFailure = { diagnostics += it },
+                ))
+                repeat(2) { assertFalse(updater.checkAndStageUpgrade()) }
+                assertTrue(diagnostics.isEmpty())
+                repeat(5) { assertFalse(updater.checkAndStageUpgrade()) }
+            }
+            assertEquals(5, diagnostics.size, diagnostics.toString())
+            for ((index, expected) in listOf("503", "65536-byte", "offset", "DNS lookup failed", "permission denied").withIndex()) {
+                assertTrue(expected in diagnostics[index], diagnostics[index])
+            }
+            assertTrue("exited 2" in diagnostics.last())
+            assertTrue(diagnostics.none { secret in it })
+        } finally {
+            deleteRecursively(cacheDir)
+        }
+    }
     @Test
     fun requiresLauncherIdentityAndHonorsOptOut() {
         HttpClient(MockEngine { error("A disabled updater must not query the manifest") }).use { http ->

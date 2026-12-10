@@ -10,10 +10,31 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class ClientAgentContextScannerSymlinkTest {
+
+    @Test
+    fun invalidInstructionEncodingReportsFileAndCause(): Unit = runBlocking {
+        val directory = createTempTestDirectory("context-invalid-encoding")
+        try {
+            val path = Path(directory, "AGENTS.md")
+            SystemCoroutineFileSystem.writeBytes(path, byteArrayOf(0xFF.toByte()))
+            val scanner = ClientAgentContextScanner(
+                ClientAgentPathResolver(currentOsPlatform(), SystemCoroutineFileSystem),
+                userContextRoots = emptyList(),
+            )
+            val failure = assertFailsWith<IllegalStateException> { scanner.scanEnvironmentContext(directory.toString()) }
+            assertTrue("decode UTF-8" in failure.message.orEmpty())
+            assertTrue("AGENTS.md" in failure.message.orEmpty())
+            assertNotNull(failure.cause)
+        } finally {
+            deleteRecursively(directory)
+        }
+    }
 
     @Test
     fun symlinkedSkillsInstructionsAndLoopsAreTrustedAndBounded(): Unit = runBlocking {

@@ -61,6 +61,14 @@ public data class McpManagedServerState(
             "MCP header names must be unique and sorted."
         }
     }
+
+    override fun toString(): String = redactMcpDiagnostic(
+        "McpManagedServerState(serverName=$serverName, transport=$transport, enabled=$enabled, " +
+            "authentication=$authentication, connection=$connection, toolCount=$toolCount, headerNames=$headerNames, " +
+            "oauth=$oauth, streamableHttpUrl=$streamableHttpUrl, description=$description, " +
+            "stdioEnvironmentId=$stdioEnvironmentId, stdioCommand=$stdioCommand)",
+        stdioCommand?.let(::mcpCommandDiagnosticSecrets).orEmpty(),
+    )
 }
 
 /** Credential-free OAuth identity used by Settings editors and status rows. */
@@ -83,7 +91,9 @@ public sealed interface McpSecretDraft {
     /** Replaces the value with the supplied secret. */
     public data class Replace(
         public val value: String,
-    ) : McpSecretDraft
+    ) : McpSecretDraft {
+        override fun toString(): String = "Replace(<redacted>)"
+    }
 }
 
 /** Editable Streamable HTTP server input. */
@@ -102,7 +112,7 @@ public data class McpStdioDraft(
         validateStdioShellCommand(command)
     }
 
-    override fun toString(): String = "McpStdioDraft(command=<redacted>, environmentId=$environmentId)"
+    override fun toString(): String = "McpStdioDraft(command=${redactMcpDiagnostic(command)}, environmentId=$environmentId)"
 }
 
 /** OAuth client input; [clientSecret] follows preserve-or-replace edit semantics. */

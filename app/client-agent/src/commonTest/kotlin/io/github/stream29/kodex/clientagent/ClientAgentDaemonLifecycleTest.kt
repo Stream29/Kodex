@@ -12,6 +12,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.ktor.websocket.CloseReason
+import io.ktor.websocket.close
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -24,12 +26,58 @@ import kotlin.io.encoding.Base64
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class ClientAgentDaemonLifecycleTest {
+
+    @Test
+    fun malformedControlFrameReportsTypeAndFieldWithoutCommandCredentials() {
+        val secret = "private-fixture-password"
+        val failure = assertFailsWith<IllegalStateException> {
+            decodeDaemonControlFrame(
+                """{"frame_type":"mcp_stdio_config_sync","generation":1,"servers":{"test":{"command":"PASSWORD=$secret tool"}}}""",
+            )
+        }
+        val diagnostic = failure.stackTraceToString()
+        assertTrue("mcp_stdio_config_sync" in diagnostic, diagnostic)
+        assertTrue("revision" in diagnostic, diagnostic)
+        assertNotNull(failure.cause)
+        assertFalse(secret in diagnostic)
+    }
+
+    @Test
+    fun reconnectReasonPreservesPeerCloseStatusAndRedactsToken(): Unit = runBlocking {
+        MockBackendWsServer().use { server ->
+            val envId = EnvironmentId("env-peer-close")
+            val token = "test-daemon-token"
+            val daemon = ClientAgentDaemon(
+                ClientAgentConfig(
+                    backendUrl = server.start(),
+                    token = token,
+                    environmentId = envId,
+                    displayName = "Peer close",
+                    allowInsecureLoopback = true,
+                    reconnectDelayMillis = 30_000L,
+                ),
+            )
+            try {
+                daemon.start()
+                val session = server.awaitConnection(envId).session
+                session.close(CloseReason(CloseReason.Codes.INTERNAL_ERROR, "peer storage unavailable (Bearer $token)"))
+                val state = withTimeout(5_000L) { daemon.state.first { it is ClientAgentSessionState.Reconnecting } }
+                val reason = assertIs<ClientAgentSessionState.Reconnecting>(state).reason
+                assertTrue("1011" in reason, reason)
+                assertTrue("peer storage unavailable" in reason, reason)
+                assertFalse(token in reason)
+            } finally {
+                daemon.shutdown("test-finished")
+            }
+        }
+    }
 
     @Test
     fun handshakeHeartbeatAndGracefulDrainingWorkOverLiveWebSocket(): Unit = runBlocking {

@@ -108,6 +108,51 @@ val cloudDeviceLoginTest by testSuite(compartment = { TestCompartment.RealTime }
             assertFalse(failure.message.orEmpty().contains(IssuedToken))
         }
     }
+
+    test("reports network cause chains without echoing the password or serialized body") {
+        val password = "fixture password"
+        HttpClient(MockEngine {
+            throw IllegalStateException(
+                "TLS handshake failed for backend.test\n{\"password\":\"$password\"}",
+                IllegalArgumentException("certificate has expired"),
+            )
+        }).use { client ->
+            val failure = assertFailsWith<IllegalStateException> {
+                CloudDeviceLoginTransport(Backend, client).password("admin", password, FrontendTarget)
+            }
+            val diagnostic = failure.stackTraceToString()
+            assertTrue("cli/login/password" in diagnostic)
+            assertTrue("TLS handshake failed for backend.test" in diagnostic)
+            assertTrue("certificate has expired" in diagnostic)
+            assertFalse(password in diagnostic)
+            assertFalse("{\"password\"" in diagnostic)
+        }
+    }
+
+    test("reports structured HTTP and parse errors but never a response credential") {
+        var attempt = 0
+        HttpClient(MockEngine {
+            if (++attempt == 1) {
+                respond(
+                    """{"error":"service_unavailable","error_description":"credential store is offline (token=$IssuedToken)","token":"$IssuedToken"}""",
+                    HttpStatusCode.ServiceUnavailable,
+                )
+            } else {
+                respond("""{"token":"$IssuedToken","record":{}}""", HttpStatusCode.Created)
+            }
+        }).use { client ->
+            val transport = CloudDeviceLoginTransport(Backend, client)
+            val rejected = assertFailsWith<IllegalStateException> { transport.password("admin", "fixture", FrontendTarget) }
+            assertTrue("HTTP 503" in rejected.message.orEmpty())
+            assertTrue("credential store is offline" in rejected.message.orEmpty())
+            assertFalse(IssuedToken in rejected.stackTraceToString())
+
+            val malformed = assertFailsWith<IllegalStateException> { transport.password("admin", "fixture", FrontendTarget) }
+            assertTrue("HTTP 201" in malformed.message.orEmpty())
+            assertTrue("role" in malformed.message.orEmpty())
+            assertFalse(IssuedToken in malformed.stackTraceToString())
+        }
+    }
 }
 
 private fun startReply(uri: String): String =

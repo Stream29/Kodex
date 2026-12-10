@@ -173,10 +173,10 @@ val mcpServiceImplIoTest by testSuite(
             fixture.available.value = false
             val unavailable = originalTool.call(buildJsonObject { put("name", "Ada") })
 
-            assertEquals(
-                McpClientState.Failed(McpClientFailureReason.ConnectionLost),
-                originalClient.state.value,
-            )
+            val failed = originalClient.state.value as McpClientState.Failed
+            assertEquals(McpClientFailureReason.ConnectionLost, failed.reason)
+            assertTrue(checkNotNull(failed.diagnostic).contains("HTTP 503"))
+            assertTrue(unavailable.content.toString().contains("provider maintenance window"))
             assertSame(originalClient, service.clients.value.getValue("alpha"))
             assertSame(originalTool, originalClient.listTools().single())
             assertEquals(true, unavailable.isError)
@@ -225,7 +225,7 @@ val mcpServiceImplIoTest by testSuite(
         val service = CoroutineScope(currentCoroutineContext()).McpServiceImpl(
             settings = store.settings,
             configurationStore = store,
-            tokenRefresher = { error("refresh rejected") },
+            tokenRefresher = { error("refresh rejected: old-access-token") },
         )
         try {
             val oauthClient = withTimeout(10.seconds) {
@@ -239,10 +239,9 @@ val mcpServiceImplIoTest by testSuite(
             fixture.expectedAuthorization.value = "Bearer rotated"
             val failedCall = oauthClient.listTools().single().call(buildJsonObject { put("name", "Ada") })
             assertEquals(true, failedCall.isError)
-            assertEquals(
-                McpAuthenticationState.Failed("Token refresh failed."),
-                service.authentication.value["oauth"],
-            )
+            val failed = service.authentication.value["oauth"] as McpAuthenticationState.Failed
+            assertTrue("refresh rejected" in failed.message)
+            assertTrue("old-access-token" !in failed.message)
 
             fixture.expectedAuthorization.value = null
             store.update { current ->
@@ -257,7 +256,7 @@ val mcpServiceImplIoTest by testSuite(
                 betaClient.state.first { state -> state == McpClientState.Healthy }
             }
             assertEquals(
-                McpAuthenticationState.Failed("Token refresh failed."),
+                failed,
                 service.authentication.value["oauth"],
             )
             assertEquals(
@@ -443,7 +442,7 @@ private class McpServiceHttpFixture {
         routing {
             post("/mcp/{server}") {
                 if (!available.value) {
-                    call.respond(HttpStatusCode.ServiceUnavailable)
+                    call.respondText("provider maintenance window", status = HttpStatusCode.ServiceUnavailable)
                     return@post
                 }
                 expectedAuthorization.value?.let { expected ->

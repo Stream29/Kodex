@@ -41,7 +41,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -56,6 +55,14 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.MissingFieldException
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.StructureKind
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonDecodingException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.time.TimeSource
@@ -151,12 +158,12 @@ public actual class ClientAgentDaemon internal constructor(
     }
 
     private suspend fun finalizeResources() {
-        runCatching { executor.cleanupDisconnected() }
+        diagnoseCleanup("clean up disconnected executor") { executor.cleanupDisconnected() }
         if (ownsExecutor) {
-            runCatching { executor.close() }
+            diagnoseCleanup("close executor") { executor.close() }
         }
         if (ownsHttpClient) {
-            runCatching { httpClient.close() }
+            diagnoseCleanup("close HTTP client") { httpClient.close() }
         }
         mutableState.value = ClientAgentSessionState.Closed
         daemonScope.cancel()
@@ -175,18 +182,18 @@ public actual class ClientAgentDaemon internal constructor(
                 mutableState.value = ClientAgentSessionState.Connecting
                 var reconnectReason: String? = null
                 val terminalRejection = try {
-                    runSingleSession()
+                    reconnectReason = runSingleSession()
                     null
                 } catch (rejected: HandshakeTerminalRejection) {
                     ClientAgentSessionState.Rejected(rejected.code, rejected.reason)
                 } catch (cancelled: CancellationException) {
                     currentCoroutineContext().ensureActive()
-                    reconnectReason = cancelled.message ?: "Session interrupted"
+                    reconnectReason = cancelled.safeClientAgentCause(listOf(config.token))
                     null
                 } catch (failure: Exception) {
                     classifyHttpUpgradeRejection(failure) ?: run {
-                        reconnectReason = failure.message ?: failure::class.simpleName ?: "Connection error"
-                        DaemonLogger.warn(failure) {
+                        reconnectReason = failure.safeClientAgentCause(listOf(config.token))
+                        DaemonLogger.warn {
                             "ClientAgentDaemon (${config.environmentId}) connection error: $reconnectReason"
                         }
                         null
@@ -211,15 +218,15 @@ public actual class ClientAgentDaemon internal constructor(
             }
         } finally {
             withContext(NonCancellable) {
-                runCatching { stdioMcpHost?.releaseConfigurationAndJoin() }
+                diagnoseCleanup("release stdio MCP configuration") { stdioMcpHost?.releaseConfigurationAndJoin() }
                 stdioMcpHost = null
-                runCatching { acpHost?.shutdownAndJoin() }
+                diagnoseCleanup("shut down ACP host") { acpHost?.shutdownAndJoin() }
                 acpHost = null
             }
         }
     }
 
-    private suspend fun runSingleSession() {
+    private suspend fun runSingleSession(): String {
         val defaultExecutor = executor as? DefaultClientAgentExecutor
         val socket = withTimeout(ConnectTimeoutMillis) {
             httpClient.webSocketSession(wsUrl) {
@@ -231,11 +238,29 @@ public actual class ClientAgentDaemon internal constructor(
             }
         }
         val sendMutex = Mutex()
+        val sendFailure = MutableStateFlow<IllegalStateException?>(null)
 
         suspend fun sendFrame(frame: EnvironmentControlFrame) {
-            val encoded = EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), frame)
-            sendMutex.withLock {
-                socket.send(Frame.Text(encoded))
+            try {
+                val encoded = EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), frame)
+                sendMutex.withLock { socket.send(Frame.Text(encoded)) }
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                throw IllegalStateException("Could not send ${frame.diagnosticContext()}", cancelled)
+            } catch (failure: Exception) {
+                throw IllegalStateException("Could not send ${frame.diagnosticContext()}", failure)
+            }
+        }
+
+        suspend fun sendPush(frame: EnvironmentControlFrame) {
+            try {
+                sendFrame(frame)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: IllegalStateException) {
+                DaemonLogger.warn { failure.safeClientAgentCause(listOf(config.token)) }
+                sendFailure.compareAndSet(null, failure)
+                socket.cancel(CancellationException("Control frame send failed", failure))
             }
         }
 
@@ -281,32 +306,12 @@ public actual class ClientAgentDaemon internal constructor(
             activeGeneration = welcome.connectionGeneration
             mcpHost = defaultExecutor?.let { exec ->
                 (stdioMcpHost ?: exec.createStdioMcpHost(daemonScope, config.environmentId).also { stdioMcpHost = it }).also { host ->
-                    host.attachSession(welcome.connectionGeneration) { push ->
-                        try {
-                            sendFrame(push)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: ClosedSendChannelException) {
-                            // The WebSocket receive loop owns teardown.
-                        } catch (_: Exception) {
-                            socket.cancel(CancellationException("Could not send stdio MCP state"))
-                        }
-                    }
+                    host.attachSession(welcome.connectionGeneration, ::sendPush)
                 }
             }
             if (defaultExecutor != null) {
                 currentAcpHost = (acpHost ?: ClientAgentAcpHost(daemonScope).also { acpHost = it }).also { host ->
-                    host.attachSession(welcome.connectionGeneration) { frame ->
-                        try {
-                            sendFrame(frame)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: ClosedSendChannelException) {
-                            // The WebSocket receive loop owns teardown.
-                        } catch (_: Exception) {
-                            socket.cancel(CancellationException("Could not send ACP bridge frame"))
-                        }
-                    }
+                    host.attachSession(welcome.connectionGeneration, ::sendPush)
                 }
             }
             // Fresh per-Welcome connection-scoped activeJobs + bounded recentCompletedIds (KX-R1-H7).
@@ -335,7 +340,7 @@ public actual class ClientAgentDaemon internal constructor(
             callsScope.launch {
                 while (true) {
                     delay(heartbeatInterval)
-                    sendFrame(
+                    sendPush(
                         EnvironmentControlFrame.Heartbeat(
                             generation = welcome.connectionGeneration,
                             timestampEpochMillis = Clock.System.now().toEpochMilliseconds(),
@@ -352,7 +357,9 @@ public actual class ClientAgentDaemon internal constructor(
                         DaemonLogger.warn {
                             "ClientAgentDaemon (${config.environmentId}) peer silent > ${deadTimeout}ms; reconnecting"
                         }
-                        socket.close(CloseReason(CloseReason.Codes.GOING_AWAY, "Heartbeat timeout"))
+                        diagnoseCleanup("close WebSocket after heartbeat timeout") {
+                            socket.close(CloseReason(CloseReason.Codes.GOING_AWAY, "Heartbeat timeout"))
+                        }
                         return@launch
                     }
                 }
@@ -360,29 +367,26 @@ public actual class ClientAgentDaemon internal constructor(
 
             callsScope.launch {
                 executor.terminalOutputPushes.collect { push ->
-                    runCatching {
-                        sendFrame(push.copy(generation = welcome.connectionGeneration))
-                    }
+                    sendPush(push.copy(generation = welcome.connectionGeneration))
                 }
             }
 
             callsScope.launch {
                 executor.terminalExitPushes.collect { push ->
-                    runCatching {
-                        sendFrame(push.copy(generation = welcome.connectionGeneration))
-                    }
+                    sendPush(push.copy(generation = welcome.connectionGeneration))
                 }
             }
 
             for (rawFrame in socket.incoming) {
                 if (rawFrame !is Frame.Text) continue
                 lastPeerActivity = TimeSource.Monotonic.markNow()
-                val text = rawFrame.readText()
                 val decoded = try {
-                    EnvironmentControlJson.decodeFromString(EnvironmentControlFrame.serializer(), text)
-                } catch (_: Exception) {
-                    // Serialization errors can quote portions of a config frame containing credentials.
-                    DaemonLogger.warn { "Ignoring malformed control frame on ${config.environmentId}" }
+                    decodeDaemonControlFrame(rawFrame.readText())
+                } catch (failure: Exception) {
+                    DaemonLogger.warn {
+                        "Ignoring malformed control frame on ${config.environmentId}: " +
+                            failure.safeClientAgentCause(listOf(config.token))
+                    }
                     continue
                 }
 
@@ -395,7 +399,7 @@ public actual class ClientAgentDaemon internal constructor(
                             callsScope = callsScope,
                             registry = registry,
                             mcpHost = mcpHost,
-                            sendFrame = ::sendFrame,
+                            sendFrame = ::sendPush,
                         )
                     }
                     is EnvironmentControlFrame.CancelCall -> {
@@ -406,14 +410,17 @@ public actual class ClientAgentDaemon internal constructor(
                         )
                     }
                     is EnvironmentControlFrame.HandshakeRejected -> {
-                        throw HandshakeTerminalRejection(decoded.code, decoded.message)
+                        throw HandshakeTerminalRejection(decoded.code, decoded.message.redactClientAgentCredentials(listOf(config.token)))
                     }
                     is EnvironmentControlFrame.McpStdioConfigSync -> mcpHost?.apply(decoded)
                     is EnvironmentControlFrame.AcpBridgeOpen -> currentAcpHost?.handleOpen(decoded)
                     is EnvironmentControlFrame.AcpBridgeClose -> currentAcpHost?.handleClose(decoded)
                     is EnvironmentControlFrame.AcpStreamChunk -> currentAcpHost?.handleChunk(decoded)
                     is EnvironmentControlFrame.AgentDraining -> {
-                        if (decoded.generation == welcome.connectionGeneration) break
+                        if (decoded.generation == welcome.connectionGeneration) {
+                            val reason = decoded.reason?.redactClientAgentCredentials(listOf(config.token))
+                            return if (reason.isNullOrBlank()) "Backend draining" else "Backend draining: $reason"
+                        }
                     }
                     is EnvironmentControlFrame.AgentHello,
                     is EnvironmentControlFrame.BackendWelcome,
@@ -425,13 +432,32 @@ public actual class ClientAgentDaemon internal constructor(
                     -> Unit
                 }
             }
+            sendFailure.value?.let { throw it }
+            return peerCloseDiagnostic(socket) ?: "WebSocket receive channel closed without a close status"
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (failure is HandshakeTerminalRejection) throw failure
+            sendFailure.value?.let { throw it }
+            // An abnormal close can also fail the receive channel. Keep both when Ktor
+            // has already supplied the peer's close frame, without waiting during other errors.
+            if (socket.closeReason.isCompleted) {
+                val close = try {
+                    peerCloseDiagnostic(socket)
+                } catch (closeFailure: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (closeFailure !== failure) failure.addSuppressed(closeFailure)
+                    null
+                }
+                if (close != null) throw IllegalStateException(close, failure)
+            }
+            throw failure
         } finally {
             withContext(NonCancellable) {
                 callsScope.cancel()
                 val draining = drainReason.value
                 withTimeoutOrNull(SocketShutdownTimeoutMillis) {
                     if (draining != null && activeGeneration != null) {
-                        runCatching {
+                        diagnoseCleanup("send AgentDraining and flush WebSocket") {
                             sendFrame(
                                 EnvironmentControlFrame.AgentDraining(
                                     generation = activeGeneration,
@@ -441,21 +467,24 @@ public actual class ClientAgentDaemon internal constructor(
                             // Shutdown may also close the HttpClient immediately after this session ends.
                             socket.flush()
                         }
-                        runCatching {
+                        diagnoseCleanup("close draining WebSocket") {
                             socket.close(CloseReason(CloseReason.Codes.NORMAL, draining))
                         }
                     } else {
-                        runCatching { socket.close() }
+                        diagnoseCleanup("close WebSocket") { socket.close() }
                     }
                     Unit
-                } ?: socket.cancel()
+                } ?: run {
+                    DaemonLogger.warn { "Timed out closing WebSocket for ${config.environmentId} after ${SocketShutdownTimeoutMillis}ms" }
+                    socket.cancel()
+                }
                 callsScope.cancelAndJoin()
                 if (activeGeneration != null) {
-                    mcpHost?.detachSession(activeGeneration)
-                    currentAcpHost?.detachSession(activeGeneration)
+                    diagnoseCleanup("detach stdio MCP session") { mcpHost?.detachSession(activeGeneration) }
+                    diagnoseCleanup("detach ACP session") { currentAcpHost?.detachSession(activeGeneration) }
                 }
                 connectionCalls?.clear()
-                runCatching { executor.cleanupDisconnected() }
+                diagnoseCleanup("clean up disconnected executor") { executor.cleanupDisconnected() }
             }
         }
     }
@@ -467,28 +496,44 @@ public actual class ClientAgentDaemon internal constructor(
             for (frame in socket.incoming) {
                 if (frame !is Frame.Text) continue
                 val parsed = try {
-                    EnvironmentControlJson.decodeFromString(
-                        EnvironmentControlFrame.serializer(),
-                        frame.readText(),
-                    )
-                } catch (_: Exception) {
-                    throw IllegalStateException("Invalid control frame before BackendWelcome")
+                    decodeDaemonControlFrame(frame.readText())
+                } catch (failure: Exception) {
+                    throw IllegalStateException("Invalid control frame before BackendWelcome", failure)
                 }
                 return@withTimeout when (parsed) {
                     is EnvironmentControlFrame.BackendWelcome -> parsed
                     is EnvironmentControlFrame.HandshakeRejected -> {
-                        throw HandshakeTerminalRejection(parsed.code, parsed.message)
+                        throw HandshakeTerminalRejection(parsed.code, parsed.message.redactClientAgentCredentials(listOf(config.token)))
                     }
                     else -> {
-                        throw IllegalStateException("Expected BackendWelcome or HandshakeRejected, got ${parsed::class.simpleName}")
+                        throw IllegalStateException("Expected BackendWelcome or HandshakeRejected, got ${parsed.diagnosticContext()}")
                     }
                 }
             }
-            throw IllegalStateException("WebSocket closed before BackendWelcome was received")
+            val close = peerCloseDiagnostic(socket) ?: "WebSocket receive channel closed without a close status"
+            throw IllegalStateException("$close before BackendWelcome was received")
         }
     } catch (timeout: TimeoutCancellationException) {
         currentCoroutineContext().ensureActive()
         throw IllegalStateException("Timed out waiting for BackendWelcome", timeout)
+    }
+
+    private suspend fun peerCloseDiagnostic(socket: DefaultClientWebSocketSession): String? {
+        val close = withTimeoutOrNull(SocketShutdownTimeoutMillis) { socket.closeReason.await() } ?: return null
+        val reason = close.message.redactClientAgentCredentials(listOf(config.token))
+        return "WebSocket closed (code ${close.code})" + if (reason.isBlank()) "" else ": $reason"
+    }
+
+    private inline fun diagnoseCleanup(action: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            DaemonLogger.warn {
+                "Could not $action for ${config.environmentId}: ${failure.safeClientAgentCause(listOf(config.token))}"
+            }
+        }
     }
 
     @OptIn(DelicateCoroutinesApi::class)
@@ -572,54 +617,38 @@ public actual class ClientAgentDaemon internal constructor(
                 } else {
                     EnvironmentCallOutcome.Succeeded(result)
                 }
-                try {
-                    // Known corner case: McpCallToolOutput with several huge images may exceed the
-                    // 16 MiB WebSocket frame limit and disconnect control. Results currently use
-                    // this one channel/frame; revisit splitting when a real workload needs it.
-                    sendFrame(
-                        EnvironmentControlFrame.CallResult(
-                            callId = frame.callId,
-                            generation = activeGeneration,
-                            outcome = outcome,
-                        ),
-                    )
-                } finally {
-                    executor.onCallResultSent(frame.callId)
-                }
+                sendFrame(EnvironmentControlFrame.CallResult(frame.callId, activeGeneration, outcome))
             } catch (cancelled: CancellationException) {
-                executor.onCallResultSent(frame.callId)
                 if (handle.cancelledByBackend) {
                     withContext(NonCancellable) {
-                        runCatching { executor.cancelCall(frame.callId) }
-                        runCatching {
-                            sendFrame(
-                                EnvironmentControlFrame.CallResult(
-                                    callId = frame.callId,
-                                    generation = activeGeneration,
-                                    outcome = EnvironmentCallOutcome.Cancelled(handle.cancelReason),
-                                ),
-                            )
-                        }
+                        diagnoseCleanup("cancel call ${frame.callId}") { executor.cancelCall(frame.callId) }
+                        sendFrame(
+                            EnvironmentControlFrame.CallResult(
+                                callId = frame.callId,
+                                generation = activeGeneration,
+                                outcome = EnvironmentCallOutcome.Cancelled(handle.cancelReason),
+                            ),
+                        )
                     }
                 } else {
                     throw cancelled
                 }
             } catch (failure: Throwable) {
-                executor.onCallResultSent(frame.callId)
                 if (failure is Error) throw failure
-                runCatching {
-                    sendFrame(
-                        EnvironmentControlFrame.CallResult(
-                            callId = frame.callId,
-                            generation = activeGeneration,
-                            outcome = EnvironmentCallOutcome.ToolError(
-                                message = failure.message ?: failure::class.simpleName ?: "Execution failed",
+                sendFrame(
+                    EnvironmentControlFrame.CallResult(
+                        callId = frame.callId,
+                        generation = activeGeneration,
+                        outcome = EnvironmentCallOutcome.ToolError(
+                            message = failure.safeClientAgentCause(
+                                listOf(config.token) + frame.injectedEnv.filterKeys(::isClientAgentCredentialKey).values,
                             ),
                         ),
-                    )
-                }
+                    ),
+                )
             } finally {
                 withContext(NonCancellable) {
+                    diagnoseCleanup("release result gate for call ${frame.callId}") { executor.onCallResultSent(frame.callId) }
                     registry.markCompleted(frame.callId, handle)
                 }
             }
@@ -639,10 +668,8 @@ public actual class ClientAgentDaemon internal constructor(
             handle.cancelReason = frame.reason
             val job = handle.jobReady.await()
             job.cancel(CancellationException(frame.reason ?: "Cancelled by backend"))
-            runCatching { executor.cancelCall(frame.callId) }
-        } else {
-            runCatching { executor.cancelCall(frame.callId) }
         }
+        diagnoseCleanup("cancel call ${frame.callId}") { executor.cancelCall(frame.callId) }
     }
 }
 
@@ -717,6 +744,150 @@ private class HandshakeTerminalRejection(
     val code: HandshakeErrorCode,
     val reason: String,
 ) : IllegalStateException("Handshake rejected ($code): $reason")
+
+private fun EnvironmentControlFrame.diagnosticContext(): String = when (this) {
+    is EnvironmentControlFrame.CallResult -> "CallResult (callId=$callId, generation=$generation)"
+    is EnvironmentControlFrame.DispatchCall -> "DispatchCall (callId=$callId, generation=$generation)"
+    is EnvironmentControlFrame.CancelCall -> "CancelCall (callId=$callId, generation=$generation)"
+    is EnvironmentControlFrame.TerminalOutputPush -> "TerminalOutputPush (sessionId=$sessionId, offset=$offset)"
+    is EnvironmentControlFrame.TerminalExitedPush -> "TerminalExitedPush (sessionId=$sessionId, exitCode=$exitCode)"
+    is EnvironmentControlFrame.McpStdioStatePush -> "McpStdioStatePush (generation=$generation, revision=$revision)"
+    is EnvironmentControlFrame.McpStdioConfigSync -> "McpStdioConfigSync (generation=$generation, revision=$revision)"
+    is EnvironmentControlFrame.Heartbeat -> "Heartbeat (generation=$generation)"
+    else -> this::class.simpleName ?: "control frame"
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+private val DaemonDecodeJson = Json(EnvironmentControlJson) { exceptionsWithDebugInfo = false }
+
+@OptIn(ExperimentalSerializationApi::class)
+private val DaemonFrameDescriptor = EnvironmentControlFrame.serializer().descriptor
+
+@OptIn(ExperimentalSerializationApi::class)
+private val DaemonFrameNames = DaemonFrameDescriptor.getElementDescriptor(1).let { types ->
+    (0 until types.elementsCount).map(types::getElementName).toSet()
+}
+
+private val DaemonFieldNames by lazy { diagnosticFieldNames(DaemonFrameDescriptor) + "frame_type" }
+
+internal fun decodeDaemonControlFrame(text: String): EnvironmentControlFrame = try {
+    DaemonDecodeJson.decodeFromString(EnvironmentControlFrame.serializer(), text)
+} catch (failure: Exception) {
+    // Inspect only the discriminator on failure, never log the frame body or unknown values.
+    val frameType = runCatching {
+        ((DaemonDecodeJson.parseToJsonElement(text) as? JsonObject)?.get("frame_type") as? JsonPrimitive)
+            ?.content?.takeIf { it in DaemonFrameNames }
+    }.getOrNull()
+    throw IllegalStateException(
+        "Could not decode ${frameType ?: "control frame"}",
+        safeClientAgentJsonCause(failure, DaemonFieldNames),
+    )
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+internal fun diagnosticFieldNames(descriptor: SerialDescriptor): Set<String> = buildSet {
+    val visited = mutableSetOf<String>()
+    fun visit(current: SerialDescriptor) {
+        if (current.kind != StructureKind.LIST && current.kind != StructureKind.MAP &&
+            !visited.add(current.serialName)
+        ) return
+        for (index in 0 until current.elementsCount) {
+            add(current.getElementName(index))
+            visit(current.getElementDescriptor(index))
+        }
+    }
+    visit(descriptor)
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+internal fun safeClientAgentJsonCause(failure: Exception, fields: Set<String>): Throwable {
+    fun safeJsonPath(path: String): String = JsonFieldOrIndex.findAll(path.removePrefix("$")).joinToString("") {
+        if (it.value.startsWith("[") || it.value.drop(1) in fields) it.value else ".<unknown>"
+    }.let { if (it.isEmpty()) "$" else "$$it" }
+
+    val reason = when (failure) {
+        is MissingFieldException -> buildString {
+            append("missing required fields: ").append(failure.missingFields.joinToString())
+            failure.message?.substringAfterLast(" at path: ", "")?.takeIf { it.startsWith("$") }
+                ?.let { append(" at ").append(safeJsonPath(it)) }
+        }
+        is JsonDecodingException -> buildString {
+            val message = failure.shortMessage
+            append(when {
+                message.startsWith("Encountered an unknown key") -> "unknown JSON field"
+                message.startsWith("Expected") -> message.substringBefore(", but").substringBefore(" at path")
+                    .let { expected ->
+                        // Expected punctuation, primitive types and parser syntax, never an input value.
+                        if (expected in SafeJsonExpectations) expected else "unexpected JSON value or token"
+                    }
+                message.startsWith("Unexpected end") || message == "EOF" -> "unexpected end of JSON"
+                message.startsWith("Failed to parse") || message.startsWith("Unexpected symbol") -> "invalid JSON literal"
+                message.contains("Polymorphic serializer") || message.startsWith("Class discriminator") ->
+                    "missing or unrecognized type discriminator"
+                else -> "invalid JSON syntax or value"
+            })
+            failure.path?.let { append(" at ").append(safeJsonPath(it)) }
+            if (failure.offset >= 0) append(" (offset ${failure.offset})")
+        }
+        else -> "invalid serialized value"
+    }
+    return IllegalArgumentException("${failure::class.simpleName}: $reason")
+}
+
+private val JsonFieldOrIndex = Regex("""\.[^.\[\]]+|\[\d+\]""")
+private val SafeJsonExpectations = setOf(
+    "Expected string literal", "Expected valid boolean literal prefix", "Expected closing quotation mark",
+    "Expected end of the object", "Expected end of the array", "Expected start of the object",
+    "Expected start of the array", "Expected quotation mark", "Expected beginning of the string",
+    "Expected numeric literal", "Expected comma after the key-value pair",
+)
+
+internal fun isClientAgentCredentialKey(key: String): Boolean {
+    val normalized = key.lowercase().replace('-', '_')
+    return normalized in setOf("authorization", "cookie", "set_cookie", "authorization_code", "device_code", "user_code") ||
+        listOf("token", "password", "passphrase", "secret", "api_key", "code_verifier", "private_key").any {
+            normalized == it || normalized.endsWith("_$it")
+        }
+}
+
+internal fun String.redactClientAgentCredentials(secrets: Collection<String> = emptyList()): String {
+    var safe = this
+    for (secret in secrets.filter(String::isNotBlank).sortedByDescending(String::length)) {
+        safe = safe.replace(secret, "<redacted>")
+        val escaped = Json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(secret)).removeSurrounding("\"")
+        if (escaped != secret) safe = safe.replace(escaped, "<redacted>")
+    }
+    safe = CredentialAssignment.replace(safe) { "${it.groupValues[1]}<redacted>" }
+    safe = BearerCredential.replace(safe, "$1<redacted>")
+    safe = AuthHeaderInDiagnostic.replace(safe, "$1<redacted>")
+    safe = ClientTokenInDiagnostic.replace(safe, "<redacted>")
+    return UrlUserInfoInDiagnostic.replace(safe, "$1<redacted>@")
+}
+
+internal fun Throwable.safeClientAgentCause(
+    secrets: Collection<String> = emptyList(),
+    authTransport: Boolean = false,
+): String {
+    val seen = mutableSetOf<Throwable>()
+    return generateSequence(this) { it.cause }.takeWhile { seen.add(it) }.joinToString("; caused by ") { failure ->
+        val type = failure::class.simpleName ?: "Exception"
+        val message = when {
+            failure is ResponseException -> "HTTP ${failure.response.status.value}"
+            authTransport -> failure.message?.orEmpty()?.substringBefore('\n')?.substringBefore('{')
+                ?.substringBefore("<html")?.trimEnd()
+            else -> failure.message
+        }
+        message?.takeIf(String::isNotBlank)?.let { "$type: ${it.redactClientAgentCredentials(secrets)}" } ?: type
+    }
+}
+
+private val ClientTokenInDiagnostic = Regex("""kdx_[A-Za-z0-9_-]{43}""")
+private val BearerCredential = Regex("""(?i)(\bBearer[ \t]+)[^\s"',;]+""")
+private val AuthHeaderInDiagnostic = Regex("""(?i)(\b(?:Cookie|Set-Cookie)[ \t]*:[ \t]*)[^\r\n]+""")
+private val UrlUserInfoInDiagnostic = Regex("""(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@""")
+private val CredentialAssignment = Regex(
+    """(?i)((?:\b[A-Z0-9_-]*[A-Z0-9][_-])?(?:token|password|passphrase|secret|api[_-]?key|device[_-]code|user[_-]code|authorization[_-]code|code[_-]verifier|private[_-]key)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,;&}\]]+)""",
+)
 
 private fun classifyHttpUpgradeRejection(failure: Throwable): ClientAgentSessionState.Rejected? =
     when (classifyHttpUpgradeFailure(failure) { (it as? ResponseException)?.response?.status?.value }) {

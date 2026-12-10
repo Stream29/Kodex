@@ -155,7 +155,7 @@ public sealed interface McpServerConfiguration {
         }
 
         override fun toString(): String =
-            "Stdio(command=$RedactedMcpSecret, environmentId=$environmentId, enabled=$enabled, description=$description)"
+            "Stdio(command=${redactMcpDiagnostic(command)}, environmentId=$environmentId, enabled=$enabled, description=$description)"
     }
 }
 

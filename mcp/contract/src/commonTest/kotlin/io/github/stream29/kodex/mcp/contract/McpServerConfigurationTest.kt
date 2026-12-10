@@ -43,7 +43,7 @@ val mcpServerConfigurationTest by testSuite {
         }
     }
 
-    test("stdio settings require a non-blank environment id and serialize but never render the shell command") {
+    test("stdio settings serialize the command unchanged and render the executable without secret values") {
         val serializer = McpServerConfiguration.serializer()
         val command = """ ${'$'}env:MCP_TOKEN='fixture-secret'; & '\\host\share\example mcp.exe' --stdio """
         val value = McpServerConfiguration.Stdio(command, "windows-dev")
@@ -54,6 +54,8 @@ val mcpServerConfigurationTest by testSuite {
         assertEquals(value, Json.decodeFromJsonElement(serializer, wire))
         assertFalse("fixture-secret" in value.toString())
         assertFalse("fixture-secret" in McpStdioDraft(command, "windows-dev").toString())
+        assertTrue("example mcp.exe" in value.toString())
+        assertTrue("example mcp.exe" in McpStdioDraft(command, "windows-dev").toString())
         for (separator in listOf('\r', '\n', '\u0000')) {
             val failure = assertFailsWith<IllegalArgumentException> { value.copy(command = "$command${separator}extra") }
             assertFalse("fixture-secret" in failure.toString())

@@ -79,3 +79,5 @@ internal actual fun createPlatformClientAgentHttpClient(
 ): io.ktor.client.HttpClient = io.ktor.client.HttpClient {
     block()
 }
+
+internal actual fun acpExecutableAccessError(path: String): String? = null

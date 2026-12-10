@@ -5,11 +5,9 @@ import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpTool
 import io.github.stream29.kodex.openai.CallToolResult
-import io.modelcontextprotocol.kotlin.sdk.client.StreamableHttpError
 import io.modelcontextprotocol.kotlin.sdk.shared.RequestOptions
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequestParams
-import io.modelcontextprotocol.kotlin.sdk.types.McpException
 import io.modelcontextprotocol.kotlin.sdk.types.McpJson
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.json.JsonObject
@@ -48,10 +46,11 @@ internal class McpToolImpl(
             is McpClientCallResult.Success -> call.value.toOpenAiResult()
             is McpClientCallResult.Failure -> {
                 if (call.cause !is Exception) throw call.cause
-                mcpToolLogger.error(owner.diagnosticCause(call.cause)) {
-                    "MCP tool execution failed for ${owner.serverName}/${tool.name}."
+                val diagnostic = owner.diagnostic(call.cause)
+                mcpToolLogger.error {
+                    "MCP tool execution failed for ${owner.serverName}/${tool.name}: $diagnostic"
                 }
-                failureResult(call.cause.toMcpFailureMessage(owner.serverName))
+                failureResult("MCP tool ${owner.serverName}/${tool.name} failed: $diagnostic")
             }
 
             is McpClientCallResult.Unavailable ->
@@ -78,13 +77,6 @@ internal fun failureResult(message: String): CallToolResult =
         isError = true,
     )
 
-private fun Throwable.toMcpFailureMessage(serverName: String): String =
-    when (this) {
-        is StreamableHttpError -> "MCP server $serverName returned HTTP $code."
-        is McpException -> "MCP server $serverName returned error $code."
-        else -> "MCP server $serverName tool execution failed."
-    }
-
 private fun McpClientState.toUnavailableMessage(serverName: String): String =
     when (this) {
         McpClientState.AuthenticationBlocked ->
@@ -94,7 +86,8 @@ private fun McpClientState.toUnavailableMessage(serverName: String): String =
         McpClientState.Initializing -> "MCP server $serverName is initializing and is not available."
         McpClientState.Closed -> "MCP server $serverName is closed and is not available."
         is McpClientState.Failed ->
-            "MCP server $serverName is not available: ${reason.agentMessage()}."
+            "MCP server $serverName is not available: ${reason.agentMessage()}." +
+                (diagnostic?.let { "\n$it" } ?: "")
 
         McpClientState.Healthy -> "MCP server $serverName is not available."
     }

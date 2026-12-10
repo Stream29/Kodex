@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.mcp.contract
 
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 /**
@@ -60,8 +62,12 @@ public sealed interface McpClientState {
 
     /** No connection is currently available for tool calls. */
     @Serializable
+    @OptIn(ExperimentalSerializationApi::class)
     public data class Failed(
         public val reason: McpClientFailureReason,
+        /** Optional credential-safe detail from the failing operation or process. */
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val diagnostic: String? = null,
     ) : McpClientState
 
     /** The owning service has permanently released this client. */

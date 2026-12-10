@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.openai.CallToolResult
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -45,7 +46,7 @@ public enum class HandshakeErrorCode {
 public data class StdioMcpSpec(
     public val command: String,
 ) {
-    override fun toString(): String = "StdioMcpSpec(command=<redacted>)"
+    override fun toString(): String = "StdioMcpSpec(command=${redactMcpDiagnostic(command)})"
 }
 
 /** The reported connection state and catalog for one hosted stdio server. */
@@ -229,7 +230,7 @@ public sealed interface EnvironmentControlFrame {
         }
 
         override fun toString(): String =
-            "AcpBridgeOpen(generation=$generation, bridgeId=$bridgeId, environmentKeys=${environment.keys})"
+            "AcpBridgeOpen(generation=$generation, bridgeId=$bridgeId, command=${redactMcpDiagnostic(command)}, environmentKeys=${environment.keys})"
     }
 
     /** Backend request asking the Environment Agent to close an open ACP stdio bridge. */

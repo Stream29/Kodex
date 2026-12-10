@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.clientagent
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
@@ -192,8 +193,11 @@ public actual class DefaultClientAgentExecutor internal constructor(
     }
 
     public actual override fun close() {
-        runCatching { shellClient.close() }
-        ownerScope.cancel()
+        try {
+            shellClient.close()
+        } finally {
+            ownerScope.cancel()
+        }
     }
 
     private suspend fun executeShellCommand(
@@ -238,10 +242,10 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 operation.yieldTimeMillis.coerceIn(minYield, UnifiedExecMaximumYieldTimeMillis)
             }
             val completedExitCode = if (yieldMillis == 0L) {
-                if (process.exitCode.isCompleted) process.exitCode.await() else null
+                if (process.exitCode.isCompleted) readExitCode(process, "call $callId") else null
             } else {
                 withTimeoutOrNull(yieldMillis.milliseconds) {
-                    process.exitCode.await()
+                    readExitCode(process, "call $callId")
                 }
             }
 
@@ -253,7 +257,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
             // Re-check exit completion synchronously before promoting to background so initial ShellOutput
             // is serialized with exit state.
             val finalExitCode = completedExitCode
-                ?: if (process.exitCode.isCompleted) runCatching { process.exitCode.await() }.getOrNull() else null
+                ?: if (process.exitCode.isCompleted) readExitCode(process, "call $callId") else null
 
             if (finalExitCode != null) {
                 terminateAndAwaitProcess(process)
@@ -335,11 +339,12 @@ public actual class DefaultClientAgentExecutor internal constructor(
             session.process.stdin.close()
         }
         val yieldMillis = operation.yieldTimeMillis.coerceIn(0L, UnifiedExecMaximumYieldTimeMillis)
+        val context = "shell session ${session.sessionId}"
         val completedExitCode = session.exitCode ?: if (yieldMillis == 0L) {
-            if (session.process.exitCode.isCompleted) session.process.exitCode.await() else null
+            if (session.process.exitCode.isCompleted) readExitCode(session.process, context) else null
         } else {
             withTimeoutOrNull(yieldMillis.milliseconds) {
-                session.process.exitCode.await()
+                readExitCode(session.process, context)
             }
         }
         if (completedExitCode != null) {
@@ -374,7 +379,9 @@ public actual class DefaultClientAgentExecutor internal constructor(
         session.closedByClient = true
         session.resultSentGate.complete(Unit)
         session.outputStreamerJob?.cancel()
-        val exitCode = terminateAndAwaitProcess(session.process) ?: session.exitCode
+        val exitCode = terminateAndAwaitProcess(
+            session.process, context = "shell session ${session.sessionId}", reportFailureToCaller = true,
+        ) ?: session.exitCode
         if (exitCode != null) {
             session.exitCode = exitCode
         }
@@ -384,15 +391,20 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 evictSessionIfSame(session)
             }
         }
-        val slice = runCatching { session.process.stdout.read(offset = session.lastReadOffset, limit = UInt.MAX_VALUE) }
-            .getOrNull()
+        val slice = try {
+            session.process.stdout.read(offset = session.lastReadOffset, limit = UInt.MAX_VALUE)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            throw IllegalStateException("Could not read output for closed shell session ${session.sessionId}", failure)
+        }
         return EnvironmentOperationResult.ShellOutput(
             sessionId = session.sessionId,
             registrationNonce = session.registrationNonce,
-            output = slice?.renderedBytes()?.decodeToString().orEmpty(),
+            output = slice.renderedBytes().decodeToString(),
             exitCode = exitCode,
             running = false,
-            totalBytes = slice?.totalByteCount ?: 0uL,
+            totalBytes = slice.totalByteCount,
         )
     }
 
@@ -435,14 +447,16 @@ public actual class DefaultClientAgentExecutor internal constructor(
         }
         tracked.exitWatcherJob = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val exitCode = try {
-                process.exitCode.await()
+                readExitCode(process, "shell session ${tracked.sessionId}")
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Throwable) {
-                tracked.outputStreamerJob?.cancel()
-                if (tracked.closedByClient) {
-                    delay(UnifiedExecCompletedSessionRetentionMillis.milliseconds)
-                }
+            } catch (failure: Exception) {
+                ExecutorLogger.warn { failure.safeClientAgentCause() }
+                tracked.outputStreamerJob?.cancelAndJoin()
+                terminateAndAwaitProcess(process, context = "shell session ${tracked.sessionId}")
+                // Keep the failed deferred accessible to WriteStdin / CloseShellSession
+                // during the same retention window as an ordinary exited session.
+                delay(UnifiedExecCompletedSessionRetentionMillis.milliseconds)
                 evictSessionIfSame(tracked)
                 return@launch
             }
@@ -454,7 +468,15 @@ public actual class DefaultClientAgentExecutor internal constructor(
             tracked.outputStreamerJob?.cancelAndJoin()
             if (!tracked.closedByClient && !tracked.disconnected) {
                 pushOutputSinceCursor(tracked)
-                val tailOutput = readTailOutput(process)
+                val tailOutput = try {
+                    readTailOutput(process)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    val reason = "Could not read tail output for shell session ${tracked.sessionId}: ${failure.safeClientAgentCause()}"
+                    ExecutorLogger.warn { reason }
+                    reason
+                }
                 mutableTerminalExitPushes.emit(
                     EnvironmentControlFrame.TerminalExitedPush(
                         generation = ConnectionGeneration(1L),
@@ -476,12 +498,20 @@ public actual class DefaultClientAgentExecutor internal constructor(
     private suspend fun pushOutputSinceCursor(tracked: TrackedShellSession) {
         tracked.streamMutex.withLock {
             while (!tracked.closedByClient && !tracked.disconnected) {
-                val slice = runCatching {
+                val slice = try {
                     tracked.process.stdout.read(
                         offset = tracked.pushedOffset,
                         limit = TerminalOutputPushChunkBytes,
                     )
-                }.getOrNull() ?: return
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    ExecutorLogger.warn {
+                        "Could not read output at offset ${tracked.pushedOffset} for shell session " +
+                            "${tracked.sessionId}: ${failure.safeClientAgentCause()}"
+                    }
+                    return
+                }
                 if (slice.nextOffset <= tracked.pushedOffset) return
                 val bytes = if (slice.omittedByteCount > 0uL) slice.renderedBytes() else slice.head
                 if (bytes.isNotEmpty()) {
@@ -628,23 +658,51 @@ public actual class DefaultClientAgentExecutor internal constructor(
         }
     }
 
-    private suspend fun terminateAndAwaitProcess(process: ProcessSession): Int? {
-        runCatching { process.close() }
-        return runCatching {
-            withTimeoutOrNull(ProcessShutdownWaitMillis) {
-                process.exitCode.await()
-            }
-        }.getOrNull()
+    private suspend fun readExitCode(process: ProcessSession, context: String): Int = try {
+        process.exitCode.await()
+    } catch (cancelled: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        throw IllegalStateException("Could not read exit code for $context", cancelled)
+    } catch (failure: Exception) {
+        throw IllegalStateException("Could not read exit code for $context", failure)
+    }
+
+    private suspend fun terminateAndAwaitProcess(
+        process: ProcessSession,
+        context: String = "shell process",
+        reportFailureToCaller: Boolean = false,
+    ): Int? {
+        val closeFailure = try {
+            process.close()
+            null
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            IllegalStateException("Could not close $context", failure)
+        }
+        val exitCode = try {
+            withTimeoutOrNull(ProcessShutdownWaitMillis) { readExitCode(process, context) }
+                ?: error("Timed out waiting ${ProcessShutdownWaitMillis}ms for $context to exit")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            closeFailure?.let { ExecutorLogger.warn { it.safeClientAgentCause() } }
+            if (reportFailureToCaller) throw failure
+            ExecutorLogger.warn { failure.safeClientAgentCause() }
+            return null
+        }
+        if (closeFailure != null) {
+            if (reportFailureToCaller) throw closeFailure
+            ExecutorLogger.warn { closeFailure.safeClientAgentCause() }
+        }
+        return exitCode
     }
 
     private suspend fun readTailOutput(process: ProcessSession): String {
-        val probe = runCatching { process.stdout.read(offset = 0uL, limit = 0u) }.getOrNull() ?: return ""
+        val probe = process.stdout.read(offset = 0uL, limit = 0u)
         val total = probe.totalByteCount
         if (total == 0uL) return ""
         val tailStart = if (total > TerminalExitTailMaxBytes) total - TerminalExitTailMaxBytes else 0uL
-        val slice = runCatching {
-            process.stdout.read(offset = tailStart, limit = TerminalExitTailMaxBytes.toUInt())
-        }.getOrNull() ?: return ""
+        val slice = process.stdout.read(offset = tailStart, limit = TerminalExitTailMaxBytes.toUInt())
         return slice.renderedBytes().decodeToString()
     }
 
@@ -724,6 +782,7 @@ internal fun detectMediaMimeType(bytes: ByteArray, fileName: String): String {
 }
 
 private val EnvironmentHookTimeout = 10.seconds
+private val ExecutorLogger = KotlinLogging.logger {}
 private const val ProcessShutdownWaitMillis: Long = 3_000L
 private const val ResultSentGateTimeoutMillis: Long = 2_000L
 private const val TerminalExitTailMaxBytes: ULong = 4096uL

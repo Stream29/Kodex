@@ -2,6 +2,7 @@ package io.github.stream29.kodex.env.protocol
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.openai.CallToolResult
 import kotlinx.schema.json.ObjectPropertyDefinition
@@ -29,7 +30,7 @@ val mcpStdioFramesTest by testSuite {
         assertTrue(json.decodeFromString<EnvironmentCapabilities>(json.encodeToString(supported)).mcpStdio)
     }
 
-    test("config sync sends the shell command verbatim but redacts it from diagnostics") {
+    test("config sync sends the shell command verbatim but redacts only credentials in diagnostics") {
         val command = "cd 'workspace docs' && TOKEN='fixture-secret' fixture-mcp --stdio"
         val frame = EnvironmentControlFrame.McpStdioConfigSync(
             generation, 8, mapOf("docs" to StdioMcpSpec(command)),
@@ -40,6 +41,7 @@ val mcpStdioFramesTest by testSuite {
         assertEquals(setOf("command"), spec.keys)
         assertEquals(JsonPrimitive(command), spec["command"])
         assertFalse("fixture-secret" in frame.toString())
+        assertTrue("fixture-mcp" in frame.toString())
     }
 
     test("state push round trips the reconciled revision and catalog; OAuth blocked is invalid") {
@@ -50,6 +52,8 @@ val mcpStdioFramesTest by testSuite {
         )
         val frame = EnvironmentControlFrame.McpStdioStatePush(generation, 8, mapOf("docs" to state))
         assertEquals(JsonPrimitive("mcp_stdio_state_push"), roundTripMcpFrame(frame)["frame_type"])
+        val failed = state.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, "exit 7: permission denied"))
+        roundTripMcpFrame(frame.copy(servers = mapOf("docs" to failed)))
         assertFailsWith<IllegalArgumentException> { state.copy(state = McpClientState.AuthenticationBlocked) }
         val blocked = json.encodeToString<McpClientState>(McpClientState.AuthenticationBlocked)
         assertFailsWith<IllegalArgumentException> {

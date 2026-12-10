@@ -7,6 +7,7 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
+import io.github.stream29.kodex.utils.processclient.ProcessException
 import io.github.stream29.kodex.utils.processclient.ProcessSession
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -21,10 +22,39 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalEncodingApi::class)
 class ClientAgentAcpHostTest {
+    @Test
+    fun `ACP startup publishes the executable and native process error`() = runBlocking {
+        val host = ClientAgentAcpHost(this)
+        val outgoing = Channel<EnvironmentControlFrame>(Channel.UNLIMITED)
+        val gen = ConnectionGeneration(1)
+        try {
+            host.attachSession(gen) { outgoing.send(it) }
+            val executable = "kodex-fixture-acp-executable-not-installed"
+            host.handleOpen(EnvironmentControlFrame.AcpBridgeOpen(gen, "missing", executable))
+            val exited = withTimeout(5_000) {
+                val first = assertIs<EnvironmentControlFrame.AcpBridgeStatePush>(outgoing.receive())
+                if (first.state == AcpBridgeState.Ready) outgoing.receiveExit()
+                else assertIs<AcpBridgeState.Exited>(first.state)
+            }
+            val reason = requireNotNull(exited.message)
+            assertTrue(executable in reason, reason)
+            if (exited.exitCode == null) {
+                assertTrue("ProcessException" in reason, reason)
+                assertTrue("error 2" in reason || "No such file" in reason || "cannot find" in reason, reason)
+            } else {
+                assertEquals(127, exited.exitCode)
+                assertTrue("errno 2" in reason && "No such file" in reason, reason)
+            }
+        } finally {
+            host.shutdownAndJoin()
+        }
+    }
+
     private class EchoProcessSession : ProcessSession {
         private val pipe = Channel<ByteArray>(Channel.UNLIMITED)
         private val exitDeferred = CompletableDeferred<Int>()
@@ -181,4 +211,80 @@ class ClientAgentAcpHostTest {
             host.shutdownAndJoin()
         }
     }
+
+    @Test
+    fun `ACP exit keeps bounded stderr and redacts an injected credential`() = runBlocking {
+        val fakeSession = EchoProcessSession()
+        val secret = "fixture-bearer-value"
+        val fixtureStderr = Buffer().apply {
+            write(("discard-this\n" + "x".repeat(9000) + "\nTLS certificate rejected ($secret)\n").encodeToByteArray())
+        }
+        val fakeClient = object : ProcessClient {
+            override val coroutineContext: CoroutineContext = this@runBlocking.coroutineContext
+            override suspend fun start(command: ProcessCommand): ProcessSession = object : ProcessSession by fakeSession {
+                override val stderr = object : CoroutineRawSource {
+                    override suspend fun readAtMostTo(sink: Buffer, byteCount: Long): Long =
+                        fixtureStderr.readAtMostTo(sink, byteCount)
+                    override suspend fun close() = Unit
+                }
+            }
+            override fun close() = Unit
+        }
+        val host = ClientAgentAcpHost(this, fakeClient)
+        val outgoing = Channel<EnvironmentControlFrame>(Channel.UNLIMITED)
+        val gen = ConnectionGeneration(1)
+        try {
+            host.attachSession(gen) { outgoing.send(it) }
+            fakeSession.finish(23)
+            host.handleOpen(EnvironmentControlFrame.AcpBridgeOpen(
+                gen, "broken", "fixture-client", environment = mapOf("BACKEND_TOKEN" to secret),
+            ))
+            assertEquals(AcpBridgeState.Ready, assertIs<EnvironmentControlFrame.AcpBridgeStatePush>(
+                withTimeout(5_000) { outgoing.receive() },
+            ).state)
+            val exited = withTimeout(5_000) { outgoing.receiveExit() }
+            val reason = requireNotNull(exited.message)
+            assertEquals(23, exited.exitCode)
+            assertTrue("code 23" in reason && "TLS certificate rejected" in reason, reason)
+            assertTrue("discard-this" !in reason && secret !in reason && reason.length < 8400, reason)
+        } finally {
+            host.shutdownAndJoin()
+        }
+    }
+
+    @Test
+    fun `ACP exit observation reports the exception and cause rather than only unknown status`() = runBlocking {
+        val session = EchoProcessSession().apply { finish() }
+        val secret = "fixture-literal-secret"
+        val exitFailure = CompletableDeferred<Int>().also {
+            it.completeExceptionally(ProcessException("waitpid failed", IllegalStateException("errno 10: $secret")))
+        }
+        val fakeClient = object : ProcessClient {
+            override val coroutineContext: CoroutineContext = this@runBlocking.coroutineContext
+            override suspend fun start(command: ProcessCommand): ProcessSession = object : ProcessSession by session {
+                override val exitCode: Deferred<Int> = exitFailure
+            }
+            override fun close() = Unit
+        }
+        val host = ClientAgentAcpHost(this, fakeClient)
+        val outgoing = Channel<EnvironmentControlFrame>(Channel.UNLIMITED)
+        val gen = ConnectionGeneration(1)
+        try {
+            host.attachSession(gen) { outgoing.send(it) }
+            host.handleOpen(EnvironmentControlFrame.AcpBridgeOpen(
+                gen, "exit-watch", "fixture-client", args = listOf("--token", secret),
+            ))
+            withTimeout(5_000) { outgoing.receive() } // Ready
+            val exited = withTimeout(5_000) { outgoing.receiveExit() }
+            assertEquals(null, exited.exitCode)
+            val reason = requireNotNull(exited.message)
+            assertTrue("ProcessException: waitpid failed" in reason && "IllegalStateException: errno 10" in reason, reason)
+            assertTrue(secret !in reason, reason)
+        } finally {
+            host.shutdownAndJoin()
+        }
+    }
+
+    private suspend fun Channel<EnvironmentControlFrame>.receiveExit(): AcpBridgeState.Exited =
+        assertIs<AcpBridgeState.Exited>(assertIs<EnvironmentControlFrame.AcpBridgeStatePush>(receive()).state)
 }
