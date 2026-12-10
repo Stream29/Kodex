@@ -46,9 +46,15 @@ public data class SchedulesCatalogState(
     public val actionError: String? = null,
 )
 
-/** A fresh subscription emits a complete snapshot first. */
 public interface SchedulesCatalogPort {
+    /** Standalone query. The live catalog does not use this result to populate its state. */
     public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
+
+    /**
+     * The independent BusinessWire schedules subscription. Each collection starts with a fresh
+     * complete snapshot; each subsequent emission replaces it, including an empty list.
+     * This is separate from the SessionCatalog subscription.
+     */
     public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>>
     public suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?)
     public suspend fun deleteSchedule(scheduleId: Long)
@@ -57,6 +63,7 @@ public interface SchedulesCatalogPort {
 /** Session commands use the parent rootAgentId; schedule mutations use only the child ID. */
 public interface SchedulesCatalogViewModel : SessionRowActions, AutoCloseable {
     public val state: StateFlow<SchedulesCatalogState>
+    /** Restarts the schedules subscription, keeping the last snapshot until a new one arrives. */
     public fun refresh()
     public fun setShowArchived(enabled: Boolean)
     public fun toggleSession(rootAgentId: AgentId)

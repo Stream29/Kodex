@@ -2,6 +2,8 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
@@ -11,8 +13,11 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 
 /**
  * Runtime-editable Responses values, not a complete settings snapshot or a writable settings store.
@@ -67,8 +72,22 @@ public sealed interface RuntimeConfigurationResult {
         public val rejection: ReconfigureAgentExecutionResult.Rejected,
         public val message: String,
     ) : RuntimeConfigurationResult
+    public data class TurnRejected(public val error: TurnError) : RuntimeConfigurationResult
+    public data class OutcomeUnknown(public val commandId: String) : RuntimeConfigurationResult
     public data object Closed : RuntimeConfigurationResult
 }
+
+/** A local/synchronous result or the v0.15 admission of an asynchronous switch. */
+public sealed interface RuntimeConfigurationSubmission {
+    public data class Immediate(public val result: RuntimeConfigurationResult) : RuntimeConfigurationSubmission
+    public data class Accepted(public val receipt: TurnControlAccepted) : RuntimeConfigurationSubmission
+}
+
+/** Most recent local selection; retained after rejection or an unknown outcome. */
+public data class RuntimeConfigurationDraft(
+    public val commandId: String,
+    public val selection: RuntimeMenuSelection,
+)
 
 /**
  * Read-only inputs and writes bound to ONE exact Agent binding or New Session draft.
@@ -81,8 +100,8 @@ public sealed interface RuntimeConfigurationResult {
  *
  * Writes transform the owner's latest complete settings, preserving cwd, thread and all unrelated
  * fields. Model configuration is one atomic 4-field update (`providerId`, `model`, `effort`, `tier`),
- * routing cross-provider switches through `reconfigureAgentExecution` in the host adapter when
- * needed. ACP configuration selects a client and its overrides together; mode and the legacy
+ * routing live switches through `switchLlm` in the host adapter when
+ * needed. ACP configuration selects a client and its overrides together; mode and the synchronous
  * single-option ACP command are independent field updates. These suspend operations run
  * in the caller, not a durable application/owner queue. Failure reporting remains with the existing
  * host/adapter; ports do not expose raw RPC or stores.
@@ -96,9 +115,39 @@ public interface RuntimeConfigurationDependencies {
     /** Catalog with online status accounting for both the client and its host environment. */
     public val acpClients: StateFlow<List<AcpClientConfig>>
         get() = MutableStateFlow(emptyList())
-    /** Queue projection is independent of the applied runner/settings timeline. */
-    public val executionConfigurationQueued: StateFlow<Boolean>
-        get() = MutableStateFlow(false)
+    /** Latest authoritative queue snapshot; null before subscription or while reconnecting. */
+    public val controlsSnapshot: StateFlow<ControlsSnapshot?>
+        get() = MutableStateFlow(null)
+
+    /** Settings and active ACP options, without workspace staging, defaults, or probe overlays. Null until refreshed after reconnect. */
+    public val appliedRunner: StateFlow<RuntimeRunnerConfiguration?>
+        get() = runner
+
+    /** Live, non-replayed rejections for this exact owner. Keep the flow alive across reconnects. */
+    public val turnErrors: Flow<TurnError>
+        get() = emptyFlow()
+
+    /**
+     * Submit with the given client-generated ID. A live adapter must send it unchanged and return
+     * the admission only; the ViewModel reconciles that ID against the independent projections above.
+     * Draft adapters apply synchronously using the default dispatch.
+     */
+    public suspend fun submitConfiguration(
+        commandId: String,
+        selection: RuntimeMenuSelection,
+    ): RuntimeConfigurationSubmission = RuntimeConfigurationSubmission.Immediate(
+        when (selection) {
+            is RuntimeMenuSelection.ResponsesModel ->
+                updateModelConfiguration(selection.providerId, selection.model, selection.effort, selection.tier)
+            is RuntimeMenuSelection.AcpConfiguration ->
+                selectAcpConfiguration(selection.clientConfigId, selection.configOverrides)
+            is RuntimeMenuSelection.AcpOption -> applyAcpConfigOption(selection.configId, selection.value)
+            is RuntimeMenuSelection.QuestionsMode -> {
+                updateRequestUserInputMode(selection.mode)
+                RuntimeConfigurationResult.Applied
+            }
+        },
+    )
 
     /**
      * Selects the explicit Responses tuple once from any runner state, without capability correction
@@ -189,6 +238,8 @@ public data class RuntimeConfigurationState(
     public val effectiveEnvironmentId: String = "",
     public val acpClients: List<AcpClientConfig> = emptyList(),
     public val pendingConfigurationLabel: String? = configurationPendingLabel(executionConfigurationQueued, false),
+    public val configurationDraft: RuntimeConfigurationDraft? = null,
+    public val configurationFeedback: String? = null,
 ) {
     /** Active Responses tuple when [runner] is [RuntimeRunnerConfiguration.Responses], otherwise null. */
     public val responsesConfiguration: RuntimeConfiguration?
@@ -209,7 +260,8 @@ public data class RuntimeConfigurationState(
  * they never resolve a replacement active owner or revalidate against a newer menu capability list.
  *
  * Every call independently invokes its one port once; pending feedback does not replace the applied
- * configuration. No retry, serialization queue, automatic correction or cancellation-as-business-failure is added. Concurrent calls
+ * configuration. An admitted switch waits for persisted state, rejection, or an unconfirmed
+ * dequeue. No retry, serialization queue, automatic correction or cancellation-as-business-failure is added. Concurrent calls
  * retain the bound owner's existing ordering/CAS policy, not a new component ordering authority.
  * Caller cancellation and component close cancel local waits. Backend acceptance is not rolled back.
  */

@@ -42,7 +42,7 @@ private abstract class CatalogOwner(
         }
     }
 
-    /** Local query changes cancel old reads; nonces conflate without cancelling reads in flight. */
+    /** Read after the first G87 frame; local query changes cancel reads, invalidations do not. */
     protected suspend fun <Q> observe(
         queries: Flow<Q>,
         onFailure: (Throwable) -> Unit,
@@ -50,24 +50,26 @@ private abstract class CatalogOwner(
     ): Unit = owned {
         mounted.withLock {
             coroutineScope {
-                val nonce = MutableStateFlow(0L)
+                val broadcastRevision = MutableStateFlow<Long?>(null)
                 launch {
                     var backoff = 1_000L
                     while (isActive) {
                         report(onFailure) {
                             reads.unifiedSessionCatalogNonce().collect {
                                 backoff = 1_000L
-                                nonce.update { it + 1 }
+                                // Reconnects may deliver the same wire value, or a lower one.
+                                broadcastRevision.update { (it ?: 0L) + 1 }
                             }
+                            error("Session catalog subscription ended unexpectedly (EOF)")
                         }
                         delay(backoff)
                         backoff = (backoff * 2).coerceAtMost(8_000L)
                     }
                 }
                 queries.distinctUntilChanged().collectLatest { query ->
-                    combine(nonce, refresh) { signal, local -> signal to local }.conflate().collect {
-                        report(onFailure) { load(query) }
-                    }
+                    combine(broadcastRevision.filterNotNull(), refresh) { _, _ -> Unit }
+                        .conflate()
+                        .collect { report(onFailure) { load(query) } }
                 }
             }
         }

@@ -13,11 +13,17 @@ public inline val UnifiedSessionGroupSummary.key: SessionGroupKey
 
 public expect fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<EnvironmentDescriptor>>
 
-/** Read-only snapshots and a shared signal. Every subscription/reconnection emits an initial signal. */
+/** Authoritative catalog snapshots and their independent BusinessWire invalidation feed. */
 public interface SessionGroupReads {
     public val environments: StateFlow<List<EnvironmentDescriptor>>
     /** Optional ACP inventory projection keyed by client configuration ID. */
     public val acpClientNames: StateFlow<Map<String, String>>? get() = null
+
+    /**
+     * G87 (`StatelessSessionBusiness.observeSessionCatalog`): subscribe before reading snapshots.
+     * Each subscription and reconnection emits an initial signal. Values are opaque, so forward
+     * a reconnect's initial signal even when it equals the last value before disconnect.
+     */
     public fun unifiedSessionCatalogNonce(): Flow<Long>
     public suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary>
     public suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage

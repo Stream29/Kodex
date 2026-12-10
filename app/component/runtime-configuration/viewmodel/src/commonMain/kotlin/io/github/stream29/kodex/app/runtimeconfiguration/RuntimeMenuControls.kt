@@ -45,7 +45,8 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
         add(RuntimeMenuControl.Cascade(
             id = RuntimeMenuControl.ProviderModelId,
             fieldLabel = "Provider / Model",
-            triggerLabel = state.pendingConfigurationLabel?.let { "$triggerLabel ($it)" } ?: triggerLabel,
+            triggerLabel = listOfNotNull(state.pendingConfigurationLabel, state.configurationFeedback)
+                .fold(triggerLabel) { label, feedback -> "$label ($feedback)" },
             roots = roots,
             warning = runner is RuntimeRunnerConfiguration.Unselected || responses?.unavailableReason != null ||
                 acpUnavailable || acpOffline || acp?.probeError != null,

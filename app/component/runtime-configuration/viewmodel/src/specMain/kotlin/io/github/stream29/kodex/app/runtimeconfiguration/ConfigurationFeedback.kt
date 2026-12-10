@@ -8,6 +8,14 @@ public fun configurationPendingLabel(queued: Boolean, applying: Boolean): String
     else -> null
 }
 
+public fun RuntimeConfigurationResult.configurationMessage(): String? = when (this) {
+    RuntimeConfigurationResult.Applied -> "Configuration applied."
+    is RuntimeConfigurationResult.Rejected -> message
+    is RuntimeConfigurationResult.TurnRejected -> error.message
+    is RuntimeConfigurationResult.OutcomeUnknown -> "Configuration outcome unknown. Check the current configuration."
+    RuntimeConfigurationResult.Closed -> null
+}
+
 /** Only typed reasons are rendered; remote diagnostic messages are not UI copy. */
 public fun ReconfigureAgentExecutionRejection.configurationMessage(): String = when (this) {
     ReconfigureAgentExecutionRejection.BaselineMismatch -> "The session changed. Review its current configuration and try again."

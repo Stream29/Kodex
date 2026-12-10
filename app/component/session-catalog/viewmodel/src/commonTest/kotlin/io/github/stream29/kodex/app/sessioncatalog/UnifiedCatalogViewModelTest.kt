@@ -80,13 +80,59 @@ val unifiedCatalogViewModelTest by testSuite {
         }
     }
 
-    test("Tasks rereads on reconnect even when the returned nonce did not change") {
+    test("Sessions and Tasks wait for the first G87 frame and unmount independently") {
+        runTest {
+            val reads = CatalogReads()
+            val broadcasts = MutableSharedFlow<Long>()
+            reads.nonces = broadcasts
+            val actions = RecordingActions()
+            createSessionGroupsViewModel(backgroundScope, reads, actions).use { sessions ->
+                createTasksCatalogViewModel(backgroundScope, reads, actions).use { tasks ->
+                    backgroundScope.launch { sessions.observeGroups(flowOf(null)) { throw it } }
+                    val taskObserver = backgroundScope.launch { tasks.observeTasks { throw it } }
+                    runCurrent()
+                    assertEquals(2, broadcasts.subscriptionCount.value)
+                    sessions.setShowArchived(true)
+                    sessions.refresh()
+                    tasks.setShowArchived(true)
+                    tasks.refresh()
+                    runCurrent()
+                    assertNull(sessions.state.value.groups)
+                    assertNull(tasks.state.value.groups)
+                    assertEquals(0, reads.groupHeadQueries)
+                    assertTrue(reads.taskQueries.isEmpty())
+
+                    broadcasts.emit(0L)
+                    runCurrent()
+                    assertEquals(1, reads.groupHeadQueries)
+                    assertTrue(assertNotNull(sessions.state.value.visibleGroups).any { it.cwd == "/archived" })
+                    assertEquals(listOf(UnifiedTasksQuery(includeArchived = true)), reads.taskQueries)
+
+                    taskObserver.cancelAndJoin()
+                    assertEquals(1, broadcasts.subscriptionCount.value)
+                    reads.entries = emptyList()
+                    broadcasts.emit(0L)
+                    runCurrent()
+                    assertEquals(emptyList(), sessions.state.value.visibleGroups)
+                    assertEquals(1, reads.taskQueries.size)
+                }
+            }
+            runCurrent()
+            assertEquals(0, broadcasts.subscriptionCount.value)
+        }
+    }
+
+    test("Tasks rereads after both disconnect and EOF when the reconnect frame repeats") {
         runTest {
             val reads = CatalogReads()
             reads.nonces = flow {
+                val attempt = ++reads.subscriptions
                 emit(7L)
-                if (++reads.subscriptions == 1) error("offline")
-                awaitCancellation()
+                when (attempt) {
+                    1 -> error("offline")
+                    2 -> Unit
+                    else -> awaitCancellation()
+                }
             }
             val failures = mutableListOf<String?>()
             createTasksCatalogViewModel(backgroundScope, reads, RecordingActions()).use { vm ->
@@ -97,6 +143,43 @@ val unifiedCatalogViewModelTest by testSuite {
                 advanceTimeBy(1_000)
                 runCurrent()
                 assertEquals(2, reads.subscriptions)
+                assertEquals(listOf<String?>("offline", "Session catalog subscription ended unexpectedly (EOF)"), failures)
+                assertTrue(assertNotNull(vm.state.value.groups).all { it.rows.isEmpty() })
+                reads.entries = listOf(entry(BuiltIn, "/default", TaskSessionStatus.Idle))
+                advanceTimeBy(1_000)
+                runCurrent()
+                assertEquals(3, reads.subscriptions)
+                assertEquals(BuiltIn, assertNotNull(vm.state.value.groups).last().rows.single().rootAgentId)
+            }
+        }
+    }
+
+    test("Tasks finishes an in-flight read and rereads once after a burst of invalidations") {
+        runTest {
+            val reads = CatalogReads()
+            val broadcasts = MutableSharedFlow<Long>()
+            reads.nonces = broadcasts
+            val finishFirstRead = CompletableDeferred<Unit>()
+            reads.beforeReturningTasks = { if (reads.taskQueries.size == 1) finishFirstRead.await() }
+            createTasksCatalogViewModel(backgroundScope, reads, RecordingActions()).use { vm ->
+                backgroundScope.launch { vm.observeTasks { throw it } }
+                runCurrent()
+                broadcasts.emit(9L)
+                runCurrent()
+                assertEquals(1, reads.taskQueries.size)
+                assertNull(vm.state.value.groups)
+
+                reads.entries = emptyList()
+                for (signal in listOf(9L, 2L, 0L)) {
+                    broadcasts.emit(signal)
+                    runCurrent()
+                    assertEquals(1, reads.taskQueries.size)
+                    assertNull(vm.state.value.groups)
+                }
+
+                finishFirstRead.complete(Unit)
+                runCurrent()
+                assertEquals(2, reads.taskQueries.size)
                 assertTrue(assertNotNull(vm.state.value.groups).all { it.rows.isEmpty() })
             }
         }
@@ -279,8 +362,10 @@ private class CatalogReads : SessionGroupReads {
     val signal = MutableStateFlow(0L)
     var nonces: Flow<Long> = signal
     var subscriptions = 0
+    var groupHeadQueries = 0
     val groupQueries = mutableListOf<UnifiedSessionGroupQuery>()
     val taskQueries = mutableListOf<UnifiedTasksQuery>()
+    var beforeReturningTasks: suspend () -> Unit = {}
     var entries = listOf(
         entry(BuiltIn, "/default", TaskSessionStatus.Running),
         entry(Acp, "/default", TaskSessionStatus.AwaitingReply, runnerKind = SessionRunnerKind.Acp, clientConfigId = "client-1"),
@@ -290,10 +375,13 @@ private class CatalogReads : SessionGroupReads {
     )
 
     override fun unifiedSessionCatalogNonce() = nonces
-    override suspend fun listSessionGroups() = entries.groupBy { SessionGroupKey(it.environmentId, it.cwd) }.map { (key, rows) ->
-        UnifiedSessionGroupSummary(key.environmentId, key.cwd, null, rows.any { it.running },
-            rows.any { !it.archived && !it.hasSchedule }, rows.any { it.archived && !it.hasSchedule },
-            rows.any { !it.archived && it.hasSchedule }, rows.any { it.archived && it.hasSchedule })
+    override suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary> {
+        groupHeadQueries++
+        return entries.groupBy { SessionGroupKey(it.environmentId, it.cwd) }.map { (key, rows) ->
+            UnifiedSessionGroupSummary(key.environmentId, key.cwd, null, rows.any { it.running },
+                rows.any { !it.archived && !it.hasSchedule }, rows.any { it.archived && !it.hasSchedule },
+                rows.any { !it.archived && it.hasSchedule }, rows.any { it.archived && it.hasSchedule })
+        }
     }
     override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
         groupQueries += query
@@ -305,7 +393,9 @@ private class CatalogReads : SessionGroupReads {
     }
     override suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot {
         taskQueries += query
-        return UnifiedTasksSnapshot(visible(query.includeArchived, query.includeScheduled))
+        val snapshot = UnifiedTasksSnapshot(visible(query.includeArchived, query.includeScheduled))
+        beforeReturningTasks()
+        return snapshot
     }
 
     private fun visible(archive: Boolean, scheduled: Boolean) =

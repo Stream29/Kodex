@@ -69,26 +69,65 @@ class SchedulesCatalogViewModelTest {
     }
 
     @Test
-    fun reconnectsAfterFailureAndRefreshPullsAFreshSnapshot() = runTest {
-        val port = RecordingPort().apply { failNextSubscription = true }
+    fun reconnectsAfterFailureAndUsesTheLatestLiveSnapshot() = runTest {
+        val initial = entry(4)
+        val port = RecordingPort().apply {
+            snapshots.value = listOf(initial)
+            disconnectAfterNextSnapshot = true
+        }
         val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
         runCurrent()
         assertEquals("stream failed", vm.state.value.loadError)
+        assertEquals(4L, vm.state.value.groups.single().directories.single().sessions.single().items.single().scheduleId)
+
+        vm.deleteSchedule(4)
         port.snapshots.value = listOf(entry(7))
+        runCurrent()
+        assertEquals(listOf("delete:4"), port.actions)
+        assertEquals(1, port.subscriptions) // The mutation does not interrupt the scheduled reconnect.
         advanceTimeBy(1_000)
         runCurrent()
         assertNull(vm.state.value.loadError)
+        assertFalse(vm.state.value.loading)
         assertEquals(7L, vm.state.value.groups.single().directories.single().sessions.single().items.single().scheduleId)
-        vm.refresh()
-        runCurrent()
-        assertEquals(1, port.listReads)
-        assertEquals(3, port.subscriptions)
+        assertEquals(2, port.subscriptions)
+        assertEquals(0, port.listReads)
         vm.close()
     }
 
     @Test
-    fun editsAndDeletesAreSerializedAndActionErrorsAreRecoverable() = runTest {
-        val port = RecordingPort().apply { snapshots.value = listOf(entry(4)) }
+    fun refreshWaitsForTheNewSubscriptionAndEmptySnapshotRemovesStaleRows() = runTest {
+        val port = RecordingPort().apply { snapshots.value = listOf(entry(7)) }
+        val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
+        runCurrent()
+        val staleGroups = vm.state.value.groups
+        assertTrue(staleGroups.isNotEmpty())
+        assertEquals(1, port.snapshots.subscriptionCount.value)
+
+        val gate = CompletableDeferred<Unit>()
+        port.nextSnapshotGate = gate
+        vm.refresh()
+        runCurrent()
+        assertEquals(2, port.subscriptions)
+        assertEquals(0, port.snapshots.subscriptionCount.value)
+        port.snapshots.value = emptyList()
+        runCurrent()
+        assertTrue(vm.state.value.loading)
+        assertEquals(staleGroups, vm.state.value.groups)
+        assertEquals(0, port.listReads)
+
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(1, port.snapshots.subscriptionCount.value)
+        assertFalse(vm.state.value.loading)
+        assertTrue(vm.state.value.groups.isEmpty())
+        vm.close()
+    }
+
+    @Test
+    fun mutationsAreSerializedButOnlyLiveSnapshotsChangeRows() = runTest {
+        val initial = entry(4)
+        val port = RecordingPort().apply { snapshots.value = listOf(initial) }
         val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
         runCurrent()
         vm.updateSchedule(4, null, "Edited")
@@ -104,6 +143,21 @@ class SchedulesCatalogViewModelTest {
         gate.complete(Unit)
         runCurrent()
         assertEquals(listOf("update:4", "update:4", "delete:4"), port.actions)
+        assertEquals(
+            "Schedule 4",
+            vm.state.value.groups.single().directories.single().sessions.single().items.single().description,
+        )
+        assertEquals(1, port.subscriptions)
+        assertEquals(0, port.listReads)
+
+        port.snapshots.value = listOf(initial.copy(record = initial.record.copy(description = "Edited")))
+        runCurrent()
+        assertEquals(
+            "Edited",
+            vm.state.value.groups.single().directories.single().sessions.single().items.single().description,
+        )
+        port.snapshots.value = emptyList()
+        runCurrent()
         assertTrue(vm.state.value.groups.isEmpty())
         vm.close()
     }
@@ -144,7 +198,8 @@ class SchedulesCatalogViewModelTest {
 
     private class RecordingPort : SchedulesCatalogPort {
         val snapshots = MutableStateFlow<List<ManagedScheduleEntry>>(emptyList())
-        var failNextSubscription = false
+        var disconnectAfterNextSnapshot = false
+        var nextSnapshotGate: CompletableDeferred<Unit>? = null
         var subscriptions = 0
         var listReads = 0
         var updateGate: CompletableDeferred<Unit>? = null
@@ -157,24 +212,24 @@ class SchedulesCatalogViewModelTest {
 
         override fun getSchedulesFlow() = flow {
             subscriptions++
-            if (failNextSubscription) {
-                failNextSubscription = false
+            if (disconnectAfterNextSnapshot) {
+                disconnectAfterNextSnapshot = false
+                emit(snapshots.value)
                 error("stream failed")
             }
+            val gate = nextSnapshotGate
+            nextSnapshotGate = null
+            gate?.await()
             emitAll(snapshots)
         }
 
         override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
             actions += "update:$scheduleId"
             (updateGate ?: error("update failed")).await()
-            snapshots.value = snapshots.value.map {
-                it.copy(record = it.record.copy(description = requireNotNull(description)))
-            }
         }
 
         override suspend fun deleteSchedule(scheduleId: Long) {
             actions += "delete:$scheduleId"
-            snapshots.value = snapshots.value.filterNot { it.record.scheduleId == scheduleId }
         }
     }
 

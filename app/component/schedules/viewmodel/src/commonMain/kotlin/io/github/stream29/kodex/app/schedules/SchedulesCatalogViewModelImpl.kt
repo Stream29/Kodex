@@ -33,31 +33,20 @@ private class SchedulesCatalogViewModelImpl(
     private val owner = Job(scope.coroutineContext[Job])
     private val commands = CoroutineScope(scope.coroutineContext + owner)
     private val actionMutex = Mutex()
-    private val requests = MutableStateFlow(0L)
+    private val refreshRequests = MutableStateFlow(0L)
     private val mutableState = MutableStateFlow(SchedulesCatalogState())
     override val state = mutableState.asStateFlow()
     private var catalog: Map<AgentId, List<ManagedScheduleEntry>> = emptyMap()
     private val collapsed = mutableSetOf<AgentId>()
-    private var streamReady = false
 
     init {
         commands.launch {
-            requests.collectLatest { request ->
-                streamReady = false
-                if (request != 0L) {
-                    try {
-                        publish(port.listAllSchedules())
-                    } catch (failure: CancellationException) {
-                        throw failure
-                    } catch (failure: Exception) {
-                        loadFailed(failure.message ?: "Could not load schedules.")
-                    }
-                }
+            refreshRequests.collectLatest {
+                mutableState.update { it.copy(loading = true, loadError = null) }
                 var retryMillis = 1_000L
                 while (isActive) {
                     try {
                         port.getSchedulesFlow().collect { entries ->
-                            streamReady = true
                             retryMillis = 1_000L
                             publish(entries)
                         }
@@ -75,7 +64,7 @@ private class SchedulesCatalogViewModelImpl(
     }
 
     override fun refresh() {
-        requests.update { it + 1 }
+        refreshRequests.update { it + 1 }
     }
 
     override fun setShowArchived(enabled: Boolean) {
@@ -129,7 +118,6 @@ private class SchedulesCatalogViewModelImpl(
                 mutableState.update { it.copy(actionError = null) }
                 try {
                     block()
-                    if (!streamReady) refresh()
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: Exception) {
@@ -148,7 +136,6 @@ private class SchedulesCatalogViewModelImpl(
     }
 
     private fun loadFailed(message: String) {
-        streamReady = false
         mutableState.update { it.copy(loading = false, loadError = message) }
     }
 
