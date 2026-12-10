@@ -79,6 +79,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnReleaseResult
 import io.github.stream29.kodex.agentturn.contract.ControlResult
 import io.github.stream29.kodex.agentturn.contract.ControlRejection
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver
 import io.github.stream29.kodex.agentstate.impl.observeTurnWork
@@ -144,7 +145,11 @@ import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
-private data class SamplingBoundary(val continuation: Boolean, val hasSteer: Boolean)
+private data class SamplingBoundary(
+    val continuation: Boolean,
+    val hasSteer: Boolean,
+    val resumeReason: ResumeReason?,
+)
 private const val MAX_CONSECUTIVE_NO_PROGRESS_CONTINUATIONS = 8
 private val SemanticProgressCommitTypes =
     AgentCommitType.All - AgentCommitType.LlmRequestMetaTypes - AgentCommitType.SettingsTypes
@@ -326,6 +331,7 @@ private class AgentRuntimeImpl(
         if (current is KodexAgentStateValue.ToolPending) return SwitchLlmResult.Rejected(SwitchLlmRejection.PendingTools)
         if (!current.isStableState) return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
         lease.host.requireActiveTurn()
+        if (hasUnansweredAsk()) return SwitchLlmResult.Rejected(SwitchLlmRejection.UnansweredAsk)
         try {
             val codec = resolveCodec() ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable)
             return delegate.switchLlm(request, codec)
@@ -591,10 +597,12 @@ private class AgentRuntimeImpl(
                 var phase = CompactionPhase.PreTurn
                 var retries = 0
                 var noProgress = 0
+                var resumeReason = ResumeReason.UserRequested.takeIf { continuationRequested }
                 while (true) {
                     needsSubmittedSteerDrain.store(false)
-                    val boundary = advanceControls(lease, continuation)
+                    val boundary = advanceControls(lease, continuation, resumeReason)
                     continuation = boundary.continuation
+                    resumeReason = boundary.resumeReason
                     if (boundary.hasSteer || (continuation && state.value.canRequestResponseApi)) {
                         started = true
                         parkedOnAwaitEvent = false
@@ -608,7 +616,7 @@ private class AgentRuntimeImpl(
                         if (shouldAutoCompact(provider)) {
                             observeTurnWork {
                                 compactOwned(lease, CompactionTrigger.Auto, CompactionReason.ContextLimit, phase,
-                                    provider, ProviderTurn(inputs, beforeInputs))
+                                    provider, ProviderTurn(inputs, beforeInputs, resumeReason))
                             }
                             // A non-Steer head still bars input queued during compaction.
                             if (host.hasValidLeadingSteer()) {
@@ -617,7 +625,8 @@ private class AgentRuntimeImpl(
                             }
                         }
                         val indexBeforeRequest = storage.latestIndex()
-                        val finish = requestLlm(lease, provider, ProviderTurn(inputs, beforeInputs), retries)
+                        val finish = requestLlm(lease, provider, ProviderTurn(inputs, beforeInputs, resumeReason), retries)
+                        if (finish != RequestFinish.Retryable) resumeReason = null
                         continuation = finish != RequestFinish.Finish || state.value is KodexAgentStateValue.ToolPending
                         phase = CompactionPhase.MidTurn
                         when (finish) {
@@ -750,7 +759,7 @@ private class AgentRuntimeImpl(
         logger.info { "Agent response request started." }
         return try {
             lease.host.requireActiveTurn()
-            provider.requestLlm(lease.host, turn, delegate::resolveLlmRequestPrefix).also { finish ->
+            provider.requestLlm(lease.host.forSampling(turn.resumeReason), turn, delegate::resolveLlmRequestPrefix).also { finish ->
                 if (finish == RequestFinish.Retryable && state.value is KodexAgentStateValue.ToolPending) {
                     provider.clearPending(lease.host, "user interrupt", includeAwaits = true)
                 }
@@ -809,14 +818,24 @@ private class AgentRuntimeImpl(
         }
     }
 
-    private suspend fun advanceControls(lease: ActiveTurnLease, continuation: Boolean): SamplingBoundary {
+    private suspend fun advanceControls(
+        lease: ActiveTurnLease,
+        continuation: Boolean,
+        pendingResumeReason: ResumeReason?,
+    ): SamplingBoundary {
         val id = TurnLeaseId(lease.turnId)
         val commands = storage.requireControlCommandStorage()
         val observation = currentCoroutineContext()[TurnExecutionObservation]
         var obligation = continuation
+        var resumeReason = pendingResumeReason
+        fun acceptResume(reason: ResumeReason) {
+            obligation = true
+            // Do not downgrade recovery into an explicit retry when both commands coalesce.
+            if (resumeReason == null || reason == ResumeReason.RecoveryAfterDisconnect) resumeReason = reason
+        }
         settleStoppedInputs(lease)
         while (true) {
-            val command = turnStore.claimHead(turnAgentId, id)?.control ?: return SamplingBoundary(obligation, false)
+            val command = turnStore.claimHead(turnAgentId, id)?.control ?: return SamplingBoundary(obligation, false, resumeReason)
             val existing = commands.getControlResult(command.commandId)
             if (existing != null) {
                 if (existing is ControlResult.Applied) {
@@ -825,11 +844,14 @@ private class AgentRuntimeImpl(
                             observation?.command(command, recovered = true)
                             obligation = true
                         }
-                        is TurnControl.Resume -> if (!obligation && requiresResume(command)) {
+                        is TurnControl.Resume -> if (requiresResume(command)) {
                             observation?.command(command, recovered = true)
-                            obligation = true
+                            acceptResume(command.reason)
                         }
-                        is TurnControl.Revert -> obligation = false
+                        is TurnControl.Revert -> {
+                            obligation = false
+                            resumeReason = null
+                        }
                         else -> Unit
                     }
                 }
@@ -850,7 +872,7 @@ private class AgentRuntimeImpl(
                     resolvePendingAwaitEvents() == AwaitResolution.Completed
                 ) obligation = true
                 if (delegate.state.value.canAppendUserMessage && frontier.latestIndex >= 0) {
-                    return SamplingBoundary(obligation, true)
+                    return SamplingBoundary(obligation, true, resumeReason)
                 }
                 rejection = ControlResult.Rejected(ControlRejection.PreconditionFailed, "Cannot accept input in the current state.")
             }
@@ -867,7 +889,7 @@ private class AgentRuntimeImpl(
                     } else if (frontier.latestIndex < 0) {
                         ControlResult.Rejected(ControlRejection.PreconditionFailed, "Agent is not initialized.")
                     } else {
-                        obligation = obligation || requiresResume(command)
+                        if (requiresResume(command)) acceptResume(command.reason)
                         applyEmptyControl(lease, command)
                     }
                 }
@@ -910,6 +932,7 @@ private class AgentRuntimeImpl(
                                 store.revertIfAt(store.currentFrontier(), lease.owner, command)
                             }
                             obligation = false
+                            resumeReason = null
                             checkNotNull(commands.getControlResult(command.commandId))
                         }
                     }

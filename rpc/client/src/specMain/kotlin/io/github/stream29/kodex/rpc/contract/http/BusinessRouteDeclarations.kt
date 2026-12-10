@@ -21,7 +21,7 @@ private val agentField = BusinessUrlField("agentId", BusinessToken.AgentId)
 internal val agentUrl = BusinessUrl(BusinessParameters.Agent.serializer(), path = listOf(agentField))
 internal val controlResultUrl = BusinessUrl(
     BusinessParameters.ControlResult.serializer(),
-    path = listOf(agentField, BusinessUrlField("commandId", BusinessToken.Opaque128)),
+    path = listOf(agentField, BusinessUrlField("commandId", BusinessToken.ControlCommandId)),
 )
 internal val rootUrl = BusinessUrl(
     BusinessParameters.Root.serializer(), path = listOf(BusinessUrlField("rootAgentId", BusinessToken.AgentId)),

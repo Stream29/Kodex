@@ -3,9 +3,7 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
@@ -51,13 +49,6 @@ internal fun HistoryReasoningDetail(text: String) {
             .padding(start = 24.dp, end = 8.dp, top = 2.dp, bottom = 4.dp)
             .testTag("history-reasoning-guide"),
     ) {
-        SelectionContainer {
-            Text(
-                text = text,
-                modifier = Modifier.fillMaxWidth(),
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.onSurfaceVariant,
-            )
-        }
+        AssistantMarkdownText(text)
     }
 }

@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -28,6 +29,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
+import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.app.history.contract.item.RequestUserInputHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.TurnStatusHistoryItemViewModel
@@ -50,6 +52,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
@@ -86,6 +89,25 @@ internal class AgentHistoryViewModelImpl(
     private val mutableLoadState =
         MutableStateFlow<AgentHistoryLoadState>(AgentHistoryLoadState.Initializing)
     private val mutablePendingTools = MutableStateFlow<List<PendingRecord>>(emptyList())
+    private val mutablePendingAcpExpansion = MutableStateFlow<Set<String>>(emptySet())
+    override val pendingAcpExpansion: StateFlow<Set<String>> = mutablePendingAcpExpansion.asStateFlow()
+
+    override fun setPendingAcpExpanded(generation: Long, toolCallId: String, expanded: Boolean) {
+        if (closed || activeGeneration != generation || (agentState.cacheNonce?.value ?: generation) != generation) return
+        if (mutablePendingTools.value.none { it is PendingAcpToolCall && it.toolCallId == toolCallId }) return
+        mutablePendingAcpExpansion.update { ids -> if (expanded) ids + toolCallId else ids - toolCallId }
+        itemCache.values.forEach { item ->
+            when (item) {
+                is ToolHistoryItemViewModelImpl -> if (item.historyCallId == toolCallId) {
+                    if (expanded) item.expand() else item.collapse()
+                }
+                is PatchHistoryItemViewModelImpl -> if (item.historyCallId == toolCallId) {
+                    if (expanded) item.expand() else item.collapse()
+                }
+                else -> Unit
+            }
+        }
+    }
     private val mutableStreamingItem = MutableStateFlow<HistoryStreamingItem?>(null)
     private val mutableActiveTurnDuration = MutableStateFlow<Duration?>(null)
 
@@ -355,6 +377,8 @@ internal class AgentHistoryViewModelImpl(
                     (agentState.cacheNonce?.value?.let { it == generation } != false)
             },
             environmentNames = environmentNames,
+            isAcpExpanded = { it in mutablePendingAcpExpansion.value },
+            clearAcpExpansion = { callId -> mutablePendingAcpExpansion.update { it - callId } },
         )
 
     private fun materialize(
@@ -378,11 +402,11 @@ internal class AgentHistoryViewModelImpl(
 
             HistoryItemKind.Reasoning -> {
                 val reasoning = descriptor.event as StableReasoning
-                val summary = reasoning.item.summary.orEmpty()
+                val summaries = reasoning.item.summary.orEmpty()
                     .filterIsInstance<ReasoningItemReasoningSummary.SummaryText>()
                     .map { it.text }
-                    .filter { it.isNotBlank() }
-                    .joinToString("\n\n")
+                val summary = (if (summaries.any(String::isNotBlank)) summaries else reasoning.item.content.orEmpty()
+                    .filterIsInstance<ReasoningItemContent.ReasoningText>().map { it.text }).joinToString("\n\n")
                 ReasoningHistoryItemViewModel(descriptor.index, descriptor.elapsed, summary)
             }
 
@@ -420,6 +444,13 @@ internal class AgentHistoryViewModelImpl(
     ): HistoryItemViewModel = when (item) {
         is HistoryProjectionItem.Stable -> materialize(item.descriptor, generation)
         is HistoryProjectionItem.WorkGroup -> {
+            val disclosesLiveTool = itemCache.any { (index, child) ->
+                index in item.indexRange && when (child) {
+                    is ToolHistoryItemViewModelImpl -> child.historyCallId in mutablePendingAcpExpansion.value
+                    is PatchHistoryItemViewModelImpl -> child.historyCallId in mutablePendingAcpExpansion.value
+                    else -> false
+                }
+            }
             itemCache.keys
                 .filter { index -> index in item.indexRange }
                 .forEach { index -> itemCache.remove(index)?.release() }
@@ -437,7 +468,7 @@ internal class AgentHistoryViewModelImpl(
                         materializeGroupChildren(item, generation)
                     },
                 )
-            }
+            }.also { if (disclosesLiveTool) it.expand() }
         }
     }
 
@@ -624,6 +655,7 @@ internal class AgentHistoryViewModelImpl(
                 mutableLoadState.value = AgentHistoryLoadState.Initializing
             }
             if (invalidate) {
+                mutablePendingAcpExpansion.value = emptySet()
                 withdrawNavigation(preserveGeneration = replacementGeneration.takeIf {
                     agentState.cacheNonce != null && it != currentGeneration
                 })

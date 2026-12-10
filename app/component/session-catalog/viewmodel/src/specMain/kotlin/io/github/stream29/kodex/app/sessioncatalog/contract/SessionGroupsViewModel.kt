@@ -17,6 +17,7 @@ public interface SessionGroupActions {
 
 /** Resolve the current row by typed identity before invoking the shared actions. */
 public interface SessionRowActions {
+    public val acpClientNames: StateFlow<Map<String, String>>? get() = null
     public suspend fun open(rootAgentId: AgentId)
     public suspend fun rename(rootAgentId: AgentId)
     public suspend fun setArchived(rootAgentId: AgentId, archived: Boolean)

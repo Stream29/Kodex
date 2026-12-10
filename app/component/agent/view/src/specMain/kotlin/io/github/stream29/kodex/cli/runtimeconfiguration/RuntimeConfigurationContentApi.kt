@@ -13,6 +13,7 @@ public sealed interface RuntimeMenuEntry {
     public val label: String
     public val selected: Boolean
     public val enabled: Boolean
+    public val supportingText: String?
 
     /** Children are evaluated only for an opened level, avoiding a catalog-wide Cartesian product. */
     public data class Branch(
@@ -22,6 +23,7 @@ public sealed interface RuntimeMenuEntry {
         public val initialChildKey: Any,
         override val enabled: Boolean = true,
         public val children: () -> List<RuntimeMenuEntry>,
+        override val supportingText: String? = null,
     ) : RuntimeMenuEntry {
         public constructor(key: Any, label: String, selected: Boolean, initialChildKey: Any, items: () -> List<RuntimeMenuEntry>) :
             this(key, label, selected, initialChildKey, true, items)
@@ -34,6 +36,7 @@ public sealed interface RuntimeMenuEntry {
         override val selected: Boolean,
         override val enabled: Boolean = true,
         public val onSelect: () -> Unit,
+        override val supportingText: String? = null,
     ) : RuntimeMenuEntry {
         public constructor(key: Any, label: String, selected: Boolean, action: () -> Unit) :
             this(key, label, selected, true, action)

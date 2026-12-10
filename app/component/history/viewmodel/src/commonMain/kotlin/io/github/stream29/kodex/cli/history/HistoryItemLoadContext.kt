@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
@@ -101,6 +103,8 @@ internal class HistoryItemLoadContext(
     private val scope: CoroutineScope,
     private val isGenerationCurrent: () -> Boolean,
     val environmentNames: StateFlow<Map<String, String>>,
+    val isAcpExpanded: (String) -> Boolean = { false },
+    val clearAcpExpansion: (String) -> Unit = {},
 ) {
     constructor(
         agentState: AgentHistorySource,
@@ -113,6 +117,21 @@ internal class HistoryItemLoadContext(
     ): Job = scope.launch(start = start) { block() }
 
     fun isCurrent(): Boolean = isGenerationCurrent()
+
+    suspend fun findSubagentCreation(beforeIndex: Int, completion: StableSubagentCompletedEvent): IndexedAgentCommit? {
+        var end = beforeIndex - 1
+        while (end >= 0 && isCurrent()) {
+            val rows = agentState.storage.getLastCommitsIn(0..end, setOf(AgentCommitType.EventSubagentCreated), 32)
+            if (!isCurrent()) return null
+            for (row in rows) {
+                val creation = row.commit as? StableSubagentCreatedEvent ?: continue
+                if (creation.childAgentId == completion.childAgentId) return row
+            }
+            if (rows.size < 32) break
+            end = rows.minOf { it.index } - 1
+        }
+        return null
+    }
 
     fun logFailure(descriptor: HistoryItemDescriptor, failure: Throwable) {
         historyLogger.error(failure) {

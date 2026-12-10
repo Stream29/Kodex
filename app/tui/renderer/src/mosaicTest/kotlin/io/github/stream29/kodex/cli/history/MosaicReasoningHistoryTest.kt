@@ -29,20 +29,20 @@ val mosaicReasoningHistoryTest by testSuite {
             assertEquals(2, initial.lines().size, initial)
             assertTrue(initial.lines().first().startsWith("> Think"), initial)
             assertTrue(initial.lines().last().startsWith("Think"), initial)
-            assertFalse("Readable reasoning summary" in initial, initial)
+            assertTrue("Think · Readable reasoning summary" in initial, initial)
 
             assertTrue(focus.requestFocus())
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             var opened = awaitSnapshot()
-            repeat(3) { if ("Readable reasoning summary" !in opened) opened = awaitSnapshot() }
+            repeat(3) { if (opened.lines().size < 3) opened = awaitSnapshot() }
             assertTrue("v Think" in opened && "Readable reasoning summary" in opened, opened)
             assertTrue(readable.expanded.value)
             assertFalse(blank.expanded.value)
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             var closed = awaitSnapshot()
-            repeat(3) { if ("Readable reasoning summary" in closed) closed = awaitSnapshot() }
+            repeat(3) { if (closed.lines().size > 2) closed = awaitSnapshot() }
             assertFalse(readable.expanded.value)
-            assertFalse("Readable reasoning summary" in closed, closed)
+            assertTrue("Think · Readable reasoning summary" in closed, closed)
         }
     }
 }

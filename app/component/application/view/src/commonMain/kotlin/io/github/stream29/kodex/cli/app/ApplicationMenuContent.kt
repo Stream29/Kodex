@@ -10,7 +10,6 @@ import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemStat
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.cli.agent.canEditHistory
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.app.agent.contract.editableHistoryText
 import kotlinx.coroutines.CancellationException
@@ -111,7 +110,9 @@ public actual fun ApplicationHistoryMenuContent(
     val display = current.displayOption.takeIf {
         (messageState as? MessageHistoryItemState.Ready)?.event is StableAssistantMessage
     }
-    val canEdit = state.canEditHistory(running)
+    val settings = current.agent.settings.collectAsState().value
+    val coreSync = current.agent.coreSync.collectAsState().value
+    val canEdit = canEditHistory(coreSync, settings.runner, state, running)
     val targetMatches = current.tab === selectedTab && current.agent === selectedAgent &&
         (canEdit || display != null) && window.size > 0 && current.generation == window.generation &&
         current.agent.history.contains(current.generation, current.storageIndex)
@@ -139,7 +140,9 @@ public actual fun AgentHistoryRevertContent(agent: AgentViewModel?, renderer: Ap
     val state = agent.state.collectAsState().value
     val running = agent.running.collectAsState().value
     val window = agent.history.historyItems.collectAsState().value
-    val matches = state.canEditHistory(running) && confirm.expectedGeneration == window.generation
+    val settings = agent.settings.collectAsState().value
+    val coreSync = agent.coreSync.collectAsState().value
+    val matches = canEditHistory(coreSync, settings.runner, state, running) && confirm.expectedGeneration == window.generation
     LaunchedEffect(agent, confirm.requestId, matches) { if (!matches) agent.dismissHistoryRevert(confirm.requestId) }
     if (!matches) return
     var mounted by remember(ConfirmationKey(agent, confirm.requestId)) { mutableStateOf(false) }

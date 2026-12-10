@@ -53,6 +53,7 @@ public sealed interface RuntimeRunnerConfiguration {
         public val probingOptions: Boolean = false,
         public val probeError: String? = null,
         public val online: Boolean = true,
+        public val lastKnownConfigOptions: List<AcpConfigOption> = emptyList(),
     ) : RuntimeRunnerConfiguration
 
     /** Frontend-only state while the owner waits for a valid provider for this environment. */
@@ -134,6 +135,12 @@ public interface RuntimeConfigurationDependencies {
      * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
      */
     public suspend fun updateAcpConfigOption(configId: String, value: String): Unit
+
+    /** Typed single-option result for the bound session; draft adapters may keep the legacy update. */
+    public suspend fun applyAcpConfigOption(configId: String, value: String): RuntimeConfigurationResult {
+        updateAcpConfigOption(configId, value)
+        return RuntimeConfigurationResult.Applied
+    }
 }
 
 /**
@@ -181,6 +188,7 @@ public data class RuntimeConfigurationState(
     public val executionConfigurationQueued: Boolean = false,
     public val effectiveEnvironmentId: String = "",
     public val acpClients: List<AcpClientConfig> = emptyList(),
+    public val pendingConfigurationLabel: String? = configurationPendingLabel(executionConfigurationQueued, false),
 ) {
     /** Active Responses tuple when [runner] is [RuntimeRunnerConfiguration.Responses], otherwise null. */
     public val responsesConfiguration: RuntimeConfiguration?
@@ -200,8 +208,8 @@ public data class RuntimeConfigurationState(
  * observations are collected there. Commands retain their supplied values across suspension/catalog changes;
  * they never resolve a replacement active owner or revalidate against a newer menu capability list.
  *
- * Every call independently invokes its one port once; no retry, serialization queue, optimistic
- * projection, automatic correction or cancellation-as-business-failure is added. Concurrent calls
+ * Every call independently invokes its one port once; pending feedback does not replace the applied
+ * configuration. No retry, serialization queue, automatic correction or cancellation-as-business-failure is added. Concurrent calls
  * retain the bound owner's existing ordering/CAS policy, not a new component ordering authority.
  * Caller cancellation and component close cancel local waits. Backend acceptance is not rolled back.
  */

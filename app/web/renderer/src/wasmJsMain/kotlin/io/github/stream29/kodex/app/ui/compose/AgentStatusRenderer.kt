@@ -184,7 +184,8 @@ private class ComposeAgentStatusRenderer(
 
     @Composable
     override fun Metrics(metrics: AgentStatusMetrics) {
-        ToolWindowTooltip(metrics.tooltipText()) { Text(metrics.fullLabel()) }
+        val label = metrics.fullLabel()
+        if (label.isNotEmpty()) ToolWindowTooltip(metrics.tooltipText()) { Text(label) }
     }
 
     @Composable

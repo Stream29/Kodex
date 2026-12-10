@@ -13,6 +13,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
@@ -59,6 +62,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -67,8 +71,11 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlin.time.Instant
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 internal interface SessionBindingActions {
     suspend fun submit(content: List<ContentItem>)
@@ -82,6 +89,7 @@ internal interface SessionBindingActions {
     suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long)
     suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
+    suspend fun applyExecutionControl(command: TurnControl.ReconfigureExecution): ControlResult
     suspend fun renameSession(name: String)
     suspend fun getAcpConfigOptions(): List<AcpConfigOption>
     fun getAcpConfigOptionsFlow(): Flow<List<AcpConfigOption>>
@@ -122,11 +130,13 @@ public actual class RpcSessionBinding private constructor(
 
     init {
         bindingScope.launch {
-            settings.map { it.runner is AgentRunnerSettings.Acp }.distinctUntilChanged().collectLatest { isAcp ->
-                if (!isAcp) {
-                    mutableAcpConfigOptions.value = emptyList()
-                    return@collectLatest
+            settings.map { settings ->
+                (settings.runner as? AgentRunnerSettings.Acp)?.let {
+                    settings.cwd.environmentId to it.providerConfig.clientConfigId
                 }
+            }.distinctUntilChanged().collectLatest { client ->
+                mutableAcpConfigOptions.value = emptyList()
+                if (client == null) return@collectLatest
                 try {
                     mutableAcpConfigOptions.value = actions.getAcpConfigOptions()
                     actions.getAcpConfigOptionsFlow().collect { options ->
@@ -136,7 +146,7 @@ public actual class RpcSessionBinding private constructor(
                     throw cancelled
                 } catch (_: Throwable) {
                     currentCoroutineContext().ensureActive()
-                    // Keep last observed ACP config options on auxiliary stream error.
+                    mutableAcpConfigOptions.value = emptyList()
                 }
             }
         }
@@ -172,6 +182,31 @@ public actual class RpcSessionBinding private constructor(
         command(requiresCore = false) { actions.killEnvironmentTerminal(ref) }
     public actual suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
         command { actions.reconfigureExecution(request) }
+    @OptIn(ExperimentalUuidApi::class)
+    internal suspend fun applyExecutionPatch(
+        patch: ExecutionConfigurationIntent.Patch,
+        expectedEpoch: Long = storage.cacheNonce.value,
+        checkOwner: () -> Unit = {},
+    ): ReconfigureAgentExecutionResult = command {
+        coroutineScope {
+            val request = requireNotNull(coroutineContext[Job])
+            val link = owner.invokeOnCompletion { request.cancel() }
+            try {
+                checkOwner()
+                val result = actions.applyExecutionControl(
+                    TurnControl.ReconfigureExecution(Uuid.generateV7().toString(), expectedEpoch, patch),
+                )
+                owner.ensureActive()
+                result.toExecutionResult(storage::getSettingsAt)
+            } finally {
+                link.dispose()
+            }
+        }
+    }
+
+    internal val executionConfigurationQueued = controls.projectState { snapshot ->
+        snapshot.commands.any { it is TurnControl.ReconfigureExecution }
+    }
     public actual suspend fun renameSession(name: String): Unit =
         command { actions.renameSession(name) }
     public actual suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption> =
@@ -240,6 +275,8 @@ public actual class RpcSessionBinding private constructor(
                     global.forkAgentHistory(agentId, untilExclusive, selectedCacheNonce)
                 override suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest) =
                     httpBinding.reconfigureExecution(request)
+                override suspend fun applyExecutionControl(command: TurnControl.ReconfigureExecution) =
+                    awaitExecutionControl(command, { runtime.submitControl(agentId, it) }, { runtime.getControlResult(agentId, it) })
                 override suspend fun renameSession(name: String) = httpBinding.renameSession(name)
                 override suspend fun getAcpConfigOptions() = httpBinding.getAcpConfigOptions()
                 override fun getAcpConfigOptionsFlow() = httpBinding.getAcpConfigOptionsFlow()
@@ -360,6 +397,8 @@ public actual class RpcSessionBinding private constructor(
                     services.global.forkAgentHistory(agentId, untilExclusive, selectedCacheNonce)
                 override suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest) =
                     services.runtime.reconfigureAgentExecution(agentId, request)
+                override suspend fun applyExecutionControl(command: TurnControl.ReconfigureExecution) =
+                    awaitExecutionControl(command, { runtime.submitControl(agentId, it) }, { runtime.getControlResult(agentId, it) })
                 override suspend fun renameSession(name: String) =
                     services.runtime.renameSession(agentId, name)
                 override suspend fun getAcpConfigOptions() =
@@ -382,7 +421,8 @@ public actual class RpcSessionBinding private constructor(
                     runSessionCommand(owner, invalidate) { runtime.compareAndSetSettings(agentId, expect, update) }
                 },
                 pendingSteer = pending,
-                controls = MutableStateFlow(ControlQueueSnapshot(emptyList())),
+                controls = resilientRpcFlow("Execution controls", { runtime.observeControls(agentId) }, RpcReconnectNotifications())
+                    .stateIn(scope, SharingStarted.WhileSubscribed(), ControlQueueSnapshot(emptyList())),
                 pendingAskUser = pendingAskUser,
                 tokenCount = tokenCount,
                 latestResponseTpsSample = scope.observeLatestResponseTpsSample(storage),

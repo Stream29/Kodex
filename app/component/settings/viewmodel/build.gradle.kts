@@ -13,6 +13,7 @@ kotlin {
             api(project(":agent-context-settings"))
             api(project(":acp-contract"))
             api(project(":app-component-path-picker-viewmodel"))
+            api(project(":app-component-runtime-configuration-viewmodel"))
             api(project(":app-component-session-contract"))
             api(project(":app-rpc-protocol"))
             api(project(":mcp-contract"))

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
+import io.github.stream29.kodex.cli.history.AcpHistoryTitle
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
@@ -71,6 +72,7 @@ public sealed interface ToolHistoryItemHeader {
         public val summary: String,
         public val status: String,
         override val elapsed: Duration,
+        public val acpTitle: AcpHistoryTitle? = null,
     ) : ToolHistoryItemHeader {
         init {
             require(summary.isNotBlank()) { "A tool history summary must not be blank." }

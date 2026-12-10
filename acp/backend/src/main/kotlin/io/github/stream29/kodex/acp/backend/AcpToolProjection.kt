@@ -1,0 +1,287 @@
+package io.github.stream29.kodex.acp.backend
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.openai.WebSearchAction
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
+import io.github.stream29.kodex.utils.applypatch.AddFileHunk
+import io.github.stream29.kodex.utils.applypatch.ApplyPatchException
+import io.github.stream29.kodex.utils.applypatch.Patch
+import io.github.stream29.kodex.utils.applypatch.PatchAffectedPaths
+import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
+import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
+import io.github.stream29.kodex.utils.applypatch.parsePatch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+
+internal fun String.withoutNul(): String = replace("\u0000", "")
+
+internal fun JsonObject.stringField(name: String): String? = get(name).textOrNull()
+
+private fun JsonElement?.textOrNull(): String? =
+    (this as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+/** Clean decoded JSON strings, not the serialized escapes (which may occur literally in a tool result). */
+internal fun JsonObject.withoutNul(): JsonObject =
+    JsonObject(entries.associate { (key, value) -> key.withoutNul() to value.withoutNulValue() })
+
+private fun JsonElement.withoutNulValue(): JsonElement = when (this) {
+    is JsonObject -> withoutNul()
+    is JsonArray -> JsonArray(map { it.withoutNulValue() })
+    is JsonPrimitive -> if (isString) JsonPrimitive(content.withoutNul()) else this
+}
+
+internal class AcpToolProjection(private val callId: String, call: JsonObject) {
+    private val name = call.stringField("name")
+    private val title = call.stringField("title") ?: name ?: callId
+    private val kind = call.stringField("kind")
+    private val summary = call.stringField("summary") ?: call.stringField("inputSummary")
+    private val rawInput = call["rawInput"]?.takeUnless { it == JsonNull } ?: call["args"]
+    private val rawOutput = (call["rawOutput"]?.takeUnless { it == JsonNull } ?: call["result"])
+        ?.takeUnless { it is JsonObject && it.isEmpty() }
+    private val content = call["content"] as? JsonArray
+    private val locations = call["locations"] as? JsonArray
+    private val input = rawInput as? JsonObject
+    private val output = rawOutput as? JsonObject
+    private val command = if (kind == "execute" || name == "run_command") commandArgs() else null
+    private val patch = if (kind == "edit" || name in setOf("edit_file", "write_file") ||
+        content.orEmpty().any { (it as? JsonObject)?.stringField("type") == "diff" }
+    ) patch() else null
+    private val plan = if (name in setOf("update_steps", "update_plan")) input?.toUpdatePlanArgs() else null
+
+    fun pending(status: String): PendingRecord = when {
+        command != null -> PendingCommandExecution(callId, action = PendingCommandExecutionAction.ExecCommand(command))
+        patch != null -> PendingPatch(callId, diff = patch)
+        plan != null -> PendingPlanUpdate(callId, arguments = plan)
+        else -> PendingAcpToolCall(callId, title, kind, status, summary, rawInput, rawOutput, content, locations)
+    }
+
+    fun completed(status: String): AgentCommit {
+        val failed = status == "failed"
+        if (command != null) commandResult(failed)?.let {
+            return StableCommandExecution(callId, action = StableCommandExecutionAction.ExecCommand(command), result = it)
+        }
+        if (patch != null) return StablePatch(
+            callId, diff = patch,
+            result = if (failed) StablePatchToolExecutionResult.Failure(failureMessage())
+            else StablePatchToolExecutionResult.Success(PatchApplyResult(PatchAffectedPaths(
+                added = patch.hunks.filterIsInstance<AddFileHunk>().map { it.path },
+                modified = patch.hunks.filterIsInstance<UpdateFileHunk>().map { it.path },
+                deleted = emptyList(),
+            ))),
+        )
+        if (plan != null) return StablePlanUpdate(
+            callId, arguments = plan,
+            result = if (failed) StablePlanUpdateResult.Failure(failureMessage()) else StablePlanUpdateResult.Success,
+        )
+        if (kind == "search" || name == "search_web") searchAction()?.let {
+            return StableWebSearchCall(ResponseItem.WebSearchCall(ResponseItemId(callId), status, it))
+        }
+        return StableAcpToolCall(callId, title, kind, status, summary, rawInput, rawOutput, content, locations)
+    }
+
+    private fun commandArgs(): ExecCommandArguments? {
+        val cmd = (input?.stringField("CommandLine") ?: input?.stringField("command") ?: input?.stringField("cmd")
+            ?: rawInput.textOrNull())?.takeIf { it.isNotBlank() } ?: return null
+        val label = sequenceOf(summary, input?.stringField("toolSummary"), title, "Run command")
+            .filterNotNull()
+            .map { value -> value.replace(Regex("[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]+"), " ").trim() }
+            .first { it.isNotBlank() }
+        return ExecCommandArguments(
+            command = cmd,
+            name = label,
+            workdir = input?.stringField("Cwd") ?: input?.stringField("cwd") ?: input?.stringField("workdir"),
+            yieldTimeMillis = 0L,
+        )
+    }
+
+    private fun commandResult(failed: Boolean): StableCommandExecutionResult? {
+        val exitField = output?.get("exit_code") ?: output?.get("exitCode")
+        val exit = (exitField as? JsonPrimitive)?.intOrNull
+        val text = output?.stringField("output") ?: rawOutput.textOrNull() ?: textContent()
+        // Native Output preserves the exit code and renders non-zero as failed, including stdout.
+        if (exit != null && (exit != 0 || !failed)) return StableCommandExecutionResult.Output(
+            UnifiedExecOutput(
+                chunkId = callId,
+                wallTimeSeconds = (output?.get("wall_time_seconds") as? JsonPrimitive)?.doubleOrNull
+                    ?.takeIf { it.isFinite() && it >= 0 } ?: 0.0,
+                exitCode = exit,
+                originalTokenCount = (output?.get("original_token_count") as? JsonPrimitive)?.longOrNull ?: 0L,
+                output = text.orEmpty(),
+            ),
+        )
+        if (failed) return StableCommandExecutionResult.Failure(text?.takeIf { it.isNotBlank() } ?: failureMessage())
+        // An unknown exit code isn't a running native terminal or a successful exit.
+        return null
+    }
+
+    private fun textContent(): String? = content?.mapNotNull {
+        val block = it as? JsonObject ?: return@mapNotNull null
+        val value = block["content"] as? JsonObject ?: return@mapNotNull null
+        if (block.stringField("type") == "content" && value.stringField("type") == "text") value.stringField("text")
+        else null
+    }?.takeIf { it.isNotEmpty() }?.joinToString("\n")
+
+    private fun failureMessage(): String =
+        output?.stringField("message") ?: output?.stringField("error") ?: rawOutput.textOrNull() ?: textContent()
+        ?: "ACP tool failed: $title"
+
+    private fun searchAction(): WebSearchAction.Search? {
+        val query = (input?.stringField("query") ?: input?.stringField("Query") ?: rawInput.textOrNull())
+            ?.takeIf { it.isNotBlank() }
+        val queries = ((input?.get("queries") ?: input?.get("Queries")) as? JsonArray)
+            ?.mapNotNull { it.textOrNull()?.takeIf(String::isNotBlank) }?.takeIf { it.isNotEmpty() }
+        return if (query == null && queries == null) null else WebSearchAction.Search(query, queries)
+    }
+
+    private fun patch(): Patch? {
+        val diffs = content.orEmpty().filterIsInstance<JsonObject>().filter { it.stringField("type") == "diff" }
+        val patchText = buildString {
+            appendLine("*** Begin Patch")
+            if (diffs.isNotEmpty()) {
+                // Prefer the actual ACP before/after snapshots to the requested edits.
+                if (diffs.size != content?.size) return null
+                for (diff in diffs) {
+                    val path = diff.stringField("path")?.takeIf(::validPatchPath) ?: return null
+                    val after = diff.stringField("newText") ?: return null
+                    val before = diff.stringField("oldText")
+                    if (before == null) {
+                        if (diff["oldText"] != null && diff["oldText"] != JsonNull) return null
+                        if (!appendAddition(path, after)) return null
+                    } else {
+                        if (before == after) return null
+                        appendLine("*** Update File: $path")
+                        if (!appendChange(before, after, wholeFile = true)) return null
+                    }
+                }
+            } else {
+                val obj = input ?: return null
+                val path = obj.stringField("Path")?.takeIf(::validPatchPath) ?: return null
+                val replacement = obj.stringField("Content")
+                if (replacement != null) {
+                    val before = obj.stringField("OldContent")
+                    if (before != null) {
+                        if (before == replacement) return null
+                        appendLine("*** Update File: $path")
+                        if (!appendChange(before, replacement, wholeFile = true)) return null
+                    } else {
+                        // Overwriting an existing file without its prior bytes is not an add.
+                        if ((obj["Overwrite"] as? JsonPrimitive)?.booleanOrNull != false) return null
+                        if (!appendAddition(path, replacement)) return null
+                    }
+                } else {
+                    val edits = (obj["Edits"] as? JsonArray) ?: if ("Edits" in obj) return null else listOf(obj)
+                    if (edits.isEmpty() || (obj["AllowMultiple"] as? JsonPrimitive)?.booleanOrNull == true) return null
+                    appendLine("*** Update File: $path")
+                    for (entry in edits) {
+                        val edit = entry as? JsonObject ?: return null
+                        if ((edit["AllowMultiple"] as? JsonPrimitive)?.booleanOrNull == true) return null
+                        val before = edit.stringField("Target")?.takeIf { it.isNotEmpty() } ?: return null
+                        val after = edit.stringField("Replacement") ?: return null
+                        if (before == after || !appendChange(before, after, wholeFile = false)) return null
+                    }
+                }
+            }
+            append("*** End Patch")
+        }
+        return try {
+            patchText.parsePatch().takeIf { it.hunks.isNotEmpty() }
+        } catch (_: ApplyPatchException) {
+            null
+        }
+    }
+}
+
+private fun validPatchPath(path: String): Boolean =
+    path.isNotBlank() && path == path.trim() && '\n' !in path && '\r' !in path
+
+private fun StringBuilder.appendAddition(path: String, text: String): Boolean {
+    // Native add hunks have an implicit final LF when nonempty.
+    if ('\r' in text || (text.isNotEmpty() && !text.endsWith('\n'))) return false
+    appendLine("*** Add File: $path")
+    appendDiffLines('+', text)
+    return true
+}
+
+private fun StringBuilder.appendChange(before: String, after: String, wholeFile: Boolean): Boolean {
+    if ('\r' in before || '\r' in after) return false
+    // Line hunks cannot encode a change in the final-LF bit.
+    if (wholeFile && listOf(before, after).any { it.isNotEmpty() && !it.endsWith('\n') }) return false
+    if (!wholeFile && after.isNotEmpty() && before.endsWith('\n') != after.endsWith('\n')) return false
+    appendLine("@@")
+    appendDiffLines('-', before)
+    appendDiffLines('+', after)
+    if (wholeFile) appendLine("*** End of File")
+    return true
+}
+
+private fun StringBuilder.appendDiffLines(prefix: Char, text: String) {
+    if (text.isNotEmpty()) text.removeSuffix("\n").split('\n').forEach { appendLine("$prefix$it") }
+}
+
+/** Native pending records here are remote observations, never queued for local tool dispatch. */
+internal fun PendingRecord.failAcpTool(message: String): AgentCommit? = when (this) {
+    is PendingAcpToolCall -> toFailedStableToolCall(message)
+    is PendingCommandExecution -> (action as? PendingCommandExecutionAction.ExecCommand)?.let {
+        StableCommandExecution(callId, itemId, StableCommandExecutionAction.ExecCommand(it.arguments),
+            StableCommandExecutionResult.Failure(message))
+    }
+    is PendingPatch -> StablePatch(callId, itemId, diff, StablePatchToolExecutionResult.Failure(message))
+    is PendingPlanUpdate -> StablePlanUpdate(callId, itemId, arguments, StablePlanUpdateResult.Failure(message))
+    else -> null
+}
+
+internal fun JsonObject.toUpdatePlanArgs(): UpdatePlanArgs? {
+    val entries = (get("entries") as? JsonArray) ?: (get("plan") as? JsonArray) ?: (get("steps") as? JsonArray)
+        ?: return null
+    val terminalDetails = mutableListOf<String>()
+    val items = entries.map { elem ->
+        val obj = elem as? JsonObject ?: return null
+        val step = obj.stringField("content") ?: obj.stringField("step") ?: obj.stringField("title") ?: return null
+        val rawStatus = obj.stringField("status")?.lowercase()
+        val status = when (rawStatus) {
+            "in_progress", "inprogress", "running" -> StepStatus.InProgress
+            "completed", "done" -> StepStatus.Completed
+            "skipped", "failed" -> {
+                // The native plan has three statuses. Don't leave terminal steps pending or
+                // silently lose the distinction between skipped, failed, and successful.
+                terminalDetails += "$step: $rawStatus"
+                StepStatus.Completed
+            }
+            else -> StepStatus.Pending
+        }
+        PlanItemArg(step = step, status = status)
+    }
+    return UpdatePlanArgs(
+        explanation = (listOfNotNull(stringField("explanation")) + terminalDetails)
+            .takeIf { it.isNotEmpty() }?.joinToString("\n"),
+        plan = items,
+    )
+}

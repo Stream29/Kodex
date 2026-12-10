@@ -25,12 +25,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -39,22 +39,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborte
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.StepStatus
-import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
@@ -63,6 +61,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -71,6 +72,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.longOrNull
+import java.util.UUID
 
 private val AcpProviderLogger = KotlinLogging.logger {}
 private val ActiveToolStatuses = setOf("pending", "in_progress", "running")
@@ -78,10 +80,15 @@ private const val MaxNormalizedAskCalls = 256
 public const val AcpRecoveryContinuationPrompt: String =
     "Connection was briefly interrupted; please continue your previous task."
 
+private val AgyQuotaNotice = Regex(
+    """^(?:⚠\uFE0F?\s*)?(?:(?:usage|quota|rate)[ -]limit|(?:\d+[- ]hour\s+)?(?:third[- ]party\s+)?(?:usage|quota|rate)[ -]limit\s+(?:reached|exceeded))\b""",
+    RegexOption.IGNORE_CASE,
+)
+
 /** ACP execution and live configuration for one resident Agent. */
 public class AcpLlmProvider(
     scope: CoroutineScope,
-    agentId: AgentId?,
+    private val agentId: AgentId?,
     private val configService: AcpClientConfigService,
     envProvider: AcpEnvironmentBridgeProvider,
     injectKodexSystemPrompt: Boolean = true,
@@ -110,6 +117,15 @@ public class AcpLlmProvider(
         host: ProviderHost,
         turn: ProviderTurn,
         prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+    ): RequestFinish = requestLlm(host, turn, turn.resumeReason ?: host.resumeReason ?: ResumeReason.RecoveryAfterDisconnect, prefix)
+
+    /** Runtime entry point when the reason for resuming is known. Fresh inputs never add a resume prompt. */
+    @Suppress("UNUSED_PARAMETER")
+    public suspend fun requestLlm(
+        host: ProviderHost,
+        turn: ProviderTurn,
+        resumeReason: ResumeReason,
+        prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
     ): RequestFinish {
         val inputs = formatSteerAsPromptParts(turn.inputs)
         if (turn.inputs.isNotEmpty() && inputs.isEmpty()) return RequestFinish.Finish
@@ -118,28 +134,23 @@ public class AcpLlmProvider(
             val runner = settings.acpRunner
             val client = resolveClient(settings)
             host.requireActiveTurn()
-            val original = attach(settings, client)
-            val rebuilt = original == AcpAttachResult.ExternalMissing
-            val attached = if (rebuilt) {
-                AcpProviderLogger.info { "ACP session ${runner.externalSessionId} is missing; rebuilding from history." }
+            val historyIndex = if (turn.inputs.isEmpty()) snapshotIndex else turn.beforeInputsIndex
+            suspend fun historyPrompt(): String? {
+                val id = agentId ?: return null
+                return if (hasHistory(host, historyIndex)) renderAcpHistoryReadInstruction(id) else null
+            }
+            if (inputs.isEmpty() && runner.externalSessionId == null && !hasHistory(host, historyIndex)) {
+                return@withStreamingTurn RequestFinish.Finish
+            }
+            val original = attach(settings, client, if (runner.externalSessionId == null) historyPrompt() else null)
+            val attached = if (original == AcpAttachResult.ExternalMissing) {
+                AcpProviderLogger.info { "ACP session ${runner.externalSessionId} is missing; opening a new session." }
                 host.requireActiveTurn()
-                handle.ensureAttached(client, settings.cwd.path, null, runner.providerConfig.configOverrides)
+                handle.ensureAttached(client, settings.cwd.path, null, runner.providerConfig.configOverrides, historyPrompt())
             } else {
                 original
             }
-            val parts = buildList {
-                if (attached is AcpAttachResult.Created) {
-                    val seedIndex = if (turn.inputs.isEmpty()) snapshotIndex else turn.beforeInputsIndex
-                    if (seedIndex >= 0) {
-                        addAll(AcpSwitchCodec.seedParts(host.storage.activeMessageWindowAt(seedIndex)))
-                    }
-                }
-                if (turn.inputs.isEmpty() && runner.externalSessionId != null) {
-                    add(AcpPromptPart.Text(AcpRecoveryContinuationPrompt))
-                }
-                addAll(inputs)
-            }
-            if (parts.isEmpty()) return@withStreamingTurn RequestFinish.Finish
+            val parts = inputs.ifEmpty { listOf(AcpPromptPart.Text(continuationPrompt(resumeReason))) }
             if (attached is AcpAttachResult.Created || normalizedAskSessionId != attached.externalSessionId) {
                 normalizedAskSessionId = attached.externalSessionId
                 normalizedAskCalls.clear()
@@ -147,13 +158,9 @@ public class AcpLlmProvider(
 
             observeTurnWork {
                 executeStreamingPrompt(host, this, client, attached.externalSessionId, parts) {
-                    if (runner.externalSessionId != attached.externalSessionId || rebuilt) {
-                        updateSettingsInFlight { current ->
-                            current.copy(
-                                windowNumber = current.windowNumber + if (rebuilt) 1 else 0,
-                                runner = current.acpRunner.copy(externalSessionId = attached.externalSessionId),
-                            )
-                        }
+                    updateSettingsInFlight { current ->
+                        current.copy(runner = current.acpRunner.copy(externalSessionId = attached.externalSessionId))
+                            .withObservedConfig()
                     }
                 }
             }
@@ -173,7 +180,7 @@ public class AcpLlmProvider(
         val thoughtBuf = StringBuilder()
         val messageBuf = StringBuilder()
         val toolCallJson = linkedMapOf<String, JsonObject>()
-        val activePendingTools = linkedMapOf<String, PendingAcpToolCall>()
+        val activePendingTools = linkedMapOf<String, PendingRecord>()
         var latestUsage: AcpContextUsage? = null
         var activeStreamKind: AgentStreamKind? = null
         var activeStreamFlow: MutableSharedFlow<AgentStreamEvent>? = null
@@ -203,9 +210,11 @@ public class AcpLlmProvider(
                 )
             }
             if (messageBuf.isNotEmpty()) {
+                val text = messageBuf.toString()
                 commits += StableAssistantMessage(
                     phase = if (finalMessage) MessagePhase.FinalAnswer else MessagePhase.Commentary,
-                    content = listOf(ContentItem.OutputText(text = messageBuf.toString())),
+                    content = listOf(ContentItem.OutputText(text = text)),
+                    alertKind = "quota_limit".takeIf { isAgy && AgyQuotaNotice.containsMatchIn(text.trimStart()) },
                 )
             }
             if (activeStreamFlow != null) {
@@ -222,7 +231,7 @@ public class AcpLlmProvider(
 
         fun pendingCleanup(message: String): List<AgentCommit> =
             if (activePendingTools.isEmpty()) emptyList()
-            else activePendingTools.values.map { it.toFailedStableToolCall(message) } + UnstableSnapshot(emptyList())
+            else activePendingTools.values.mapNotNull { it.failAcpTool(message) } + UnstableSnapshot(emptyList())
 
         suspend fun cleanupFailedPrompt(failure: Throwable, abort: StableTurnAborted?) {
             withContext(NonCancellable) {
@@ -245,8 +254,6 @@ public class AcpLlmProvider(
                     applyBridgeUpdate(
                         host = host,
                         turnScope = turnScope,
-                        clientConfig = clientConfig,
-                        isAgy = isAgy,
                         update = update,
                         thoughtBuf = thoughtBuf,
                         messageBuf = messageBuf,
@@ -277,7 +284,7 @@ public class AcpLlmProvider(
             }
             // The handle drains its cancel observer before returning. Natural completion can
             // win that race; only a cancelled reply from an armed steer is a handoff.
-            val stopReason = result.stopReason
+            val stopReason = result.stopReason.withoutNul()
             val preempted = steerCancelArmed && stopReason == "cancelled"
             return turnMutex.withLock {
                 acceptingUpdates = false
@@ -289,7 +296,8 @@ public class AcpLlmProvider(
                 }
 
                 val hasFinalText = messageBuf.isNotEmpty()
-                flushBuffers(finalMessage = stopReason != "cancelled")
+                flushBuffers(finalMessage = stopReason == "end_turn")
+                turnScope.updateSettingsInFlight { it.withObservedConfig() }
 
                 val aborted = when {
                     preempted -> null
@@ -298,7 +306,7 @@ public class AcpLlmProvider(
                         message = "ACP turn cancelled.",
                         rawStopReason = stopReason,
                     )
-                    !hasFinalText -> StableTurnAborted(
+                    stopReason != "end_turn" || !hasFinalText -> StableTurnAborted(
                         reason = TurnAbortReason.NonMessageStop,
                         message = "ACP turn stopped with reason: $stopReason",
                         rawStopReason = stopReason,
@@ -324,7 +332,7 @@ public class AcpLlmProvider(
                 failure,
                 abort = if (disconnected) null else StableTurnAborted(
                     reason = TurnAbortReason.Failed,
-                    message = failure.message ?: "ACP turn failed.",
+                    message = failure.message?.withoutNul() ?: "ACP turn failed.",
                 ),
             )
             if (disconnected) {
@@ -367,18 +375,17 @@ public class AcpLlmProvider(
     private suspend fun applyBridgeUpdate(
         host: ProviderHost,
         turnScope: StreamingTurnScope,
-        clientConfig: AcpClientConfig,
-        isAgy: Boolean,
         update: AcpV1SessionUpdate,
         thoughtBuf: StringBuilder,
         messageBuf: StringBuilder,
         toolCallJson: LinkedHashMap<String, JsonObject>,
-        activePendingTools: LinkedHashMap<String, PendingAcpToolCall>,
+        activePendingTools: LinkedHashMap<String, PendingRecord>,
         ensureStream: (AgentStreamKind) -> MutableSharedFlow<AgentStreamEvent>,
         flushBuffers: suspend () -> Unit,
         onUsage: (AcpContextUsage) -> Unit,
     ) {
-        val obj = update.updateObject
+        // Keep wire identities intact for correlation; sanitize only the payload projected to history.
+        val obj = update.updateObject.withoutNul()
         when (update.updateType) {
             "agent_thought_chunk" -> {
                 val text = (obj["content"] as? JsonObject)?.stringField("text")?.takeIf { it.isNotEmpty() } ?: return
@@ -387,15 +394,16 @@ public class AcpLlmProvider(
                 ensureStream(AgentStreamKind.Reasoning).emit(AgentStreamEvent.ReasoningDelta(delta = text))
             }
 
-            "agent_message_chunk" -> {
-                val text = (obj["content"] as? JsonObject)?.stringField("text")?.takeIf { it.isNotEmpty() } ?: return
+            "agent_message_chunk", "assistant_message" -> {
+                val text = ((obj["content"] as? JsonObject)?.stringField("text") ?: obj.stringField("text"))
+                    ?.takeIf { it.isNotEmpty() } ?: return
                 if (thoughtBuf.isNotEmpty()) flushBuffers()
                 messageBuf.append(text)
                 ensureStream(AgentStreamKind.Message).emit(AgentStreamEvent.TextDelta(delta = text))
             }
 
             "tool_call", "tool_call_update" -> {
-                val callId = obj.stringField("toolCallId") ?: return
+                val callId = update.updateObject.stringField("toolCallId") ?: return
                 if (callId in normalizedAskCalls) return
                 flushBuffers()
                 val merged = JsonObject(toolCallJson[callId].orEmpty() + obj)
@@ -403,7 +411,7 @@ public class AcpLlmProvider(
                 val name = merged.stringField("name")
                 val status = merged.stringField("status") ?: "pending"
 
-                if (name == "ask_question" && status == "pending") {
+                if (name == "ask_question" && status in setOf("pending", "in_progress")) {
                     val args = merged.toNativeAskArgs()
                     if (args != null) {
                         host.createAskUser(args, AskUserDeliveryMode.SteerTurn)
@@ -415,8 +423,10 @@ public class AcpLlmProvider(
                         if (activePendingTools.remove(callId) != null) {
                             turnScope.commitInFlight(listOf(UnstableSnapshot(activePendingTools.values.toList())))
                         }
-                        return
                     }
+                    // Some peers announce the running call before supplying the questions.
+                    // Retain its wire fields for the later update, without rendering a tool row.
+                    return
                 }
 
                 val nativeAskCompletion = name == "ask_question" && status == "completed" && merged.toNativeAskArgs() != null
@@ -428,35 +438,17 @@ public class AcpLlmProvider(
                     return
                 }
 
-                val title = merged.stringField("title") ?: name ?: callId
-                val kind = merged.stringField("kind")
-                val summary = merged.stringField("inputSummary")
-                val rawInput = merged["rawInput"] ?: merged["args"]
-                val rawOutput = merged["rawOutput"] ?: merged["result"] ?: merged["content"]
-
+                val tool = AcpToolProjection(callId.withoutNul(), merged)
                 if (status == "completed" || status == "failed") {
                     toolCallJson.remove(callId)
                     activePendingTools.remove(callId)
-                    val stable = StableAcpToolCall(
-                        toolCallId = callId,
-                        title = title,
-                        kind = kind,
-                        status = status,
-                        summary = summary,
-                        rawInput = rawInput,
-                        rawOutput = rawOutput,
-                    )
+                    val stable = tool.completed(status)
                     turnScope.commitInFlight(listOf(stable, UnstableSnapshot(activePendingTools.values.toList())))
+                    if (stable is StablePlanUpdate && stable.result == StablePlanUpdateResult.Success) {
+                        turnScope.updateSettingsInFlight { it.copy(plan = stable.arguments) }
+                    }
                 } else if (status in ActiveToolStatuses) {
-                    activePendingTools[callId] = PendingAcpToolCall(
-                        toolCallId = callId,
-                        title = title,
-                        kind = kind,
-                        status = status,
-                        summary = summary,
-                        rawInput = rawInput,
-                        rawOutput = rawOutput,
-                    )
+                    activePendingTools[callId] = tool.pending(status)
                     turnScope.commitInFlight(listOf(UnstableSnapshot(activePendingTools.values.toList())))
                 }
             }
@@ -464,7 +456,7 @@ public class AcpLlmProvider(
             "plan" -> {
                 flushBuffers()
                 val planArgs = obj.toUpdatePlanArgs() ?: return
-                turnScope.commitInFlight(listOf(StableAcpPlanUpdate(planArgs)))
+                turnScope.commitInFlight(listOf(StablePlanUpdate("acp-plan-${UUID.randomUUID()}", arguments = planArgs)))
                 turnScope.updateSettingsInFlight { current -> current.copy(plan = planArgs) }
             }
 
@@ -474,27 +466,7 @@ public class AcpLlmProvider(
                 onUsage(AcpContextUsage(used = used, size = size))
             }
 
-            "config_option_update" -> {
-                val opts = filterVisibleAcpConfigOptions(
-                    AcpV1Bridge.parseConfigOptions(obj["configOptions"] as? JsonArray),
-                    isAgy,
-                )
-                if (opts.isNotEmpty()) {
-                    handle.updateLiveConfigOptions(opts)
-                    runCatching { configService.cacheClientConfigOptions(clientConfig, opts) }
-                    turnScope.updateSettingsInFlight { current ->
-                        val runner = current.runner as? AgentRunnerSettings.Acp ?: return@updateSettingsInFlight current
-                        val updatedOverrides = runner.providerConfig.configOverrides.toMutableMap()
-                        for (opt in opts) {
-                            if (opt.currentValue.isNotBlank()) {
-                                updatedOverrides[opt.id] = opt.currentValue
-                            }
-                        }
-                        if (updatedOverrides == runner.providerConfig.configOverrides) current
-                        else current.copy(runner = runner.copy(providerConfig = runner.providerConfig.copy(configOverrides = updatedOverrides)))
-                    }
-                }
-            }
+            "config_option_update" -> turnScope.updateSettingsInFlight { it.withObservedConfig() }
 
             "session_info_update" -> {
                 val title = obj.stringField("title")?.takeIf { it.isNotBlank() } ?: return
@@ -524,7 +496,7 @@ public class AcpLlmProvider(
                 )
 
                 // A fresh session has no remote history to compact. Keep the checkpoint as
-                // the next prompt's seed instead of recording an empty session as current.
+                // the local checkpoint without recording an empty session as current.
                 if ((attached is AcpAttachResult.Reused || attached is AcpAttachResult.Resumed) &&
                     handle.supportsNativeCompact
                 ) {
@@ -555,7 +527,18 @@ public class AcpLlmProvider(
         }
     }
 
-    override fun observeConfigOptions(): Flow<List<AcpConfigOption>> = handle.liveConfigOptions
+    /** Null means no observed inventory for the current attachment; an empty list is an observed inventory. */
+    public val sessionConfig: StateFlow<AcpSessionConfigSnapshot?> get() = handle.sessionConfig
+
+    override fun observeConfigOptions(): Flow<List<AcpConfigOption>> =
+        sessionConfig.map { it?.options.orEmpty() }.distinctUntilChanged()
+
+    /** Out-of-band write against a persisted binding. Runtime owns persistence and fallback orchestration. */
+    public suspend fun setLiveConfigOptions(settings: KodexAgentSettings, overrides: Map<String, String>): List<AcpConfigOption> {
+        val runner = settings.acpRunner
+        val externalId = checkNotNull(runner.externalSessionId) { "ACP session is not attached yet." }
+        return handle.setLiveConfigOptions(runner.providerConfig.clientConfigId, settings.cwd.path, externalId, overrides)
+    }
 
     override suspend fun setConfigOption(
         host: ProviderHost,
@@ -574,19 +557,17 @@ public class AcpLlmProvider(
             configId = configId,
             value = value,
             beforeWrite = { host.requireActiveTurn() },
-            commitEffect = {},
         )
         val confirmedValue = options.firstOrNull { it.id == configId }?.currentValue ?: value
-        // Live configuration may create an empty external session. Do not advertise it
-        // as a continuation if the next prompt still needs to seed historical context.
-        val needsSeed = resolvedExternalId != runner.externalSessionId &&
-            host.storage.getLastCommitsIn(0..frontier.latestIndex, AgentCommitType.CleanEventTypes, limit = 1).isNotEmpty()
+        // Do not claim a continuation before a new session has been given its history instruction.
+        val needsOnboarding = resolvedExternalId != runner.externalSessionId && hasHistory(host, frontier.latestIndex)
         val nextSettings = settings.copy(
             runner = runner.copy(
                 providerConfig = runner.providerConfig.copy(
                     configOverrides = runner.providerConfig.configOverrides + (configId to confirmedValue),
                 ),
-                externalSessionId = resolvedExternalId.takeUnless { needsSeed },
+                externalSessionId = resolvedExternalId.takeUnless { needsOnboarding },
+                lastKnownConfigOptions = sessionConfig.value?.options ?: runner.lastKnownConfigOptions,
             ),
         )
         host.commit(frontier, if (nextSettings == settings) emptyList() else listOf(nextSettings))
@@ -613,22 +594,39 @@ public class AcpLlmProvider(
         val frontier = host.storage.currentFrontier()
         if (frontier.latestIndex < 0) return frontier.latestIndex
         val pending = host.storage.getUnstableAtOrNull(frontier.latestIndex).orEmpty()
-        val remoteCalls = pending.filterIsInstance<PendingAcpToolCall>()
-        if (remoteCalls.isEmpty()) return frontier.latestIndex
+        val settlements = pending.map { it.failAcpTool(message.withoutNul()) }
+        if (settlements.all { it == null }) return frontier.latestIndex
         return host.commit(
             frontier,
-            remoteCalls.map { it.toFailedStableToolCall(message) } +
-                UnstableSnapshot(pending.filterNot { it is PendingAcpToolCall }),
+            settlements.filterNotNull() +
+                UnstableSnapshot(pending.filterIndexed { index, _ -> settlements[index] == null }),
         ).also(onCommitted)
     }
 
-    private suspend fun attach(settings: KodexAgentSettings, client: AcpClientConfig): AcpAttachResult =
+    private suspend fun attach(
+        settings: KodexAgentSettings,
+        client: AcpClientConfig,
+        historyPrompt: String? = null,
+    ): AcpAttachResult =
         handle.ensureAttached(
             client,
             settings.cwd.path,
             settings.acpRunner.externalSessionId,
             settings.acpRunner.providerConfig.configOverrides,
+            historyPrompt,
         )
+
+    private suspend fun hasHistory(host: ProviderHost, index: Int): Boolean = index >= 0 &&
+        host.storage.getLastCommitsIn(0..index, AgentCommitType.CleanEventTypes, limit = 1).isNotEmpty()
+
+    private fun KodexAgentSettings.withObservedConfig(): KodexAgentSettings {
+        val snapshot = sessionConfig.value ?: return this
+        val runner = runner as? AgentRunnerSettings.Acp ?: return this
+        if (runner.externalSessionId != snapshot.externalSessionId ||
+            runner.providerConfig.clientConfigId != snapshot.clientConfigId || cwd.path != snapshot.cwd
+        ) return this
+        return copy(runner = runner.copy(lastKnownConfigOptions = snapshot.options))
+    }
 
     private suspend fun resolveClient(settings: KodexAgentSettings): AcpClientConfig {
         val clientConfigId = settings.acpRunner.providerConfig.clientConfigId
@@ -641,6 +639,13 @@ public class AcpLlmProvider(
 
     private val KodexAgentSettings.acpRunner: AgentRunnerSettings.Acp
         get() = runner as? AgentRunnerSettings.Acp ?: error("ACP provider requires an ACP runner.")
+
+    public companion object {
+        public fun continuationPrompt(reason: ResumeReason = ResumeReason.RecoveryAfterDisconnect): String = when (reason) {
+            ResumeReason.RecoveryAfterDisconnect -> AcpRecoveryContinuationPrompt
+            ResumeReason.UserRequested -> "Please continue where you left off and review the latest session state."
+        }
+    }
 }
 
 internal fun formatSteerAsPromptParts(events: List<AgentCommit.Steerable>): List<AcpPromptPart> =
@@ -705,9 +710,6 @@ private fun parseDataUrl(url: String): Pair<String, String>? {
     return mime to data
 }
 
-private fun JsonObject.stringField(name: String): String? =
-    (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
-
 private fun JsonObject.booleanField(name: String): Boolean =
     (get(name) as? JsonPrimitive)?.booleanOrNull == true
 
@@ -741,22 +743,4 @@ internal fun JsonObject.toNativeAskArgs(): RequestUserInputArgs? {
     }
     return RequestUserInputArgs(normalized)
         .takeIf { it.questions.map { q -> q.id }.distinct().size == normalized.size }
-}
-
-internal fun JsonObject.toUpdatePlanArgs(): UpdatePlanArgs? {
-    val entries = (get("entries") as? JsonArray) ?: (get("plan") as? JsonArray) ?: return null
-    val items = entries.mapNotNull { elem ->
-        val obj = elem as? JsonObject ?: return@mapNotNull null
-        val step = obj.stringField("content") ?: obj.stringField("step") ?: return@mapNotNull null
-        val status = when (obj.stringField("status")?.lowercase()) {
-            "in_progress", "inprogress", "running" -> StepStatus.InProgress
-            "completed", "done" -> StepStatus.Completed
-            else -> StepStatus.Pending
-        }
-        PlanItemArg(step = step, status = status)
-    }
-    return UpdatePlanArgs(
-        explanation = stringField("explanation"),
-        plan = items,
-    )
 }

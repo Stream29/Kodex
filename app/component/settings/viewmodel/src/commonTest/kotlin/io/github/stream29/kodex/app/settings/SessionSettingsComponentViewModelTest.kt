@@ -318,7 +318,7 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 vm.updateModel(7, OpenAiModelId("next"))
                 runCurrent()
                 val available = assertIs<SessionSettingsState.Available>(vm.state.value)
-                assertEquals("Turn is currently running.", available.reconfigureError)
+                assertEquals("The current turn is still running. Try again after it finishes.", available.reconfigureError)
                 vm.dismissReconfigureError()
                 runCurrent()
                 assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).reconfigureError)

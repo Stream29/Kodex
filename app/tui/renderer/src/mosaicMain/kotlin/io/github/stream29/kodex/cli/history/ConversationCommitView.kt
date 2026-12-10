@@ -45,12 +45,17 @@ internal fun HistoryEventDisclosure(
 ) {
     var localExpanded by remember(expansionKey) { mutableStateOf(false) }
     val externalExpansion = LocalHistoryExpansion.current
-    val expanded = externalExpansion?.expanded?.invoke() ?: localExpanded
+    val pending = LocalPendingAcpDisclosure.current
+    val expanded = externalExpansion?.expanded?.invoke() ?: pending?.expanded ?: localExpanded
     val headerColor = toolHeaderColor(status)
     Column(Modifier.fillMaxWidth()) {
         TuiPressable(
             onClick = {
-                if (externalExpansion == null) localExpanded = !localExpanded else externalExpansion.toggle()
+                when {
+                    externalExpansion != null -> externalExpansion.toggle()
+                    pending != null -> pending.toggle()
+                    else -> localExpanded = !localExpanded
+                }
             },
             modifier = Modifier.fillMaxWidth(),
         ) { _, isHovered, isPressed ->
@@ -73,9 +78,13 @@ internal fun HistoryEventDisclosure(
 }
 
 @Composable
-private fun toolHeaderColor(status: String): Color = when (status) {
-    "failed" -> TuiTheme.colorScheme.error
-    "running", "streaming", "starting", "in_progress", "inprogress" -> TuiTheme.colorScheme.success
+internal fun toolHeaderColor(status: String): Color = when (status) {
+    "failed", "error" -> TuiTheme.colorScheme.error
+    "pending" -> if (TuiTheme.colorScheme == LightTuiColorScheme) Color(128, 85, 0) else Color(255, 207, 119)
+    "cancelled" -> TuiTheme.colorScheme.onSurfaceVariant
+    "running", "streaming", "starting", "in_progress", "inprogress" ->
+        if (TuiTheme.colorScheme == LightTuiColorScheme) LightTuiColorScheme.onTertiaryContainer
+        else DarkTuiColorScheme.onTertiaryContainer
     else -> TuiTheme.colorScheme.onBackground
 }
 

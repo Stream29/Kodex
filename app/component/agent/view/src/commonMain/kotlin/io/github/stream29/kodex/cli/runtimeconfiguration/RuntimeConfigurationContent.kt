@@ -7,12 +7,12 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuOption
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
+import io.github.stream29.kodex.app.runtimeconfiguration.configurationMessage
 import io.github.stream29.kodex.app.runtimeconfiguration.formatRequestUserInputModeLabel
 import io.github.stream29.kodex.app.runtimeconfiguration.formatResponsesTriggerLabel
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.app.runtimeconfiguration.toMenuOptions
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -36,11 +36,7 @@ public actual fun RuntimeConfigurationMenuContent(
                         when (val result = viewModel.select(selection)) {
                             RuntimeConfigurationResult.Applied, RuntimeConfigurationResult.Closed -> null
                             is RuntimeConfigurationResult.Rejected -> IllegalStateException(
-                                if (result.rejection.reason == ReconfigureAgentExecutionRejection.AgentBusy) {
-                                    "The current turn is still running. Try again after it finishes."
-                                } else {
-                                    result.message
-                                },
+                                result.rejection.reason.configurationMessage(),
                             )
                         }
                     } catch (cancelled: CancellationException) {
@@ -95,6 +91,7 @@ private fun RuntimeMenuOption.toEntry(onSelect: (RuntimeMenuSelection) -> Unit):
         initialChildKey = initialChildKey,
         enabled = enabled,
         children = { children().map { it.toEntry(onSelect) } },
+        supportingText = description,
     )
     is RuntimeMenuOption.Leaf -> RuntimeMenuEntry.Command(
         key = key,
@@ -102,6 +99,7 @@ private fun RuntimeMenuOption.toEntry(onSelect: (RuntimeMenuSelection) -> Unit):
         selected = selected,
         enabled = enabled,
         onSelect = { if (enabled) onSelect(selection) },
+        supportingText = description,
     )
 }
 

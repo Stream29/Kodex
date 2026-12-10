@@ -55,6 +55,7 @@ public sealed interface RuntimeMenuOption {
         public val initialChildKey: Any,
         public val children: () -> List<RuntimeMenuOption>,
         override val enabled: Boolean = true,
+        public val description: String? = null,
     ) : RuntimeMenuOption
 
     /** Selectable leaf entry carrying a typed [selection] payload. */

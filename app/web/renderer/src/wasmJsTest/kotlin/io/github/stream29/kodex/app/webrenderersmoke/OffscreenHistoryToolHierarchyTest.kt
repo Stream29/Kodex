@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.cli.history.acpHistoryTitle
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
 import io.github.stream29.kodex.app.history.contract.item.*
@@ -41,9 +42,10 @@ private fun OffscreenScene.hierarchyLayout(value: String): TextLayoutResult {
 val offscreenHistoryToolHierarchyTest by testSuite {
     for (width in listOf(180, 360)) for (dark in listOf(false, true)) {
         test("ACP stored collapsed title is one ellipsized line and expands width=$width dark=$dark") { offscreenTest {
-            val summary = "执行命令 🧪 " + "long-title-".repeat(20) + "\nsecond line"
+            val rawTitle = "执行命令 🧪 " + "long-title-".repeat(20) + "\nsecond line"
+            val summary = acpHistoryTitle(rawTitle, "execute", null, null, null).display()
             val event = StableAcpToolCall(
-                toolCallId = "acp-title", title = summary, kind = "execute", status = "completed",
+                toolCallId = "acp-title", title = rawTitle, kind = "execute", status = "completed",
                 rawOutput = JsonPrimitive("complete output"),
             )
             val header = ToolHistoryItemHeader.Summary(summary, "completed", 0.milliseconds)
@@ -78,9 +80,10 @@ val offscreenHistoryToolHierarchyTest by testSuite {
         } }
 
         test("ACP pending collapsed title is one ellipsized line and expands width=$width dark=$dark") { offscreenTest {
-            val summary = "运行中 🧪 " + "long-title-".repeat(20) + "\nsecond line"
+            val rawTitle = "运行中 🧪 " + "long-title-".repeat(20) + "\nsecond line"
+            val summary = acpHistoryTitle(rawTitle, "execute", rawTitle, null, null).display()
             val event = PendingAcpToolCall(
-                toolCallId = "pending-acp-title", title = summary, kind = "execute",
+                toolCallId = "pending-acp-title", title = rawTitle, kind = "execute", summary = rawTitle,
                 rawInput = JsonPrimitive("full input"),
             )
             val scene = OffscreenScene.create(width = width, height = 1000) {
@@ -98,10 +101,11 @@ val offscreenHistoryToolHierarchyTest by testSuite {
                 assertTrue(layout.hasVisualOverflow)
                 assertTrue(layout.getLineEnd(0, visibleEnd = true) < summary.length)
                 scene.clickDescription("History tool: $summary")
-                scene.settle { scene.hasText("Tool: execute") }
+                scene.settle { scene.hasText("Input") }
+                assertTrue(!scene.hasText("Tool: execute"))
                 assertTrue(scene.hierarchyLayout(summary).lineCount > 1)
                 scene.clickDescription("History tool: $summary")
-                scene.settle { !scene.hasText("Tool: execute") }
+                scene.settle { !scene.hasText("Input") }
                 assertEquals(1, scene.hierarchyLayout(summary).lineCount)
             } finally { scene.close() }
         } }
@@ -247,6 +251,7 @@ val offscreenHistoryToolHierarchyTest by testSuite {
                     val renderer = rememberComposeHistoryItemRenderer()
                     renderer.Text("Body reference", HistoryTextStyle.Normal)
                     HistoryEventContent(PendingAcpToolCall("running", title = "Running external", kind = "external", status = "in_progress"), renderer)
+                    HistoryEventContent(PendingAcpToolCall("waiting", title = "Waiting external", status = "pending"), renderer)
                     HistoryEventContent(StableReadMedia("media", arguments = ReadMediaToolArguments("sample.png"),
                         result = StableReadMediaResult.Failure("fixture failed")), renderer)
                 }
@@ -257,9 +262,8 @@ val offscreenHistoryToolHierarchyTest by testSuite {
                 assertTrue(title.fontSize.value >= scene.hierarchyLayout("Body reference").layoutInput.style.fontSize.value)
                 assertTrue((title.fontWeight?.weight ?: 0) >= FontWeight.SemiBold.weight)
                 assertEquals(scheme.tertiary, title.color)
-                scene.clickDescription("History tool: Running external")
-                scene.settle { scene.hasText("Tool: external") }
-                assertEquals(scheme.onSurfaceVariant, scene.hierarchyLayout("Tool: external").layoutInput.style.color)
+                val waiting = scene.hierarchyLayout("Waiting external").layoutInput.style.color
+                assertTrue(waiting != title.color && waiting != scheme.onSurface)
                 scene.clickDescription("History tool: Read media: sample.png")
                 scene.settle { scene.hasText("error: fixture failed") }
                 assertEquals(scheme.onSurfaceVariant, scene.hierarchyLayout("read_media").layoutInput.style.color)

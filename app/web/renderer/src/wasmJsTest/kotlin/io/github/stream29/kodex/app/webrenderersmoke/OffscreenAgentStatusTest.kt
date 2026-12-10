@@ -106,7 +106,7 @@ val offscreenAgentStatusTest by testSuite {
                 "media", arguments = ReadMediaToolArguments("sample.png"),
             )))
             tokens = 0L
-            scene.settle { scene.hasText("Clear pending") && scene.hasText("0t") }
+            scene.settle { scene.hasText("Clear pending") && !scene.hasText("0t") }
             scene.click("Clear pending")
             running = true
             phase = AgentStateValue.Compacting

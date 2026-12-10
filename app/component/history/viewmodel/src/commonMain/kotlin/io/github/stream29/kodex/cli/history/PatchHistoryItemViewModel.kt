@@ -14,6 +14,7 @@ internal class PatchHistoryItemViewModelImpl(
     private val context: HistoryItemLoadContext,
 ) : PatchHistoryItemViewModel, ReleasableHistoryItem {
     private val patchEvent: StablePatch?
+    val historyCallId: String? get() = patchEvent?.callId
     private val header: PatchHistoryItemHeader?
     private val mutableState: MutableStateFlow<PatchHistoryItemState>
 
@@ -26,7 +27,8 @@ internal class PatchHistoryItemViewModelImpl(
             val itemHeader = event.toHistoryHeader(descriptor.elapsed)
             resolvedEvent = event
             resolvedHeader = itemHeader
-            PatchHistoryItemState.Collapsed(header = itemHeader)
+            if (context.isAcpExpanded(event.callId)) PatchHistoryItemState.Expanded(itemHeader, event)
+            else PatchHistoryItemState.Collapsed(header = itemHeader)
         } catch (failure: Throwable) {
             context.logFailure(descriptor, failure)
             PatchHistoryItemState.Failed
@@ -50,11 +52,12 @@ internal class PatchHistoryItemViewModelImpl(
     }
 
     override fun collapse() {
-        val current = mutableState.value as? PatchHistoryItemState.Expanded ?: return
-        mutableState.value = PatchHistoryItemState.Collapsed(current.header)
+        historyCallId?.let(context.clearAcpExpansion)
+        release()
     }
 
     override fun release() {
-        collapse()
+        val current = mutableState.value as? PatchHistoryItemState.Expanded ?: return
+        mutableState.value = PatchHistoryItemState.Collapsed(current.header)
     }
 }

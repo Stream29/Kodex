@@ -304,8 +304,8 @@ public interface KodexAgentState : CoroutineScope {
 
     /**
      * Plans a switch at a safe point using only local history and the [targetCodec].
-     * On success, settings, cursor, optional replay checkpoint, usage and any enclosing
-     * control receipt are committed at one index against the captured frontier and owner.
+     * On success, settings, cursor and any enclosing control receipt are committed against
+     * the captured frontier and owner. The active replay window is not modified.
      * A rejection leaves history unchanged. Cancellation and unknown storage outcomes are
      * not business rejections and must follow the normal control recovery path.
      */

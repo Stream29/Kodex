@@ -26,6 +26,9 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
     @Composable public fun ReasoningHeading(elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
         Collapsed(if (expanded) "Think (collapse)" else "Think", "", elapsed, onClick)
     }
+    @Composable public fun ReasoningHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
+        ReasoningHeading(elapsed, expanded, onClick)
+    }
     /** A non-null collapse callback mounts the event with externally controlled expanded=true. */
     @Composable public fun Event(
         event: AgentCommit, elapsed: Duration, onCollapse: (() -> Unit)?,

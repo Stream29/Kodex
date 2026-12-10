@@ -316,6 +316,11 @@ public expect class RpcSessionSettingsSource(
         expectedRevision: Long,
         request: ReconfigureAgentExecutionRequest,
     ): ReconfigureAgentExecutionResult
+    override suspend fun tryUpdateAcpConfigOption(
+        expectedRevision: Long,
+        optionId: String,
+        value: String,
+    ): ReconfigureAgentExecutionResult
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean
     override fun close(): Unit
 }

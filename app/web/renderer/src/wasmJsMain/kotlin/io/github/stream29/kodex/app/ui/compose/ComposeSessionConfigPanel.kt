@@ -22,6 +22,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
+import io.github.stream29.kodex.app.runtimeconfiguration.acpOptionMetadata
+import io.github.stream29.kodex.app.runtimeconfiguration.resolveAcpOptionValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -36,6 +40,7 @@ import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.agentCoreSyncStatusLabel
 import io.github.stream29.kodex.cli.app.agentPageStatusMetrics
 import io.github.stream29.kodex.cli.app.compactVisible
+import io.github.stream29.kodex.cli.app.formatCompactTokenCount
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
 import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationLabel
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -63,6 +68,7 @@ internal fun ComposeBuiltInSessionConfigBody(
     val tokenCount by agent.tokenCount.collectAsState()
     val llmRequestMeta by agent.llmRequestMeta.collectAsState()
     val executionUnavailable by agent.executionUnavailable.collectAsState()
+    val runtimeState by agent.runtimeConfiguration.state.collectAsState()
     val models by agent.models.collectAsState()
     val latestResponseTpsSample by agent.latestResponseTpsSample.collectAsState()
     val rawEnvironmentId by agent.environmentId.collectAsState()
@@ -87,7 +93,10 @@ internal fun ComposeBuiltInSessionConfigBody(
     ) {
         ConfigSection("Runtime") {
             executionUnavailable?.let { reason ->
-                ExecutionUnavailableBanner(reason)
+                val clientName = (reason as? ExecutionUnavailableReason.AcpClientUnavailable)?.let {
+                    runtimeState.acpClientName(it.clientConfigId)
+                }
+                ExecutionUnavailableBanner(reason, clientName)
             }
             RuntimeConfigurationMenuContent(agent.runtimeConfiguration, onOperationFailure, isCurrent) { menu ->
                 for (control in menu.controls) {
@@ -113,17 +122,19 @@ internal fun ComposeBuiltInSessionConfigBody(
         ConfigSection("Context & Usage") {
             ContextUsageSectionContent(metrics)
             if (coreReady && compactVisible(running)) {
-                CompactTextButton(
-                    onClick = agent::forceCompact,
-                    enabled = sessionCanCompact(state, running),
-                    colors = ButtonDefaults.textButtonColors(
-                        containerColor = colors.surfaceContainer,
-                        contentColor = colors.primary,
-                    ),
-                    border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.55f)),
-                ) {
-                    Text("Compact", maxLines = 1)
+                val button: @Composable () -> Unit = {
+                    CompactTextButton(
+                        onClick = agent::forceCompact,
+                        enabled = sessionCanCompact(state, running),
+                        colors = ButtonDefaults.textButtonColors(
+                            containerColor = colors.surfaceContainer,
+                            contentColor = colors.primary,
+                        ),
+                        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.55f)),
+                    ) { Text("Compact", maxLines = 1) }
                 }
+                if (settings.runner is AgentRunnerSettings.Acp) ToolWindowTooltip(AcpCompactHelp, content = button)
+                else button()
             }
         }
 
@@ -309,6 +320,7 @@ internal fun ComposeBuiltInSessionHeader(
     workspaceSyncState: AgentWorkspaceSyncState,
     acpConfigOptions: List<AcpConfigOption> = emptyList(),
     executionUnavailable: ExecutionUnavailableReason? = null,
+    runtimeConfiguration: RuntimeConfigurationState? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val mono = browserMonospaceFontFamily()
@@ -322,8 +334,8 @@ internal fun ComposeBuiltInSessionHeader(
         else -> "Session"
     }
     val runner = inputs.settings.runner
-    val modelSummary = remember(runner, acpConfigOptions) {
-        sessionHeaderModelSummary(runner, acpConfigOptions)
+    val modelSummary = remember(runner, acpConfigOptions, runtimeConfiguration) {
+        sessionHeaderModelSummary(runner, acpConfigOptions, runtimeConfiguration)
     }
     val reconnecting = agentCoreSyncStatusLabel(inputs.coreSync)
 
@@ -355,7 +367,10 @@ internal fun ComposeBuiltInSessionHeader(
                     HeaderStatusTag("ACP", isError = false)
                 }
                 executionUnavailable?.let { reason ->
-                    ToolWindowTooltip(executionUnavailableDetail(reason)) {
+                    val clientName = (reason as? ExecutionUnavailableReason.AcpClientUnavailable)?.let {
+                        runtimeConfiguration?.acpClientName(it.clientConfigId)
+                    }
+                    ToolWindowTooltip(executionUnavailableDetail(reason, clientName)) {
                         HeaderStatusTag(executionUnavailablePillLabel(reason), isError = true)
                     }
                 }
@@ -467,7 +482,7 @@ private fun HeaderStatusTag(
 @Composable
 private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
     val colors = MaterialTheme.colorScheme
-    if (metrics == null) {
+    if (metrics == null || (metrics.usedTokens == null && metrics.outputSpeedLabel == null)) {
         Text("No context usage yet.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         return
     }
@@ -486,7 +501,7 @@ private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "${used}t / ${window}t",
+                            "${formatCompactTokenCount(used)} / ${formatCompactTokenCount(window)}",
                             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                             fontWeight = FontWeight.Medium,
                             color = colors.onSurface,
@@ -514,7 +529,7 @@ private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
                     ) {
                         Text("Current context", style = MaterialTheme.typography.labelSmall, color = colors.outline)
                         Text(
-                            "${used}t",
+                            formatCompactTokenCount(used),
                             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                             fontWeight = FontWeight.Medium,
                             color = colors.onSurface,
@@ -593,7 +608,7 @@ private fun ConfigSectionDivider() {
 }
 
 @Composable
-private fun ExecutionUnavailableBanner(reason: ExecutionUnavailableReason) {
+private fun ExecutionUnavailableBanner(reason: ExecutionUnavailableReason, acpClientName: String?) {
     val colors = MaterialTheme.colorScheme
     Surface(
         modifier = Modifier.fillMaxWidth().semantics {
@@ -604,7 +619,7 @@ private fun ExecutionUnavailableBanner(reason: ExecutionUnavailableReason) {
         border = BorderStroke(1.dp, colors.error.copy(alpha = 0.5f)),
     ) {
         Text(
-            text = executionUnavailableDetail(reason),
+            text = executionUnavailableDetail(reason, acpClientName),
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
             style = MaterialTheme.typography.bodySmall,
             color = colors.onErrorContainer,
@@ -617,31 +632,46 @@ private fun executionUnavailablePillLabel(reason: ExecutionUnavailableReason): S
     is ExecutionUnavailableReason.AcpClientUnavailable -> "ACP client unavailable"
 }
 
-private fun executionUnavailableDetail(reason: ExecutionUnavailableReason): String = when (reason) {
+private fun executionUnavailableDetail(reason: ExecutionUnavailableReason, acpClientName: String?): String = when (reason) {
     is ExecutionUnavailableReason.ProviderUnavailable ->
         "Bound provider '${reason.providerId}' is unavailable. Select another provider to continue."
     is ExecutionUnavailableReason.AcpClientUnavailable ->
-        "Bound ACP client '${reason.clientConfigId}' is unavailable. Select another provider to continue."
+        "Bound ACP client${acpClientName?.let { " '$it'" }.orEmpty()} is unavailable. Select another provider to continue."
 }
 
-private fun sessionHeaderModelSummary(
+private fun RuntimeConfigurationState.acpClientName(clientConfigId: String): String? =
+    (runner as? RuntimeRunnerConfiguration.Acp)?.takeIf { it.clientConfigId == clientConfigId }
+        ?.clientName?.takeIf(String::isNotBlank)
+        ?: acpClients.firstOrNull { it.id == clientConfigId }?.name?.takeIf(String::isNotBlank)
+
+internal fun sessionHeaderModelSummary(
     runner: AgentRunnerSettings,
     acpConfigOptions: List<AcpConfigOption>,
+    runtimeConfiguration: RuntimeConfigurationState? = null,
 ): String = when (runner) {
     is AgentRunnerSettings.Responses -> runtimeConfigurationLabel(
         runner.providerConfig.model, runner.reasoning.effort, runner.providerConfig.serviceTier,
     )
     is AgentRunnerSettings.Acp -> {
-        val primary = acpConfigOptions.firstOrNull {
-            it.id.contains("model", ignoreCase = true) || it.name.contains("model", ignoreCase = true)
-        } ?: acpConfigOptions.firstOrNull()
+        val id = runner.providerConfig.clientConfigId
+        val client = runtimeConfiguration?.acpClients?.firstOrNull { it.id == id }
+        val live = acpConfigOptions.ifEmpty {
+            (runtimeConfiguration?.runner as? RuntimeRunnerConfiguration.Acp)
+                ?.takeIf { it.clientConfigId == id }?.configOptions.orEmpty()
+        }
+        val primary = acpOptionMetadata(client?.cachedConfigOptions.orEmpty(), runner.lastKnownConfigOptions, live)
+            .firstOrNull { it.category == "model" }
         primary?.let { opt ->
-            val effectiveValue = runner.providerConfig.configOverrides[opt.id] ?: opt.currentValue
+            val effectiveValue = resolveAcpOptionValue(
+                opt, runner.providerConfig.configOverrides, client?.defaults.orEmpty(), runner.lastKnownConfigOptions, live,
+            )
             opt.options.firstOrNull { it.value == effectiveValue }?.name?.takeIf(String::isNotBlank)
-                ?: effectiveValue.ifBlank { opt.name }
-        } ?: runner.providerConfig.clientConfigId.ifBlank { "ACP" }
+        } ?: runtimeConfiguration?.acpClientName(id) ?: "ACP"
     }
 }
+
+private const val AcpCompactHelp =
+    "Uses native /compact in the current external session when the ACP client supports it. Otherwise, Kodex summarizes locally and starts a new external session."
 
 private fun sessionCanCompact(state: AgentStateValue, running: Boolean): Boolean =
     !running && (state == AgentStateValue.UserMessage ||

@@ -24,6 +24,7 @@ private abstract class CatalogOwner(
     protected val reads: SessionGroupReads,
     protected val actions: SessionGroupActions,
 ) : SessionRowActions, AutoCloseable {
+    override val acpClientNames = reads.acpClientNames
     private val owner = Job(scope.coroutineContext[Job])
     private val dispatcher = scope.coroutineContext.minusKey(Job)
     private val mounted = Mutex()

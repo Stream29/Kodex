@@ -75,7 +75,8 @@ internal fun CatalogContextMenu(
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) }) { first ->
             UiText(entry.title, UiTextRole.Title)
             UiText("Index: ${entry.displayId}", UiTextRole.Supporting)
-            entry.environmentId.takeIf(String::isNotBlank)?.let { UiText("Environment: $it", UiTextRole.Supporting) }
+            entry.acpRunnerLabel?.let { UiText("Runner: $it", UiTextRole.Supporting) }
+            entry.environmentDisplayLabel?.let { UiText("Environment: $it", UiTextRole.Supporting) }
             val zone = TimeZone.currentSystemDefault()
             entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
             entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
@@ -178,7 +179,7 @@ internal fun CatalogRow(
             }.joinToString("; ")
         },
     ) {
-        SidebarSessionTitle(entry.title, entry.running, time, isAcp = isAcp)
+        SidebarSessionTitle(entry.title, entry.running, time, isAcp = isAcp, selected = selected)
         SidebarSessionStatus(taskStatus == null && entry.hasPendingAsk, entry.archived, entry.hasSchedule,
             offline = taskStatus != null && entry.offline, awaitingEvent = awaitingEvent)
         if (taskStatus != null) TaskDirectoryContext(entry.cwd)
@@ -263,7 +264,9 @@ internal fun SidebarMenuRow(
 }
 
 @Composable
-internal fun SidebarSessionTitle(title: String, running: Boolean, trailing: String?, isAcp: Boolean = false) {
+internal fun SidebarSessionTitle(
+    title: String, running: Boolean, trailing: String?, isAcp: Boolean = false, selected: Boolean = false,
+) {
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (running) {
@@ -276,8 +279,8 @@ internal fun SidebarSessionTitle(title: String, running: Boolean, trailing: Stri
             Spacer(Modifier.width(4.dp))
             Surface(
                 shape = RoundedCornerShape(4.dp),
-                color = colors.secondaryContainer,
-                contentColor = colors.onSecondaryContainer,
+                color = if (selected) colors.onSecondaryContainer else colors.secondaryContainer,
+                contentColor = if (selected) colors.secondaryContainer else colors.onSecondaryContainer,
             ) {
                 Text(
                     "ACP",

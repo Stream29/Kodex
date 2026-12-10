@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import kotlinx.coroutines.CancellationException
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,6 +32,18 @@ internal class MessageHistoryItemViewModelImpl(
     )
 
     override val state: StateFlow<MessageHistoryItemState> = mutableState.asStateFlow()
+
+    override suspend fun readSubagentCreation(): IndexedAgentCommit? {
+        val event = descriptor.event as? StableSubagentCompletedEvent ?: return null
+        return try {
+            context.findSubagentCreation(index, event)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (context.isCurrent()) context.logFailure(descriptor, failure)
+            null
+        }
+    }
 
     override suspend fun readTimestamp(): Instant? {
         check(context.isCurrent()) { "History generation is no longer current." }

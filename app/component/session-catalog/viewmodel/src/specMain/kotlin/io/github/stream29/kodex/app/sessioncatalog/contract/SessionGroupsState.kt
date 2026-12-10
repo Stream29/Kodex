@@ -16,6 +16,8 @@ public expect fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<Envir
 /** Read-only snapshots and a shared signal. Every subscription/reconnection emits an initial signal. */
 public interface SessionGroupReads {
     public val environments: StateFlow<List<EnvironmentDescriptor>>
+    /** Optional ACP inventory projection keyed by client configuration ID. */
+    public val acpClientNames: StateFlow<Map<String, String>>? get() = null
     public fun unifiedSessionCatalogNonce(): Flow<Long>
     public suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary>
     public suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
@@ -37,13 +39,24 @@ public data class SessionCatalogRow(
     public val createdAt: Instant?,
     public val runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
     public val clientConfigId: String? = null,
+    public val clientName: String? = null,
+    public val environmentDisplayName: String? = null,
 ) {
     /** For display only. Actions and keys must use [rootAgentId]. */
     public val displayId: Int get() = rootAgentId.value
     public val title: String get() = name?.takeIf { it.isNotBlank() } ?: "Session $displayId"
     /** Row-only display projection: hides relative updated time while the session is running. */
     public val visibleUpdatedAt: Instant? get() = if (running) null else updatedAt
+    public val environmentDisplayLabel: String?
+        get() = environmentDisplayName?.takeIf(String::isNotBlank)
+            ?: environmentId.takeIf(String::isNotBlank)?.let { if (EnvironmentUuid.matches(it)) "${it.take(8)}…" else it }
+    public val acpRunnerLabel: String?
+        get() = if (runnerKind == SessionRunnerKind.Acp) {
+            clientName?.takeIf(String::isNotBlank)?.let { "ACP ($it)" } ?: "ACP"
+        } else null
 }
+
+private val EnvironmentUuid = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 public data class SessionGroupFocus(public val key: SessionGroupKey?, public val rootAgentId: AgentId)
 

@@ -2,109 +2,78 @@ package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentstate.contract.ProviderContinuation
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
-import io.github.stream29.kodex.agentstate.contract.providerContinuation
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import kotlinx.coroutines.CancellationException
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.openai.ProviderTarget
 
-private const val DefaultReplayBudgetTokens = 128_000L
-
-/** Target-side compatibility policy for migration into a Responses runner. */
-public class ResponsesSwitchCodec(
-    private val client: OpenAiClient,
+/** Target-side checks for replaying the current window through the normal Responses request. */
+internal class ResponsesSwitchCodec(
     private val providerResolver: (suspend (providerId: String) -> ProviderExecutionTarget?)?,
-    private val registeredEnvironmentNames: () -> Map<String, String> = { emptyMap() },
-    private val contextBudgetTokens: suspend (SwitchLlmRequest) -> Long? = { null },
+    private val contextBudgetTokens: (AgentProviderConfig.Responses) -> Long?,
+    private val estimateRequestInput: suspend (KodexAgentSettings, List<AgentCommit>) -> Long,
 ) : SwitchCodec {
     override suspend fun canReuseContinuation(
         source: KodexAgentSettings,
         continuation: ProviderContinuation,
         target: SwitchLlmRequest,
     ): Boolean {
-        val sourceResponses = source.runner as? AgentRunnerSettings.Responses ?: return false
+        val sourceConfig = (source.runner as? AgentRunnerSettings.Responses)?.providerConfig ?: return false
         val targetConfig = target.providerConfig as? AgentProviderConfig.Responses ?: return false
         return continuation is ProviderContinuation.Responses &&
+            (!continuation.turnState.isNullOrBlank() || !continuation.previousResponseId.isNullOrBlank()) &&
             source.cwd == target.cwd &&
-            sourceResponses.providerConfig.providerId == targetConfig.providerId &&
-            sourceResponses.providerConfig == targetConfig &&
-            sourceResponses.providerContinuation == continuation
+            sourceConfig.providerId == targetConfig.providerId &&
+            sourceConfig.model == targetConfig.model
     }
 
-    override suspend fun canReplayDirectly(window: List<AgentCommit>, target: SwitchLlmRequest): Boolean {
-        if (target.providerConfig !is AgentProviderConfig.Responses) return false
-        val projection = projectPlaintextHistoryForCompaction(window, registeredEnvironmentNames())
-        if (projection.size < window.sumOf { it.toResponseHistoryItems().size }) return false
-        return estimateTokens(projection) <= replayBudget(target)
-    }
-
-    override suspend fun repairForReplay(
+    override suspend fun validateReplay(
         window: List<AgentCommit>,
         target: SwitchLlmRequest,
-    ): StableSummaryCompaction? {
-        if (target.providerConfig !is AgentProviderConfig.Responses) return null
-        // The normal history projection is the canonical compatibility filter: opaque ACP and
-        // encrypted source-only records are not forwarded as raw protocol payloads.
-        val compatible = window.filter { commit ->
-            commit !is io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction &&
-                (commit is StableSummaryCompaction || commit.toResponseHistoryItems().isNotEmpty())
-        }
-        val retained = compatible.flatMap { it.toResponseHistoryItems() }
-        if (estimateTokens(retained) > replayBudget(target)) return null
-        return StableSummaryCompaction(
-            summary = "",
-            retainedItems = compatible.filterIsInstance<io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem>(),
-        )
-    }
-
-    override suspend fun summarize(
-        window: List<AgentCommit>,
-        target: SwitchLlmRequest,
-    ): StableSummaryCompaction? {
-        val config = target.providerConfig as? AgentProviderConfig.Responses ?: return null
-        return try {
-            val commits = window.filterNot {
-                it is io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-            }
-            val history = projectPlaintextHistoryForCompaction(commits, registeredEnvironmentNames())
-            val resolved = providerResolver?.let { it(config.providerId) ?: return null }
-            val summary = requestLocalCompactionSummary(
-                client = client,
-                target = resolved?.target,
-                model = config.model,
-                historyInput = history,
+        targetSettings: KodexAgentSettings,
+        nativeCheckpointProviderId: String?,
+    ): SwitchReplayRejection? {
+        val config = targetSettings.runner.providerConfig as AgentProviderConfig.Responses
+        val resolved = providerResolver?.let { it(config.providerId) ?: throw ProviderUnavailableException(config.providerId) }
+        val checkpoint = window.filterIsInstance<StableContextCompaction>().firstOrNull()
+        if (checkpoint != null && (checkpoint.encryptedContent.isBlank() ||
+                !canReadNativeCheckpoint(nativeCheckpointProviderId, config.providerId, resolved?.target))
+        ) {
+            return SwitchReplayRejection(
+                SwitchReplayFailure.UnreadableNativeCheckpoint,
+                "Provider '${config.providerId}' cannot replay this window's encrypted native checkpoint.",
             )
-            StableSummaryCompaction(summary = summary)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
         }
+        val budget = contextBudgetTokens(config) ?: return null
+        val estimated = estimateRequestInput(targetSettings, window)
+        if (estimated > budget) {
+            return SwitchReplayRejection(
+                SwitchReplayFailure.ContextBudgetExceeded,
+                "The projected replay input is estimated at $estimated tokens; the target context budget is $budget tokens.",
+            )
+        }
+        return null
     }
 
-    private suspend fun replayBudget(target: SwitchLlmRequest): Long =
-        contextBudgetTokens(target) ?: DefaultReplayBudgetTokens
-
-    private fun estimateTokens(items: List<ResponseItem.HistoryItem>): Long =
-        items.sumOf { item ->
-            when (item) {
-                is ResponseItem.Message -> item.content.sumOf { content ->
-                    when (content) {
-                        is ContentItem.InputText -> content.text.length
-                        is ContentItem.OutputText -> content.text.length
-                        else -> 64
-                    }
-                }.toLong() / 4L + 1L
-                else -> item.toString().length.toLong() / 4L + 1L
-            }
-        }
+    private suspend fun canReadNativeCheckpoint(
+        originProviderId: String?,
+        targetProviderId: String,
+        target: ProviderTarget?,
+    ): Boolean {
+        if (originProviderId == targetProviderId) return true
+        if (originProviderId == null || target == null) return false
+        val origin = providerResolver?.invoke(originProviderId)?.target ?: return false
+        // A second provider alias may use the same upstream and encryption scope, even
+        // though it must not inherit the original binding's continuation cursor.
+        return origin.baseUrl.trimEnd('/') == target.baseUrl.trimEnd('/') &&
+            if (origin.chatGptAccountId != null) origin.chatGptAccountId == target.chatGptAccountId
+            else target.chatGptAccountId == null && origin.bearerToken == target.bearerToken
+    }
 }

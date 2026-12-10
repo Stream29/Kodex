@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState as KodexAgentStateContract
+import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState as ProductionKodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -78,6 +79,7 @@ internal fun KodexAgentStateContract.composeTestRuntime(
     modelCatalog: OpenAiModelCatalogStore,
     logger: KLogger,
     tools: List<Tool> = emptyList(),
+    responsesProvider: AgentLlmProvider = LegacyResponsesProvider(this),
 ) = composeRuntime(
     dependencies = KodexAgentDependencies(
         client = mockOpenAiClient {},
@@ -90,5 +92,5 @@ internal fun KodexAgentStateContract.composeTestRuntime(
     fixedTools = KodexAgentFixedTools(tools, NoopUnifiedExecClient()),
     logger = logger,
     invocationId = "test-invocation",
-    responsesProvider = LegacyResponsesProvider(this),
+    responsesProvider = responsesProvider,
 )

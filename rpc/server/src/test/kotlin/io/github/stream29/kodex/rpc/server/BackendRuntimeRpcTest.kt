@@ -694,7 +694,7 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
         }
     }
 
-    test("reconfiguration validates targets, replays compatible history, and summarizes using the target when source ACP is offline") {
+    test("reconfiguration validates targets and replays history without summarizing when source ACP is offline") {
         var summaryCalls = 0
         val summaryClient = mockOpenAiClient {
             listModels { OpenAiResult.Success(ModelsResponse()) }
@@ -918,13 +918,12 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                     assertEquals("acp-1", assertIs<AgentRunnerSettings.Acp>(acpResult.runner).providerConfig.clientConfigId)
                     assertEquals(0, summaryCalls)
 
-                    // The ACP source is offline; the oversized active window forces the Responses
-                    // target codec through its replay/repair checks to target-side summarization.
+                    // The ACP source can be offline; replay depends on the target and the retained window.
                     val sourceEnv = persistence.getEnvironments().single()
                     persistence.upsertRemoteEnvironment(sourceEnv.copy(status = EnvironmentStatus.Offline))
                     persistence.upsertRemoteEnvironment(sourceEnv.copy(environmentId = EnvironmentId("other-env")))
                     acpEnvs = acpEnvs.map { if (it.environmentId == FixtureDaemonId) it.copy(online = false) else it }
-                    session.runtime.appendUserMessage(listOf(ContentItem.InputText("large source history ".repeat(30_000))))
+                    session.runtime.appendUserMessage(listOf(ContentItem.InputText("retained source history")))
                     val beforeSwitch = session.storage.currentFrontier()
                     val migrated = assertIs<ReconfigureAgentExecutionResult.Updated>(
                         rpc.reconfigureAgentExecution(
@@ -936,14 +935,14 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                             ),
                         ),
                     )
-                    assertTrue(migrated.compacted)
+                    assertFalse(migrated.compacted)
                     assertEquals(beforeSwitch.latestIndex + 1, migrated.commitIndex)
                     assertEquals(AgentCwd("other-env", "/workspace/b"), migrated.workspace)
-                    assertEquals(windowBefore + 1, session.storage.getSettingsAt(migrated.commitIndex).windowNumber)
-                    val summaryCommit = assertNotNull(session.storage.getCommitAtOrBefore(migrated.commitIndex, AgentCommitType.IndexTypes))
-                    assertEquals(migrated.commitIndex, summaryCommit.index)
-                    assertTrue(assertIs<StableSummaryCompaction>(summaryCommit.commit).summary.contains("Handoff summary"))
-                    assertEquals(1, summaryCalls)
+                    assertEquals(windowBefore, session.storage.getSettingsAt(migrated.commitIndex).windowNumber)
+                    val retained = assertNotNull(session.storage.getCommitAtOrBefore(migrated.commitIndex, setOf(AgentCommitType.UserMessage)))
+                    assertEquals(beforeSwitch.latestIndex, retained.index)
+                    assertEquals(listOf(ContentItem.InputText("retained source history")), assertIs<StableUserMessage>(retained.commit).content)
+                    assertEquals(0, summaryCalls)
                 } finally {
                     persistence.closeAndDrain()
                 }

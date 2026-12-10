@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageOwnerFence
 import io.github.stream29.kodex.agentstorage.contract.requireOwner
 import io.github.stream29.kodex.agentstorage.contract.withOwnerFence
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
@@ -43,9 +44,13 @@ internal class RuntimeProviderHost(
     private val owner: StorageOwnerFence,
     private val turn: Job,
     private val clock: Clock,
+    override val resumeReason: ResumeReason? = null,
 ) : ProviderHost {
     override val storage get() = state.storage
     private val commands = storage.requireControlCommandStorage()
+
+    fun forSampling(reason: ResumeReason?): RuntimeProviderHost =
+        if (reason == resumeReason) this else RuntimeProviderHost(state, turnStore, agentId, owner, turn, clock, reason)
 
     override suspend fun requireActiveTurn() {
         currentCoroutineContext().ensureActive()

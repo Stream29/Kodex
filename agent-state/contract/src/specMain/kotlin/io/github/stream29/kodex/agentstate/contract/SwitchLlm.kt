@@ -83,7 +83,7 @@ public data class SwitchLlmRequest(
 }
 
 public sealed interface SwitchLlmResult {
-    /** [compacted] means a new replay checkpoint was committed, including a repair-only checkpoint. */
+    /** [compacted] is retained for compatibility; direct switches never compact. */
     public data class Applied(
         public val commitIndex: Int,
         public val compacted: Boolean,
@@ -93,8 +93,21 @@ public sealed interface SwitchLlmResult {
     public data class Rejected(
         public val reason: SwitchLlmRejection,
         public val detail: String? = null,
+        public val replayFailure: SwitchReplayFailure? = null,
     ) : SwitchLlmResult
 }
+
+public enum class SwitchReplayFailure {
+    IncompatibleHistory,
+    UnreadableNativeCheckpoint,
+    ContextBudgetExceeded,
+}
+
+/** A target's known rejection of the input it would replay, not a compaction failure. */
+public data class SwitchReplayRejection(
+    public val reason: SwitchReplayFailure,
+    public val detail: String,
+)
 
 public enum class SwitchLlmRejection {
     StaleEpoch,
@@ -108,8 +121,8 @@ public enum class SwitchLlmRejection {
 }
 
 /**
- * Target-side compatibility decisions, tried in declaration order. Replay inputs are the
- * source's active window (checkpoint plus later commits, in order), not its full history.
+ * Target-side continuation and direct replay checks. Replay inputs are the source's active
+ * window (checkpoint plus later commits, in order), not its full history.
  * No method calls the source provider, runs recorded tools, or writes to Agent history.
  */
 public interface SwitchCodec {
@@ -120,19 +133,29 @@ public interface SwitchCodec {
         target: SwitchLlmRequest,
     ): Boolean
 
-    /** The target can replay the entire active window without loss and within its context budget. */
-    public suspend fun canReplayDirectly(window: List<AgentCommit>, target: SwitchLlmRequest): Boolean
-
     /**
-     * Returns a self-contained, target-compatible replay checkpoint within budget, or null to try
-     * [summarize]. Drops incompatible opaque items and removes tool call/result pairs together.
-     * It may retain an existing plaintext summary but does not generate a new one.
+     * Returns a known replay rejection or null if the target can attempt ordinary replay.
+     * [nativeCheckpointProviderId] is the recorded binding when the active native checkpoint was written.
      */
+    public suspend fun validateReplay(
+        window: List<AgentCommit>,
+        target: SwitchLlmRequest,
+        targetSettings: KodexAgentSettings,
+        nativeCheckpointProviderId: String?,
+    ): SwitchReplayRejection? = if (canReplayDirectly(window, target)) null else SwitchReplayRejection(
+        SwitchReplayFailure.IncompatibleHistory,
+        "The target cannot replay the active history window.",
+    )
+
+    /** Legacy adapter for providers that have not implemented [validateReplay]. */
+    public suspend fun canReplayDirectly(window: List<AgentCommit>, target: SwitchLlmRequest): Boolean = false
+
+    /** Legacy adapter entry point. Never called by an explicit switch. */
     public suspend fun repairForReplay(
         window: List<AgentCommit>,
         target: SwitchLlmRequest,
-    ): StableSummaryCompaction?
+    ): StableSummaryCompaction? = null
 
-    /** Produces a best-effort plaintext checkpoint for the target, or null when migration fails. */
-    public suspend fun summarize(window: List<AgentCommit>, target: SwitchLlmRequest): StableSummaryCompaction?
+    /** Legacy adapter entry point. Never called by an explicit switch. */
+    public suspend fun summarize(window: List<AgentCommit>, target: SwitchLlmRequest): StableSummaryCompaction? = null
 }

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.sessionsettings
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.*
@@ -64,6 +65,7 @@ public actual fun SessionSettingsContent(
                     }
                 }
                 renderer.Section("Provider configuration") {
+                    current.pendingConfigurationLabel?.let { UiText(it, UiTextRole.Supporting) }
                     renderer.ProviderChoice(
                         fieldKey = SessionChoiceField.Provider.name,
                         providers = current.providerOptions,
@@ -125,7 +127,8 @@ public actual fun SessionSettingsContent(
 
                     is AgentProviderConfig.Acp -> {
                         renderer.Section("ACP options") {
-                            val clientName = activeAcpClient?.name ?: runner.clientConfigId
+                            val clientName = current.acpClientName?.takeIf(String::isNotBlank)
+                                ?: activeAcpClient?.name?.takeIf(String::isNotBlank) ?: "ACP"
                             val clientStatus = activeAcpClient?.let { if (it.online) "Online" else "Offline" } ?: "Unavailable"
                             UiText("Client: $clientName ($clientStatus)", UiTextRole.Supporting)
                             if (current.acpConfigOptions.isEmpty()) {
@@ -135,12 +138,10 @@ public actual fun SessionSettingsContent(
                                     snapshot.unavailableReason == null
                                 for (option in current.acpConfigOptions) {
                                     key(option.id) {
-                                        val effectiveValue = runner.configOverrides[option.id]
-                                            ?: activeAcpClient?.defaults?.get(option.id)
-                                            ?: option.currentValue
+                                        val effectiveValue = option.currentValue
                                         val choiceOptions = buildList {
                                             option.options.forEach { ch ->
-                                                add(UiChoiceOption(ch.value, ch.name))
+                                                add(UiChoiceOption(ch.value, ch.name.ifBlank { ch.value }))
                                             }
                                             if (effectiveValue.isNotBlank() &&
                                                 option.options.none { it.value == effectiveValue }
@@ -182,60 +183,63 @@ public actual fun SessionSettingsContent(
                         supportingText = "Controls whether the agent may pause to ask for input.",
                     )
 
-                    val storedLimitText = settings.autoCompactionTokenLimit?.toString().orEmpty()
-                    var limitDraft by remember(snapshot.revision, storedLimitText) { mutableStateOf(storedLimitText) }
-                    var limitError by remember(snapshot.revision, storedLimitText) { mutableStateOf<String?>(null) }
-                    val limitSupport = if (runner is AgentProviderConfig.Acp) {
-                        "Optional token threshold for automatic summary compaction. Leave blank to let the ACP client manage context."
+                    if (settings.runner is AgentRunnerSettings.Acp) {
+                        UiText("The ACP client manages automatic context compaction. You can still use Compact manually.", UiTextRole.Supporting)
                     } else {
-                        "Optional token threshold overriding the model default. Leave blank for automatic default."
-                    }
-                    renderer.TextField(
-                        token = "auto-compaction-limit-${snapshot.revision}",
-                        label = "Auto-compaction token limit (optional)",
-                        value = limitDraft,
-                        autoFocus = false,
-                        onChange = { next ->
-                            limitDraft = next
-                            limitError = null
-                        },
-                    )
-                    UiText(limitSupport, UiTextRole.Supporting)
-                    limitError?.let { UiText(it, UiTextRole.Error) }
-                    UiActions {
-                        UiAction(
-                            label = "Apply limit",
-                            enabled = snapshot.editable && limitDraft.trim() != storedLimitText,
-                            onClick = {
-                                val trimmed = limitDraft.trim()
-                                if (trimmed.isEmpty()) {
-                                    limitError = null
-                                    viewModel.updateAutoCompactionTokenLimit(snapshot.revision, null)
-                                } else {
-                                    val parsed = trimmed.toLongOrNull()
-                                    if (parsed == null || parsed <= 0L) {
-                                        limitError = "Auto-compaction token limit must be a positive integer."
-                                    } else {
-                                        limitError = null
-                                        viewModel.updateAutoCompactionTokenLimit(snapshot.revision, parsed)
-                                    }
-                                }
-                            },
-                        )
-                        if (settings.autoCompactionTokenLimit != null) {
-                            UiAction(
-                                label = "Clear limit",
-                                enabled = snapshot.editable,
-                                onClick = {
-                                    limitDraft = ""
-                                    limitError = null
-                                    viewModel.updateAutoCompactionTokenLimit(snapshot.revision, null)
-                                },
-                            )
-                        }
+                        AutoCompactionTokenLimit(snapshot, viewModel, renderer)
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AutoCompactionTokenLimit(
+    snapshot: SessionSettingsSnapshot,
+    viewModel: SessionSettingsViewModel,
+    renderer: SettingsRenderer,
+) {
+    val storedLimitText = snapshot.settings.autoCompactionTokenLimit?.toString().orEmpty()
+    var limitDraft by remember(snapshot.revision, storedLimitText) { mutableStateOf(storedLimitText) }
+    var limitError by remember(snapshot.revision, storedLimitText) { mutableStateOf<String?>(null) }
+    renderer.TextField(
+        token = "auto-compaction-limit-${snapshot.revision}",
+        label = "Auto-compaction token limit (optional)",
+        value = limitDraft,
+        autoFocus = false,
+        onChange = { next ->
+            limitDraft = next
+            limitError = null
+        },
+    )
+    UiText("Optional token threshold overriding the model default. Leave blank for automatic default.", UiTextRole.Supporting)
+    limitError?.let { UiText(it, UiTextRole.Error) }
+    UiActions {
+        UiAction(
+            label = "Apply limit",
+            enabled = snapshot.editable && limitDraft.trim() != storedLimitText,
+            onClick = {
+                val trimmed = limitDraft.trim()
+                val parsed = trimmed.toLongOrNull()
+                if (trimmed.isNotEmpty() && (parsed == null || parsed <= 0L)) {
+                    limitError = "Auto-compaction token limit must be a positive integer."
+                } else {
+                    limitError = null
+                    viewModel.updateAutoCompactionTokenLimit(snapshot.revision, parsed)
+                }
+            },
+        )
+        if (storedLimitText.isNotEmpty()) {
+            UiAction(
+                label = "Clear limit",
+                enabled = snapshot.editable,
+                onClick = {
+                    limitDraft = ""
+                    limitError = null
+                    viewModel.updateAutoCompactionTokenLimit(snapshot.revision, null)
+                },
+            )
         }
     }
 }

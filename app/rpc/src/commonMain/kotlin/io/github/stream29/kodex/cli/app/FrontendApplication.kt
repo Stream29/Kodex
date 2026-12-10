@@ -270,7 +270,7 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
             ApplicationLogger.debug(failure) { "Couldn't read recent session environment; using online inventory." }
             null
         }
-        val reads = RpcCatalogReads(frontendScope, services.global, settings.environments, notifications)
+        val reads = RpcCatalogReads(frontendScope, services.global, settings.environments, notifications, settings.acpClients)
         FrontendApplicationBinding(
             sessions = sessionViews,
             sessionGroups = RpcApplicationSessionCatalog(services, sessionViews, reads),

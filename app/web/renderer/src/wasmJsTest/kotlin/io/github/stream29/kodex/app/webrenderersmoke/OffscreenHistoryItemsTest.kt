@@ -57,8 +57,9 @@ val offscreenHistoryItemsTest by testSuite {
                     it.config.getOrNull(SemanticsProperties.StateDescription) == "Expanded"
             }
             assertEquals("Collapsed", disclosures().single().config.getOrNull(SemanticsProperties.StateDescription))
+            assertTrue(scene.hasText("Think · ${withSummary.summary}"))
             assertFalse(scene.hasText(withSummary.summary))
-            scene.click("Think", occurrence = 1)
+            scene.click("Think")
             scene.settle { !blank.expanded.value && !scene.hasText(withSummary.summary) }
             assertTrue(assertNotNull(disclosures().single().config.getOrNull(SemanticsActions.RequestFocus)?.action)())
             scene.key(Key.Enter)
@@ -73,7 +74,7 @@ val offscreenHistoryItemsTest by testSuite {
         val spawn = StableSubagentCreatedEvent(
             io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(37),
             "Reviewer",
-            "First prompt line\nSecond prompt line",
+            "**Read the report**",
         )
         val completion = StableSubagentCompletedEvent(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(37))
         val scene = OffscreenScene.create(width = 280) {
@@ -89,15 +90,16 @@ val offscreenHistoryItemsTest by testSuite {
             }
         }
         try {
-            val title = "Subagent Reviewer created"
-            scene.settle { scene.hasDescription(title) && scene.hasText("Subagent #37 completed") }
-            assertFalse(scene.hasText(spawn.prompt))
-            scene.clickDescription(title)
-            scene.settle { scene.hasText(spawn.prompt) }
-            assertTrue(scene.text(spawn.prompt).boundsInWindow.top >= scene.text(title).boundsInWindow.bottom)
+            val title = "Subagent Reviewer (#37) created"
+            val disclosure = "Show prompt for $title"
+            scene.settle { scene.hasDescription(disclosure) && scene.hasText("Subagent #37 completed") }
+            assertFalse(scene.hasText("Read the report"))
+            scene.clickDescription(disclosure)
+            scene.settle { scene.hasText("Read the report") }
+            assertTrue(scene.text("Read the report").boundsInWindow.top >= scene.text(title).boundsInWindow.bottom)
             assertTrue(scene.hasText("Subagent #37 completed"))
-            scene.clickDescription(title)
-            scene.settle { !scene.hasText(spawn.prompt) }
+            scene.clickDescription(disclosure)
+            scene.settle { !scene.hasText("Read the report") }
         } finally { scene.close() }
     } }
 

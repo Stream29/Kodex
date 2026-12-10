@@ -32,7 +32,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     val port = globalBusinessViewPort(global)
     val notifications = rpcReconnectNotifications()
     val settings = RpcGlobalSettings.open(port, scope, applicationWidth ?: 0, notifications)
-    val reads = RpcCatalogReads(scope, port, settings.environments, notifications)
+    val reads = RpcCatalogReads(scope, port, settings.environments, notifications, settings.acpClients)
     onClose { settings.close() }
     val accessBackendUrl = backendUrl?.let { url ->
         try {

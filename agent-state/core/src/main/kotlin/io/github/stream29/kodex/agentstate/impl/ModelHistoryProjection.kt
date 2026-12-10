@@ -18,6 +18,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputPayload
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ToolSpec
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -139,4 +140,32 @@ internal class ModelHistoryProjection(
         role = MessageRole.Assistant,
         content = listOf(ContentItem.OutputText("set_cwd history: ${parts.filterNotNull().joinToString(" ")}")),
     )
+}
+
+/**
+ * Estimates the visible model input from the same prefix, history, instructions and tools
+ * as the ordinary request. Opaque ciphertext and image URLs are transport bytes, not text
+ * tokens; their decoded provider-side costs aren't known locally.
+ */
+internal fun estimateResponsesInputTokens(
+    input: List<ResponseItem.HistoryItem>,
+    instructions: String,
+    tools: List<ToolSpec>,
+): Long {
+    fun tokens(text: String): Long = (text.length.toLong() + 3L) / 4L
+    return tokens(instructions) + tools.sumOf { tokens(Json.encodeToString(ToolSpec.serializer(), it)) } +
+        input.sumOf { item ->
+            1L + when (item) {
+                is ResponseItem.Message -> item.content.sumOf { content ->
+                    when (content) {
+                        is ContentItem.InputText -> tokens(content.text)
+                        is ContentItem.OutputText -> tokens(content.text)
+                        is ContentItem.InputImage -> 0L
+                    }
+                }
+                is ResponseItem.Compaction -> 0L
+                is ResponseItem.Reasoning -> tokens(item.copy(encryptedContent = null).toString())
+                else -> tokens(item.toString())
+            }
+        }
 }

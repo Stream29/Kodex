@@ -18,6 +18,7 @@ import io.github.stream29.kodex.rpc.server.AgentProviderFailed
 import io.github.stream29.kodex.rpc.server.AgentProviderUnavailable
 import io.github.stream29.kodex.rpc.server.AgentTurnBusy
 import io.github.stream29.kodex.rpc.server.AgentWorkingDirectoryInvalid
+import io.github.stream29.kodex.rpc.server.withAuthenticatedAgentCaller
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -34,7 +35,11 @@ import kotlinx.coroutines.flow.catch
 internal fun CloudBusinessRoutes.registerAgentDomains(
     workspaceService: CloudAgentWorkspaceService? = null,
 ) {
-    agentUnary(A.submit) { p, b -> legacy.agent.submit(p.agentId, b.content, b.expectedInvocationId) }
+    agentUnary(A.submit) { p, b ->
+        withVerifiedCaller {
+            legacy.agent.submit(p.agentId, b.content, b.expectedInvocationId)
+        }
+    }
     agentUnary(A.cancelRunningTurn) { p, _ -> legacy.agent.cancelRunningTurn(p.agentId) }
 
     agentUnary(A.spawnSubagent) { _, b ->
@@ -101,7 +106,9 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(A.getRunningTurn) { p, _ -> legacy.agent.getRunningTurn(p.agentId) }
     agentStream(A.getRunningTurnFlow) { p, _ -> legacy.agent.getRunningTurnFlow(p.agentId) }
     agentUnary(A.submitControl) { p, b ->
-        legacy.agent.submitControl(p.agentId, b.command, b.expectedInvocationId)
+        withVerifiedCaller {
+            legacy.agent.submitControl(p.agentId, b.command, b.expectedInvocationId)
+        }
     }
     agentStream(A.observeControls) { p, _ -> legacy.agent.observeControls(p.agentId) }
     agentUnary(A.getControlResult) { p, _ -> legacy.agent.getControlResult(p.agentId, p.commandId) }
@@ -116,6 +123,11 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
         requireNotNull(workspaceService) { "Workspace service is not configured." }
             .compareAndSetWorkspace(p.agentId, b.expect, b.update)
     }
+}
+
+private suspend fun <T> CloudBusinessCall.withVerifiedCaller(block: suspend () -> T): T {
+    val host = identity.host ?: return block()
+    return withAuthenticatedAgentCaller(host.agentId, host.invocationId, block)
 }
 
 private fun <P, B, R> CloudBusinessRoutes.agentUnary(

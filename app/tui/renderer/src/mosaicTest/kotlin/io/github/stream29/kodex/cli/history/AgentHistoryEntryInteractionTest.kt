@@ -71,20 +71,20 @@ val agentHistoryEntryInteractionTest by testSuite {
                     }
                 }
             }
-            assertTrue("Subagent Reviewer created" in collapsed)
+            assertTrue("Subagent Reviewer (#37) created" in collapsed)
             assertTrue("Subagent #37 completed" in collapsed)
             assertFalse("prompt line" in collapsed)
-            sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            sendMouseEvent(MouseEvent(1, 1, MouseEvent.Type.Press, MouseEvent.Button.Left))
             awaitSnapshot()
-            sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Release))
+            sendMouseEvent(MouseEvent(1, 1, MouseEvent.Type.Release))
             val expanded = kotlinx.coroutines.withTimeout(5_000) {
                 var draw: String
                 do { draw = awaitSnapshot() } while ("Second prompt line" !in draw)
                 draw
             }
-            val lines = expanded.lines().map(String::trimEnd).filter(String::isNotBlank)
-            assertEquals(listOf("First prompt line", "Second prompt line"), lines.subList(1, 3))
-            assertTrue(lines[3].contains("Subagent #37 completed"))
+            val lines = expanded.lines().map(String::trim).filter(String::isNotBlank)
+            assertEquals(listOf("First prompt line", "Second prompt line"), lines.subList(2, 4))
+            assertTrue(lines[4].contains("Subagent #37 completed"))
         }
     }
 

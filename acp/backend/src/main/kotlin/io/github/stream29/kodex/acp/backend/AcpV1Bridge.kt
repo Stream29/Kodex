@@ -70,6 +70,7 @@ public sealed interface AcpPromptPart {
 public data class AcpV1SessionOpenResult(
     public val externalSessionId: String,
     public val configOptions: List<AcpConfigOption>,
+    public val systemPromptAppendApplied: Boolean = false,
 )
 
 /** Parsed `session/prompt` terminal result from `agy acp` v1. */
@@ -98,6 +99,7 @@ public class AcpV1Bridge(
     scope: CoroutineScope,
     private val transport: AcpTransport,
     private val rpcTimeoutMs: Long = 30_000L,
+    private val onConfigOptions: ((String, List<AcpConfigOption>) -> Unit)? = null,
     private val onSessionUpdate: (suspend (AcpV1SessionUpdate) -> Unit)? = null,
 ) : AutoCloseable {
     private data class RpcResult(
@@ -105,7 +107,7 @@ public class AcpV1Bridge(
         val elapsedNanoseconds: Long?,
     )
 
-    private class PendingRpcCall {
+    private class PendingRpcCall(val observeResult: (JsonObject) -> Unit) {
         val response = CompletableDeferred<RpcResult>()
 
         @Volatile
@@ -116,6 +118,7 @@ public class AcpV1Bridge(
     private val pending = ConcurrentHashMap<Int, PendingRpcCall>()
     private val availableCommandsBySession = ConcurrentHashMap<String, Set<String>>()
     private val latestUsageBySession = ConcurrentHashMap<String, AcpContextUsage>()
+    private val configOptionsBySession = ConcurrentHashMap<String, List<AcpConfigOption>>()
     private val initMutex = Mutex()
     private var systemPromptCapability: AcpSystemPromptCapability? = null
 
@@ -194,12 +197,23 @@ public class AcpV1Bridge(
             put("cwd", cwd)
             put("mcpServers", buildJsonArray {})
         }
-        val result = rpcCall("session/new", withSystemPromptAppend(params, systemPromptAppend)).value
+        var request = withSystemPromptAppend(params, systemPromptAppend)
+        suspend fun open(): JsonObject = rpcCall("session/new", request, observeResult = { result ->
+            result.stringField("sessionId")?.let { recordConfigOptions(it, result) }
+        }).value
+        val result = try {
+            open()
+        } catch (failure: AcpRpcException) {
+            if (failure.code != InvalidParams || request == params) throw failure
+            request = params
+            open()
+        }
         val sid = result["sessionId"]?.jsonPrimitive?.content
             ?: error("ACP session/new returned no sessionId")
         return AcpV1SessionOpenResult(
             externalSessionId = sid,
-            configOptions = parseConfigOptions(result["configOptions"] as? JsonArray),
+            configOptions = configOptionsBySession[sid].orEmpty(),
+            systemPromptAppendApplied = request != params,
         ).also {
             activeExternalSessionId = sid
         }
@@ -222,23 +236,26 @@ public class AcpV1Bridge(
             put("mcpServers", buildJsonArray {})
         }
         var request = withSystemPromptAppend(params, systemPromptAppend)
+        suspend fun restoreRequest(method: String): JsonObject =
+            rpcCall(method, request, observeResult = { recordConfigOptions(externalSessionId, it) }).value
         suspend fun restore(method: String): JsonObject = try {
-            rpcCall(method, request).value
+            restoreRequest(method)
         } catch (failure: AcpRpcException) {
             if (failure.code != InvalidParams || request == params) throw failure
             AcpBridgeLogger.warn { "ACP $method rejected the request with system prompt append; retrying without it." }
             // Do not reintroduce the rejected extension if this restore also needs session/load.
             request = params
-            rpcCall(method, request).value
+            restoreRequest(method)
         }
-        val result = try {
+        try {
             restore("session/resume")
         } catch (_: AcpRpcException) {
             restore("session/load")
         }
         return AcpV1SessionOpenResult(
             externalSessionId = externalSessionId,
-            configOptions = parseConfigOptions(result["configOptions"] as? JsonArray),
+            configOptions = configOptionsBySession[externalSessionId].orEmpty(),
+            systemPromptAppendApplied = request != params,
         ).also {
             activeExternalSessionId = externalSessionId
         }
@@ -293,8 +310,18 @@ public class AcpV1Bridge(
             put("configId", configId)
             put("value", value)
         }
-        val result = rpcCall("session/set_config_option", params).value
-        return parseConfigOptions(result["configOptions"] as? JsonArray)
+        rpcCall("session/set_config_option", params, observeResult = { recordConfigOptions(externalSessionId, it) })
+        return configOptionsBySession[externalSessionId].orEmpty()
+    }
+
+    internal fun observedConfigOptions(externalSessionId: String): List<AcpConfigOption>? =
+        configOptionsBySession[externalSessionId]
+
+    private fun recordConfigOptions(externalSessionId: String, result: JsonObject) {
+        val options = result["configOptions"] as? JsonArray ?: return
+        val parsed = parseConfigOptions((result.withoutNul()["configOptions"] as? JsonArray) ?: options)
+        configOptionsBySession[externalSessionId] = parsed
+        onConfigOptions?.invoke(externalSessionId, parsed)
     }
 
     public suspend fun prompt(
@@ -397,10 +424,11 @@ public class AcpV1Bridge(
         method: String,
         params: JsonObject,
         timeoutMs: Long? = rpcTimeoutMs,
+        observeResult: (JsonObject) -> Unit = {},
         transmit: suspend (send: suspend () -> Unit, awaitingResponse: () -> Boolean) -> Boolean = { send, _ -> send(); true },
     ): RpcResult {
         val id = nextId.getAndIncrement()
-        val call = PendingRpcCall()
+        val call = PendingRpcCall(observeResult)
         val deferred = call.response
         pending[id] = call
         val req = buildJsonObject {
@@ -471,6 +499,7 @@ public class AcpV1Bridge(
                 deferred.completeExceptionally(AcpRpcException(code, msg))
             } else {
                 val resultObj = (obj["result"] as? JsonObject) ?: JsonObject(emptyMap())
+                call.observeResult(resultObj)
                 val elapsedNanoseconds = call.sentAtNanos
                     ?.let { receivedAtNanos - it }
                     ?.takeIf { it in 1L until Long.MAX_VALUE }
@@ -495,6 +524,7 @@ public class AcpV1Bridge(
             if (updateType == "usage_update") {
                 parseUsage(update)?.let { latestUsageBySession[sid] = it }
             }
+            if (updateType == "config_option_update") recordConfigOptions(sid, update)
             onSessionUpdate?.invoke(event)
             mutableUpdates.tryEmit(event)
         }

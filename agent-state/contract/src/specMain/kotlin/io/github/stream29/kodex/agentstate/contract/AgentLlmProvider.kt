@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
@@ -26,6 +27,8 @@ import kotlinx.coroutines.flow.flowOf
 public data class ProviderTurn(
     public val inputs: List<AgentCommit.Steerable>,
     public val beforeInputsIndex: Int,
+    /** Null for ordinary sampling; otherwise the reason for the accepted resume obligation. */
+    public val resumeReason: ResumeReason? = null,
 )
 
 /** Protocol-specific execution for one resident Agent. The runtime owns the queue and lease. */
@@ -91,6 +94,8 @@ public data class ProviderCompaction(
 /** Read-only history plus scoped, fenced operations for the active provider. */
 public interface ProviderHost {
     public val storage: KodexAgentStorage
+    /** The resume reason for this sampling attempt, or null for ordinary provider operations. */
+    public val resumeReason: ResumeReason? get() = null
 
     /** Rechecks cancellation and lease ownership before starting a remote operation. */
     public suspend fun requireActiveTurn()

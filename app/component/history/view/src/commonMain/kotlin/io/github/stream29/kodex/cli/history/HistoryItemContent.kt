@@ -67,8 +67,11 @@ private fun StoredContent(
             } else {
                 val expanded by item.expanded.collectAsState()
                 renderer.Frame {
-                    renderer.ReasoningHeading(item.elapsed, expanded, item::toggleExpanded)
-                    if (expanded) renderer.Text(item.summary, HistoryTextStyle.Dim)
+                    val excerpt = item.summary.lineSequence().firstOrNull(String::isNotBlank)?.trim().orEmpty()
+                    val title = if (expanded || excerpt.isEmpty()) "Think" else "Think · " +
+                        if (excerpt.length > 120) excerpt.take(117) + "..." else excerpt
+                    renderer.ReasoningHeading(title, item.elapsed, expanded, item::toggleExpanded)
+                    if (expanded) renderer.Markdown(item.summary)
                 }
             }
         }
@@ -91,8 +94,10 @@ private fun StoredContent(
         }
         is TurnStatusHistoryItemViewModel -> {
             val title = item.event.historyTitle()
-            val detail = item.event.message?.takeIf(String::isNotBlank)
-            if (detail == null) {
+            val detail = item.event.historyDetail()
+            if (item.event.isHistoryAlert()) {
+                renderer.Alert(title) { detail?.let { renderer.Text(it, HistoryTextStyle.Normal) } }
+            } else if (detail == null) {
                 renderer.ItemHeading(title, item.elapsed, HistoryTextStyle.Dim)
             } else {
                 renderer.Frame {
@@ -111,6 +116,7 @@ private fun StoredContent(
             body = { text, supporting -> renderer.Text(text, if (supporting) HistoryTextStyle.Dim else HistoryTextStyle.Normal) },
             turnMarker = { renderer.TurnMarker(it) },
             assistantBody = { renderer.AssistantText(it) },
+            renderer = renderer,
             renderEvent = { event, elapsed -> renderer.Event(event, elapsed, null, shellSessions) },
         )
         is RequestUserInputHistoryItemViewModel -> {
@@ -155,7 +161,9 @@ private fun ToolCollapsed(
     header: ToolHistoryItemHeader, onClick: () -> Unit, renderer: HistoryItemRenderer,
 ) {
     when (header) {
-        is ToolHistoryItemHeader.Summary -> renderer.Collapsed(header.summary, header.status, header.elapsed, onClick)
+        is ToolHistoryItemHeader.Summary -> renderer.Collapsed(
+            header.acpTitle?.display(LocalHistoryCwd.current) ?: header.summary, header.status, header.elapsed, onClick,
+        )
         is ToolHistoryItemHeader.CommandExecution -> renderer.Collapsed(header.summary(), header.status(), header.elapsed, onClick)
     }
 }

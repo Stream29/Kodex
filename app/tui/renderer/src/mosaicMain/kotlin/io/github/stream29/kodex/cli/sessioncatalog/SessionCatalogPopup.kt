@@ -12,7 +12,6 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiContextMenu
@@ -43,6 +42,7 @@ internal fun SessionCatalogRow(
             maximumColumns = maximumLabelColumns,
             runningFrame = runningIndicatorFrame,
             showEnvironmentTag = showEnvironmentTag,
+            selected = selected,
         ),
         modifier = Modifier.fillMaxWidth()
             .background(if (selected) colors.secondaryContainer else colors.surfaceContainer)
@@ -84,8 +84,8 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
         TuiPopupMenuItem(key = "session-index-information", onClick = {}, enabled = false) {
             Column {
                 Text("Index: ${entry.displayId}")
-                if (entry.runnerKind == SessionRunnerKind.Acp) Text("Runner: ACP")
-                if (entry.environmentId.isNotBlank()) Text("Environment: ${entry.environmentId}")
+                entry.acpRunnerLabel?.let { Text("Runner: $it") }
+                entry.environmentDisplayLabel?.let { Text("Environment: $it") }
                 if (createdAt != null) Text("Created at: $createdAt")
                 if (updatedAt != null) Text("Updated at: $updatedAt")
             }

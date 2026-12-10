@@ -1,11 +1,17 @@
 package io.github.stream29.kodex.cli.history
 
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import com.jakewharton.mosaic.layout.padding
+import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.TextStyle
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.cli.components.*
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
+import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.cli.patch.PendingPatchToolEventView
 import io.github.stream29.kodex.cli.patch.StablePatchToolEventView
 import io.github.stream29.kodex.openai.StepStatus
@@ -19,6 +25,37 @@ internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
     }
     @Composable override fun Text(value: String, style: HistoryTextStyle) {
         WrappedHistoryText(value, style.mosaicStyle())
+    }
+    @Composable override fun Markdown(value: String) { MosaicHistoryMarkdown(value) }
+    @Composable override fun Alert(title: String, content: @Composable () -> Unit) {
+        Column(Modifier.fillMaxWidth().background(TuiTheme.colorScheme.surfaceContainerHigh).padding(horizontal = 1)) {
+            HistoryItemHeader("! $title", color = toolHeaderColor("pending"), textStyle = TextStyle.Bold)
+            content()
+        }
+    }
+    @Composable override fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? {
+        val navigation = LocalHistoryIndexNavigation.current ?: return null
+        return rememberSubagentHistoryNavigation(navigation.owner, child, creationIndex) { index, generation, revision ->
+            navigation.enterChild(HistoryIndexTarget(navigation.owner, generation, index, revision), child)
+        }
+    }
+    @Composable override fun SubagentCard(title: String, completed: Boolean, prompt: String?, onOpen: (() -> Unit)?) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 1)) {
+            val style = if (completed) TextStyle.Dim else TextStyle.Unspecified
+            if (onOpen == null) HistoryItemHeader(title, textStyle = style)
+            else TuiPressable(onOpen, Modifier.fillMaxWidth()) { focused, hovered, pressed ->
+                HistoryItemHeader(title, textStyle = tuiInteractionTextStyle(
+                    selected = focused, hovered = hovered, pressed = pressed, idleTextStyle = style,
+                ))
+            }
+            if (prompt != null) HistoryEventDisclosure("Spawn prompt", "created", title, showElapsed = false) { Markdown(prompt) }
+        }
+    }
+    @Composable override fun SubagentMessage(title: String, content: @Composable () -> Unit) {
+        Column(Modifier.fillMaxWidth().background(TuiTheme.colorScheme.surfaceContainerHigh).padding(horizontal = 1)) {
+            HistoryItemHeader(title, color = TuiTheme.colorScheme.onTertiaryContainer, textStyle = TextStyle.Dim)
+            content()
+        }
     }
     @Composable override fun Plan(value: HistoryPlanModel) {
         Column(Modifier.fillMaxWidth()) {

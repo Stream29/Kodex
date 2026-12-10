@@ -16,11 +16,12 @@ public expect fun agentPageStatusMetrics(
 ): AgentStatusMetrics?
 
 public class AgentStatusMetrics(
-    public val usedTokens: Long?,
+    usedTokens: Long?,
     effectiveContextWindow: Long?,
     public val latestResponseTpsSample: ResponseTpsSample?,
 ) {
     public val effectiveContextWindow: Long? = effectiveContextWindow?.takeIf { it > 0L }
+    public val usedTokens: Long? = usedTokens?.takeUnless { it == 0L && this.effectiveContextWindow == null }
 
     public val contextUsagePercentLabel: String? = this.effectiveContextWindow?.let { window ->
         usedTokens?.let { "${(it * 100.0 / window).roundToLong()}%" }
@@ -74,4 +75,13 @@ public class AgentStatusMetrics(
 public enum class AgentStatusMetricsFormat { Full, CompactK, PercentAndTps, PercentOnly }
 
 private fun Long.tokens(compact: Boolean): String =
-    if (compact && this >= 1_000L) "${this / 1_000L + if (this % 1_000L >= 500L) 1 else 0}k" else "${this}t"
+    if (compact || this >= 999_500L) formatCompactTokenCount(this) else "${this}t"
+
+public fun formatCompactTokenCount(tokens: Long): String {
+    if (tokens < 1_000L) return "${tokens}t"
+    if (tokens < 999_500L) return "${(tokens + 500L) / 1_000L}k"
+    val hundredths = tokens / 10_000 + if (tokens % 10_000 >= 5_000) 1 else 0
+    val decimal = (hundredths % 100).toString().padStart(2, '0').trimEnd('0')
+    val whole = hundredths / 100
+    return if (decimal.isEmpty()) "${whole}M" else "$whole.${decimal}M"
+}

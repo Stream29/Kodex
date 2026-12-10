@@ -181,7 +181,15 @@ val offscreenHistoryGeometryTest by testSuite {
         val pending = MutableStateFlow<List<PendingRecord>>(listOf(
             PendingAcpToolCall("geometry-tool", title = "Running geometry", kind = "geometry", rawInput = JsonPrimitive(input)),
         ))
-        val displayed = object : AgentHistoryViewModel by model { override val pendingTools = pending }
+        val displayed = object : AgentHistoryViewModel by model {
+            override val pendingTools = pending
+            override val pendingAcpExpansion = MutableStateFlow<Set<String>>(emptySet())
+            override fun setPendingAcpExpanded(generation: Long, toolCallId: String, expanded: Boolean) {
+                if (generation == historyItems.value.generation) {
+                    pendingAcpExpansion.value = if (expanded) setOf(toolCallId) else emptySet()
+                }
+            }
+        }
         val scene = OffscreenScene.create(width = 480, height = 600) {
             Box(Modifier.height(300.dp)) {
                 AgentHistoryContent(displayed, rememberComposeHistoryListRenderer(remember { ComposeHistoryViewState() }))
@@ -211,8 +219,8 @@ val offscreenHistoryGeometryTest by testSuite {
                 scene.key(Key.Enter)
             }
             else scene.click("Input")
-            scene.settle { scene.hasText("Input: $input") }
-            val body = scene.text("Input: $input")
+            scene.settle { scene.hasText(input) }
+            val body = scene.text(input)
             assertEquals(300f, body.positionInRoot.y + body.size.height, 1f,
                 "The actual expanded newest detail tail must be at the viewport bottom")
             assertTrue(model.followsLatest.value, "Disclosure is not genuine scrolling away")

@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.openai.*
@@ -27,6 +27,7 @@ internal fun createBoundRuntimeConfigurationViewModel(
                     clientName = client?.name,
                     configOverrides = provider.configOverrides,
                     configOptions = target.acpConfigOptions.value,
+                    lastKnownConfigOptions = (settings.runner as AgentRunnerSettings.Acp).lastKnownConfigOptions,
                     unavailableReason = target.executionUnavailable.value as? ExecutionUnavailableReason.AcpClientUnavailable,
                     online = client?.online == true,
                 )
@@ -48,9 +49,7 @@ internal fun createBoundRuntimeConfigurationViewModel(
             override val providerCatalog = target.providerCatalog
             override val effectiveEnvironmentId = workspace
             override val acpClients = target.onlineAcpClients
-            override val executionConfigurationQueued = target.binding.controls.projectState { snapshot ->
-                snapshot.commands.any { it is TurnControl.ReconfigureExecution }
-            }
+            override val executionConfigurationQueued = target.binding.executionConfigurationQueued
 
             override suspend fun updateModelConfiguration(
                 providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier,
@@ -65,6 +64,9 @@ internal fun createBoundRuntimeConfigurationViewModel(
 
             override suspend fun updateAcpConfigOption(configId: String, value: String) =
                 target.setAcpConfigOption(configId, value)
+
+            override suspend fun applyAcpConfigOption(configId: String, value: String): RuntimeConfigurationResult =
+                target.applyAcpConfigOption(configId, value)
         },
         ownerScope,
     )

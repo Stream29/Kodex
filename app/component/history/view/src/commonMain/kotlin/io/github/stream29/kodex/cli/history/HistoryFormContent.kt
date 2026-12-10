@@ -32,7 +32,7 @@ public actual fun StableAskUserEvent.requestUserInputHistoryRows(
         arguments.questions.forEachIndexed { index, question ->
             add(
                 RequestUserInputHistoryRowModel(
-                    value = "${question.header}: ${question.question}" +
+                    value = (if (question.header.isBlank()) question.question else "${question.header}: ${question.question}") +
                         if (index == 0) elapsed.historySuffix() else "",
                     role = RequestUserInputHistoryRowRole.Header,
                 ),

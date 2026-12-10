@@ -35,6 +35,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -328,9 +329,7 @@ val runtimeConfigurationViewModelTest by testSuite {
             val activeMode = assertIs<RuntimeMenuOption.Branch>(activeModel.children().last())
             assertTrue(activeMode.children().first().selected)
             assertEquals(
-                RuntimeMenuSelection.AcpConfiguration(
-                    "claude-code", mapOf("mode" to "accept-edits", "effort" to "low", "retained" to "override"),
-                ),
+                RuntimeMenuSelection.AcpOption("effort", "low"),
                 assertIs<RuntimeMenuOption.Leaf>(activeMode.children().last()).selection,
             )
             assertTrue(deps.acpSelections.isEmpty())
@@ -414,11 +413,44 @@ val runtimeConfigurationViewModelTest by testSuite {
             deps.runner.value = runner
             runCurrent()
             val unavailable = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
-            assertEquals("ACP client unavailable (agy)", unavailable.triggerLabel)
+            assertEquals("Antigravity (unavailable)", unavailable.triggerLabel)
             assertTrue(unavailable.warning)
             assertTrue(unavailable.enabled)
             assertEquals(listOf("Relay"), unavailable.roots.map { it.label })
         }
+    }
+
+    test("pending feedback follows the queue and local receipt rather than overriding the applied runner") {
+        runTest {
+            val ports = RuntimePorts()
+            val runner = ports.runner.value
+            val vm = createRuntimeConfigurationViewModel(ports, backgroundScope)
+            ports.gate = CompletableDeferred()
+            val write = async { vm.updateModelConfiguration(null, OpenAiModelId("next"), ReasoningEffort.High, ServiceTier.Default) }
+            runCurrent()
+            assertEquals("Applying configuration…", vm.state.value.pendingConfigurationLabel)
+            assertEquals(runner, vm.state.value.runner)
+            ports.executionConfigurationQueued.value = true
+            runCurrent()
+            assertEquals("Queued for a safe point…", vm.state.value.pendingConfigurationLabel)
+            ports.gate?.complete(Unit)
+            assertEquals(RuntimeConfigurationResult.Applied, write.await())
+            assertEquals("Queued for a safe point…", vm.state.value.pendingConfigurationLabel)
+            ports.executionConfigurationQueued.value = false
+            runCurrent()
+            assertNull(vm.state.value.pendingConfigurationLabel)
+        }
+    }
+
+    test("ACP resolution keeps the session snapshot ahead of client defaults and cache") {
+        val option = AcpConfigOption("model", "Model", category = "model", currentValue = "cached")
+        val defaults = mapOf("model" to "default")
+        val lastKnown = listOf(option.copy(currentValue = "last-known"))
+        val live = listOf(option.copy(currentValue = "live"))
+        assertEquals("override", resolveAcpOptionValue(option, mapOf("model" to "override"), defaults, lastKnown, live))
+        assertEquals("live", resolveAcpOptionValue(option, emptyMap(), defaults, lastKnown, live))
+        assertEquals("last-known", resolveAcpOptionValue(option, emptyMap(), defaults, lastKnown, emptyList()))
+        assertEquals("default", resolveAcpOptionValue(option, emptyMap(), defaults, emptyList(), emptyList()))
     }
 
     test("provider unavailable surfaces recovery cascade without mutating saved configuration") {
@@ -577,6 +609,7 @@ private class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseable {
     override val providerCatalog = MutableStateFlow(emptyList<ProviderCatalogEntry>())
     override val effectiveEnvironmentId = MutableStateFlow("local")
     override val acpClients = MutableStateFlow(emptyList<AcpClientConfig>())
+    override val executionConfigurationQueued = MutableStateFlow(false)
     val tuples = mutableListOf<ModelTuple>()
     val modes = mutableListOf<RequestUserInputMode>()
     val acpUpdates = mutableListOf<Pair<String, String>>()

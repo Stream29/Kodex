@@ -24,6 +24,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
+import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.history.*
@@ -169,6 +172,41 @@ private class ComposeHistoryContentRenderer(
             AssistantMarkdownText(value)
         }
     }
+    @Composable override fun Markdown(value: String) {
+        if (LocalHistoryFrameState.current?.kind == HistoryFrameKind.Reasoning) {
+            HistoryReasoningDetail(value)
+        } else AssistantText(value)
+    }
+    @Composable override fun Alert(title: String, content: @Composable () -> Unit) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).testTag("history-alert"),
+            color = historyWaitingColor().copy(alpha = 0.13f),
+            shape = RoundedCornerShape(8.dp),
+        ) {
+            Column(Modifier.padding(vertical = 6.dp)) {
+                MaterialText(title, Modifier.padding(horizontal = 8.dp), color = historyWaitingColor(),
+                    style = MaterialTheme.typography.labelLarge)
+                content()
+            }
+        }
+    }
+    @Composable override fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? {
+        val navigation = LocalHistoryIndexNavigation.current ?: return null
+        return rememberSubagentHistoryNavigation(navigation.owner, child, creationIndex) { index, generation, revision ->
+            navigation.enterChild(HistoryIndexTarget(navigation.owner, generation, index, revision), child)
+        }
+    }
+    @Composable override fun SubagentCard(title: String, completed: Boolean, prompt: String?, onOpen: (() -> Unit)?) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag("history-subagent-card")) {
+            if (onOpen == null) Heading(title, if (completed) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
+            else CompactTextButton(onOpen) {
+                MaterialText(title, style = if (completed) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium)
+            }
+            if (prompt != null) Disclosure(
+                "Spawn prompt", "created", title, "Show prompt for $title", singleLineWhenCollapsed = true, showElapsed = false,
+            ) { Markdown(prompt) }
+        }
+    }
     @Composable override fun AssistantStreamEligibility(isAssistant: Boolean?) {
         val report = LocalAssistantStreamEligibility.current
         SideEffect { report(isAssistant) }
@@ -241,21 +279,20 @@ private class ComposeHistoryContentRenderer(
         showElapsed: Boolean = true, content: @Composable () -> Unit,
     ) {
         var localExpanded by remember(expansionKey) { mutableStateOf(false) }
-        val expanded = expansion.value ?: localExpanded
+        val pending = LocalPendingAcpDisclosure.current
+        val expanded = expansion.value ?: pending?.expanded ?: localExpanded
         val colors = MaterialTheme.colorScheme
-        val color = when (status) {
-            "failed", "error" -> colors.error
-            "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
-            else -> colors.onSurface
-        }
-        val elapsedColor = when (status) {
-            "failed", "error" -> colors.error
-            "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
-            else -> colors.onSurfaceVariant
-        }
+        val color = historyToolColor(status, colors.onSurface)
+        val elapsedColor = historyToolColor(status, colors.onSurfaceVariant)
         Column(Modifier.fillMaxWidth()) {
             HistoryDisclosureButton(
-                onClick = { if (expansion.value == null) localExpanded = !localExpanded else toggle.value?.invoke() },
+                onClick = {
+                    when {
+                        expansion.value != null -> toggle.value?.invoke()
+                        pending != null -> pending.toggle()
+                        else -> localExpanded = !localExpanded
+                    }
+                },
                 modifier = Modifier.fillMaxWidth().semantics {
                     contentDescription = description
                     stateDescription = "$status; ${if (expanded) "Expanded" else "Collapsed"}"

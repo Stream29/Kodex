@@ -3,13 +3,17 @@ package io.github.stream29.kodex.agentruntime.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.AgentResponseRetryLimitExceededException
+import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState as AgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
@@ -24,6 +28,10 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -35,11 +43,14 @@ import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
+import io.github.stream29.kodex.openai.Reasoning
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesApiTool
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
@@ -71,6 +82,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val compactionSteerTest by testSuite {
@@ -670,6 +682,134 @@ val compactionSteerTest by testSuite {
                     assertTrue(pendingSteer().isEmpty())
                 } finally {
                     tool.close()
+                }
+            }
+        }
+    }
+
+    for (wholeTarget in listOf(false, true)) {
+        test("reconfigure with ${if (wholeTarget) "Target" else "independent patches"} waits for stream and tool safepoint") {
+            runTest {
+                val streaming = CompletableDeferred<Unit>()
+                val releaseStream = CompletableDeferred<Unit>()
+                val handling = CompletableDeferred<Unit>()
+                val releaseTool = CompletableDeferred<Unit>()
+                var executions = 0
+                val start = testResponsesSettings(autoCompactionTokenLimit = null)
+                val original = start.runner as AgentRunnerSettings.Responses
+                val config = original.providerConfig.copy(reasoningEffort = ReasoningEffort.High)
+                val initial = start.copy(runner = original.copy(providerConfig = config), windowNumber = 4)
+                val thought = ResponseItem.Reasoning(encryptedContent = "encrypted-history")
+                val reply = assistant("Prior assistant reply", MessagePhase.Commentary)
+                withSteerRuntime(settings = initial, response = { count, _ ->
+                    if (count == 1) flow {
+                        streaming.complete(Unit)
+                        releaseStream.await()
+                        emit(ResponsesStreamEvent.OutputItemDone(0, reply))
+                        emit(ResponsesStreamEvent.OutputItemDone(1, thought))
+                        emit(ResponsesStreamEvent.OutputItemDone(2, toolCall()))
+                        emit(ResponsesStreamEvent.Completed(Response(id = "first", endTurn = false)))
+                    } else completedFlow()
+                }) {
+                    val tool = typedTool(
+                        spec = ResponsesApiTool(
+                            name = ReadMediaTools.Name,
+                            description = "test",
+                            parameters = PropertyBuilder().obj { additionalProperties = false },
+                        ),
+                        select = { it as? PendingReadMedia },
+                    ) { pending ->
+                        executions++
+                        handling.complete(Unit)
+                        releaseTool.await()
+                        StableReadMedia(
+                            callId = pending.callId,
+                            itemId = pending.itemId,
+                            arguments = pending.arguments,
+                            result = StableReadMediaResult.Success(ReadMediaToolOutput("data:image/png;base64,AA==", MediaDetail.High)),
+                        )
+                    }
+                    try {
+                        val composed = state.composeTestRuntime(
+                            modelCatalog, KotlinLogging.logger {}, listOf(tool), state as AgentLlmProvider,
+                        )
+                        val currentProviderId = config.providerId
+                        val model = if (wholeTarget) OpenAiModelId("different-model") else config.model
+                        val expected = config.copy(model = model, reasoningEffort = ReasoningEffort.XHigh, serviceTier = ServiceTier.Fast)
+                        // Production's host resolves these user intents, then calls switchLlm
+                        // inside the runtime's claimed control and storage fence.
+                        composed.configureControlExecutor { command ->
+                            val current = storage.getSettingsAt(storage.latestIndex())
+                            val old = (current.runner as AgentRunnerSettings.Responses).providerConfig
+                            val next = when (val intent = command.intent) {
+                                is ExecutionConfigurationIntent.Patch.ReasoningOptions -> old.copy(reasoningEffort = intent.value.effort)
+                                is ExecutionConfigurationIntent.Patch.Tier -> old.copy(serviceTier = intent.value)
+                                is ExecutionConfigurationIntent.Target -> {
+                                    val target = intent.runner as ExecutionRunnerTarget.Responses
+                                    assertEquals(current.cwd, intent.cwd)
+                                    old.copy(model = target.model, reasoningEffort = target.reasoning.effort, serviceTier = target.serviceTier)
+                                }
+                                else -> error("Unexpected intent: $intent")
+                            }
+                            assertEquals(currentProviderId, next.providerId)
+                            val result = assertIs<SwitchLlmResult.Applied>(composed.switchLlm(
+                                SwitchLlmRequest(current.cwd, next, command.expectedEpoch),
+                            ))
+                            ControlResult.Applied(storage.currentFrontier().epoch, result.commitIndex)
+                        }
+                        state.modify {
+                            val seeded = storage.getSettingsAt(storage.latestIndex()).copy(windowNumber = initial.windowNumber)
+                            storage.commit(listOf(seeded))
+                        }
+                        state.steer(listOf(user("initial")))
+                        val turn = async { composed.drainControls() }
+                        val epoch = storage.currentFrontier().epoch
+                        val id = state.agentId ?: AgentId(0)
+                        val reason = Reasoning(effort = ReasoningEffort.XHigh)
+                        val changes = if (wholeTarget) listOf(ExecutionConfigurationIntent.Target(
+                            initial.cwd, ExecutionRunnerTarget.Responses(model, currentProviderId, reason, ServiceTier.Fast),
+                        )) else listOf(ExecutionConfigurationIntent.Patch.ReasoningOptions(reason), ExecutionConfigurationIntent.Patch.Tier(ServiceTier.Fast))
+                        try {
+                            streaming.await()
+                            changes.forEachIndexed { index, intent ->
+                                state.turnStore.submitControl(id, TurnControl.ReconfigureExecution("change-$index", epoch, intent))
+                            }
+                            assertNull(storage.getControlResult("change-0"))
+                            releaseStream.complete(Unit)
+                            handling.await()
+                            assertNull(storage.getControlResult("change-0"))
+                            assertEquals(config, storage.getSettingsAt(storage.latestIndex()).runner.providerConfig)
+                        } finally {
+                            releaseStream.complete(Unit)
+                            releaseTool.complete(Unit)
+                        }
+                        turn.await()
+                        val receipts = changes.indices.map { assertIs<ControlResult.Applied>(storage.getControlResult("change-$it")) }
+                        assertTrue(receipts.zipWithNext().all { (first, second) -> first.commitIndex < second.commitIndex })
+                        if (!wholeTarget) assertEquals(
+                            config.copy(reasoningEffort = ReasoningEffort.XHigh),
+                            storage.getSettingsAt(receipts.first().commitIndex).runner.providerConfig,
+                        )
+                        val final = storage.getSettingsAt(storage.latestIndex())
+                        assertEquals(expected, final.runner.providerConfig)
+                        assertEquals(initial.windowNumber, final.windowNumber)
+                        assertTrue(storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.CompactionCheckpointTypes).isEmpty())
+                        assertEquals(1, executions)
+                        assertTrue(compactRequests.isEmpty())
+                        assertEquals(2, requests.size)
+                        assertEquals(ReasoningEffort.High, requests.first().reasoning.effort)
+                        val next = requests.last()
+                        assertEquals(ReasoningEffort.XHigh, next.reasoning.effort)
+                        assertEquals(ServiceTier.Fast, next.serviceTier)
+                        assertEquals(model, next.model)
+                        assertTrue(next.input.any { it is ResponseItem.Message && it.content == reply.content })
+                        assertTrue(thought in next.input)
+                        assertEquals(listOf("initial"), next.userTexts())
+                        assertEquals("test-call", next.input.filterIsInstance<ResponseItem.FunctionCall>().single().callId)
+                        assertEquals("test-call", next.input.filterIsInstance<ResponseItem.FunctionCallOutput>().single().callId)
+                    } finally {
+                        tool.close()
+                    }
                 }
             }
         }

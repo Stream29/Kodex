@@ -50,7 +50,14 @@ public actual fun AgentHistoryContent(
         }
         pending.forEachIndexed { position, event ->
             list.Row(PendingHistoryKey(window.generation, event.historyIdentity(position)), event.historyContentType()) {
-                HistoryEventContent(event, renderer, shellSessions)
+                val pendingExpansion = model.pendingAcpExpansion
+                val disclosure = if (event is PendingAcpToolCall && pendingExpansion != null) {
+                    val expanded = event.toolCallId in pendingExpansion.collectAsState().value
+                    PendingAcpDisclosure(expanded) { model.setPendingAcpExpanded(window.generation, event.toolCallId, !expanded) }
+                } else null
+                CompositionLocalProvider(LocalPendingAcpDisclosure provides disclosure) {
+                    HistoryEventContent(event, renderer, shellSessions)
+                }
             }
         }
         newerKey?.let { list.Row(it, HistoryContentType.Marker) {} }

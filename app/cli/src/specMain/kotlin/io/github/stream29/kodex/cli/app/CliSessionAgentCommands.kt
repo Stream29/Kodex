@@ -20,6 +20,7 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.required
 import com.github.ajalt.clikt.parameters.options.switch
 import com.github.ajalt.clikt.parameters.types.int
+import com.github.ajalt.clikt.parameters.types.long
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
@@ -139,7 +140,7 @@ public class AgentCommand : KodexGroupCommand(
     AgentSpawnCommand(),
     AgentStatusCommand(), AgentSubmitCommand(), AgentResumeCommand(), AgentStopCommand(), AgentCompleteCommand(),
     AgentForkCommand(), AgentCompactCommand(), AgentClearPendingCommand(),
-    AgentSqlCommand(),
+    AgentHistoryCommand(), AgentSqlCommand(),
     isToolGroup = true,
 )
 
@@ -248,6 +249,23 @@ internal fun canBeUnqualifiedCwd(raw: String): Boolean {
 
 public class AgentSubmitCommand : ExplicitAgentOperation("submit", "Submit one text message; return when the backend accepts it.") {
     public val message: CliPayloadInput<String> by textOperationInput("--message", "Message text.").required()
+}
+
+public class AgentHistoryCommand : SessionAgentOperation("history", "Read a bounded page of the persisted Agent timeline.") {
+    public val agentId: AgentId? by option("--agent", "-a", metavar = "ID", help = "Target Agent; defaults to KODEX_AGENT_ID.")
+        .int().convert { if (it < 0) fail("Agent ID must be non-negative.") else AgentId(it) }
+    public val limit: Int? by option("--limit", help = "Maximum commit indices per page (1–100; default 24).")
+        .int().check("Use a limit from 1 to 100.") { it in 1..100 }
+    public val before: Int? by option("--before", help = "Read backward from this exclusive commit index.")
+        .int().check("Commit index must be non-negative.") { it >= 0 }
+    public val after: Int? by option("--after", help = "Read forward from this exclusive commit index (-1 starts at the beginning).")
+        .int().check("Commit index must be at least -1.") { it >= -1 }
+    public val cacheNonce: Long? by option("--cache-nonce", help = "Require the cacheNonce returned by an earlier page.").long()
+
+    override fun validate() {
+        super.validate()
+        if (before != null && after != null) throw UsageError("Use either --before or --after, not both.")
+    }
 }
 
 public class AgentResumeCommand : ExplicitAgentOperation("resume", "Continue without a new message; return on admission.")

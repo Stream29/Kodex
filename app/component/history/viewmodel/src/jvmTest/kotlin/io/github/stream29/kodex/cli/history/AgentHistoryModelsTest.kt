@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
@@ -24,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborte
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
@@ -294,6 +296,10 @@ val agentHistoryModelsTest by testSuite {
                     ),
                     encryptedContent = "not readable",
                 )))
+                storage.commit(StableReasoning(ResponseItem.Reasoning(
+                    summary = emptyList(),
+                    content = listOf(ReasoningItemContent.ReasoningText("\n**Legacy**\n\n`code`\n")),
+                )))
                 storage.commit(userMessage("breaker"))
             }
             val model = createAgentHistoryViewModel(runtime, supervisorChildScope())
@@ -304,8 +310,10 @@ val agentHistoryModelsTest by testSuite {
                 val expanded = assertIs<WorkGroupHistoryItemState.Expanded>(
                     awaitState(group.state) { it is WorkGroupHistoryItemState.Expanded },
                 )
-                val reasoning = assertIs<ReasoningHistoryItemViewModel>(expanded.children.single())
-                assertEquals("First\n\nSecond", reasoning.summary)
+                val legacy = assertIs<ReasoningHistoryItemViewModel>(expanded.children.first())
+                assertEquals("\n**Legacy**\n\n`code`\n", legacy.summary)
+                val reasoning = assertIs<ReasoningHistoryItemViewModel>(expanded.children.last())
+                assertEquals("First\n\n \n\n\nSecond", reasoning.summary)
                 assertFalse(reasoning.expanded.value)
                 reasoning.toggleExpanded()
                 assertTrue(reasoning.expanded.value)
@@ -782,7 +790,7 @@ val agentHistoryModelsTest by testSuite {
         }
     }
 
-    test("publishes pending tools independently from stable history") {
+    test("publishes pending tools independently and retains manual disclosure after commit") {
         coroutineScope {
             val pending = PendingAcpToolCall(
                 toolCallId = "pending-call",
@@ -794,14 +802,34 @@ val agentHistoryModelsTest by testSuite {
             runtime.modify { storage ->
                 val settings = KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))))
                 storage.initialize(settings)
+                storage.commit(userMessage("start"))
                 storage.commit(UnstableSnapshot(listOf(pending)))
                 storage.commit(settings.copy(name = "updated"))
             }
-            val model = createAgentHistoryViewModel(runtime, supervisorChildScope())
+            val latest = MutableStateFlow(runtime.storage.latestIndex())
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(runtime.storage, latest, MutableStateFlow(KodexAgentStateValue.UserMessage)),
+                supervisorChildScope(),
+                MutableStateFlow(false),
+            )
             try {
-                model.awaitReady(itemCount = 0, hasOlder = false)
+                model.awaitReady(itemCount = 1, hasOlder = false)
                 awaitState(model.pendingTools) { events -> events == listOf(pending) }
                 assertEquals(listOf(pending), model.pendingTools.value)
+                model.setPendingAcpExpanded(model.historyItems.value.generation, pending.toolCallId, true)
+                assertTrue(pending.toolCallId in checkNotNull(model.pendingAcpExpansion).value)
+                val committedIndex = runtime.modify { storage ->
+                    storage.commit(listOf(
+                        StableAcpToolCall(pending.toolCallId, pending.title, pending.kind),
+                        UnstableSnapshot(emptyList()),
+                    ))
+                }
+                latest.value = committedIndex
+                val window = model.awaitHistoryItems { it.size > 0 && it.peek(0).storageIndex == committedIndex }
+                val committed = assertIs<ToolHistoryItemViewModel>(window.peek(0))
+                assertIs<ToolHistoryItemState.Expanded>(committed.state.value)
+                committed.collapse()
+                assertFalse(pending.toolCallId in checkNotNull(model.pendingAcpExpansion).value)
             } finally {
                 model.close()
                 repository.cancelAndJoin()

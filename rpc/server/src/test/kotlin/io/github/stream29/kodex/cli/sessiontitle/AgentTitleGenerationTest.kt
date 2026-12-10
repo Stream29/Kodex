@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -29,10 +30,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
 
 val agentTitleGenerationTest by testSuite(compartment = { TestCompartment.RealTime }) {
     testFixture {
@@ -168,6 +172,53 @@ val agentTitleGenerationTest by testSuite(compartment = { TestCompartment.RealTi
                 }
             }
             assertEquals("Plan agent title handoff", root.storage.getSettingsAt(titleIndex).name)
+        }
+
+        test("an ACP session never starts local title generation for its first message") {
+            val root = initializedTitleSession()
+            val initial = root.storage.getSettingsAt(root.runtime.latestIndex.value)
+            val runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client"))
+            root.runtime.updateSettings(initial.copy(runner = runner))
+            val gateReached = CompletableDeferred<Unit>()
+            val generation = CompletableDeferred<Unit>()
+            attachSessionTitleGeneration(
+                scope = root.runtime,
+                agentState = root.runtime,
+                settings = { SessionTitleSettings(enabled = true) },
+                manuallyRenamed = { gateReached.complete(Unit); false },
+                generator = SessionTitleGenerator { _, _, _ ->
+                    generation.complete(Unit)
+                    SessionTitleGenerationResult.Generated("Unexpected local title")
+                },
+            )
+            root.runtime.appendUserMessage(listOf(ContentItem.InputText("Name the session remotely.")))
+            withTimeout(5.seconds) { gateReached.await() }
+            assertNull(withTimeoutOrNull(200.milliseconds) { generation.await() })
+            assertEquals(initial.name, root.storage.getSettingsAt(root.runtime.latestIndex.value).name)
+        }
+
+        test("switching from Responses to ACP discards an in-flight local title") {
+            val root = initializedTitleSession()
+            val initial = root.storage.getSettingsAt(root.runtime.latestIndex.value)
+            val generation = CompletableDeferred<Job>()
+            val release = CompletableDeferred<Unit>()
+            attachSessionTitleGeneration(
+                scope = root.runtime,
+                agentState = root.runtime,
+                settings = { SessionTitleSettings(enabled = true) },
+                generator = SessionTitleGenerator { _, _, _ ->
+                    generation.complete(currentCoroutineContext().job)
+                    release.await()
+                    SessionTitleGenerationResult.Generated("Unexpected late title")
+                },
+            )
+            root.runtime.appendUserMessage(listOf(ContentItem.InputText("Start on Responses.")))
+            val job = withTimeout(5.seconds) { generation.await() }
+            val current = root.storage.getSettingsAt(root.runtime.latestIndex.value)
+            root.runtime.updateSettings(current.copy(runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client"))))
+            release.complete(Unit)
+            withTimeout(5.seconds) { job.join() }
+            assertEquals(initial.name, root.storage.getSettingsAt(root.runtime.latestIndex.value).name)
         }
 
         test("an explicit Agent rename wins over an in-flight generated title") {

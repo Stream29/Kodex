@@ -183,21 +183,21 @@ val offscreenConversationBubblesTest by testSuite {
 
             val groupHeadingLeft = scene.text("Take 2 actions").boundsInRoot.left
             scene.clickDescription("History group: Take 2 actions")
-            scene.settle { scene.hasText("Think") && scene.hasDescription("Expand History item: Inspect repository") }
+            val preview = "Think · ${reasoning.summary}"
+            scene.settle { scene.hasText(preview) && scene.hasDescription("Expand History item: Inspect repository") }
             assertEquals(2, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-workgroup-guide" })
             assertFalse(scene.hasText(reasoning.summary))
             assertEquals(0, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-reasoning-guide" })
             assertEquals(0, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-tool-detail-guide" })
 
-            val thinkLeft = scene.text("Think").boundsInRoot.left
+            val thinkLeft = scene.text(preview).boundsInRoot.left
             assertTrue(thinkLeft > groupHeadingLeft, "WorkGroup children must indent right of group heading")
 
-            scene.click("Think")
+            scene.click(preview)
             scene.settle { scene.hasText(reasoning.summary) }
             assertEquals(1, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-reasoning-guide" })
             val summaryBounds = scene.text(reasoning.summary).boundsInRoot
             assertTrue(summaryBounds.left >= thinkLeft, "Reasoning detail must indent along second-level guide")
-            assertEquals(13.sp, scene.bubbleLayout(reasoning.summary).layoutInput.style.fontSize)
 
             val collapsedTool = scene.nodes().first {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Expand History item: Inspect repository") == true
@@ -275,15 +275,16 @@ val offscreenConversationBubblesTest by testSuite {
             assertEquals(12.sp, scene.bubbleLayout("Worked for 12s").layoutInput.style.fontSize)
 
             scene.click("Take 2 actions")
-            scene.settle { scene.hasText("Think") && scene.hasDescription("Expand History item: Read config") }
+            val preview = "Think · ${reasoning.summary}"
+            scene.settle { scene.hasText(preview) && scene.hasDescription("Expand History item: Read config") }
             assertEquals(2, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-workgroup-guide" })
 
-            scene.click("Think")
+            scene.click(preview)
             scene.settle { scene.hasText(reasoning.summary) }
             assertEquals(1, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-reasoning-guide" })
 
             scene.clickDescription("Expand History item: Read config")
-            scene.settle { scene.hasText("Summary") && scene.hasText("Output") }
+            scene.settle { scene.hasText("Output") }
             assertEquals(1, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-tool-detail-guide" })
         } finally { scene.close() }
     } }

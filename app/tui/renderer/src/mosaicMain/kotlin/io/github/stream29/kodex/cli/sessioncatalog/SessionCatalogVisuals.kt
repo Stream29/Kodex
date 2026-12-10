@@ -18,6 +18,7 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
     now: Instant = Clock.System.now(),
     runningFrame: String = RunningIndicatorFrames.first(),
     showEnvironmentTag: Boolean = false,
+    selected: Boolean = false,
 ): AnnotatedString {
     val label = title
     val title = if (running) runningFrame + label.visiblePathText() else label.visiblePathText()
@@ -36,7 +37,16 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
     val titleColumns = maximumColumns - suffix.terminalCellWidth()
     return buildAnnotatedString {
         append(title.ellipsizeToTerminalWidth(titleColumns))
-        if (suffix.isNotEmpty()) withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(suffix) }
+        if (visibleOffline.isNotEmpty()) withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(visibleOffline) }
+        if (visibleMetadata.isNotEmpty()) {
+            if (selected && acpPart.isNotEmpty()) {
+                append(" ")
+                withStyle(SpanStyle(textStyle = TextStyle.Invert + TextStyle.Bold)) { append(acpPart.trimStart()) }
+            } else {
+                withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(acpPart) }
+            }
+            withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(envPart + timePart) }
+        }
     }
 }
 

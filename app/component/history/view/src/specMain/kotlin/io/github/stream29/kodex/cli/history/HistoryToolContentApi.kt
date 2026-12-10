@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -16,6 +18,10 @@ import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlin.time.Duration
 
 public enum class HistoryTextStyle { Normal, Dim, Bold }
+
+public data class PendingAcpDisclosure(public val expanded: Boolean, public val toggle: () -> Unit)
+public val LocalPendingAcpDisclosure: androidx.compose.runtime.ProvidableCompositionLocal<PendingAcpDisclosure?> =
+    staticCompositionLocalOf { null }
 
 /** Disclosure/measurement only. Text preserves empty output, whitespace and line breaks. */
 public interface HistoryToolDetails {
@@ -38,6 +44,22 @@ public interface HistoryContentRenderer : HistoryFormRenderer {
     @Composable public fun AssistantText(value: String) {
         Text(value, HistoryTextStyle.Normal)
     }
+    @Composable public fun Markdown(value: String) { AssistantText(value) }
+    @Composable public fun Alert(title: String, content: @Composable () -> Unit) {
+        Heading(title, HistoryTextStyle.Bold)
+        content()
+    }
+    @Composable public fun SubagentCard(
+        title: String, completed: Boolean, prompt: String?, onOpen: (() -> Unit)?,
+    ) {
+        Heading(title, if (completed) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
+        prompt?.let { Markdown(it) }
+    }
+    @Composable public fun SubagentMessage(title: String, content: @Composable () -> Unit) {
+        Heading(title, HistoryTextStyle.Dim)
+        content()
+    }
+    @Composable public fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? = null
     /** Reports the observed role of the current transient message to its frontend owner. */
     @Composable public fun AssistantStreamEligibility(isAssistant: Boolean?) {}
     /** A recorded error; fallback preserves the host's existing ordinary detail style. */

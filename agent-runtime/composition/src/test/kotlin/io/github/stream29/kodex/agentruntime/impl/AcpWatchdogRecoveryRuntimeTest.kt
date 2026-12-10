@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.StreamingTurnScope
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.commitControlEffect
@@ -34,6 +35,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.StorageOwnerMismatchException
@@ -42,6 +45,7 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlResult
 import io.github.stream29.kodex.agentturn.contract.ControlRejection
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.StopInputPolicy
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -59,6 +63,8 @@ import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -93,6 +99,72 @@ import kotlin.test.assertSame
 
 @OptIn(ExperimentalCoroutinesApi::class)
 val acpWatchdogRecoveryRuntimeTest by testSuite {
+    for (reason in ResumeReason.entries) {
+        test("queued $reason reaches both the ACP provider turn and its sampling host") {
+            runTest {
+                val observed = mutableListOf<Pair<ResumeReason?, ResumeReason?>>()
+                withAcpRecoveryRuntime(
+                    recoverInterruptedTurns = true,
+                    runTurnBlock = { host, turn ->
+                        assertTrue(turn.inputs.isEmpty())
+                        observed += turn.resumeReason to host.resumeReason
+                        RequestFinish.Finish
+                    },
+                ) {
+                    val index = state.modify { it.commit(userInput("Already durable")) }
+                    val epoch = storage.currentFrontier().epoch
+                    turnStore.submitControl(agentId, TurnControl.Resume(
+                        "resume", epoch,
+                        interruptedAtIndex = index.takeIf { reason == ResumeReason.RecoveryAfterDisconnect },
+                        reason = reason,
+                    ))
+                    runtime.drainControls()
+                    assertIs<ControlResult.Applied>(storage.getControlResult("resume"))
+                    assertEquals(listOf<Pair<ResumeReason?, ResumeReason?>>(reason to reason), observed)
+                }
+            }
+        }
+    }
+
+    for (ask in listOf(false, true)) {
+        test("idle reconfiguration rejects a parked ${if (ask) "ask" else "await"} without changing settings") {
+            runTest {
+                withAcpRecoveryRuntime(recoverInterruptedTurns = true, settings = testResponsesSettings()) {
+                    state.modify { it.commit(userInput("Already durable")) }
+                    if (ask) {
+                        state.createAskUser(
+                            RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Choice", "Which one?"))),
+                            AskUserDeliveryMode.SteerTurn,
+                        )
+                    } else {
+                        state.modify { it.commit(UnstableSnapshot(listOf(PendingAwait(
+                            "parked", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), name = "Wait"),
+                        )))) }
+                    }
+                    val before = storage.currentFrontier()
+                    runtime.configureControlExecutor { command ->
+                        check(ask) { "ToolPending must not reach the executor" }
+                        val current = storage.getSettingsAt(storage.latestIndex())
+                        val target = (current.runner as AgentRunnerSettings.Responses).providerConfig.copy(model = OpenAiModelId("new-model"))
+                        val rejected = assertIs<SwitchLlmResult.Rejected>(
+                            runtime.switchLlm(SwitchLlmRequest(current.cwd, target, command.expectedEpoch)),
+                        )
+                        assertEquals(SwitchLlmRejection.UnansweredAsk, rejected.reason)
+                        ControlResult.Rejected(ControlRejection.PreconditionFailed, rejected.reason.name)
+                    }
+                    turnStore.submitControl(agentId, TurnControl.ReconfigureExecution(
+                        "parked-change", before.epoch, ExecutionConfigurationIntent.Patch.Model(OpenAiModelId("new-model")),
+                    ))
+                    runtime.drainControls()
+                    val rejection = assertIs<ControlResult.Rejected>(storage.getControlResult("parked-change"))
+                    assertEquals(ControlRejection.PreconditionFailed, rejection.reason)
+                    assertTrue(rejection.detail.orEmpty().contains(if (ask) "UnansweredAsk" else "tool"))
+                    assertEquals(before, storage.currentFrontier())
+                }
+            }
+        }
+    }
+
     test("Steer A, switch B, and Steer C settle in queue order across providers on one lease") {
         runTest {
             val started = CompletableDeferred<Unit>()

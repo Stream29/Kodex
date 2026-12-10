@@ -3,11 +3,16 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+
+public expect fun canEditHistory(
+    coreSync: AgentCoreSyncState, runner: AgentRunnerSettings, state: AgentStateValue, running: Boolean,
+): Boolean
 
 /** Frozen inputs for this frame's measurement, not a retained execution or editable state owner. */
 public data class AgentPageMeasureInputs(

@@ -17,6 +17,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.createRuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
@@ -25,6 +26,8 @@ import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
+import io.github.stream29.kodex.app.ui.compose.sessionHeaderModelSummary
+import io.github.stream29.kodex.cli.app.formatCompactTokenCount
 import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.openai.*
@@ -32,6 +35,25 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val offscreenSessionConfigPanelTest by testSuite {
+    test("ACP header prefers the model display label without exposing the binding ID") {
+        val id = "344f968d-0220-4040-9a06-14e144293759"
+        val runtime = RuntimeConfigurationState(RuntimeRunnerConfiguration.Acp(id, clientName = "Antigravity"))
+        val runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp(id))
+        val modelOption = AcpConfigOption(
+            "peer-specific-model-id", "Model", category = "model", currentValue = "neon",
+            options = listOf(AcpConfigChoice("neon", "Gemini Neon")),
+        )
+        assertEquals("ACP", sessionHeaderModelSummary(runner, emptyList()))
+        assertEquals("Antigravity", sessionHeaderModelSummary(runner, listOf(modelOption.copy(category = "style")), runtime))
+        assertEquals("Gemini Neon", sessionHeaderModelSummary(runner.copy(lastKnownConfigOptions = listOf(modelOption)), emptyList(), runtime))
+    }
+
+    test("context counts preserve small values and compact thousands and millions") {
+        assertEquals("40t", formatCompactTokenCount(40))
+        assertEquals("315k", formatCompactTokenCount(315_000))
+        assertEquals("1.05M", formatCompactTokenCount(1_050_000))
+    }
+
     test("built-in session header shows model text, and the Session Config rail opens the runtime panel") {
         runtimeScene { ports, runtime, owner ->
             val base = pageAgent("config-panel", runtime, owner)
@@ -97,7 +119,7 @@ val offscreenSessionConfigPanelTest by testSuite {
                         scene.hasText("Context & Usage") &&
                         scene.hasText("Workspace") &&
                         scene.hasText("Session") &&
-                        scene.hasText("64000t / 256000t") &&
+                        scene.hasText("64k / 256k") &&
                         scene.hasText("25%") &&
                         scene.hasText("20 tps")
                 }

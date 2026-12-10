@@ -7,7 +7,11 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -196,7 +200,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
         }
     }
 
-    test("active ACP uses A42 only for a single option and drops staging on a confirmed external workspace change") {
+    test("active ACP uses a typed patch for a single option and drops staging on a confirmed external workspace change") {
         val initial = AgentCwd("local", "/workspace")
         val provider = AgentProviderConfig.Acp("local-acp", mapOf("mode" to "review"))
         val http = WorkspaceFaultHttpClient(
@@ -209,9 +213,10 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) { runtime.state.first { (it.runner as? RuntimeRunnerConfiguration.Acp)?.online == true } }
             assertEquals(RuntimeConfigurationResult.Applied,
                 runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", mapOf("mode" to "code"))))
-            assertEquals(1, http.count("A42"))
-            assertEquals(BusinessRequests.SetAcpConfigOption("mode", "code"), http.lastAcpOption)
+            assertEquals(1, http.count("A44"))
+            assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("mode", "code"), http.lastExecutionControl?.intent)
             assertEquals(0, http.count("A38"))
+            assertEquals(0, http.count("A42"))
             val multiple = mapOf("mode" to "code", "model" to "fast")
             http.a38Handler = { request ->
                 assertEquals(initial, request.targetCwd)
@@ -221,7 +226,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             }
             assertEquals(RuntimeConfigurationResult.Applied,
                 runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", multiple)))
-            assertEquals(1, http.count("A42"))
+            assertEquals(1, http.count("A44"))
             assertEquals(1, http.count("A38"))
 
             val staged = AgentCwd("remote", "/staged")
@@ -1105,7 +1110,7 @@ private class WorkspaceFaultHttpClient(
         private set
     var submittedContent: List<ContentItem>? = null
         private set
-    var lastAcpOption: BusinessRequests.SetAcpConfigOption? = null
+    var lastExecutionControl: TurnControl.ReconfigureExecution? = null
         private set
     private val settingsCommit = IndexedAgentCommit(
         0,
@@ -1258,10 +1263,13 @@ private class WorkspaceFaultHttpClient(
                     )
                 }
             }
-            A.setAcpConfigOption -> {
-                val option = body as BusinessRequests.SetAcpConfigOption
-                lastAcpOption = option
-                emptyList<AcpConfigOption>()
+            A.submitControl -> {
+                val submission = body as BusinessRequests.ControlSubmission
+                val command = assertIs<TurnControl.ReconfigureExecution>(submission.command)
+                lastExecutionControl = command
+                ControlAdmission.AlreadySettled(
+                    ControlResult.Applied(requireNotNull(command.targetEpoch), latestIndexFlow.value),
+                )
             }
             A.compareAndSetWorkspace -> {
                 val req = body as BusinessRequests.CompareAndSet<AgentCwd>

@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.isOrdinaryHistoryToolEvent
@@ -18,6 +17,7 @@ internal class ToolHistoryItemViewModelImpl(
     private val context: HistoryItemLoadContext,
 ) : ToolHistoryItemViewModel, ReleasableHistoryItem {
     private val tool: ExpandableToolCommit?
+    val historyCallId: String? get() = tool?.acpHistoryCallId()
     private val mutableState: MutableStateFlow<ToolHistoryItemState>
     private var observationJob: Job? = null
 
@@ -31,7 +31,9 @@ internal class ToolHistoryItemViewModelImpl(
             }
             val itemHeader = completed.toHistoryHeader(descriptor.elapsed, context.environmentNames.value)
             resolvedTool = completed
-            ToolHistoryItemState.Collapsed(header = itemHeader)
+            if (completed.acpHistoryCallId()?.let(context.isAcpExpanded) == true) {
+                ToolHistoryItemState.Expanded(itemHeader, completed)
+            } else ToolHistoryItemState.Collapsed(header = itemHeader)
         } catch (failure: Throwable) {
             context.logFailure(descriptor, failure)
             ToolHistoryItemState.Failed
@@ -69,6 +71,11 @@ internal class ToolHistoryItemViewModelImpl(
     }
 
     override fun collapse() {
+        historyCallId?.let(context.clearAcpExpansion)
+        releaseDetails()
+    }
+
+    private fun releaseDetails() {
         val current = mutableState.value as? ToolHistoryItemState.Expanded ?: return
         mutableState.value = ToolHistoryItemState.Collapsed(current.header)
     }
@@ -76,8 +83,20 @@ internal class ToolHistoryItemViewModelImpl(
     override fun release() {
         observationJob?.cancel()
         observationJob = null
-        collapse()
+        releaseDetails()
     }
 }
 
 internal fun ExpandableToolCommit.isOrdinaryHistoryTool(): Boolean = isOrdinaryHistoryToolEvent
+
+private fun ExpandableToolCommit.acpHistoryCallId(): String? = when (this) {
+    is StableAcpToolCall -> toolCallId
+    is StableAwait -> callId
+    is StableCommandExecution -> callId
+    is StableFallbackJsonTool -> callId
+    is StableInvalidToolCall -> callId
+    is StablePatch -> callId
+    is StableReadMedia -> callId
+    is StableSetCwd -> callId
+    is StableImageGenerationCall, is StableServerToolSearch, is StableWebSearchCall -> null
+}

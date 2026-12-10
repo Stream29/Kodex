@@ -24,19 +24,30 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -44,6 +55,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -51,6 +63,10 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.WebSearchAction
+import io.github.stream29.kodex.utils.applypatch.AddFileHunk
+import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -208,9 +224,9 @@ class AcpLlmProviderTest {
             val running = async { request(provider, host, turn) }
             val next = newWire.prompts.receive()
             assertEquals("ext-next", next.sid)
-            assertTrue(next.texts.first().contains("Previous work"))
-            assertTrue(next.texts.first().contains("Keep prior task history"))
-            assertFalse(next.texts.first().contains("Next input"))
+            assertTrue(next.texts.first().contains("kodex agent history --agent 1"))
+            assertFalse(next.texts.first().contains("Previous work"))
+            assertFalse(next.texts.first().contains("Keep prior task history"))
             assertEquals("Next input", next.texts.last())
             newWire.answer(next, "Done")
             assertEquals(RequestFinish.Finish, running.await())
@@ -231,7 +247,8 @@ class AcpLlmProviderTest {
             val running = async { request(provider, host, turn) }
             val prompt = promptWire.prompts.receive()
             assertEquals("ext-seeded", prompt.sid)
-            assertTrue(prompt.texts.first().contains("Migrated task history"))
+            assertTrue(prompt.texts.first().contains("kodex agent history --agent 1"))
+            assertFalse(prompt.texts.first().contains("Migrated task history"))
             assertTrue(promptWire.methods.contains("session/set_config_option"))
             promptWire.answer(prompt, "Done")
             assertEquals(RequestFinish.Finish, running.await())
@@ -260,7 +277,7 @@ class AcpLlmProviderTest {
     }
 
     @Test
-    fun switchCodecRepairsOrSummarizesWithoutSourceAndTargetReceivesTheSeed() = runTest {
+    fun switchCodecLeavesOpaqueAndLongHistoryUntouchedAndTargetReadsItByCli() = runTest {
         val source = acpSettings(externalId = "offline-source")
         val target = SwitchLlmRequest(source.cwd.copy(path = "/new-target"), AgentProviderConfig.Acp("acp"))
         val user = user("Keep the requirements")
@@ -268,18 +285,13 @@ class AcpLlmProviderTest {
         val observedTool = StableAcpToolCall("remote", "Check status", status = "completed")
         val window = listOf(opaque, observedTool)
         assertTrue(AcpSwitchCodec.canReplayDirectly(listOf(user, assistant("Plain reply")), target))
-        assertFalse(AcpSwitchCodec.canReplayDirectly(window, target))
-        assertFalse(AcpSwitchCodec.canReplayDirectly(listOf(user("x".repeat(20_000))), target))
-        val repaired = assertNotNull(AcpSwitchCodec.repairForReplay(window, target))
-        assertEquals(listOf(user), repaired.retainedItems)
-        assertEquals("", repaired.summary)
-        assertNull(AcpSwitchCodec.repairForReplay(window + assistant("Work completed"), target))
-        val summary = assertNotNull(AcpSwitchCodec.summarize(window + assistant("Work completed"), target))
-        assertTrue(summary.summary.contains("Work completed"))
-        assertFalse(summary.summary.contains("source-only"))
+        assertTrue(AcpSwitchCodec.canReplayDirectly(window, target))
+        assertTrue(AcpSwitchCodec.canReplayDirectly(listOf(user("x".repeat(20_000))), target))
+        assertNull(AcpSwitchCodec.repairForReplay(window, target))
+        assertNull(AcpSwitchCodec.summarize(window, target))
 
         val host = TestHost(KodexAgentSettings(cwd = target.cwd, runner = AgentRunnerSettings.fresh(target.providerConfig)))
-        host.storage.commit(listOf(summary))
+        for (commit in window + assistant("Work completed")) host.storage.commit(listOf(commit))
         val wire = ProviderWire(createdSessionId = "target-only")
         withProvider({ wire }) { provider ->
             val turn = host.accept(user("Continue on target"))
@@ -287,11 +299,46 @@ class AcpLlmProviderTest {
             val prompt = wire.prompts.receive()
             assertEquals("target-only", prompt.sid)
             assertEquals("Continue on target", prompt.texts.last())
-            assertTrue(prompt.texts.first().contains("Keep the requirements"))
-            assertTrue(prompt.texts.first().contains("Work completed"))
+            assertTrue(prompt.texts.first().contains("kodex agent history --agent 1"))
+            assertTrue(prompt.texts.none { "Keep the requirements" in it || "Work completed" in it || "context_handoff" in it })
             assertTrue(wire.methods.none { it == "session/resume" || it == "session/load" })
             wire.answer(prompt, "Target done")
             assertEquals(RequestFinish.Finish, running.await())
+            assertTrue(host.history().none { it is StableSummaryCompaction })
+            assertEquals(0, host.settings().windowNumber)
+            val next = async { request(provider, host, host.accept(user("Normal follow-up"))) }
+            val followUp = wire.prompts.receive()
+            assertEquals(listOf("Normal follow-up"), followUp.texts)
+            wire.answer(followUp, "Follow-up done")
+            next.await()
+        }
+    }
+
+    @Test
+    fun newSessionWithAppendCapabilityAddsTheHistoryInstructionWithoutAnOnboardingPrompt() = runTest {
+        val host = TestHost(acpSettings())
+        host.storage.commit(listOf(user("Earlier private input")))
+        val wire = ProviderWire(supportsAppend = true, onPrompt = { answer(it, "Done") })
+        withProvider({ wire }) { provider ->
+            request(provider, host, host.accept(user("The actual next task")))
+            val args = wire.newSessionParams.single()
+            val append = args.getValue("systemPrompt").jsonObject
+            assertEquals("append", append.getValue("mode").jsonPrimitive.content)
+            assertTrue("kodex agent history --agent 1" in append.toString())
+            assertFalse("Earlier private input" in append.toString())
+            assertEquals(listOf("The actual next task"), wire.prompts.receive().texts)
+            assertEquals(1, wire.methods.count { it == "session/prompt" })
+        }
+    }
+
+    @Test
+    fun firstPromptWithoutPriorHistoryHasNoOnboarding() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(supportsAppend = true, onPrompt = { answer(it, "Done") })
+        withProvider({ wire }) { provider ->
+            request(provider, host, host.accept(user("Start here")))
+            assertEquals(listOf("Start here"), wire.prompts.receive().texts)
+            assertFalse("systemPrompt" in wire.newSessionParams.single())
         }
     }
 
@@ -352,12 +399,13 @@ class AcpLlmProviderTest {
             val running = async { request(provider, host, host.accept()) }
             val next = newWire.prompts.receive()
             assertEquals("ext-rebuilt", next.sid)
-            assertTrue(next.texts.first().contains("Finish task X"))
+            assertTrue(next.texts.first().contains("kodex agent history --agent 1"))
+            assertFalse(next.texts.first().contains("Finish task X"))
             assertEquals(AcpRecoveryContinuationPrompt, next.texts.last())
             newWire.answer(next, "Recovered after rebuild")
             assertEquals(RequestFinish.Finish, running.await())
             assertEquals("ext-rebuilt", host.externalId())
-            assertEquals(1, host.settings().windowNumber)
+            assertEquals(0, host.settings().windowNumber)
         }
     }
 
@@ -417,24 +465,164 @@ class AcpLlmProviderTest {
     }
 
     @Test
-    fun toolAndPlanUpdatesAreObservationsAndNativeAskUsesHost() = runTest {
+    fun inProgressAskNeverPublishesAToolRowAndFollowingAssistantTextIsPreserved() = runTest {
         val host = TestHost(acpSettings(externalId = "ext-live"))
         val wire = ProviderWire(onPrompt = { prompt ->
-            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"build","title":"Build","status":"pending"}""")
-            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"build","status":"completed"}""")
-            update(prompt.sid, """{"sessionUpdate":"plan","entries":[{"content":"Build","status":"completed"}]}""")
-            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"pending","args":{"questions":[{"id":"q1","question":"Ship now?","options":["yes","no"]}]}}""")
-            answer(prompt, "Done")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"in_progress"}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"ask","status":"in_progress","args":{"questions":[{"id":"q1","question":"Ship now?","options":["yes","no"]}]}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"ask","status":"completed"}""")
+            update(prompt.sid, """{"sessionUpdate":"assistant_message","content":{"text":"Ship now? \n"}}""")
+            complete(prompt, "end_turn")
         })
         withProvider({ wire }) { provider ->
             assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Use tools"))))
             val commits = host.history()
-            val tool = commits.filterIsInstance<StableAcpToolCall>().single()
-            assertEquals("Build", tool.title)
-            assertEquals("completed", tool.status)
-            assertEquals("Build", commits.filterIsInstance<StableAcpPlanUpdate>().single().arguments.plan.single().step)
             assertEquals("q1", host.storage.getAskUsersAt(host.storage.latestIndex()).single().questions.questions.single().id)
-            assertTrue(commits.none { it is AgentCommit.CompletedTool })
+            assertTrue(commits.none { it is StableAcpToolCall || it is UnstableSnapshot })
+            assertEquals(listOf(ContentItem.OutputText("Ship now? \n")), commits.filterIsInstance<StableAssistantMessage>().single().content)
+        }
+    }
+
+    @Test
+    fun commandNormalizationPreservesNonZeroExitAndStripsDecodedNul() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"cmd","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"printf test","toolSummary":"Print\ntext\u0000"}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed","rawOutput":{"output":"a\u0000b\\u0000","exit_code":7}}""")
+            answer(prompt, "Done")
+        })
+        withProvider({ wire }) { provider ->
+            request(provider, host, host.accept(user("Run command")))
+            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingCommandExecution>().single()
+            val completed = host.history().filterIsInstance<StableCommandExecution>().single()
+            val args = assertIs<StableCommandExecutionAction.ExecCommand>(completed.action).arguments
+            assertEquals(pending.callId, completed.callId)
+            assertEquals("printf test", args.command)
+            assertEquals("Print text", args.name)
+            val result = assertIs<StableCommandExecutionResult.Output>(completed.result).value
+            assertEquals(7, result.exitCode)
+            assertEquals("ab\\u0000", result.output)
+        }
+    }
+
+    @Test
+    fun editUsesStandardDiffOrAgyInputsAndFallsBackForUnknownOverwrite() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"diff","kind":"edit","status":"in_progress","content":[{"type":"diff","path":"/repo/file","oldText":"old\n","newText":"new\n"}]}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"diff","status":"completed","rawOutput":{}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"edit","name":"edit_file","status":"completed","rawInput":{"Path":"/repo/file","Edits":[{"Target":"new","Replacement":"first"},{"Target":"second","Replacement":""}]}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"write","name":"write_file","status":"completed","rawInput":{"Path":"/repo/new","Content":"hello\n","Overwrite":false}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"overwrite","name":"write_file","status":"completed","rawInput":{"Path":"/repo/file","Content":"replacement\n","Overwrite":true}}""")
+            answer(prompt, "Done")
+        })
+        withProvider({ wire }) { provider ->
+            request(provider, host, host.accept(user("Edit files")))
+            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingPatch>().single()
+            val patches = host.history().filterIsInstance<StablePatch>().associateBy { it.callId }
+            assertEquals(pending.diff, patches.getValue("diff").diff)
+            val standard = assertIs<UpdateFileHunk>(pending.diff.hunks.single()).chunks.single()
+            assertEquals(listOf("old"), standard.oldLines)
+            assertEquals(listOf("new"), standard.newLines)
+            val edits = assertIs<UpdateFileHunk>(patches.getValue("edit").diff.hunks.single()).chunks
+            assertEquals(listOf(listOf("first"), emptyList()), edits.map { it.newLines })
+            assertEquals("hello\n", assertIs<AddFileHunk>(patches.getValue("write").diff.hunks.single()).contents)
+            assertTrue(patches.values.all { it.result is StablePatchToolExecutionResult.Success })
+            assertEquals("overwrite", host.history().filterIsInstance<StableAcpToolCall>().single().toolCallId)
+        }
+    }
+
+    @Test
+    fun nativePlanAndUpdateStepsProjectTerminalStatesAndKeepActivePlanInSettings() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"plan","entries":[{"content":"Build","status":"in_progress"},{"content":"Optional","status":"skipped"}]}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"steps","name":"update_steps","status":"in_progress","rawInput":{"steps":[{"title":"Build","status":"failed"},{"title":"Optional","status":"skipped"},{"title":"Verify","status":"pending"}]}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"steps","status":"completed"}""")
+            answer(prompt, "Done")
+        })
+        withProvider({ wire }) { provider ->
+            request(provider, host, host.accept(user("Make a plan")))
+            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingPlanUpdate>().single()
+            val plans = host.history().filterIsInstance<StablePlanUpdate>()
+            assertEquals(2, plans.size)
+            assertEquals(listOf(StepStatus.InProgress, StepStatus.Completed), plans.first().arguments.plan.map { it.status })
+            val tool = plans.last()
+            assertEquals("steps", tool.callId)
+            assertEquals(pending.arguments, tool.arguments)
+            assertEquals(listOf(StepStatus.Completed, StepStatus.Completed, StepStatus.Pending), tool.arguments.plan.map { it.status })
+            assertEquals("Build: failed\nOptional: skipped", tool.arguments.explanation)
+            assertEquals(tool.arguments, host.settings().plan)
+        }
+    }
+
+    @Test
+    fun searchProjectsItsQueryAndFallbackKeepsStandardPayloadsInPendingAndStableRecords() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"search","kind":"search","status":"completed","rawInput":{"Query":"Kotlin coroutines"}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"unknown-search","kind":"search","status":"in_progress","content":[{"type":"terminal","terminalId":"term"},{"type":"content","content":{"type":"text","text":"some\u0000 text"}}],"locations":[{"path":"/a\u0000/b","line":7}]}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"unknown-search","status":"completed","rawOutput":{"nest":[{"a\u0000b":"c\u0000d","bool":true,"number":9,"empty":null}]}}""")
+            answer(prompt, "Done")
+        })
+        withProvider({ wire }) { provider ->
+            request(provider, host, host.accept(user("Search docs")))
+            val search = host.history().filterIsInstance<StableWebSearchCall>().single()
+            assertEquals("Kotlin coroutines", assertIs<WebSearchAction.Search>(search.item.action).query)
+            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingAcpToolCall>().single()
+            val fallback = host.history().filterIsInstance<StableAcpToolCall>().single()
+            assertEquals("unknown-search", fallback.toolCallId)
+            assertEquals(pending.content, fallback.content)
+            assertEquals(pending.locations, fallback.locations)
+            assertEquals("/a/b", fallback.locations?.single()?.jsonObject?.get("path")?.jsonPrimitive?.content)
+            assertTrue("some text" in pending.content.toString())
+            assertEquals("""{"nest":[{"ab":"cd","bool":true,"number":9,"empty":null}]}""", fallback.rawOutput.toString())
+        }
+    }
+
+    @Test
+    fun nonNormalStopReasonsAbortEvenWithPartialAssistantText() = runTest {
+        for (reason in listOf("max_tokens", "max_turn_requests", "refusal")) {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"text":"Partial answer"}}""")
+                complete(prompt, reason)
+            })
+            withProvider({ wire }) { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Answer"))))
+                val abort = host.history().filterIsInstance<StableTurnAborted>().single()
+                assertEquals(TurnAbortReason.NonMessageStop, abort.reason)
+                assertEquals(reason, abort.rawStopReason)
+                assertEquals(listOf(ContentItem.OutputText("Partial answer")), host.history().filterIsInstance<StableAssistantMessage>().single().content)
+            }
+        }
+    }
+
+    @Test
+    fun knownAgyQuotaNoticeIsTaggedAfterChunksAreAssembled() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"text":"⚠ 5-hour third-"}}""")
+            answer(prompt, "party usage limit reached. Try again later.")
+        })
+        withProvider({ wire }, command = "agy") { provider ->
+            request(provider, host, host.accept(user("Work")))
+            val notice = host.history().filterIsInstance<StableAssistantMessage>().single()
+            assertEquals("quota_limit", notice.alertKind)
+            assertEquals(listOf(ContentItem.OutputText("⚠ 5-hour third-party usage limit reached. Try again later.")), notice.content)
+        }
+    }
+
+    @Test
+    fun userRequestedResumeUsesNeutralPromptAndFreshInputIsNotPrefixed() = runTest {
+        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val wire = ProviderWire(onPrompt = { answer(it, "Done") })
+        withProvider({ wire }) { provider ->
+            provider.requestLlm(host, host.accept(), ResumeReason.UserRequested) { error("not used") }
+            assertEquals(listOf("Please continue where you left off and review the latest session state."), wire.prompts.receive().texts)
+            assertEquals(AcpRecoveryContinuationPrompt, AcpLlmProvider.continuationPrompt())
+            provider.requestLlm(host, host.accept(user("New task")), ResumeReason.UserRequested) { error("not used") }
+            assertEquals(listOf("New task"), wire.prompts.receive().texts)
         }
     }
 
@@ -448,10 +636,35 @@ class AcpLlmProviderTest {
             val current = assertIs<AgentRunnerSettings.Acp>(host.settings().runner)
             assertEquals(mapOf("model" to "confirmed"), current.providerConfig.configOverrides)
             assertEquals("ext-live", current.externalSessionId)
+            assertEquals(options, current.lastKnownConfigOptions)
             assertEquals(options, provider.observeConfigOptions().first())
             val index = host.storage.latestIndex()
             provider.setConfigOption(host, "model", "requested")
             assertEquals(index, host.storage.latestIndex())
+        }
+    }
+
+    @Test
+    fun attachAndConfigNotificationPersistSessionObservationWithoutInventingOverrides() = runTest {
+        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val wire = ProviderWire(openConfigValue = "default-model")
+        withProvider({ wire }) { provider ->
+            val running = async { request(provider, host, host.accept(user("Work"))) }
+            val prompt = wire.prompts.receive()
+            assertEquals("default-model", assertIs<AgentRunnerSettings.Acp>(host.settings().runner).lastKnownConfigOptions.single().currentValue)
+            wire.update(prompt.sid, """{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"remote-model","options":[]}]}""")
+            runCurrent()
+            val settings = assertIs<AgentRunnerSettings.Acp>(host.settings().runner)
+            assertEquals("remote-model", settings.lastKnownConfigOptions.single().currentValue)
+            assertTrue(settings.providerConfig.configOverrides.isEmpty())
+            assertEquals("ext-live", provider.sessionConfig.value?.externalSessionId)
+            val observed = provider.setLiveConfigOptions(host.settings(), mapOf("model" to "requested"))
+            assertEquals("confirmed", observed.single().currentValue)
+            assertEquals(observed, provider.sessionConfig.value?.options)
+            assertFalse(running.isCompleted)
+            wire.answer(prompt, "Done")
+            running.await()
+            assertEquals(observed, assertIs<AgentRunnerSettings.Acp>(host.settings().runner).lastKnownConfigOptions)
         }
     }
 
@@ -486,6 +699,7 @@ private suspend fun compact(provider: AcpLlmProvider, host: TestHost): Int =
 private suspend fun TestScope.withProvider(
     transport: () -> ProviderWire,
     online: () -> Boolean = { true },
+    command: String = "test-acp",
     block: suspend (AcpLlmProvider) -> Unit,
 ) {
     val env = object : AcpEnvironmentBridgeProvider {
@@ -497,7 +711,7 @@ private suspend fun TestScope.withProvider(
             1L to transport()
     }
     val service = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), env)
-    service.upsertClientConfig("acp", "ACP", "env-1", "test-acp", emptyList(), emptyMap())
+    service.upsertClientConfig("acp", "ACP", "env-1", command, emptyList(), emptyMap())
     val provider = AcpLlmProvider(backgroundScope, AgentId(1), service, env, injectKodexSystemPrompt = false)
     try {
         block(provider)
@@ -566,6 +780,8 @@ private class ProviderWire(
     private val createdSessionId: String = "ext-created",
     private val advertiseCompact: Boolean = false,
     private val resumeMissing: Boolean = false,
+    private val supportsAppend: Boolean = false,
+    private val openConfigValue: String? = null,
     private val beforeNew: () -> Unit = {},
     private val onCancel: suspend () -> Unit = {},
     private val onPrompt: suspend ProviderWire.(Prompt) -> Unit = {},
@@ -575,6 +791,7 @@ private class ProviderWire(
     private val incoming = Channel<String>(Channel.UNLIMITED)
     val prompts = Channel<Prompt>(Channel.UNLIMITED)
     val methods = mutableListOf<String>()
+    val newSessionParams = mutableListOf<JsonObject>()
     val cancellations = mutableListOf<String>()
     override val bridgeId = "provider-test"
     override val incomingLines = incoming.receiveAsFlow()
@@ -595,12 +812,20 @@ private class ProviderWire(
         val id = request.getValue("id")
         when (method) {
             "session/new", "session/resume", "session/load" -> {
-                if (method == "session/new") beforeNew()
+                if (method == "session/new") {
+                    newSessionParams += params
+                    beforeNew()
+                }
                 else if (resumeMissing) return fail(id, "Session not found")
                 if (advertiseCompact) {
                     update(sid, """{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact"}]}""")
                 }
-                reply(id, buildJsonObject { put("sessionId", sid) })
+                reply(id, buildJsonObject {
+                    put("sessionId", sid)
+                    if (openConfigValue != null) put("configOptions", parse(
+                        """{"configOptions":[{"id":"model","currentValue":"$openConfigValue","options":[]}]}""",
+                    ).getValue("configOptions"))
+                })
             }
             "session/prompt" -> {
                 val texts = params.getValue("prompt").jsonArray.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }
@@ -611,6 +836,9 @@ private class ProviderWire(
             "session/set_config_option" -> reply(id, parse(
                 """{"configOptions":[{"id":"model","type":"select","name":"Model","currentValue":"confirmed","options":[{"value":"confirmed","name":"Confirmed"}]}]}""",
             ))
+            "initialize" -> reply(id, if (supportsAppend) parse(
+                """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""",
+            ) else buildJsonObject {})
             else -> reply(id, buildJsonObject {})
         }
     }

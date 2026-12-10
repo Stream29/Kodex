@@ -29,6 +29,10 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Duration
 
 internal fun StablePatch.toHistoryHeader(elapsed: Duration): PatchHistoryItemHeader {
@@ -79,7 +83,6 @@ internal fun ExpandableToolCommit.toHistoryHeader(
     is StablePatch,
     is StableSetCwd,
     is StableFallbackJsonTool,
-    is StableAcpToolCall,
     is StableReadMedia -> {
         val status = historyToolStatus()
         ToolHistoryItemHeader.Summary(
@@ -87,6 +90,10 @@ internal fun ExpandableToolCommit.toHistoryHeader(
             status = status,
             elapsed = elapsed,
         )
+    }
+    is StableAcpToolCall -> {
+        val presentation = acpHistoryTitle(title, kind, summary, rawInput, locations)
+        ToolHistoryItemHeader.Summary(presentation.display(), acpHistoryStatus(status, summary, "completed"), elapsed, presentation)
     }
 }
 
@@ -114,7 +121,7 @@ private fun ExpandableToolCommit.historyToolSummary(
     is StablePatch -> "Apply patch"
     is StableSetCwd -> setCwdHistoryPresentation(environmentNames).summary
     is StableFallbackJsonTool -> functionToolSummary(name, namespace, failed)
-    is StableAcpToolCall -> title.ifBlank { kind?.takeIf(String::isNotBlank) ?: "External tool" }
+    is StableAcpToolCall -> error("ACP uses a specialized summary.")
     is StableReadMedia -> arguments.historySummary(failed)
 }
 
@@ -141,10 +148,54 @@ private fun ExpandableToolCommit.historyToolStatus(): String = when (this) {
     }
 
     is StableFallbackJsonTool -> success.successHistoryStatus()
-    is StableAcpToolCall -> status.ifBlank { "completed" }
+    is StableAcpToolCall -> acpHistoryStatus(status, summary, "completed")
     is StableReadMedia -> when (result) {
         is StableReadMediaResult.Success -> "completed"
         is StableReadMediaResult.Failure -> "failed"
+    }
+}
+
+public actual fun acpHistoryStatus(status: String, summary: String?, fallback: String): String =
+    if (status == "failed" && summary?.trim()?.equals("cancelled", ignoreCase = true) == true) "cancelled"
+    else status.ifBlank { fallback }
+
+public actual fun acpHistoryTitle(
+    title: String, kind: String?, summary: String?, rawInput: JsonElement?, locations: List<JsonElement>?,
+): AcpHistoryTitle {
+    fun JsonElement?.field(vararg names: String): String? = (this as? JsonObject)?.let { obj ->
+        names.firstNotNullOfOrNull { name -> (obj[name] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) }
+    }
+    val intent = summary?.takeIf { it.isNotBlank() && !it.equals("cancelled", ignoreCase = true) }
+    val fallback = title.takeIf(String::isNotBlank) ?: kind?.takeIf(String::isNotBlank) ?: "External tool"
+    return when (kind?.lowercase()) {
+        "execute" -> AcpHistoryTitle(
+            intent ?: rawInput.field("toolSummary") ?: (
+                rawInput.field("Command", "command", "cmd") ?: (rawInput as? JsonPrimitive)?.contentOrNull ?: fallback
+            ).lineSequence().firstOrNull(String::isNotBlank) ?: "Run a command",
+        )
+        "read", "edit" -> {
+            val verb = if (kind.equals("read", ignoreCase = true)) "Read" else "Edit"
+            val location = locations.orEmpty().firstOrNull { it.field("path", "Path") != null }
+            val path = rawInput.field("Path", "path", "file_path") ?: location.field("path", "Path")
+            if (path == null) AcpHistoryTitle(title.takeIf { it.startsWith("$verb ", ignoreCase = true) } ?: intent ?: fallback) else {
+                val start = if (verb == "Read") rawInput.field("StartLine", "startLine", "start_line", "start")
+                    ?: location.field("line") else null
+                val end = rawInput.field("EndLine", "endLine", "end_line", "end")
+                AcpHistoryTitle(verb, path, start?.let { ":$it" + if (end != null && end != it) "-$end" else "" }.orEmpty())
+            }
+        }
+        "search" -> {
+            val query = (rawInput.field("Query", "query", "Pattern", "pattern") ?: title.takeIf(String::isNotBlank) ?: intent ?: fallback)
+                .replace("\\\"", "\"").trim()
+                .let {
+                    if (it.startsWith("search ", ignoreCase = true) || it.startsWith("searching ", ignoreCase = true)) {
+                        it.substringAfter(' ')
+                    } else it
+                }
+                .trim().trim('"', '\'').trim()
+            AcpHistoryTitle(if (query.isBlank() || query.equals("search", ignoreCase = true)) "Search" else "Search $query")
+        }
+        else -> AcpHistoryTitle(intent ?: fallback)
     }
 }
 

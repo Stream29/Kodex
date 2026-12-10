@@ -10,11 +10,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
@@ -23,12 +21,9 @@ import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 
-// ACP does not require clients to advertise a context budget. Bound the handoff payload
-// conservatively, leaving room for the target's instructions, tools, and next prompt.
-private const val HandoffCharBudget = 12_000
-private const val HandoffSummaryCharBudget = 8_000
+private const val ManualSummaryCharBudget = 8_000
 
-/** ACP reuses only the exact bound cursor; replays and summaries use durable plaintext, not the source client. */
+/** ACP reuses the exact bound cursor; otherwise a new session reads the original durable timeline. */
 public object AcpSwitchCodec : SwitchCodec {
     override suspend fun canReuseContinuation(
         source: KodexAgentSettings,
@@ -45,37 +40,14 @@ public object AcpSwitchCodec : SwitchCodec {
     }
 
     override suspend fun canReplayDirectly(window: List<AgentCommit>, target: SwitchLlmRequest): Boolean =
-        target.providerConfig is AgentProviderConfig.Acp && window.all(::isPlaintextReplayable) &&
-            transcript(window).length <= HandoffCharBudget
+        target.providerConfig is AgentProviderConfig.Acp
 
     override suspend fun repairForReplay(
         window: List<AgentCommit>,
         target: SwitchLlmRequest,
-    ): StableSummaryCompaction? {
-        if (target.providerConfig !is AgentProviderConfig.Acp) return null
-        val retained = mutableListOf<CompactionRetainedItem>()
-        var priorSummary = ""
-        for (commit in window) {
-            when (commit) {
-                is CompactionCheckpoint -> {
-                    retained += commit.retainedItems.mapNotNull(::repairRetainedItem)
-                    if (commit is StableSummaryCompaction) priorSummary = commit.summary
-                }
-                is CompactionRetainedItem -> repairRetainedItem(commit)?.let(retained::add)
-                // Stable local tools store the call and its result together. Drop the whole pair.
-                is AgentCommit.CompletedTool, is StableAcpToolCall -> Unit
-                // A checkpoint cannot directly retain an assistant/developer message or a
-                // non-retainable event. Do not silently discard its recoverable text.
-                else -> if (plaintext(commit).any()) return null
-            }
-        }
-        return StableSummaryCompaction(priorSummary, retained).takeIf {
-            transcript(listOf(it)).length <= HandoffCharBudget
-        }
-    }
+    ): StableSummaryCompaction? = null
 
-    override suspend fun summarize(window: List<AgentCommit>, target: SwitchLlmRequest): StableSummaryCompaction? =
-        if (target.providerConfig is AgentProviderConfig.Acp) summaryCheckpoint(window) else null
+    override suspend fun summarize(window: List<AgentCommit>, target: SwitchLlmRequest): StableSummaryCompaction? = null
 
     internal fun summaryCheckpoint(
         window: List<AgentCommit>,
@@ -96,41 +68,10 @@ public object AcpSwitchCodec : SwitchCodec {
             .filter { it.isNotBlank() }
             .toList()
         return StableSummaryCompaction(
-            summary = boundedTranscript(lines, HandoffSummaryCharBudget),
+            summary = boundedTranscript(lines, ManualSummaryCharBudget),
             retainedItems = retained,
         )
     }
-
-    internal fun seedParts(window: List<AgentCommit>): List<AcpPromptPart> {
-        val lines = window.asSequence().flatMap(::plaintext).filter { it.isNotBlank() }.toList()
-        val body = boundedTranscript(lines, HandoffCharBudget)
-        if (body.isBlank()) return emptyList()
-        return listOf(AcpPromptPart.Text("<context_handoff>\n$body\n</context_handoff>"))
-    }
-
-    private fun isPlaintextReplayable(commit: AgentCommit): Boolean =
-        when (commit) {
-            is StableUserMessage -> commit.content.none { it is ContentItem.InputImage }
-            is StableAssistantMessage -> commit.content.none { it is ContentItem.InputImage }
-            is StableDeveloperMessage -> commit.content.none { it is ContentItem.InputImage }
-            is StableAgentMessage -> commit.content.all { it is AgentMessageInputContent.InputText }
-            is StableSummaryCompaction -> commit.retainedItems.all(::isPlaintextReplayable)
-            is StableContextCompaction, is AgentCommit.CompletedTool, is StableAcpToolCall -> false
-            else -> plaintext(commit).any()
-        }
-
-    private fun repairRetainedItem(item: CompactionRetainedItem): CompactionRetainedItem? =
-        when (item) {
-            is StableUserMessage -> item.copy(content = item.content.filterNot { it is ContentItem.InputImage })
-                .takeIf { it.content.isNotEmpty() }
-            // Live tool identifiers are not meaningful in the new protocol. The plain plan is.
-            is PlanCommit -> StableAcpPlanUpdate(item.arguments)
-            is StableSubagentCreatedEvent -> item.copy(prompt = "")
-            else -> item
-        }
-
-    private fun transcript(window: List<AgentCommit>): String =
-        window.asSequence().flatMap(::plaintext).filter { it.isNotBlank() }.joinToString("\n\n")
 
     private fun plaintext(commit: AgentCommit): Sequence<String> = when (commit) {
         is CompactionCheckpoint -> commit.retainedItems.asSequence().flatMap(::plaintext) +

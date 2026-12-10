@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.history.contract.item
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 import kotlin.time.Instant
@@ -9,6 +10,7 @@ import kotlin.time.Instant
 public interface MessageHistoryItemViewModel : WorkGroupChildHistoryItemViewModel {
     public override val index: Int
     public val state: StateFlow<MessageHistoryItemState>
+    public suspend fun readSubagentCreation(): IndexedAgentCommit? = null
 
     /**
      * Reads this message's exact timestamp without changing its content state.

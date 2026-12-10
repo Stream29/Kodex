@@ -30,7 +30,9 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
             tier = runner.tier,
             unavailableReason = runner.unavailableReason,
         )
-        is RuntimeRunnerConfiguration.Acp -> acpTriggerLabel(runner, activeClient, acpUnavailable, acpOffline)
+        is RuntimeRunnerConfiguration.Acp -> acpTriggerLabel(
+            runner, activeClient ?: state.acpClients.firstOrNull { it.id == runner.clientConfigId }, acpUnavailable, acpOffline,
+        )
         is RuntimeRunnerConfiguration.Unselected -> "Select provider"
     }
     val roots = buildList {
@@ -43,7 +45,7 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
         add(RuntimeMenuControl.Cascade(
             id = RuntimeMenuControl.ProviderModelId,
             fieldLabel = "Provider / Model",
-            triggerLabel = triggerLabel,
+            triggerLabel = state.pendingConfigurationLabel?.let { "$triggerLabel ($it)" } ?: triggerLabel,
             roots = roots,
             warning = runner is RuntimeRunnerConfiguration.Unselected || responses?.unavailableReason != null ||
                 acpUnavailable || acpOffline || acp?.probeError != null,
@@ -204,7 +206,7 @@ private fun buildAcpChoices(
                 key = choice.value,
                 label = label,
                 selected = selected,
-                selection = RuntimeMenuSelection.AcpConfiguration(client.id, updated),
+                selection = acpSelection(client, active, updated),
                 description = choice.description,
             )
         } else {
@@ -214,19 +216,30 @@ private fun buildAcpChoices(
                 selected = selected,
                 initialChildKey = nextChoice,
                 children = { buildAcpChoices(client, active, options, index + 1, updated, selected) },
+                description = choice.description,
             )
         }
     }
 }
 
+private fun acpSelection(
+    client: AcpClientConfig,
+    active: RuntimeRunnerConfiguration.Acp?,
+    updated: Map<String, String>,
+): RuntimeMenuSelection {
+    val changed = active?.let { updated.filter { (id, value) -> it.configOverrides[id] != value }.entries.singleOrNull() }
+    return if (changed == null) RuntimeMenuSelection.AcpConfiguration(client.id, updated)
+    else RuntimeMenuSelection.AcpOption(changed.key, changed.value)
+}
+
 private fun acpOptions(client: AcpClientConfig?, active: RuntimeRunnerConfiguration.Acp?): List<AcpConfigOption> =
-    active?.configOptions.orEmpty().ifEmpty { client?.cachedConfigOptions.orEmpty() }
+    acpOptionMetadata(client?.cachedConfigOptions.orEmpty(), active?.lastKnownConfigOptions.orEmpty(), active?.configOptions.orEmpty())
         .filter { it.type == "select" && it.options.isNotEmpty() }
         .sortedBy { it.category != "model" }
 
 private fun AcpConfigOption.effectiveValue(client: AcpClientConfig?, active: RuntimeRunnerConfiguration.Acp?): String =
-    active?.configOverrides?.get(id)
-        ?: if (active?.configOptions?.isNotEmpty() == true) currentValue else client?.defaults?.get(id) ?: currentValue
+    resolveAcpOptionValue(this, active?.configOverrides.orEmpty(), client?.defaults.orEmpty(),
+        active?.lastKnownConfigOptions.orEmpty(), active?.configOptions.orEmpty())
 
 private fun AcpConfigOption.preferredChoice(client: AcpClientConfig, active: RuntimeRunnerConfiguration.Acp?): String =
     effectiveValue(client, active).takeIf { value -> options.any { it.value == value } } ?: options.first().value
@@ -237,14 +250,14 @@ private fun acpTriggerLabel(
     unavailable: Boolean,
     offline: Boolean,
 ): String {
-    if (unavailable) return "ACP client unavailable (${runner.clientConfigId})"
-    val name = runner.clientName ?: client?.name ?: runner.clientConfigId
+    val name = runner.clientName?.takeIf(String::isNotBlank) ?: client?.name?.takeIf(String::isNotBlank) ?: "ACP"
+    if (unavailable) return "$name (unavailable)"
     if (offline) return "$name (offline)"
     if (runner.probingOptions) return "$name (Loading options…)"
     if (runner.probeError != null) return "$name (Options unavailable)"
     val summary = acpOptions(client, runner).map { option ->
         val value = option.effectiveValue(client, runner)
-        option.options.firstOrNull { it.value == value }?.name?.ifBlank { value } ?: value
+        option.displayValue(value)
     }.filter(String::isNotBlank)
     return if (summary.isEmpty()) name else "$name / ${summary.joinToString(" ")}"
 }

@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.sessiontitle
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -164,7 +165,11 @@ private class SessionTitleGenerationController(
         val currentSettings = settings()
         if (!currentSettings.enabled) return
         if (manuallyRenamed()) return
-        val expectedName = agentState.storage.getSettingsAt(latestIndex).name
+        val index = agentState.storage.latestIndex()
+        if (index < 0) return
+        val latest = agentState.storage.getSettingsAt(index)
+        if (latest.runner is AgentRunnerSettings.Acp) return
+        val expectedName = latest.name
         if (!expectedName.isDefaultSessionTitle()) return
 
         val attemptId = nextAttemptId++
@@ -208,11 +213,11 @@ private class SessionTitleGenerationController(
             if (activeAttemptId != attemptId || observedNonce != expectedNonce) return
             while (true) {
                 if (observableStorage != null && observableStorage.cacheNonce.value != expectedNonce) return
-                val latest = agentState.latestIndex.value
+                val latest = agentState.storage.latestIndex()
                 if (latest < 0) return
                 if (manuallyRenamed()) return
                 val current = agentState.storage.getSettingsAt(latest)
-                if (current.name != expectedName) return
+                if (current.runner is AgentRunnerSettings.Acp || current.name != expectedName) return
                 if (agentState.compareAndSetSettings(current, current.copy(name = title))) return
                 yield()
             }

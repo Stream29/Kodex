@@ -22,9 +22,10 @@ public actual fun SessionGroupsContent(
     val failure = rememberUpdatedState(onFailure)
     val state by viewModel.state.collectAsState()
     val environments by viewModel.environments.collectAsState()
+    val acpClientNames = viewModel.acpClientNames?.collectAsState()?.value.orEmpty()
     LaunchedEffect(viewModel) { viewModel.observeGroups(snapshotFlow { focused.value }) { failure.value(it) } }
     SessionCatalogPanel(
-        "Sessions", remember(state, focus, environments) { state.rows(focus, environments) },
+        "Sessions", remember(state, focus, environments, acpClientNames) { state.rows(focus, environments, acpClientNames) },
         state.showArchived, state.showScheduled, viewModel::setShowArchived, viewModel::setShowScheduled,
         renderer, viewModel, onFailure, viewModel::requestNewSession,
         onToggleGroup = { viewModel.toggleGroup(it, focused.value) },

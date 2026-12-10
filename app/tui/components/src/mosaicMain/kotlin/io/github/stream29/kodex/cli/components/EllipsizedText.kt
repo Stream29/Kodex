@@ -21,9 +21,7 @@ public actual fun EllipsizedText(
     underlineStyle: UnderlineStyle,
     underlineColor: Color,
 ) {
-    require('\n' !in value && '\r' !in value) {
-        "EllipsizedText only supports one hard line."
-    }
+    val singleLine = remember(value) { value.replace('\r', ' ').replace('\n', ' ') }
     val contentCache = remember(color, background, textStyle, underlineStyle, underlineColor) {
         EllipsizedTextContentCache { displayValue ->
             {
@@ -42,7 +40,7 @@ public actual fun EllipsizedText(
         check(constraints.hasBoundedWidth) {
             "EllipsizedText must be measured with a finite maximum width."
         }
-        val displayValue = value.ellipsizeToTerminalWidth(constraints.maxWidth)
+        val displayValue = singleLine.ellipsizeToTerminalWidth(constraints.maxWidth)
         val placeable = subcompose(
             EllipsizedTextSlot,
             content = contentCache.contentFor(displayValue),

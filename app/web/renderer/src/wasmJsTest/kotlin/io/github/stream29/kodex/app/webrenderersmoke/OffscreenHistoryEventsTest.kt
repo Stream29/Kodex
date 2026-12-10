@@ -373,8 +373,8 @@ val offscreenHistoryEventsTest by testSuite {
     } }
 
     val pending = listOf(
-        Triple(PendingAcpToolCall("function", title = "Running external", kind = "external", rawInput = emptyHistoryArguments),
-            "Running external", "Tool: external"),
+        Triple(PendingAcpToolCall("function", title = "Running external", kind = "external", rawInput = JsonPrimitive("input")),
+            "Running external", "Input"),
         Triple(PendingSetCwd("set-cwd", rawCwd = "/workspace"),
             "Changing working directory", "set_cwd"),
         Triple(PendingCommandExecution("exec", action = PendingCommandExecutionAction.ExecCommand(

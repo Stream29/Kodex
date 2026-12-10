@@ -51,13 +51,13 @@ internal class MosaicHistoryItemRenderer(
             )
         }
     }
-    @Composable override fun ReasoningHeading(elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
+    @Composable override fun ReasoningHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
         TuiPressable(
             onClick, Modifier.fillMaxWidth(),
             focusRequester = focusRequester.takeIf { rootItem is ReasoningHistoryItemViewModel },
         ) { focused, hovered, pressed ->
             HistoryItemHeader(
-                "${if (expanded) "v" else ">"} Think", elapsed, Modifier.fillMaxWidth(),
+                "${if (expanded) "v" else ">"} $title", elapsed, Modifier.fillMaxWidth(),
                 textStyle = tuiInteractionTextStyle(
                     selected = focused, hovered = hovered, pressed = pressed, idleTextStyle = HistoryTextStyle.Dim.mosaicStyle(),
                 ),

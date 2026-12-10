@@ -6,12 +6,14 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.configurationPendingLabel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
@@ -89,6 +91,27 @@ public interface SessionSettingsDataSource : AutoCloseable {
         request: ReconfigureAgentExecutionRequest,
     ): ReconfigureAgentExecutionResult
 
+    /** Apply only [optionId] on this bound client. Hosts with a patch port should override this directly. */
+    public suspend fun tryUpdateAcpConfigOption(
+        expectedRevision: Long,
+        optionId: String,
+        value: String,
+    ): ReconfigureAgentExecutionResult {
+        val snapshot = (state.value as? SessionSettingsDataState.Available)?.snapshot
+            ?.takeIf { it.revision == expectedRevision && it.editable }
+        val current = snapshot?.settings?.runner?.providerConfig as? AgentProviderConfig.Acp
+        if (snapshot == null || current == null) {
+            return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch)
+        }
+        return tryReconfigureExecution(
+            expectedRevision,
+            ReconfigureAgentExecutionRequest(
+                targetCwd = snapshot.settings.cwd,
+                targetProviderConfig = current.copy(configOverrides = current.configOverrides + (optionId to value)),
+            ),
+        )
+    }
+
     /**
      * Attempts the already trimmed, nonblank name at the frozen revision.
      * Rename admission is revision-based, not gated by configuration [SessionSettingsSnapshot.editable].
@@ -130,6 +153,8 @@ public sealed interface SessionSettingsState {
         public val reconfigureError: String? = null,
         /** Local workspace draft. Its presence means Provider is Unselected, not the bound provider. */
         public val pendingCwd: AgentCwd? = null,
+        public val pendingConfigurationLabel: String? = configurationPendingLabel(snapshot.executionConfigurationQueued, false),
+        public val acpClientName: String? = null,
     ) : SessionSettingsState {
         public val effectiveCwd: AgentCwd get() = pendingCwd ?: snapshot.settings.cwd
 
@@ -218,7 +243,7 @@ public interface SessionSettingsViewModel : AutoCloseable {
     /** Selects an online ACP client [clientConfigId] for the effective workspace. */
     public fun selectAcpClient(expectedRevision: Long, clientConfigId: String): Unit
 
-    /** Updates one dynamic ACP config override [optionId] -> [value] via `reconfigureAgentExecution`. */
+    /** Updates one dynamic ACP config override [optionId] -> [value] through the bound source. */
     public fun updateAcpConfigOption(expectedRevision: Long, optionId: String, value: String): Unit
 
     /** Explicit atomic execution reconfiguration for the target working location and provider. */

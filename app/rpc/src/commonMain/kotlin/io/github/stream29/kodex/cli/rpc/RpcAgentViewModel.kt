@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
@@ -422,7 +423,7 @@ internal class RpcAgentViewModel(
     private suspend fun tryReconfigureResponses(
         transform: (AgentProviderConfig.Responses) -> AgentProviderConfig.Responses,
     ): RuntimeConfigurationResult {
-        return selectExecution { current ->
+        return selectExecution(allowModelPatch = true) { current ->
             val currentResponses = current as? AgentProviderConfig.Responses
                 ?: error("Select a Responses provider first.")
             transform(currentResponses)
@@ -430,6 +431,7 @@ internal class RpcAgentViewModel(
     }
 
     private suspend fun selectExecution(
+        allowModelPatch: Boolean = false,
         target: (AgentProviderConfig) -> AgentProviderConfig,
     ): RuntimeConfigurationResult = executionMutex.withLock {
         owner.ensureActive()
@@ -443,7 +445,7 @@ internal class RpcAgentViewModel(
                 it.id == configuration.clientConfigId && it.environmentId == targetCwd.environmentId && it.online
             }) { "Select an online ACP provider for this workspace." }
             val previous = current.runner.providerConfig as? AgentProviderConfig.Acp
-            if (staged == null && previous?.clientConfigId == configuration.clientConfigId) {
+            if (staged == null && targetCwd == current.cwd && previous?.clientConfigId == configuration.clientConfigId) {
                 val changed = (previous.configOverrides.keys + configuration.configOverrides.keys).filter {
                     previous.configOverrides[it] != configuration.configOverrides[it]
                 }
@@ -451,9 +453,13 @@ internal class RpcAgentViewModel(
                 val id = changed.singleOrNull()
                 val value = id?.let { configuration.configOverrides[it] }
                 if (id != null && value != null) {
-                    binding.setAcpConfigOption(id, value)
-                    return@withLock RuntimeConfigurationResult.Applied
+                    return@withLock applyExecutionPatch(ExecutionConfigurationIntent.Patch.AcpOption(id, value), targetCwd)
                 }
+            }
+        }
+        if (staged == null) {
+            current.singleResponsesPatch(targetCwd, configuration, allowModelPatch)?.let {
+                return@withLock applyExecutionPatch(it, targetCwd)
             }
         }
         if (staged != null) {
@@ -476,6 +482,35 @@ internal class RpcAgentViewModel(
 
     internal suspend fun selectAcpConfiguration(clientId: String, overrides: Map<String, String>): RuntimeConfigurationResult =
         selectExecution { AgentProviderConfig.Acp(clientId, overrides) }
+
+    internal suspend fun applyAcpConfigOption(configId: String, value: String): RuntimeConfigurationResult =
+        executionMutex.withLock {
+            owner.ensureActive()
+            binding.ensureActive()
+            val current = settings.value
+            if (validPending() != null || current.runner !is AgentRunnerSettings.Acp) {
+                val reason = ReconfigureAgentExecutionRejection.BaselineMismatch
+                return@withLock RuntimeConfigurationResult.Rejected(
+                    ReconfigureAgentExecutionResult.Rejected(reason), reason.toUserMessage(current.cwd.path),
+                )
+            }
+            applyExecutionPatch(ExecutionConfigurationIntent.Patch.AcpOption(configId, value), current.cwd)
+        }
+
+    private suspend fun applyExecutionPatch(
+        patch: ExecutionConfigurationIntent.Patch,
+        cwd: AgentCwd,
+    ): RuntimeConfigurationResult = when (val result = binding.applyExecutionPatch(patch, checkOwner = owner::ensureActive)) {
+        is ReconfigureAgentExecutionResult.Updated -> {
+            owner.ensureActive()
+            if (binding.latestIndex.value < result.commitIndex) {
+                binding.latestIndex.first { it >= result.commitIndex }
+            }
+            RuntimeConfigurationResult.Applied
+        }
+        is ReconfigureAgentExecutionResult.Rejected ->
+            RuntimeConfigurationResult.Rejected(result, rejectionMessage(result, cwd.environmentId, cwd.path))
+    }
 
     override suspend fun updateModel(model: OpenAiModelId): Unit =
         reconfigureResponses { it.copy(model = model) }
@@ -566,9 +601,8 @@ internal class RpcAgentViewModel(
     }
 
     override suspend fun setAcpConfigOption(configId: String, value: String) {
-        owner.ensureActive()
-        binding.ensureActive()
-        binding.setAcpConfigOption(configId, value)
+        val result = applyAcpConfigOption(configId, value)
+        if (result is RuntimeConfigurationResult.Rejected) error(result.message)
     }
 
     override suspend fun updateWorkspace(

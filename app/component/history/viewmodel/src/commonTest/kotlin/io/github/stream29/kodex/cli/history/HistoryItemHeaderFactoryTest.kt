@@ -48,6 +48,25 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
 val historyItemHeaderFactoryTest by testSuite {
+    test("ACP tool titles are semantic, bounded, and relative only inside the workspace") {
+        fun input(vararg fields: Pair<String, String>) = JsonObject(fields.associate { it.first to JsonPrimitive(it.second) })
+        fun title(kind: String, raw: JsonObject, summary: String? = null) =
+            acpHistoryTitle("Legacy title", kind, summary, raw, null)
+        val command = input("Command" to "\n  git status\r\ngit diff", "toolSummary" to "Check\r\nchanges")
+        assertEquals("Check  changes", title("execute", command).display())
+        assertEquals("Preferred summary", title("execute", command, "Preferred summary").display())
+        assertEquals("git status", title("execute", input("Command" to "\n  git status\r\ngit diff")).display())
+        val read = title("read", input("Path" to "/work/repo/src/Main.kt", "StartLine" to "2", "EndLine" to "8"))
+        assertEquals("Read src/Main.kt:2-8", read.display("/work/repo/"))
+        assertEquals("Read /work/repo/src/Main.kt:2-8", read.display("/work/rep"))
+        assertEquals("Edit ~/elsewhere", title("edit", input("Path" to "~/elsewhere")).display("/work"))
+        assertEquals("Read src/Main.kt:7", acpHistoryTitle("", "read", null, null,
+            listOf(input("path" to "/work/repo/src/Main.kt", "line" to "7"))).display("/work/repo"))
+        assertEquals("Search needle", title("search", input("query" to "\\\"needle\\\"")).display())
+        assertEquals(240, title("execute", input("command" to "x".repeat(300))).display().length)
+        assertEquals("cancelled", acpHistoryStatus("failed", "cancelled", "completed"))
+    }
+
     test("readMediaHeaderUsesBoundedPathAndMapsFailureStatus") {
         val success = assertIs<ToolHistoryItemHeader.Summary>(
             StableReadMedia(

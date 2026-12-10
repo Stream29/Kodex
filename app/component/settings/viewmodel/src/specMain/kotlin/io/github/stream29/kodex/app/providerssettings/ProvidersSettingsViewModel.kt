@@ -183,6 +183,7 @@ public sealed interface ProvidersSettingsDialog {
         public val clientId: String,
         public val probing: Boolean = false,
         public val probeError: String? = null,
+        public val probedOptionNames: List<String>? = null,
     ) : ProvidersSettingsDialog
 
     public data class EditAcpClient(

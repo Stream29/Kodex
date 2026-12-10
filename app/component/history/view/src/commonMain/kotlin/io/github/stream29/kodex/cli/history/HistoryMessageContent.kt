@@ -4,11 +4,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.remember
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -16,11 +22,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCr
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
+import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
 
 @Composable
@@ -30,6 +41,7 @@ internal fun HistoryMessageRow(
     body: @Composable (String, supporting: Boolean) -> Unit,
     turnMarker: @Composable (Duration) -> Unit,
     assistantBody: @Composable (String) -> Unit,
+    renderer: HistoryContentRenderer,
     renderEvent: @Composable (AgentCommit.ConversationMessage, Duration) -> Unit,
 ) {
     val state by model.state.collectAsState()
@@ -37,10 +49,17 @@ internal fun HistoryMessageRow(
         MessageHistoryItemState.Failed -> UiText("Error", UiTextRole.Error)
         is MessageHistoryItemState.Ready -> UiColumn {
             val event = current.event
-            if (event is StableTerminalExitedEvent || (event is StableSubagentCreatedEvent && event.prompt.isNotEmpty())) {
+            if (event is StableTerminalExitedEvent) {
                 key(model) { renderEvent(event, current.elapsed) }
             } else {
-                HistoryMessageContent(event, { heading(it, current.elapsed) }, body, assistantBody)
+                val child = if (event is StableSubagentCompletedEvent) {
+                    produceState<IndexedAgentCommit?>(null, model, event) { value = model.readSubagentCreation() }.value
+                } else null
+                HistoryMessageContent(
+                    event, { heading(it, current.elapsed) }, body, assistantBody, renderer,
+                    model.index.takeIf { event is StableSubagentCreatedEvent } ?: child?.index,
+                    (child?.commit as? StableSubagentCreatedEvent)?.childName,
+                )
             }
             current.turnDuration?.let { turnMarker(it) }
         }
@@ -53,11 +72,30 @@ public actual fun HistoryMessageContent(
     heading: @Composable (String) -> Unit,
     body: @Composable (String, supporting: Boolean) -> Unit,
     assistantBody: @Composable (String) -> Unit,
+    renderer: HistoryContentRenderer?,
+    creationIndex: Int?,
+    childName: String?,
 ) {
     UiColumn {
         when (event) {
-            is StableUserMessage -> Message("User", event.content, false, heading, body)
-            is StableAssistantMessage -> Message("Assistant", event.content, false, heading, body, assistantBody)
+            is StableUserMessage -> {
+                val author = event.subagentHistoryTitle()
+                val empty = event.content.none { part ->
+                    when (part) {
+                        is ContentItem.InputImage -> true
+                        is ContentItem.InputText -> part.text.isNotBlank()
+                        is ContentItem.OutputText -> part.text.isNotBlank()
+                    }
+                }
+                if (author != null && renderer != null) renderer.SubagentMessage(author) {
+                    if (empty) body(EmptyUserHistoryMessage, true)
+                    else Message(author, event.content, false, {}, body)
+                } else if (empty) body(EmptyUserHistoryMessage, true)
+                else Message(author ?: "User", event.content, false, heading, body)
+            }
+            is StableAssistantMessage -> if (event.alertKind != null && renderer != null) {
+                renderer.Alert("Assistant warning") { Message("Assistant", event.content, false, {}, body, assistantBody) }
+            } else Message("Assistant", event.content, false, heading, body, assistantBody)
             is StableDeveloperMessage -> Message("Developer", event.content, true, heading, body)
             is StableAgentMessage -> {
                 heading("Agent ${event.author} → ${event.recipient}")
@@ -74,13 +112,75 @@ public actual fun HistoryMessageContent(
                 heading("Schedule #${event.scheduleId}")
                 if (event.description.isNotBlank()) body(event.description, false)
             }
-            is StableSubagentCreatedEvent -> heading(event.notice)
-            is StableSubagentCompletedEvent -> heading(event.notice)
+            is StableSubagentCreatedEvent -> {
+                val title = subagentCardTitle(event.childAgentId, event.childName, completed = false)
+                if (renderer == null) heading(title)
+                else renderer.SubagentCard(
+                    title, false, event.prompt.takeIf(String::isNotBlank), renderer.subagentNavigation(event.childAgentId, creationIndex),
+                )
+            }
+            is StableSubagentCompletedEvent -> {
+                val title = subagentCardTitle(event.childAgentId, childName, completed = true)
+                if (renderer == null) heading(title)
+                else renderer.SubagentCard(title, true, null, renderer.subagentNavigation(event.childAgentId, creationIndex))
+            }
             is StableTerminalExitedEvent -> {
                 heading(event.terminalExitSummary())
                 if (event.command.isNotBlank()) body(event.command, false)
             }
         }
+    }
+}
+
+public actual fun StableUserMessage.subagentHistoryTitle(): String? =
+    if (authorAgentId == null && authorName == null) null
+    else "Subagent · ${subagentIdentity(authorAgentId, authorName)}".trimEnd()
+
+public actual fun subagentCardTitle(child: AgentId, name: String?, completed: Boolean): String =
+    "Subagent ${subagentIdentity(child, name)} ${if (completed) "completed" else "created"}"
+
+@Composable
+public actual fun rememberSubagentHistoryNavigation(
+    owner: HistoryIndexViewModel, child: AgentId, creationIndex: Int?,
+    enter: (index: Int, generation: Long, revision: Long) -> Unit,
+): (() -> Unit)? {
+    val displayed by owner.window.collectAsState()
+    val index = creationIndex ?: displayed.entries.lastOrNull { it.createdChildAgentId == child }?.index ?: return null
+    val scope = rememberCoroutineScope()
+    val latestEnter = rememberUpdatedState(enter)
+    val request = remember(owner, child, index) { arrayOfNulls<Job>(1) }
+    return {
+        if (request[0]?.isActive != true) request[0] = scope.launch {
+            val generation = displayed.generation
+            val revision = displayed.revision
+            withTimeoutOrNull(5_000) {
+                var window = owner.window.value
+                while (owner.isActive && window.generation == generation && window.revision == revision) {
+                    val row = window.entryAtOrNull(index)
+                    if (row != null) {
+                        if (row.createdChildAgentId == child && owner.contains(generation, index)) {
+                            latestEnter.value(index, generation, revision)
+                        }
+                        break
+                    }
+                    val oldest = window.entries.firstOrNull()?.index ?: break
+                    if (oldest < index) break
+                    owner.onRowVisible(generation, oldest)
+                    window = owner.window.first { it.entries.firstOrNull()?.index != oldest ||
+                        it.generation != generation || it.revision != revision }
+                }
+            }
+        }
+    }
+}
+
+private fun subagentIdentity(id: AgentId?, name: String?): String {
+    val label = name?.takeIf(String::isNotBlank)
+    return when {
+        label != null && id != null -> "$label (#$id)"
+        label != null -> label
+        id != null -> "#$id"
+        else -> "Unknown agent"
     }
 }
 

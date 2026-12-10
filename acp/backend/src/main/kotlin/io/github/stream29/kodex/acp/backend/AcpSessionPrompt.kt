@@ -2,6 +2,12 @@ package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliInstructions
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+
+internal fun renderAcpHistoryReadInstruction(agentId: AgentId): String =
+    "This is a new ACP session for an existing Kodex agent. Before continuing, use " +
+        "`kodex agent history --agent ${agentId.value}` to review its persisted timeline, including prior decisions and results. " +
+        "Continue from that state without rerunning completed work."
 
 // The external session ID is negotiated during session/new or session/resume. Refer to environment
 // variables so new and resume can send the same append text without baking IDs or credentials into

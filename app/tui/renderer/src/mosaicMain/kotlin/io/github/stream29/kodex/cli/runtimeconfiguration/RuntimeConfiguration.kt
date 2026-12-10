@@ -12,7 +12,9 @@ import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Color
+import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
+import com.jakewharton.mosaic.ui.TextStyle
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
@@ -151,11 +153,19 @@ internal fun TuiPopupMenuScope.RuntimeNodes(entries: List<RuntimeMenuEntry>, bac
                 enabled = entryEnabled,
                 backgroundColor = background,
                 submenuContent = { RuntimeNodes(entry.children(), background, entryEnabled) },
-            ) { Text(entry.label) }
+            ) { RuntimeNodeLabel(entry) }
             is RuntimeMenuEntry.Command -> TuiPopupMenuItem(
                 key = entry.key, selected = entry.selected, enabled = entryEnabled,
                 onClick = { if (entryEnabled) entry.onSelect() },
-            ) { Text(entry.label) }
+            ) { RuntimeNodeLabel(entry) }
         }
+    }
+}
+
+@Composable
+private fun RuntimeNodeLabel(entry: RuntimeMenuEntry) {
+    Column {
+        Text(entry.label)
+        entry.supportingText?.takeIf(String::isNotBlank)?.let { Text(it, textStyle = TextStyle.Dim) }
     }
 }

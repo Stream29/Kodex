@@ -22,10 +22,11 @@ public actual fun TasksCatalogContent(
 ): Unit = key(viewModel) {
     val state by viewModel.state.collectAsState()
     val environments by viewModel.environments.collectAsState()
+    val acpClientNames = viewModel.acpClientNames?.collectAsState()?.value.orEmpty()
     val failure = rememberUpdatedState(onFailure)
     LaunchedEffect(viewModel) { viewModel.observeTasks { failure.value(it) } }
-    val rows = remember(state, selected, environments) {
-        state.rows(selected, environments)
+    val rows = remember(state, selected, environments, acpClientNames) {
+        state.rows(selected, environments, acpClientNames)
     }
     SessionCatalogPanel(
         "Tasks", rows, state.showArchived, state.showScheduled, viewModel::setShowArchived, viewModel::setShowScheduled,

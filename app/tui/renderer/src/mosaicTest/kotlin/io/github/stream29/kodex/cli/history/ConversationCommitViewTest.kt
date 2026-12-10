@@ -261,7 +261,7 @@ val cleanEventViewTest by testSuite {
     test("acpToolCallRendersTitleBeforeAndAfterCompletion") {
         val pending = PendingAcpToolCall(
             toolCallId = "pending-acp",
-            title = "Searching repository",
+            title = "Searching repository\nfor matching files",
             kind = "search",
             status = "in_progress",
         )
@@ -275,7 +275,7 @@ val cleanEventViewTest by testSuite {
 
         runMosaicTest {
             assertEquals(
-                "> Searching repository",
+                "> Search repository for matching files",
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Box(Modifier.width(60)) { pending.render() }
@@ -676,6 +676,7 @@ val cleanEventViewTest by testSuite {
             title = "demo",
             status = "in_progress",
         )
+        val waiting = running.copy(toolCallId = "waiting", status = "pending")
         val succeeded = StableFallbackJsonTool(
             callId = "succeeded",
             name = "demo",
@@ -692,7 +693,7 @@ val cleanEventViewTest by testSuite {
         )
 
         runMosaicTest(MosaicSnapshots) {
-            val pending = setContentAndSnapshot {
+            val active = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 Box(Modifier.width(40)) { running.render() }
             }
@@ -700,8 +701,15 @@ val cleanEventViewTest by testSuite {
                 ansiLevel = AnsiLevel.TRUECOLOR,
                 supportsKittyUnderlines = false,
             )
-            assertTrue("38;2;0;255;0" in pending)
-            assertFalse("running" in pending)
+            assertTrue("38;2;218;226;255" in active)
+            assertFalse("running" in active)
+            val pending = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    Box(Modifier.width(40)) { waiting.render() }
+                }
+            }.draw().render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false)
+            assertTrue("38;2;255;207;119" in pending)
+            assertFalse("pending" in pending)
 
             val normal = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {

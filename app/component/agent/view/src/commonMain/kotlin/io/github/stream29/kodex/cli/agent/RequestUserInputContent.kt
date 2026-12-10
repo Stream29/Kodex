@@ -61,7 +61,7 @@ public actual fun RequestUserInputQuestionContent(
     onFreeFormChanged: (String) -> Boolean, onFreeFormSubmitted: () -> Unit,
 ) {
     val options = question.options.orEmpty()
-    renderer.Header("${question.header}: ${question.question}")
+    renderer.Header(if (question.header.isBlank()) question.question else "${question.header}: ${question.question}")
     options.forEachIndexed { index, option ->
         renderer.Option(
             option.label,

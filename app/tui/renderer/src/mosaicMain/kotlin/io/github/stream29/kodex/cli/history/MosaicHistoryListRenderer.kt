@@ -282,13 +282,7 @@ internal fun CollapsedToolHistoryRow(
             value = "> $summary",
             elapsed = elapsed,
             modifier = Modifier.fillMaxWidth(),
-            color = when (status) {
-                "failed" -> TuiTheme.colorScheme.error
-                "running", "streaming", "starting", "in_progress", "inprogress" ->
-                    TuiTheme.colorScheme.success
-
-                else -> Color.Unspecified
-            },
+            color = toolHeaderColor(status),
             textStyle = tuiInteractionTextStyle(
                 hovered = isHovered,
                 pressed = isPressed,

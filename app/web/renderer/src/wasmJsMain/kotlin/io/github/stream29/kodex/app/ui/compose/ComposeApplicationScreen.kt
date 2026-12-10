@@ -402,6 +402,7 @@ private fun GraphicalApplication(
                                         val workspaceSyncState = agent.workspaceSyncState.collectAsState().value
                                         val acpConfigOptions = agent.acpConfigOptions.collectAsState().value
                                         val executionUnavailable = agent.executionUnavailable.collectAsState().value
+                                        val runtimeConfiguration = agent.runtimeConfiguration.state.collectAsState().value
                                         val retryWorkspaceSync = remember(GraphicalRootOwnerKey(agent)) {
                                             { agent.retryWorkspaceSync() }
                                         }
@@ -446,6 +447,7 @@ private fun GraphicalApplication(
                                             onCancel = cancelAgent,
                                             acpConfigOptions = acpConfigOptions,
                                             executionUnavailable = executionUnavailable,
+                                            runtimeConfiguration = runtimeConfiguration,
                                         )
                                         val pageTarget = rememberAgentPageActionTarget(selected, agent)
                                         AgentPageContent(

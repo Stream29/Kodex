@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
@@ -15,6 +16,7 @@ internal const val UnboundEnvironmentTitle: String = "Unbound environment"
 internal fun SessionGroupsState.rows(
     focus: SessionGroupFocus?,
     environments: List<EnvironmentDescriptor> = emptyList(),
+    clientNames: Map<String, String> = emptyMap(),
 ): List<SessionGroupRow> {
     val groups = visibleGroups ?: return listOf(SessionGroupRow.Loading)
     val envById = environments.associateBy { it.environmentId.value }
@@ -67,7 +69,9 @@ internal fun SessionGroupsState.rows(
                 val all = key in expandedLimitGroups
                 val entries = if (all) page.entries else page.entries.take(5)
                 entries.forEach { entry ->
-                    add(SessionGroupRow.Entry(cwd, entry, focus?.rootAgentId == entry.rootAgentId, envId))
+                    add(SessionGroupRow.Entry(
+                        cwd, entry.withDisplayMetadata(descriptor, clientNames), focus?.rootAgentId == entry.rootAgentId, envId,
+                    ))
                 }
                 val hidden = page.hiddenCount + (page.entries.size - entries.size)
                 if (all) add(SessionGroupRow.Limit(cwd, null, envId))
@@ -80,6 +84,7 @@ internal fun SessionGroupsState.rows(
 internal fun TasksCatalogState.rows(
     selected: AgentId?,
     environments: List<EnvironmentDescriptor> = emptyList(),
+    clientNames: Map<String, String> = emptyMap(),
 ): List<SessionGroupRow> {
     val taskGroups = groups ?: return listOf(SessionGroupRow.Loading)
     val envById = environments.associateBy { it.environmentId.value }
@@ -116,7 +121,7 @@ internal fun TasksCatalogState.rows(
                     add(
                         SessionGroupRow.Entry(
                             cwd = entry.cwd,
-                            entry = entry,
+                            entry = entry.withDisplayMetadata(descriptor, clientNames),
                             selected = entry.rootAgentId == selected,
                             environmentId = entry.environmentId,
                             taskStatus = group.status,
@@ -130,6 +135,14 @@ internal fun TasksCatalogState.rows(
 }
 
 internal data class SessionDirectoryLabel(val title: String, val subtitle: String?)
+
+private fun SessionCatalogRow.withDisplayMetadata(
+    descriptor: EnvironmentDescriptor?,
+    clientNames: Map<String, String>,
+): SessionCatalogRow = copy(
+    clientName = clientConfigId?.let(clientNames::get) ?: clientName,
+    environmentDisplayName = descriptor?.displayName?.takeIf(String::isNotBlank) ?: environmentDisplayName,
+)
 
 private fun environmentLabel(environmentId: String, descriptor: EnvironmentDescriptor?): String? =
     descriptor?.displayName?.takeIf(String::isNotBlank) ?: environmentId.takeIf(String::isNotBlank)

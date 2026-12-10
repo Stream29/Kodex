@@ -9,12 +9,17 @@ import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.AgentStreamKind
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstate.contract.ProviderContinuation
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.ReconfigureExecutionResult
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.StreamingTurnScope
+import io.github.stream29.kodex.agentstate.contract.SwitchCodec
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.canAppendUserMessage
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canRequestResponseApi
@@ -90,9 +95,11 @@ import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -216,12 +223,12 @@ private class KodexAgentStateImpl(
     private val residentResponsesProvider: ResponsesLlmProvider by lazy {
         ResponsesLlmProvider(
             switchCodec = ResponsesSwitchCodec(
-                client = client,
                 providerResolver = providerResolver,
-                registeredEnvironmentNames = registeredEnvironmentNames,
-                contextBudgetTokens = { target ->
-                    val config = target.providerConfig as AgentProviderConfig.Responses
+                contextBudgetTokens = { config ->
                     modelResolver?.invoke(config.providerId, config.model)?.effectiveContextWindow()
+                },
+                estimateRequestInput = { settings, window ->
+                    estimateResponsesInputTokens(responseInput(settings, window), settings.instructions, toolSpecs)
                 },
             ),
             request = { _, _, _ -> requestResponseApi() },
@@ -464,14 +471,13 @@ private class KodexAgentStateImpl(
                 }
 
                 val messageWindow = storage.activeMessageWindowAt(snapshotIndex)
-                val durableInput = modelHistory(messageWindow)
-                val contextPrefix = contextPrefixResolver.resolve(settings, storage.agentId).render()
+                val input = responseInput(settings, messageWindow)
                 val threadId = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { fallbackThreadId } }
                 val windowId = settings.codexRequestWindowId(threadId)
                 val resolvedTarget = resolveProviderOrNull(responsesRunner.providerConfig.providerId)?.target
                 client.createResponse(
                     model = responsesRunner.providerConfig.model,
-                    input = contextPrefix + durableInput,
+                    input = input,
                     instructions = settings.instructions,
                     store = false,
                     previousResponseId = responsesRunner.previousResponseId,
@@ -734,6 +740,12 @@ private class KodexAgentStateImpl(
 
     private fun modelHistory(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> =
         ModelHistoryProjection(registeredEnvironmentNames()).project(commits)
+
+    private suspend fun responseInput(
+        settings: KodexAgentSettings,
+        window: List<AgentCommit>,
+    ): List<ResponseItem.HistoryItem> =
+        contextPrefixResolver.resolve(settings, storage.agentId).render() + modelHistory(window)
 
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun steer(events: List<AgentCommit.Steerable>): Int =
@@ -1095,46 +1107,37 @@ private class KodexAgentStateImpl(
         )
     }
 
-    @OptIn(ExperimentalUuidApi::class)
     override suspend fun switchLlm(
-        request: io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest,
-        targetCodec: io.github.stream29.kodex.agentstate.contract.SwitchCodec,
-    ): io.github.stream29.kodex.agentstate.contract.SwitchLlmResult = writeMutex.withLock {
+        request: SwitchLlmRequest,
+        targetCodec: SwitchCodec,
+    ): SwitchLlmResult = writeMutex.withLock {
         val currentState = state.value
         if (currentState is KodexAgentStateValue.ToolPending) {
-            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
-                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.PendingTools,
-            )
+            return@withLock SwitchLlmResult.Rejected(SwitchLlmRejection.PendingTools)
         }
         if (!currentState.isStableState) {
-            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
-                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.InvalidState,
-            )
+            return@withLock SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
         }
 
         val frontier = storage.currentFrontier()
         if (frontier.latestIndex < 0) {
-            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
-                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.InvalidState,
+            return@withLock SwitchLlmResult.Rejected(
+                SwitchLlmRejection.InvalidState,
                 "Execution switching requires initialized settings.",
             )
         }
         if (request.expectedEpoch != null && frontier.epoch != request.expectedEpoch) {
-            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
-                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.StaleEpoch,
-            )
+            return@withLock SwitchLlmResult.Rejected(SwitchLlmRejection.StaleEpoch)
         }
         val source = storage.getSettingsAt(frontier.latestIndex)
         val sourceRunner = source.runner
         val hasUnansweredAsk = storage.getAskUsersAt(frontier.latestIndex).any { it.answer == null }
         if (hasUnansweredAsk) {
-            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
-                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.UnansweredAsk,
-            )
+            return@withLock SwitchLlmResult.Rejected(SwitchLlmRejection.UnansweredAsk)
         }
         val targetProviderConfig = request.providerConfig
         val targetRunner = when (targetProviderConfig) {
-            is io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig.Responses -> {
+            is AgentProviderConfig.Responses -> {
                 val sameProtocol = sourceRunner as? AgentRunnerSettings.Responses
                 val sameBinding = sameProtocol?.takeIf {
                     source.cwd == request.cwd && it.providerConfig.providerId == targetProviderConfig.providerId
@@ -1156,66 +1159,56 @@ private class KodexAgentStateImpl(
                     sessionId = sameBinding?.sessionId,
                 )
             }
-            is io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig.Acp ->
+            is AgentProviderConfig.Acp ->
                 AgentRunnerSettings.Acp(targetProviderConfig)
         }
         val continuation = sourceRunner.providerContinuation
-        if (source.cwd == request.cwd && sourceRunner.withProviderContinuation(null) == targetRunner) {
-            storage.commitControlEffect(emptyList(), now(), frontier)
-            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Applied(
-                frontier.latestIndex,
-                compacted = false,
-                continuationReused = continuation != null,
-            )
+        val reuse = when (targetProviderConfig) {
+            is AgentProviderConfig.Acp -> continuation is ProviderContinuation.Acp &&
+                continuation.externalSessionId.isNotBlank() && source.cwd == request.cwd &&
+                (sourceRunner as? AgentRunnerSettings.Acp)?.providerConfig?.clientConfigId == targetProviderConfig.clientConfigId
+            is AgentProviderConfig.Responses -> continuation != null &&
+                targetCodec.canReuseContinuation(source, continuation, request)
         }
-        val replayWindow = storage.activeMessageWindowAt(frontier.latestIndex)
-        val targetCanReuse = continuation != null &&
-            targetCodec.canReuseContinuation(source, continuation, request)
-        var replayCheckpoint: io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction? = null
-        var reuse = targetCanReuse
-        if (!targetCanReuse) {
-            if (!targetCodec.canReplayDirectly(replayWindow, request)) {
-                replayCheckpoint = targetCodec.repairForReplay(replayWindow, request)
-                if (replayCheckpoint == null) {
-                    replayCheckpoint = targetCodec.summarize(replayWindow, request)
-                        ?: return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
-                            io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.MigrationFailed,
-                        )
-                }
-            }
-        }
-
-        val advancesWindow = replayCheckpoint != null
-        val runnerWithContinuation = if (reuse) targetRunner.withProviderContinuation(continuation) else targetRunner
         val targetSettings = source.copy(
             cwd = request.cwd,
-            runner = runnerWithContinuation,
-            windowNumber = if (advancesWindow) source.windowNumber + 1 else source.windowNumber,
-            previousWindowId = if (advancesWindow) source.windowId else source.previousWindowId,
-            windowId = if (advancesWindow) Uuid.generateV7().toString() else source.windowId,
+            runner = targetRunner.withProviderContinuation(continuation.takeIf { reuse }),
         )
-        val commits = buildList<AgentCommit> {
-            replayCheckpoint?.let(::add)
-            add(targetSettings)
-            if (replayCheckpoint != null) add(LlmRequestMeta.Compaction(0L))
-        }
         try {
-            val index = storage.commitControlEffect(commits, now(), frontier)
+            if (targetSettings == source) {
+                storage.commitControlEffect(emptyList(), now(), frontier)
+                return@withLock SwitchLlmResult.Applied(frontier.latestIndex, compacted = false, continuationReused = reuse)
+            }
+
+            // A new ACP binding onboards history when it first executes. Responses preflights
+            // the same window it will send on a normal request, without writing to that window.
+            if (!reuse && targetProviderConfig is AgentProviderConfig.Responses) {
+                val window = storage.activeMessageWindowAt(frontier.latestIndex)
+                val checkpointProviderId = if (window.any { it is StableContextCompaction }) {
+                    storage.getCommitAtOrBefore(frontier.latestIndex, AgentCommitType.CompactionCheckpointTypes)
+                        ?.let { storage.getSettingsAtOrNull(it.index) }
+                        ?.let { (it.runner as? AgentRunnerSettings.Responses)?.providerConfig?.providerId }
+                } else null
+                targetCodec.validateReplay(window, request, targetSettings, checkpointProviderId)?.let { rejection ->
+                    return@withLock SwitchLlmResult.Rejected(
+                        SwitchLlmRejection.MigrationFailed,
+                        rejection.detail,
+                        rejection.reason,
+                    )
+                }
+            }
+            val index = storage.commitControlEffect(listOf(targetSettings), now(), frontier)
             latestIndex.value = index
             state.value = storage.stateAt(index)
-            io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Applied(
+            SwitchLlmResult.Applied(
                 commitIndex = index,
-                compacted = replayCheckpoint != null,
+                compacted = false,
                 continuationReused = reuse,
             )
         } catch (_: io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException) {
-            io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
-                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.FrontierChanged,
-            )
-        } catch (_: IllegalStateException) {
-            io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
-                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.TargetUnavailable,
-            )
+            SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged)
+        } catch (failure: ProviderUnavailableException) {
+            SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, failure.message)
         }
     }
 

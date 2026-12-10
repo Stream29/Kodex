@@ -3,6 +3,8 @@ package io.github.stream29.kodex.rpc.models
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -53,7 +55,18 @@ public sealed interface ReconfigureAgentExecutionResult {
     public data class Rejected(
         public val reason: ReconfigureAgentExecutionRejection,
         public val message: String? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val replayFailure: ExecutionReplayFailure? = null,
     ) : ReconfigureAgentExecutionResult
+}
+
+/** The target cannot replay the retained history as-is; no compaction was attempted. */
+@Serializable
+public enum class ExecutionReplayFailure {
+    IncompatibleHistory,
+    UnreadableNativeCheckpoint,
+    ContextBudgetExceeded,
 }
 
 @Serializable

@@ -22,6 +22,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -143,9 +145,9 @@ private class ComposeHistoryItemRenderer(
     @Composable override fun ItemHeading(value: String, elapsed: Duration, style: HistoryTextStyle) {
         rememberComposeHistoryContentRenderer(elapsed).Heading(value, style)
     }
-    @Composable override fun ReasoningHeading(elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
+    @Composable override fun ReasoningHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
         ComposeReasoningHeading(expanded, onClick) {
-            ItemHeading("Think", elapsed, HistoryTextStyle.Dim)
+            ItemHeading(title, elapsed, HistoryTextStyle.Dim)
         }
     }
     @Composable override fun TurnMarker(duration: Duration) {
@@ -244,6 +246,7 @@ private class ComposeHistoryItemRenderer(
                         UserMessageBubble(
                             parts = userMessage.toUserBubbleParts(),
                             elapsed = readyUser.elapsed,
+                            author = userMessage.subagentHistoryTitle(),
                         )
                         readyUser.turnDuration?.let { TurnMarker(it) }
                     }
@@ -290,16 +293,8 @@ private class ComposeHistoryItemRenderer(
         summary: String, status: String, elapsed: Duration, onClick: () -> Unit,
     ) {
         val colors = MaterialTheme.colorScheme
-        val color = when (status) {
-            "failed", "error" -> colors.error
-            "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
-            else -> colors.onSurface
-        }
-        val elapsedColor = when (status) {
-            "failed", "error" -> colors.error
-            "running", "streaming", "starting", "in_progress", "inprogress" -> colors.tertiary
-            else -> colors.onSurfaceVariant
-        }
+        val color = historyToolColor(status, colors.onSurface)
+        val elapsedColor = historyToolColor(status, colors.onSurfaceVariant)
         HistoryDisclosureButton(
             onClick, Modifier.fillMaxWidth().semantics {
                 contentDescription = "Expand History item: $summary"
@@ -341,6 +336,19 @@ private class ComposeHistoryItemRenderer(
     }
 }
 
+@Composable
+internal fun historyWaitingColor(): Color =
+    if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFFFFCF77) else Color(0xFF805500)
+
+@Composable
+internal fun historyToolColor(status: String, neutral: Color): Color = when (status) {
+    "failed", "error" -> MaterialTheme.colorScheme.error
+    "pending" -> historyWaitingColor()
+    "cancelled" -> MaterialTheme.colorScheme.onSurfaceVariant
+    "running", "streaming", "starting", "in_progress", "inprogress" -> MaterialTheme.colorScheme.tertiary
+    else -> neutral
+}
+
 private class HistoryOriginKey(private val item: HistoryItemViewModel) {
     override fun equals(other: Any?): Boolean = other is HistoryOriginKey && other.item === item
     override fun hashCode(): Int = 0
@@ -380,10 +388,13 @@ internal fun UserMessageBubble(
     parts: List<UserBubblePart>,
     elapsed: Duration? = null,
     modifier: Modifier = Modifier,
+    author: String? = null,
 ) {
     val colors = MaterialTheme.colorScheme
-    val elapsedLabel = elapsed?.takeIf { it > Duration.ZERO }?.formatWebElapsedSuffix()?.trim()
-    val roleDescription = if (elapsedLabel != null) "User message, $elapsedLabel" else "User message"
+    val elapsedLabel = elapsed?.takeIf { parts.isNotEmpty() && it > Duration.ZERO }?.formatWebElapsedSuffix()?.trim()
+    val role = if (author == null) "User message" else "Subagent message"
+    val roleDescription = if (elapsedLabel != null) "$role, $elapsedLabel" else role
+    val contentColor = if (author == null) colors.onSecondaryContainer else colors.onTertiaryContainer
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
@@ -396,31 +407,35 @@ internal fun UserMessageBubble(
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            if (parts.isNotEmpty()) {
+            if (parts.isEmpty() && author == null) {
+                Text(EmptyUserHistoryMessage, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            } else {
                 Surface(
                     shape = UserBubbleShape,
-                    color = colors.secondaryContainer,
-                    contentColor = colors.onSecondaryContainer,
+                    color = if (author == null) colors.secondaryContainer else colors.tertiaryContainer,
+                    contentColor = contentColor,
                     modifier = Modifier
                         .widthIn(max = maxBubbleWidth)
-                        .testTag("history-user-bubble"),
+                        .testTag(if (author == null) "history-user-bubble" else "history-subagent-bubble"),
                 ) {
                     SelectionContainer {
                         Column(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
+                            author?.let { Text(it, style = MaterialTheme.typography.labelLarge) }
+                            if (parts.isEmpty()) Text(EmptyUserHistoryMessage, style = MaterialTheme.typography.bodySmall)
                             parts.forEach { part ->
                                 when (part) {
                                     is UserBubblePart.Text -> Text(
                                         text = part.value,
                                         style = MaterialTheme.typography.bodyLarge,
-                                        color = colors.onSecondaryContainer,
+                                        color = contentColor,
                                     )
                                     is UserBubblePart.Metadata -> Text(
                                         text = part.value,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = colors.onSecondaryContainer.copy(alpha = 0.82f),
+                                        color = contentColor.copy(alpha = 0.82f),
                                     )
                                 }
                             }

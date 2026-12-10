@@ -42,6 +42,8 @@ import kotlin.test.assertTrue
 internal class ControlledAcpPeer(
     private val trustCertFile: File? = null,
     private val supportsSystemPromptAppend: Boolean = false,
+    private val confirmConfigWrites: Boolean = false,
+    private val rejectConfigWriteOnce: String? = null,
 ) {
     data class Request(val bridgeId: String, val message: JsonObject) {
         val method get() = message.getValue("method").jsonPrimitive.content
@@ -56,6 +58,7 @@ internal class ControlledAcpPeer(
     val bridgeCloses = Channel<EnvironmentControlFrame.AcpBridgeClose>(Channel.UNLIMITED)
     private lateinit var socket: DefaultClientWebSocketSession
     private var generation: ConnectionGeneration = ConnectionGeneration(1)
+    private var rejectedConfigWrite = false
 
     suspend fun connected(handle: CloudBackendHandle, id: EnvironmentId, token: String, block: suspend () -> Unit) {
         createTestBusinessHttpClient(trustCertFile) { install(WebSockets) }.use { client ->
@@ -124,8 +127,8 @@ internal class ControlledAcpPeer(
             "session/new", "session/resume", "session/load" -> {
                 sessionOpens.send(request)
                 reply(request, buildJsonObject {
-                    if (request.method == "session/new") {
-                        put("sessionId", "external-$bridgeId")
+                    if (request.method == "session/new") put("sessionId", "external-$bridgeId")
+                    if (request.method == "session/new" || confirmConfigWrites) {
                         put("configOptions", buildJsonArray {
                             add(buildJsonObject {
                                 put("id", "fixture-option")
@@ -135,7 +138,24 @@ internal class ControlledAcpPeer(
                     }
                 })
             }
-            "session/close", "session/set_config_option" -> reply(request, buildJsonObject {})
+            "session/set_config_option" -> {
+                val id = request.params.getValue("configId")
+                if (!rejectedConfigWrite && id.jsonPrimitive.content == rejectConfigWriteOnce) {
+                    rejectedConfigWrite = true
+                    sendJson(bridgeId, buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", request.message.getValue("id"))
+                        put("error", buildJsonObject { put("code", -32000); put("message", "Prompt in progress") })
+                    })
+                } else {
+                    reply(request, buildJsonObject {
+                        if (confirmConfigWrites) put("configOptions", buildJsonArray {
+                            add(buildJsonObject { put("id", id); put("currentValue", request.params.getValue("value")) })
+                        })
+                    })
+                }
+            }
+            "session/close" -> reply(request, buildJsonObject {})
             "session/prompt", "session/cancel" -> requests.send(request)
             else -> error("Unexpected ACP method ${request.method}")
         }

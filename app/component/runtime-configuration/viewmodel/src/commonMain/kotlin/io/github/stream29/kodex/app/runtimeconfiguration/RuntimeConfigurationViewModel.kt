@@ -41,6 +41,7 @@ private class DefaultRuntimeConfigurationViewModel(
     override val state: StateFlow<RuntimeConfigurationState> = mutableState.asStateFlow()
     override val controls: StateFlow<List<RuntimeMenuControl>> = mutableControls.asStateFlow()
     private val waits = mutableSetOf<Job>()
+    private var applying = 0
     private val active: Boolean get() = owner.isActive && !mutableState.value.closed
 
     init {
@@ -53,12 +54,7 @@ private class DefaultRuntimeConfigurationViewModel(
                 dependencies.acpClients,
                 ::project,
             )
-                .collect { projected ->
-                    if (active) {
-                        mutableState.value = projected
-                        mutableControls.value = projectRuntimeMenuControls(projected)
-                    }
-                }
+                .collect { projected -> if (active) publish(projected) }
         }
         owner.invokeOnCompletion { close() }
         if (!owner.isActive) close()
@@ -76,11 +72,10 @@ private class DefaultRuntimeConfigurationViewModel(
                 dependencies.updateRequestUserInputMode(selection.mode)
                 RuntimeConfigurationResult.Applied
             }
-            is RuntimeMenuSelection.AcpOption -> submit {
-                dependencies.updateAcpConfigOption(selection.configId, selection.value)
-                RuntimeConfigurationResult.Applied
+            is RuntimeMenuSelection.AcpOption -> submit(configuration = true) {
+                dependencies.applyAcpConfigOption(selection.configId, selection.value)
             }
-            is RuntimeMenuSelection.AcpConfiguration -> submit {
+            is RuntimeMenuSelection.AcpConfiguration -> submit(configuration = true) {
                 dependencies.selectAcpConfiguration(selection.clientConfigId, selection.configOverrides)
             }
         }
@@ -91,7 +86,7 @@ private class DefaultRuntimeConfigurationViewModel(
         effort: ReasoningEffort,
         tier: ServiceTier,
     ): RuntimeConfigurationResult =
-        submit { dependencies.updateModelConfiguration(providerId, model, effort, tier) }
+        submit(configuration = true) { dependencies.updateModelConfiguration(providerId, model, effort, tier) }
 
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) {
         select(RuntimeMenuSelection.QuestionsMode(mode))
@@ -103,23 +98,42 @@ private class DefaultRuntimeConfigurationViewModel(
 
     // This scope is a child of the CALLER, not the observation owner. Tracking its job lets close
     // cancel only this local wait, without cancelling the caller's unrelated work or borrowed owner.
-    private suspend fun submit(action: suspend () -> RuntimeConfigurationResult): RuntimeConfigurationResult {
+    private fun publish(state: RuntimeConfigurationState) {
+        val projected = state.copy(
+            pendingConfigurationLabel = configurationPendingLabel(state.executionConfigurationQueued, applying > 0),
+        )
+        mutableState.value = projected
+        mutableControls.value = projectRuntimeMenuControls(projected)
+    }
+
+    private suspend fun submit(
+        configuration: Boolean = false,
+        action: suspend () -> RuntimeConfigurationResult,
+    ): RuntimeConfigurationResult {
         if (!active) return RuntimeConfigurationResult.Closed
         return coroutineScope {
             currentCoroutineContext().ensureActive()
             val wait = currentCoroutineContext().job
             waits += wait
+            if (configuration) {
+                applying++
+                publish(state.value)
+            }
             try {
                 if (active) action() else RuntimeConfigurationResult.Closed
             } finally {
                 waits -= wait
+                if (configuration) {
+                    applying--
+                    if (active) publish(state.value)
+                }
             }
         }
     }
 
     override fun close() {
         if (mutableState.value.closed) return
-        mutableState.value = mutableState.value.copy(closed = true)
+        mutableState.value = mutableState.value.copy(closed = true, pendingConfigurationLabel = null)
         mutableControls.value = emptyList()
         waits.toList().forEach { it.cancel() }
         owner.cancel()

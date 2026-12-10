@@ -62,6 +62,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Duration
@@ -80,21 +81,22 @@ public actual fun HistoryEventContent(
             is StableDeveloperMessage,
             is StableAgentMessage,
             is StableScheduleEvent,
-            is StableSubagentCompletedEvent,
                 ->
                 HistoryMessageContent(
                     this,
                     heading = { Header(it, TextStyle.Bold) },
                     body = { text, supporting -> DetailText(text, if (supporting) TextStyle.Dim else TextStyle.Normal) },
                     assistantBody = { renderer.AssistantText(it) },
+                    renderer = renderer,
                 )
-            is StableSubagentCreatedEvent -> if (prompt.isEmpty()) {
-                Header(notice, TextStyle.Bold)
-            } else {
-                renderer.SubagentSpawn(notice, this) {
-                    renderer.Text(prompt, TextStyle.Normal)
-                }
-            }
+            is StableSubagentCreatedEvent -> renderer.SubagentCard(
+                subagentCardTitle(childAgentId, childName, completed = false), false, prompt.takeIf(String::isNotBlank),
+                renderer.subagentNavigation(childAgentId, null),
+            )
+            is StableSubagentCompletedEvent -> renderer.SubagentCard(
+                subagentCardTitle(childAgentId, null, completed = true), true, null,
+                renderer.subagentNavigation(childAgentId, null),
+            )
             is StableTerminalExitedEvent -> renderer.TerminalExit(
                 summary = terminalExitSummary(),
                 status = if (exitCode == 0) "completed" else "failed",
@@ -144,20 +146,12 @@ public actual fun HistoryEventContent(
         }
 
         is PendingAcpToolCall -> ToolEvent(
-            summary = title.ifBlank { kind?.takeIf(String::isNotBlank) ?: "Running external tool" },
-            rawName = kind?.takeIf(String::isNotBlank),
-            status = status.ifBlank { "in_progress" },
+            summary = acpHistoryTitle(title, kind, summary, rawInput, locations).display(LocalHistoryCwd.current),
+            rawName = null,
+            status = acpHistoryStatus(status, summary, "in_progress"),
             expansionKey = toolCallId,
         ) {
-            summary?.takeIf(String::isNotBlank)?.let {
-                section("Summary") { DetailText(it) }
-            }
-            rawInput?.let {
-                section("Input") { JsonDetail("Input", it) }
-            }
-            rawOutput?.let {
-                section("Output") { JsonDetail("Output", it) }
-            }
+            acpDetails(rawInput, rawOutput, content, locations)
         }
 
         is PendingPatch -> renderer.PendingPatch(diff)
@@ -278,17 +272,28 @@ private fun ContextCompactionEvent(summary: String?) {
 
 @Composable
 private fun StableTurnAborted.renderTurnAborted() {
-    Header(historyTitle(), TextStyle.Dim)
-    message?.takeIf(String::isNotBlank)?.let { detail ->
-        if (reason == TurnAbortReason.Failed) {
-            LocalHistoryRenderer.current.RecordedError(detail, TextStyle.Dim)
-        } else {
-            DetailText(detail, TextStyle.Dim)
-        }
+    val renderer = LocalHistoryRenderer.current
+    val detail = historyDetail()
+    if (isHistoryAlert()) renderer.Alert(historyTitle()) { detail?.let { renderer.Text(it, TextStyle.Normal) } }
+    else {
+        Header(historyTitle(), TextStyle.Dim)
+        detail?.let { if (reason == TurnAbortReason.Failed) renderer.RecordedError(it, TextStyle.Dim) else DetailText(it, TextStyle.Dim) }
     }
 }
 
-internal fun StableTurnAborted.historyTitle(): String = when (reason) {
+private fun StableTurnAborted.isHistoryCancellation(): Boolean =
+    reason == TurnAbortReason.Cancelled || message?.trim()?.trimEnd('.')?.equals("Job was cancelled", ignoreCase = true) == true
+
+internal fun StableTurnAborted.isHistoryAlert(): Boolean = rawStopReason in setOf("max_tokens", "max_turn_requests", "refusal")
+
+internal fun StableTurnAborted.historyDetail(): String? = message?.takeIf { value ->
+    value.isNotBlank() && (!isHistoryCancellation() ||
+        !value.trim().trimEnd('.').equals("ACP turn cancelled", ignoreCase = true) &&
+        !value.trim().trimEnd('.').equals("Job was cancelled", ignoreCase = true) &&
+        !value.trim().trimEnd('.').equals("Turn cancelled", ignoreCase = true))
+}
+
+internal fun StableTurnAborted.historyTitle(): String = if (isHistoryCancellation()) "Turn cancelled" else when (reason) {
     TurnAbortReason.Cancelled -> "Turn cancelled"
     TurnAbortReason.Interrupted -> "Turn interrupted"
     TurnAbortReason.Failed -> "Turn failed"
@@ -356,22 +361,58 @@ private fun StableFallbackJsonTool.renderFallbackJsonTool() {
 @Composable
 private fun StableAcpToolCall.renderAcpToolCall() {
     ToolEvent(
-        summary = title.ifBlank { kind?.takeIf(String::isNotBlank) ?: "External tool" },
-        rawName = kind?.takeIf(String::isNotBlank),
-        status = status.ifBlank { "completed" },
+        summary = acpHistoryTitle(title, kind, summary, rawInput, locations).display(LocalHistoryCwd.current),
+        rawName = null,
+        status = acpHistoryStatus(status, summary, "completed"),
         expansionKey = toolCallId,
     ) {
-        summary?.takeIf(String::isNotBlank)?.let {
-            section("Summary") { DetailText(it) }
+        acpDetails(rawInput, rawOutput, content, locations)
+    }
+}
+
+@Composable
+private fun HistoryContentDetailsScope.acpDetails(
+    input: JsonElement?, output: JsonElement?, content: List<JsonElement>?, locations: List<JsonElement>?,
+) {
+    val renderer = LocalHistoryRenderer.current
+    input?.takeUnless { it == JsonNull || it is JsonObject && it.isEmpty() || it is JsonArray && it.isEmpty() }
+        ?.let { section("Input") { renderer.RecordedJson(it.acpRawDetail(), TextStyle.Normal) } }
+    output?.takeUnless { it == JsonNull || it is JsonObject && it.isEmpty() || it is JsonArray && it.isEmpty() }
+        ?.let { section("Output") { renderer.RecordedJson(it.acpRawDetail(), TextStyle.Normal) } }
+    if (!content.isNullOrEmpty()) section("Content") {
+        content.forEach { entry ->
+            val obj = entry as? JsonObject
+            when (obj?.stringOrNull("type")) {
+                "content" -> obj["content"]?.let { DetailText(it.historyPreview()) }
+                "text" -> obj.stringOrNull("text")?.let { DetailText(it) }
+                "terminal" -> obj.stringOrNull("terminalId")?.let { DetailText("Terminal: $it") }
+                    ?: DetailText(entry.historyPreview())
+                "diff" -> {
+                    obj.stringOrNull("path")?.let { DetailText(it, TextStyle.Bold) }
+                    obj.stringOrNull("oldText")?.let { DetailText("Before:\n$it") }
+                    obj.stringOrNull("newText")?.let { DetailText("After:\n$it") }
+                }
+                else -> DetailText(entry.historyPreview())
+            }
         }
-        rawInput?.let {
-            section("Input") { JsonDetail("Input", it) }
-        }
-        rawOutput?.let {
-            section("Output") { JsonDetail("Output", it) }
+    }
+    if (!locations.isNullOrEmpty()) section("Locations") {
+        locations.forEach { entry ->
+            val obj = entry as? JsonObject
+            DetailText(obj?.stringOrNull("path")?.let { path ->
+                path + obj.stringOrNull("line")?.let { ":$it" }.orEmpty()
+            } ?: entry.historyPreview())
         }
     }
 }
+
+private fun JsonElement.acpRawDetail(): String = when {
+    containsInlineMedia() -> historyPreview()
+    this is JsonPrimitive -> contentOrNull.orEmpty()
+    else -> PrettyAcpHistoryJson.encodeToString(JsonElement.serializer(), this)
+}
+
+private val PrettyAcpHistoryJson = Json { prettyPrint = true }
 
 @Composable
 private fun StableReadMedia.renderReadMedia() {

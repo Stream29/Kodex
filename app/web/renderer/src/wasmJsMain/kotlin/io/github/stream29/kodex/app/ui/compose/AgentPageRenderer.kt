@@ -22,6 +22,7 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.ui.UiEditorFocusHandle
 import io.github.stream29.kodex.cli.agent.*
@@ -44,12 +45,14 @@ internal fun rememberComposeAgentPageRenderer(
     onCancel: (() -> Unit)? = null,
     acpConfigOptions: List<AcpConfigOption> = emptyList(),
     executionUnavailable: ExecutionUnavailableReason? = null,
+    runtimeConfiguration: RuntimeConfigurationState? = null,
 ): AgentPageRenderer {
     val currentSyncState = rememberUpdatedState(workspaceSyncState)
     val currentTitle = rememberUpdatedState(sessionTitle)
     val currentCancel = rememberUpdatedState(onCancel)
     val currentAcpOptions = rememberUpdatedState(acpConfigOptions)
     val currentUnavailable = rememberUpdatedState(executionUnavailable)
+    val currentRuntimeConfiguration = rememberUpdatedState(runtimeConfiguration)
     val separator = rememberComposeAgentHistorySeparatorRenderer()
     return remember(historyState, onOpenHistoryContextMenu, onOpenStreamingHistoryContextMenu, separator, composerFocus) {
         ComposeAgentPageRenderer(
@@ -64,6 +67,7 @@ internal fun rememberComposeAgentPageRenderer(
             onCancel = currentCancel,
             acpConfigOptions = currentAcpOptions,
             executionUnavailable = currentUnavailable,
+            runtimeConfiguration = currentRuntimeConfiguration,
         )
     }
 }
@@ -95,6 +99,7 @@ private class ComposeAgentPageRenderer(
     private val onCancel: State<(() -> Unit)?>,
     private val acpConfigOptions: State<List<AcpConfigOption>>,
     private val executionUnavailable: State<ExecutionUnavailableReason?>,
+    private val runtimeConfiguration: State<RuntimeConfigurationState?>,
 ) : AgentPageRenderer {
     @Composable
     override fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit) {
@@ -107,6 +112,7 @@ private class ComposeAgentPageRenderer(
                     workspaceSyncState = workspaceSyncState.value,
                     acpConfigOptions = acpConfigOptions.value,
                     executionUnavailable = executionUnavailable.value,
+                    runtimeConfiguration = runtimeConfiguration.value,
                 )
             },
         ) {

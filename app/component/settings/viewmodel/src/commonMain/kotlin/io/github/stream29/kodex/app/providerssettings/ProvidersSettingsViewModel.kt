@@ -702,7 +702,7 @@ private class DefaultProvidersSettingsViewModel(
         if (currentDetails?.probing == true) return
         if (currentDetails != null) {
             mutableState.value = mutableState.value.copy(
-                dialog = currentDetails.copy(probing = true, probeError = null),
+                dialog = currentDetails.copy(probing = true, probeError = null, probedOptionNames = null),
             )
         }
         scope.launch {
@@ -714,8 +714,9 @@ private class DefaultProvidersSettingsViewModel(
                     mutableState.value.environments,
                 )
                 val dlg = mutableState.value.dialog
-                val nextDialog = if (dlg is ProvidersSettingsDialog.AcpClientDetails && dlg.clientId == clientId) {
-                    dlg.copy(probing = false, probeError = null)
+                val nextDialog = if (dlg is ProvidersSettingsDialog.AcpClientDetails && dlg.token == currentDetails?.token) {
+                    dlg.copy(probing = false, probeError = null,
+                        probedOptionNames = probed.cachedConfigOptions.map { it.name.ifBlank { it.id } })
                 } else {
                     dlg
                 }
@@ -727,9 +728,9 @@ private class DefaultProvidersSettingsViewModel(
                 throw cancelled
             } catch (failure: Throwable) {
                 if (active) {
-                    val message = failure.message?.takeIf(String::isNotBlank) ?: "Could not probe ACP options."
+                    val message = "Could not probe ACP options. Check the client command and environment, then try again."
                     val dlg = mutableState.value.dialog
-                    val nextDialog = if (dlg is ProvidersSettingsDialog.AcpClientDetails && dlg.clientId == clientId) {
+                    val nextDialog = if (dlg is ProvidersSettingsDialog.AcpClientDetails && dlg.token == currentDetails?.token) {
                         dlg.copy(probing = false, probeError = message)
                     } else {
                         dlg

@@ -15,6 +15,7 @@ import io.github.stream29.kodex.app.providerssettings.ProviderModelRefreshState
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDialog
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.displayValue
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -103,8 +104,8 @@ public actual fun ProvidersSettingsPage(
                     key(client.id) {
                         renderer.Entry(
                             label = client.name,
-                            supportingText = client.supportingSummary(),
-                            trailingText = if (client.online) "Online" else "Offline",
+                            supportingText = if (client.args.any(::isHighPrivilegeFlag)) "⚠ Elevated permissions" else null,
+                            trailingText = client.environmentConnectivityLabel(),
                             enabled = true,
                         ) {
                             viewModel.openAcpClientDetails(client.id)
@@ -583,17 +584,28 @@ private fun AcpClientDetailsModal(
     val dismiss = { viewModel.dismissDialog(dialog.token) }
     val envLabel = client.environmentName.ifBlank { client.environmentId }
     val argsText = client.args.joinToString(" ").ifEmpty { "None" }
-    val defaultsText = client.defaults.entries.joinToString(", ") { (k, v) -> "$k: $v" }.ifEmpty { "None" }
+    val optionsById = client.cachedConfigOptions.associateBy { it.id }
+    val defaultsText = client.defaults.entries.joinToString(", ") { (id, value) ->
+        val option = optionsById[id]
+        "${option?.name?.ifBlank { id } ?: id}: ${option?.displayValue(value) ?: value}"
+    }.ifEmpty { "None" }
+    val cachedText = client.cachedConfigOptions.joinToString(", ") { option ->
+        "${option.name.ifBlank { option.id }}: ${option.displayValue(option.currentValue)}"
+    }.ifEmpty { "None" }
 
     frame("ACP client details", dismiss) {
         UiColumn {
             UiText("Name: ${client.name}", UiTextRole.Supporting)
             UiText("Environment: $envLabel", UiTextRole.Supporting)
-            UiText("Status: ${if (client.online) "Online" else "Offline"}", UiTextRole.Supporting)
+            UiText(client.environmentConnectivityLabel(), UiTextRole.Supporting)
             UiText("Command: ${client.command}", UiTextRole.Supporting)
             UiText("Arguments: $argsText", UiTextRole.Supporting)
+            AcpPrivilegeWarning(client.args)
             UiText("Defaults: $defaultsText", UiTextRole.Supporting)
-            UiText("Cached options: ${client.cachedConfigOptions.size}", UiTextRole.Supporting)
+            UiText("Cached options: $cachedText", UiTextRole.Supporting)
+            dialog.probedOptionNames?.let { names ->
+                UiText("Probed: ${names.joinToString(", ").ifEmpty { "no options advertised" }}", UiTextRole.Supporting)
+            }
             dialog.probeError?.let { UiText(it, UiTextRole.Error) }
             UiActions {
                 UiAction(
@@ -684,6 +696,7 @@ private fun AcpClientEditorModal(
                 UiText("Command: ${draft.command}", UiTextRole.Supporting)
                 UiText("Arguments: ${draft.argsText.ifBlank { "None" }}", UiTextRole.Supporting)
             }
+            AcpPrivilegeWarning(draft.argsText.split(Regex("\\s+")))
 
             UiText("Default options (optional)", UiTextRole.Title)
             val cachedIds = draft.cachedConfigOptions.map { it.id }.toSet()
@@ -792,13 +805,18 @@ private fun ProviderSummary.supportingSummary(testState: ProviderConnectionTestS
     return listOfNotNull(head, caps, detail, testNote).joinToString(" | ")
 }
 
-private fun AcpClientConfig.supportingSummary(): String {
-    val envLabel = environmentName.ifBlank { environmentId }
-    val cmdLine = (listOf(command) + args).joinToString(" ").trim()
-    val optionsText = if (cachedConfigOptions.size == 1) "1 option" else "${cachedConfigOptions.size} options"
-    val defaultsPart = if (defaults.isEmpty()) null
-    else "defaults: " + defaults.entries.joinToString(", ") { (k, v) -> "$k=$v" }
-    return listOfNotNull("$cmdLine on $envLabel", optionsText, defaultsPart).joinToString(" | ")
+private fun AcpClientConfig.environmentConnectivityLabel(): String =
+    if (online) "Environment online" else "Environment offline"
+
+private fun isHighPrivilegeFlag(argument: String): Boolean = when (argument.substringBefore('=')) {
+    "--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox", "--allow-all-tools" -> true
+    else -> false
+}
+
+@Composable
+private fun AcpPrivilegeWarning(args: List<String>) {
+    val flags = args.filter(::isHighPrivilegeFlag).distinct()
+    if (flags.isNotEmpty()) UiText("⚠ Elevated permissions: ${flags.joinToString(", ")}", UiTextRole.Error)
 }
 
 private fun ProviderCompactionStrategy.toKind(): CompactionStrategyKind = when (this) {

@@ -159,6 +159,9 @@ public class HistoryScrollEffect(
  * menus capture the displayed generation plus storage index and validate [contains] before acting.
  */
 public interface AgentHistoryViewModel : AutoCloseable {
+    /** Live disclosure intent, scoped to one history generation. */
+    public val pendingAcpExpansion: StateFlow<Set<String>>? get() = null
+    public fun setPendingAcpExpanded(generation: Long, toolCallId: String, expanded: Boolean): Unit {}
     /** Atomically published materialized history items. */
     public val historyItems: StateFlow<HistoryItemWindow>
 

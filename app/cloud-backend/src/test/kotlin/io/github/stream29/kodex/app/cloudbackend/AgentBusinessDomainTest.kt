@@ -403,6 +403,34 @@ private suspend fun KodexAgentState.appendUserMessage(content: List<ContentItem>
 }
 
 val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("message authors come from the verified CLI invocation, not the steer payload") {
+        withRealAgentHttp { f ->
+            val caller = f.root()
+            val target = f.root()
+            val sourceSettings = f.repo.openSessions.value.getValue(caller).runtime
+            val source = sourceSettings.storage.getSettingsAt(sourceSettings.latestIndex.value)
+            sourceSettings.updateSettings(source.copy(name = "Verified source"))
+            val lease = f.turns.actual.startTurn(target, "hold-messages")
+            try {
+                val forged = StableUserMessage(listOf(ContentItem.InputText("hello")), AgentId(9999), "Spoofed")
+                f.business(f.cli(caller)) { api ->
+                    val epoch = api.getCacheNonce(target)
+                    assertEquals(ControlAdmission.Accepted, api.submitControl(target, TurnControl.Steer("cli-author", epoch, listOf(forged))))
+                    api.submit(target, forged.content)
+                }
+                f.business { api ->
+                    val epoch = api.getCacheNonce(target)
+                    assertEquals(ControlAdmission.Accepted, api.submitControl(target, TurnControl.Steer("operator-author", epoch, listOf(forged))))
+                    val received = api.getPendingSteer(target).filterIsInstance<StableUserMessage>()
+                    assertEquals(listOf(caller, caller, null), received.map { it.authorAgentId })
+                    assertEquals(listOf("Verified source", "Verified source", null), received.map { it.authorName })
+                }
+            } finally {
+                f.turns.actual.finishTurn(target, lease.turnId, force = true)
+            }
+        }
+    }
+
     test("canonical registrations deny unauthenticated and EnvironmentAgent; A12-A14 absent") {
         withRealAgentHttp { f ->
             val peer = f.root()

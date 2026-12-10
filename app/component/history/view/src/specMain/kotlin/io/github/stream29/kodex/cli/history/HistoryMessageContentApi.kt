@@ -1,10 +1,24 @@
 package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
+
+public const val EmptyUserHistoryMessage: String = "[Empty user message]"
+public expect fun StableUserMessage.subagentHistoryTitle(): String?
+public expect fun subagentCardTitle(child: AgentId, name: String?, completed: Boolean): String
+
+/** Load the sparse Index creation row if it is older than the current Index window. */
+@Composable
+public expect fun rememberSubagentHistoryNavigation(
+    owner: HistoryIndexViewModel, child: AgentId, creationIndex: Int?,
+    enter: (index: Int, generation: Long, revision: Long) -> Unit,
+): (() -> Unit)?
 
 /**
  * Shared message composition from its real typed event, without a flattened history cache.
@@ -19,4 +33,7 @@ public expect fun HistoryMessageContent(
         UiProse(text, if (supporting) UiTextRole.Supporting else UiTextRole.Body)
     },
     assistantBody: @Composable (String) -> Unit = { text -> body(text, false) },
+    renderer: HistoryContentRenderer? = null,
+    creationIndex: Int? = null,
+    childName: String? = null,
 ): Unit

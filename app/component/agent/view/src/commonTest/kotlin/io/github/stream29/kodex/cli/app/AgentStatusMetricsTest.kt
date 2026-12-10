@@ -39,10 +39,19 @@ val agentStatusMetricsTest by testSuite {
     test("true zero remains distinct from missing measurements") {
         assertEquals("0tps", AgentStatusMetrics(null, null, ResponseTpsSample(0, 1)).fullLabel())
         assertEquals("20tps", AgentStatusMetrics(null, null, sample).fullLabel())
-        assertEquals("0t", AgentStatusMetrics(0, null, null).fullLabel())
+        assertEquals("", AgentStatusMetrics(0, null, null).fullLabel())
+        assertEquals("0t/1000t(0%)", AgentStatusMetrics(0, 1_000, null).fullLabel())
         assertNull(agentPageStatusMetrics(null, OpenAiModelId("none"), emptyList(), null))
         assertFailsWith<IllegalArgumentException> { ResponseTpsSample(-1, 1) }
         assertFailsWith<IllegalArgumentException> { ResponseTpsSample(1, 0) }
+    }
+
+    test("compact token labels use k and M without changing throughput") {
+        val metrics = AgentStatusMetrics(315_000, 1_050_000, sample)
+        assertEquals("315k/1.05M(30%) 20tps", metrics.label(AgentStatusMetricsFormat.CompactK))
+        assertEquals("999k", formatCompactTokenCount(999_499))
+        assertEquals("1M", formatCompactTokenCount(999_500))
+        assertEquals("2.5M", formatCompactTokenCount(2_500_000))
     }
 
     test("switching models uses the effective window and retains the same response sample") {

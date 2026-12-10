@@ -1,9 +1,12 @@
 package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+
+public val LocalHistoryCwd: androidx.compose.runtime.ProvidableCompositionLocal<String?> = staticCompositionLocalOf { null }
 
 /** Declares lazy rows, not composed/flattened content. Keys and reuse classes are opaque renderer tokens. */
 public interface HistoryListScope {

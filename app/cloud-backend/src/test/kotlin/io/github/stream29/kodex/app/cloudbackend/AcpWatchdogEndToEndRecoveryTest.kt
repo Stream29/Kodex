@@ -302,6 +302,13 @@ private class EndToEndAcpTransport(
                     }.toString(),
                 )
             }
+            "session/set_config_option" -> incoming.send(
+                buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("result", AcpContractJson.parseToJsonElement("""{"configOptions":[]}"""))
+                }.toString(),
+            )
             "session/prompt" -> {
                 val params = message.getValue("params").jsonObject
                 val sid = params.getValue("sessionId").jsonPrimitive.content

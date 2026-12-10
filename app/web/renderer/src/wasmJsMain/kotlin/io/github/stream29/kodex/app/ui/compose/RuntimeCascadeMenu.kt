@@ -347,10 +347,12 @@ private fun CascadeSurface(
                             } else {
                                 Spacer(Modifier.width(16.dp))
                             }
-                            Text(
-                                entry.label, modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.labelLarge, color = textColor,
-                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(entry.label, style = MaterialTheme.typography.labelLarge, color = textColor)
+                                entry.supportingText?.takeIf(String::isNotBlank)?.let {
+                                    Text(it, style = MaterialTheme.typography.bodySmall, color = textColor.copy(alpha = 0.75f))
+                                }
+                            }
                             if (entry is RuntimeMenuEntry.Branch) {
                                 Text(
                                     if (entry.key == expandedKey) "▸" else "›",

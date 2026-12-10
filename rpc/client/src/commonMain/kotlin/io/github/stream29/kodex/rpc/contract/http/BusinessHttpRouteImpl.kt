@@ -35,10 +35,15 @@ private fun urlFields(
             BusinessToken.ULong -> JsonPrimitive(BusinessDecimal.ulongOrNull(raw)?.toString() ?: invalidUrl())
             BusinessToken.Boolean -> JsonPrimitive(raw.toBooleanStrictOrNull() ?: invalidUrl())
             BusinessToken.Opaque128 -> JsonPrimitive(raw.takeIf(::isBusinessOpaqueReference) ?: invalidUrl())
+            BusinessToken.ControlCommandId -> JsonPrimitive(
+                raw.takeIf { isBusinessOpaqueReference(it) || ControlCommandUuid.matches(it) } ?: invalidUrl(),
+            )
         }
         field.name to scalar
     }
 }
+
+private val ControlCommandUuid = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 public actual fun <P> BusinessUrl<P>.encode(parameters: P): BusinessUrlValues {
     if (path.isEmpty() && query.isEmpty()) return BusinessUrlValues(emptyMap(), emptyMap())
