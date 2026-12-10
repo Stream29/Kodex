@@ -1,8 +1,11 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
+import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ProviderHost
+import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
+import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
@@ -15,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
@@ -25,11 +29,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -37,14 +45,15 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.FailedResponse
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.ResponseError
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
@@ -54,10 +63,8 @@ import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.job
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -72,6 +79,7 @@ private val sourceConfig = AgentProviderConfig.Responses(
 )
 private val sourceRunner = AgentRunnerSettings.Responses(sourceConfig)
 private val sourceSettings = testResponsesSettings(runner = sourceRunner).copy(
+    threadId = "fixture-thread",
     windowNumber = 7,
     windowId = "original",
     previousWindowId = "previous",
@@ -112,9 +120,8 @@ private val native = StableContextCompaction(encryptedContent = "checkpoint-ciph
 private val summary = StableSummaryCompaction("legacy readable summary", retainedItems = listOf(user))
 
 val switchLlmTest by testSuite {
-    val scope = { testSuiteCoroutineScope }
     test("reasoning and tier changes on the same model retain the cursor and original history") {
-        scope().withSwitchFixture(before = listOf(user, reasoning, tool, assistant), cursor = responsesCursor) {
+        withSwitchFixture(before = listOf(user, reasoning, tool, assistant), cursor = responsesCursor) {
             val config = sourceConfig.copy(reasoningEffort = ReasoningEffort.XHigh, serviceTier = ServiceTier.Fast)
             val switched = apply(config)
             assertTrue(switched.continuationReused)
@@ -122,12 +129,14 @@ val switchLlmTest by testSuite {
             assertEquals(responsesCursor, activeCursor())
             assertEquals(sourceRunner.copy(providerConfig = config), settings().runner)
             assertOriginalWindow()
-            assertEquals(RequestFinish.Finish, state.requestResponseApi())
+            val followup = StableUserMessage(listOf(ContentItem.InputText("only send the new input")))
+            assertEquals(RequestFinish.Finish, sample(followup))
             val request = requests.single()
             assertEquals("resp-original", request.previousResponseId)
             assertEquals(ReasoningEffort.XHigh, request.reasoning.effort)
             assertEquals(ServiceTier.Fast, request.serviceTier)
-            assertHistory(request, listOf(user, reasoning, tool, assistant))
+            assertEquals(followup.toResponseHistoryItems(), request.input)
+            assertCacheIdentity(request)
         }
     }
 
@@ -139,17 +148,18 @@ val switchLlmTest by testSuite {
             for ((checkpointLabel, checkpoint) in listOf("no" to null, "native" to native, "legacy summary" to summary)) {
                 test("$label switch with cursor=$hasCursor and $checkpointLabel checkpoint replays the original window") {
                     val window = listOf(checkpoint ?: user, reasoning, tool, assistant)
-                    scope().withSwitchFixture(before = window, cursor = responsesCursor.takeIf { hasCursor }) {
+                    withSwitchFixture(before = window, cursor = responsesCursor.takeIf { hasCursor }) {
                         val switched = apply(target)
                         assertFalse(switched.continuationReused)
                         assertSwitchBatch(switched, invalidated = hasCursor)
                         assertEquals(AgentRunnerSettings.Responses(target), settings().runner)
                         assertOriginalWindow()
-                        assertEquals(RequestFinish.Finish, state.requestResponseApi())
+                        assertEquals(RequestFinish.Finish, sample())
                         val request = requests.single()
                         assertEquals(target.model, request.model)
                         assertNull(request.previousResponseId)
                         assertHistory(request, window)
+                        assertCacheIdentity(request)
                     }
                 }
             }
@@ -158,7 +168,7 @@ val switchLlmTest by testSuite {
 
     for (hasCursor in listOf(false, true)) {
         test("Responses to ACP atomically switches with cursor=$hasCursor") {
-            scope().withSwitchFixture(before = listOf(native, assistant), cursor = responsesCursor.takeIf { hasCursor }) {
+            withSwitchFixture(before = listOf(native, assistant), cursor = responsesCursor.takeIf { hasCursor }) {
                 assertSwitchBatch(apply(acp), invalidated = hasCursor)
                 assertNull(activeCursor())
                 assertEquals(acpSettings.runner, settings().runner)
@@ -166,7 +176,7 @@ val switchLlmTest by testSuite {
             }
         }
         test("ACP to Responses atomically switches with cursor=$hasCursor") {
-            scope().withSwitchFixture(initial = acpSettings, before = listOf(user, assistant), cursor = acpCursor.takeIf { hasCursor }) {
+            withSwitchFixture(initial = acpSettings, before = listOf(user, assistant), cursor = acpCursor.takeIf { hasCursor }) {
                 assertSwitchBatch(apply(sourceConfig), invalidated = hasCursor)
                 assertNull(activeCursor())
                 assertEquals(sourceRunner, settings().runner)
@@ -174,7 +184,7 @@ val switchLlmTest by testSuite {
             }
         }
         test("different ACP client atomically switches with cursor=$hasCursor") {
-            scope().withSwitchFixture(initial = acpSettings, before = listOf(user, assistant), cursor = acpCursor.takeIf { hasCursor }) {
+            withSwitchFixture(initial = acpSettings, before = listOf(user, assistant), cursor = acpCursor.takeIf { hasCursor }) {
                 val target = AgentProviderConfig.Acp("other-acp")
                 assertSwitchBatch(apply(target), invalidated = hasCursor)
                 assertNull(activeCursor())
@@ -183,7 +193,7 @@ val switchLlmTest by testSuite {
             }
         }
         test("different cwd atomically switches with cursor=$hasCursor") {
-            scope().withSwitchFixture(before = listOf(user, assistant), cursor = responsesCursor.takeIf { hasCursor }) {
+            withSwitchFixture(before = listOf(user, assistant), cursor = responsesCursor.takeIf { hasCursor }) {
                 val cwd = sourceSettings.cwd.copy(path = "/different")
                 assertSwitchBatch(apply(sourceConfig, cwd), invalidated = hasCursor)
                 assertNull(activeCursor())
@@ -195,29 +205,29 @@ val switchLlmTest by testSuite {
 
     for (revert in listOf(false, true)) {
         test("an old cursor cannot be reused after ${if (revert) "revert" else "explicit invalidation"}") {
-            scope().withSwitchFixture(before = listOf(user, assistant), cursor = responsesCursor) {
-                val before = storage.currentFrontier()
-                state.modify {
-                    if (revert) {
-                        it.commit(listOf(StableContinuationInvalid("to be reverted")))
-                        it.revert(before.latestIndex + 1)
-                    } else {
-                        it.commit(listOf(StableContinuationInvalid("test")))
-                    }
+            withSwitchFixture(before = listOf(user, assistant), cursor = responsesCursor) {
+                val before = storage.currentMainTrackFrontier()
+                append(StableContinuationInvalid("test"))
+                if (revert) {
+                    storage.revertTo(before.revertClock, before.turnClock, before.mainTrackIndex)
+                    assertTrue(storage.currentHead().revertClock.value > before.revertClock.value)
+                    host.acquire()
                 }
-                if (revert) assertTrue(storage.currentFrontier().epoch > before.epoch)
                 val index = storage.latestIndex()
                 val switched = apply(sourceConfig)
                 assertFalse(switched.continuationReused)
                 assertNull(activeCursor())
                 assertEquals(index, switched.commitIndex)
+                assertEquals(RequestFinish.Finish, sample())
+                assertNull(requests.single().previousResponseId)
+                assertHistory(requests.single(), listOf(user, assistant))
             }
         }
     }
 
     test("same settings still commit if their active cursor is incompatible") {
         val incompatible = responsesCursor.copy(model = OpenAiModelId("different-model"))
-        scope().withSwitchFixture(before = listOf(user, assistant), cursor = incompatible) {
+        withSwitchFixture(before = listOf(user, assistant), cursor = incompatible) {
             val index = storage.latestIndex()
             val original = settings()
             val switched = apply(sourceConfig)
@@ -229,17 +239,17 @@ val switchLlmTest by testSuite {
     }
 
     test("unchanged settings with a reusable cursor do not create a new index") {
-        scope().withSwitchFixture(before = listOf(user, assistant), cursor = responsesCursor) {
-            val before = storage.currentFrontier()
+        withSwitchFixture(before = listOf(user, assistant), cursor = responsesCursor) {
+            val before = storage.currentMainTrackFrontier()
             val switched = apply(sourceConfig)
             assertTrue(switched.continuationReused)
-            assertEquals(before.latestIndex, switched.commitIndex)
-            assertEquals(before, storage.currentFrontier())
+            assertEquals(before.mainTrackIndex, switched.commitIndex)
+            assertEquals(before, storage.currentMainTrackFrontier())
         }
     }
 
     test("switch succeeds while retaining an unanswered ask snapshot") {
-        scope().withSwitchFixture(before = listOf(user, assistant), cursor = responsesCursor) {
+        withSwitchFixture(before = listOf(user, assistant), cursor = responsesCursor) {
             val ask = state.createAskUser(
                 RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "confirm", header = "Confirm", question = "Proceed?"))),
             )
@@ -254,22 +264,32 @@ val switchLlmTest by testSuite {
     }
 
     test("rejects an opaque checkpoint for a different upstream without changing the frontier") {
-        scope().withSwitchFixture(before = listOf(native, reasoning, assistant)) {
+        withSwitchFixture(before = listOf(native, reasoning, assistant)) {
             assertRejected(sourceConfig.copy(providerId = "other-upstream"), SwitchReplayFailure.UnreadableNativeCheckpoint)
+        }
+    }
+
+    test("rejects a blank native checkpoint even on the same upstream") {
+        withSwitchFixture(before = listOf(native.copy(encryptedContent = " "), assistant)) {
+            assertRejected(sourceConfig.copy(model = OpenAiModelId("other")), SwitchReplayFailure.UnreadableNativeCheckpoint)
         }
     }
 
     test("rejects an over-budget projected window without changing the frontier") {
         val oversized = StableUserMessage(listOf(ContentItem.InputText("large history ".repeat(9_000))))
-        scope().withSwitchFixture(before = listOf(oversized), targetBudget = 10_000L) {
+        withSwitchFixture(before = listOf(oversized), targetBudget = 10_000L) {
             assertRejected(sourceConfig.copy(model = OpenAiModelId("small")), SwitchReplayFailure.ContextBudgetExceeded)
         }
     }
 
-    test("checks required prefix and instructions even when the durable text alone fits") {
-        scope().withSwitchFixture(
-            initial = sourceSettings.copy(instructions = "instructions ".repeat(10_000)),
+    test("checks required prefix and instructions together even when the durable text alone fits") {
+        withSwitchFixture(
+            initial = sourceSettings.copy(instructions = "i".repeat(24_000)),
             before = listOf(user, assistant),
+            replayPrefix = listOf(ResponseItem.Message(
+                role = MessageRole.Developer,
+                content = listOf(ContentItem.InputText("p".repeat(24_000))),
+            )),
             targetBudget = 10_000L,
         ) {
             assertRejected(sourceConfig.copy(model = OpenAiModelId("small")), SwitchReplayFailure.ContextBudgetExceeded)
@@ -277,7 +297,7 @@ val switchLlmTest by testSuite {
     }
 
     test("only the same ACP binding retains its cursor without replay preflight") {
-        scope().withSwitchFixture(initial = acpSettings, before = listOf(user, assistant), cursor = acpCursor) {
+        withSwitchFixture(initial = acpSettings, before = listOf(user, assistant), cursor = acpCursor) {
             val target = acp.copy(configOverrides = mapOf("model" to "new"))
             val sameBinding = apply(target)
             assertTrue(sameBinding.continuationReused)
@@ -295,33 +315,56 @@ val switchLlmTest by testSuite {
         val acpTool = StableAcpToolCall("private-id", "External lookup", summary = "Readable result", rawOutput = JsonPrimitive("private-raw"))
         val acpThought = StableReasoning(ResponseItem.Reasoning(encryptedContent = null))
         val readable = listOf(plan, acpTool, tool, assistant)
-        scope().withSwitchFixture(before = listOf(native, reasoning, assistant)) {
+        withSwitchFixture(before = listOf(native, reasoning, assistant)) {
             apply(acp)
-            state.modify {
-                (listOf(acpThought) + readable).forEach { storage.commit(listOf(it)) }
-            }
+            (listOf(acpThought) + readable).forEach { append(it) }
             val mixedWindow = storage.activeMessageWindowAt(storage.latestIndex())
             val target = sourceConfig.copy(providerId = "alias")
             assertFalse(apply(target).continuationReused)
             assertEquals(mixedWindow, storage.activeMessageWindowAt(storage.latestIndex()))
             assertEquals(sourceSettings.windowNumber, settings().windowNumber)
-            assertEquals(RequestFinish.Finish, state.requestResponseApi())
+            assertEquals(RequestFinish.Finish, sample())
             val request = requests.single()
             assertHistory(request, listOf(native, reasoning, assistant) + readable)
             assertFalse(request.input.toString().contains("private-"))
         }
     }
+
+    test("missing remote response replays the full checkpoint window without recording a retry") {
+        val window = listOf(native, assistant)
+        val followup = StableUserMessage(listOf(ContentItem.InputText("Continue after the lost cursor")))
+        withSwitchFixture(before = window, cursor = responsesCursor, rejectContinuation = true) {
+            append(StableRetry(1, "old observation"), StableError("old error"))
+            val before = storage.latestIndex()
+            assertEquals(RequestFinish.Finish, sample(followup))
+            assertEquals(2, requests.size)
+            val (incremental, replay) = requests
+            assertEquals("resp-original", incremental.previousResponseId)
+            assertEquals(followup.toResponseHistoryItems(), incremental.input)
+            assertNull(replay.previousResponseId)
+            assertHistory(replay, window + followup)
+            assertCacheIdentity(incremental)
+            assertCacheIdentity(replay)
+            assertTrue(storage.getCommitsIn((before + 1)..storage.latestIndex(), setOf(
+                AgentCommitType.Retry, AgentCommitType.Error,
+            )).isEmpty())
+            assertEquals(window + followup, storage.activeMessageWindowAt(storage.latestIndex()))
+        }
+    }
 }
 
 private class SwitchFixture(
-    val state: io.github.stream29.kodex.agentstate.contract.KodexAgentState,
+    val state: KodexAgentState,
     val storage: InMemoryKodexAgentStorage,
+    val host: ProjectionTestHost,
+    private val provider: ResponsesLlmProvider,
     val requests: List<ResponsesApiRequest>,
+    private val replayPrefix: List<ResponseItem.HistoryItem>,
     private val initial: KodexAgentSettings,
     private val originalWindow: List<AgentCommit>,
     private val initialIndex: Int,
 ) {
-    private val codec get() = (state as AgentLlmProvider).switchCodec
+    private val codec get() = provider.switchCodec
     private var beforeSwitchIndex = initialIndex
 
     suspend fun settings(): KodexAgentSettings = storage.getSettingsAt(storage.latestIndex())
@@ -337,8 +380,23 @@ private class SwitchFixture(
     }
 
     suspend fun activeCursor(): ContinuationCursor? {
-        val frontier = storage.currentFrontier()
-        return storage.latestActiveContinuation(frontier.epoch, frontier.latestIndex)?.cursor
+        val frontier = storage.currentMainTrackFrontier()
+        return storage.latestActiveContinuation(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor
+    }
+
+    suspend fun append(vararg commits: AgentCommit): Int = host.commit(host.currentFrontier(), commits.toList())
+
+    suspend fun sample(vararg inputs: AgentCommit.Steerable): RequestFinish {
+        val before = host.currentFrontier().mainTrackIndex
+        state.consumeSteer(inputs.toList())
+        return provider.requestLlm(host, ProviderTurn(inputs.toList(), before)) { replayPrefix }
+    }
+
+    fun assertCacheIdentity(request: ResponsesApiRequest) {
+        val metadata = requireNotNull(request.clientMetadata)
+        assertEquals(initial.threadId, request.promptCacheKey)
+        assertEquals(initial.threadId, metadata.threadId)
+        assertEquals("${initial.threadId}:${initial.windowNumber}", metadata.windowId)
     }
 
     suspend fun assertSwitchBatch(result: SwitchLlmResult.Applied, invalidated: Boolean) {
@@ -356,6 +414,7 @@ private class SwitchFixture(
 
     suspend fun assertOriginalWindow() {
         val current = settings()
+        assertEquals(initial.threadId, current.threadId)
         assertEquals(initial.windowNumber, current.windowNumber)
         assertEquals(initial.windowId, current.windowId)
         assertEquals(initial.previousWindowId, current.previousWindowId)
@@ -364,49 +423,55 @@ private class SwitchFixture(
     }
 
     suspend fun assertRejected(target: AgentProviderConfig.Responses, failure: SwitchReplayFailure) {
-        val before = storage.currentFrontier()
+        val before = storage.currentMainTrackFrontier()
         val rejection = assertIs<SwitchLlmResult.Rejected>(state.switchLlm(SwitchLlmRequest(initial.cwd, target), codec))
         assertEquals(SwitchLlmRejection.MigrationFailed, rejection.reason)
         assertEquals(failure, rejection.replayFailure)
         assertTrue(rejection.detail?.isNotBlank() == true)
-        assertEquals(before, storage.currentFrontier())
+        assertEquals(before, storage.currentMainTrackFrontier())
         assertEquals(initial, settings())
         assertOriginalWindow()
         assertTrue(requests.isEmpty())
     }
 }
 
-private suspend fun CoroutineScope.withSwitchFixture(
+private suspend fun withSwitchFixture(
     initial: KodexAgentSettings = sourceSettings,
     before: List<AgentCommit>,
     cursor: ContinuationCursor? = null,
     targetBudget: Long = 128_000L,
+    rejectContinuation: Boolean = false,
+    replayPrefix: List<ResponseItem.HistoryItem> = emptyList(),
     block: suspend SwitchFixture.() -> Unit,
 ) {
     val storage = InMemoryKodexAgentStorage(initial)
+    val host = ProjectionTestHost(storage)
+    host.acquire()
     val seeded = storage.getSettingsAt(0).copy(
+        threadId = initial.threadId,
         windowNumber = initial.windowNumber,
         windowId = initial.windowId,
         previousWindowId = initial.previousWindowId,
     )
-    storage.commit(listOf(seeded))
-    before.forEach { storage.commit(listOf(it)) }
-    if (cursor != null) storage.commit(listOf(StableContinuation(cursor, storage.cacheNonce())))
+    host.commit(host.currentFrontier(), listOf(seeded))
+    before.forEach { host.commit(host.currentFrontier(), listOf(it)) }
+    if (cursor != null) host.commit(host.currentFrontier(), listOf(StableContinuation(cursor, storage.cacheNonce())))
     val originalIndex = storage.latestIndex()
     val requests = mutableListOf<ResponsesApiRequest>()
-    val client = mockOpenAiClient {
+    mockOpenAiClient {
         createResponse { request ->
             requests += request
-            flowOf(ResponsesStreamEvent.Completed(Response(id = "next", endTurn = true)))
+            if (rejectContinuation && request.previousResponseId != null) {
+                flowOf(ResponsesStreamEvent.Failed(FailedResponse(
+                    error = ResponseError(code = "previous_response_not_found", message = "Cursor not found"),
+                )))
+            } else {
+                flowOf(ResponsesStreamEvent.Completed(Response(id = "next", endTurn = true)))
+            }
         }
-    }
-    val turns = InMemoryTurnStore()
-    try {
-        val state = KodexAgentState(
+    }.use { client ->
+        val provider = ResponsesLlmProvider(
             client = client,
-            storage = storage,
-            contextSettings = TestAgentContextSettings,
-            turnStore = turns,
             providerResolver = { id ->
                 check(id != "offline-acp") { "Do not contact the source ACP" }
                 ProviderExecutionTarget(
@@ -415,19 +480,54 @@ private suspend fun CoroutineScope.withSwitchFixture(
                     ResponsesCompactionMode.Disabled,
                 )
             },
-            modelResolver = { _, model -> ModelInfo(model, "test", contextWindow = targetBudget) },
+            contextBudgetTokens = { targetBudget },
+            replayPrefix = { replayPrefix },
         )
-        try {
-            SwitchFixture(state, storage, requests, seeded, storage.activeMessageWindowAt(originalIndex), originalIndex).block()
-        } finally {
-            state.coroutineContext.job.cancelAndJoin()
-        }
-    } finally {
-        turns.close()
+        val state = KodexAgentState(storage, { id, answer -> storage.answerAskUser(id, answer) }, AgentStateExecution(provider, host))
+        val window = storage.activeMessageWindowAt(originalIndex)
+        SwitchFixture(state, storage, host, provider, requests, replayPrefix, seeded, window, originalIndex).block()
     }
 }
 
 private fun assertHistory(request: ResponsesApiRequest, history: List<AgentCommit>) {
     val expected = history.flatMap { it.toResponseHistoryItems() }
-    assertEquals(expected, request.input.takeLast(expected.size))
+    assertEquals(expected, request.input)
+}
+
+internal class ProjectionTestHost(override val storage: InMemoryKodexAgentStorage) : ProviderHost {
+    private lateinit var owner: MainTrackFrontier
+
+    suspend fun acquire() {
+        owner = storage.beginTurn().second
+    }
+
+    override suspend fun currentFrontier(): MainTrackFrontier = storage.currentMainTrackFrontier()
+
+    override suspend fun requireActiveTurn() {
+        val latest = currentFrontier()
+        check(latest.revertClock == owner.revertClock && latest.turnClock == owner.turnClock)
+    }
+
+    override fun observeLeadingSteer() = emptyFlow<Unit>()
+    override suspend fun hasValidLeadingSteer() = false
+
+    override suspend fun <T> withStreamingOutput(
+        expected: MainTrackFrontier,
+        block: suspend ProviderStreamSink.() -> T,
+    ): T {
+        requireActiveTurn()
+        check(expected == currentFrontier())
+        return ProviderStreamSink {}.block()
+    }
+
+    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int {
+        requireActiveTurn()
+        return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits)
+    }
+
+    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
+        error("Unexpected pending settlement")
+
+    override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
+        storage.createAskUser(questions, deliveryMode = deliveryMode)
 }

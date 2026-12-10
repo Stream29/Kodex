@@ -2,8 +2,10 @@ package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.codexRequestWindowId
 import io.github.stream29.kodex.openai.CodexResponsesClientMetadata
 import io.github.stream29.kodex.openai.CodexResponsesMetadata
+import io.github.stream29.kodex.openai.CodexResponsesRequestKind
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ToolSpec
@@ -15,9 +17,7 @@ internal fun KodexAgentSettings.toResponsesApiRequest(
     tools: List<ToolSpec>,
     previousResponseId: String?,
 ): ResponsesApiRequest {
-    val responses = requireNotNull(runner as? AgentRunnerSettings.Responses) {
-        "Cannot build a ResponsesApiRequest for non-Responses runner: ${runner::class.simpleName}."
-    }
+    val responses = requireResponsesRunner()
     return ResponsesApiRequest(
         model = responses.providerConfig.model,
         input = input,
@@ -35,6 +35,32 @@ internal fun KodexAgentSettings.toResponsesApiRequest(
         clientMetadata = clientMetadata,
     )
 }
+
+/** Cache routing belongs to the settings snapshot, independently of continuation validity. */
+internal fun KodexAgentSettings.toResponsesMetadata(
+    requestKind: CodexResponsesRequestKind,
+    fallbackThreadId: String,
+    threadSource: String? = null,
+    turnTrigger: String? = null,
+): CodexResponsesMetadata {
+    val responses = requireResponsesRunner()
+    val routingThreadId = threadId.ifBlank { firstWindowId.ifBlank { fallbackThreadId } }
+    return CodexResponsesMetadata(
+        installationId = responses.installationId,
+        sessionId = responses.sessionId,
+        threadId = routingThreadId,
+        turnId = turnId,
+        windowId = codexRequestWindowId(routingThreadId),
+        requestKind = requestKind,
+        threadSource = threadSource,
+        turnTrigger = turnTrigger,
+    )
+}
+
+private fun KodexAgentSettings.requireResponsesRunner(): AgentRunnerSettings.Responses =
+    requireNotNull(runner as? AgentRunnerSettings.Responses) {
+        "Cannot project a Responses request for non-Responses runner: ${runner::class.simpleName}."
+    }
 
 internal fun CodexResponsesMetadata.toCodexClientMetadata(): CodexResponsesClientMetadata =
     CodexResponsesClientMetadata(

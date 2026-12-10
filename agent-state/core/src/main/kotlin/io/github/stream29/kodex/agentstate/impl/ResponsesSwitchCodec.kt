@@ -26,6 +26,7 @@ internal class ResponsesSwitchCodec(
         target: SwitchLlmRequest,
     ): Boolean {
         return continuation is ContinuationCursor.Responses &&
+            continuation.matchesResponsesBinding(source.runner.providerConfig, source.cwd) &&
             continuation.matchesResponsesBinding(target.providerConfig, target.cwd)
     }
 
@@ -35,10 +36,14 @@ internal class ResponsesSwitchCodec(
         targetSettings: KodexAgentSettings,
         nativeCheckpointProviderId: String?,
     ): SwitchReplayRejection? {
-        val config = targetSettings.runner.providerConfig as AgentProviderConfig.Responses
+        val config = targetSettings.runner.providerConfig as? AgentProviderConfig.Responses
+            ?: return SwitchReplayRejection(
+                SwitchReplayFailure.IncompatibleHistory,
+                "A Responses replay requires a Responses target.",
+            )
         val resolved = providerResolver?.let { it(config.providerId) ?: throw ProviderUnavailableException(config.providerId) }
-        val checkpoint = window.filterIsInstance<StableContextCompaction>().firstOrNull()
-        if (checkpoint != null && (checkpoint.encryptedContent.isBlank() ||
+        val checkpoints = window.filterIsInstance<StableContextCompaction>()
+        if (checkpoints.isNotEmpty() && (checkpoints.any { it.encryptedContent.isBlank() } ||
                 !canReadNativeCheckpoint(nativeCheckpointProviderId, config.providerId, resolved?.target))
         ) {
             return SwitchReplayRejection(

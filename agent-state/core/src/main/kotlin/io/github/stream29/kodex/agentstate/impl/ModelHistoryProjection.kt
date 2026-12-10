@@ -1,10 +1,10 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitTrack
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdFailure
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
@@ -24,7 +24,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * Projects clean persisted commits into OpenAI Responses API history items.
+ * Projects the semantic state track into Responses history. Continuation, pending
+ * records and observations are not model input.
  *
  * - Rebuilds `StableSetCwd` labels from the immutable [environmentNames] registration snapshot.
  * - Filters `StableReasoning` items that lack valid encrypted content (e.g., ACP thought blocks).
@@ -33,16 +34,20 @@ import kotlinx.serialization.json.put
 internal class ModelHistoryProjection(
     private val environmentNames: Map<String, String>,
     private val includeEncryptedReasoning: Boolean = true,
+    private val includeNativeCompaction: Boolean = true,
 ) {
     fun project(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> = buildList {
         for (commit in commits) appendCommit(commit)
     }
 
     private fun MutableList<ResponseItem.HistoryItem>.appendCommit(commit: AgentCommit) {
+        if (commit.commitType.track != AgentCommitTrack.State) return
         when (commit) {
             is StableContextCompaction -> {
                 for (retained: AgentCommit in commit.retainedItems) appendCommit(retained)
-                add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
+                if (includeNativeCompaction) {
+                    add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
+                }
             }
             is StableSummaryCompaction -> {
                 for (retained: AgentCommit in commit.retainedItems) appendCommit(retained)
@@ -62,7 +67,6 @@ internal class ModelHistoryProjection(
                 }
             }
             is StableSetCwd -> addAll(projectSetCwd(commit))
-            is StableAcpToolCall -> addAll(commit.toResponseHistoryItems())
             is StableInvalidToolCall -> {
                 val builtin = when (val invocation = commit.invocation) {
                     is InvalidToolInvocation.Function -> isBuiltinSetCwd(invocation.name, invocation.namespace)

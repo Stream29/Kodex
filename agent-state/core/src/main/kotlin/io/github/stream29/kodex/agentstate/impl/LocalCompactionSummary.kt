@@ -1,10 +1,7 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.openai.client.OpenAiOperation
-import io.github.stream29.kodex.openai.client.OpenAiOperationContext
-import kotlinx.coroutines.withContext
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitTrack
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
@@ -13,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.openai.ContentItem
@@ -23,7 +21,10 @@ import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.client.OpenAiOperation
+import io.github.stream29.kodex.openai.client.OpenAiOperationContext
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import kotlinx.coroutines.withContext
 
 private const val LocalCompactionInstructions: String =
     "You are compacting an ongoing engineering session into a self-contained plaintext handoff summary. " +
@@ -38,28 +39,38 @@ private const val LocalCompactionUserPrompt: String =
  *
  * When the current active window begins with an upstream-exclusive encrypted [StableContextCompaction],
  * backtracks through persisted `agent_commits` (stopping at the most recent plaintext
- * [StableSummaryCompaction] if any, or index 0) and filters out encrypted replay blobs so the target
- * provider can summarize cleanly with zero dependency on the source provider.
+ * [StableSummaryCompaction] if any, or index 0) and omits native checkpoints. This is
+ * only for explicit summary compaction, not direct replay or switching.
  */
 public suspend fun readPlaintextCommitsForHandoff(
     storage: KodexAgentStorage,
     atIndex: Int,
 ): List<AgentCommit> {
     if (atIndex < 0) return emptyList()
-    val activeWindow = storage.activeMessageWindowAt(atIndex)
-    val hasEncryptedReplay = activeWindow.any { it is StableContextCompaction }
-    if (!hasEncryptedReplay) return activeWindow
+    return readPlaintextCommitsForHandoff(storage, atIndex, storage.currentHead().revertClock)
+}
 
+internal suspend fun readPlaintextCommitsForHandoff(
+    storage: KodexAgentStorage,
+    atIndex: Int,
+    expectedRevertClock: RevertClock,
+): List<AgentCommit> {
+    if (atIndex < 0) return emptyList()
+    val activeWindow = storage.activeMessageWindowAt(atIndex, expectedRevertClock)
+    if (activeWindow.none { it is StableContextCompaction }) return activeWindow
     val lastPlainSummary = storage.getLastCommitsIn(
         0..atIndex,
         setOf(AgentCommitType.SummaryCompaction),
         limit = 1,
+        expectedRevertClock = expectedRevertClock,
     ).lastOrNull()
     val startIndex = lastPlainSummary?.index ?: 0
-    val rawCommits = storage.getCommitsIn(startIndex..atIndex, AgentCommitType.CleanEventTypes)
+    val rawCommits = storage.getCommitsIn(startIndex..atIndex, AgentCommitType.CleanEventTypes, expectedRevertClock)
     return rawCommits.mapNotNull { indexed ->
-        val commit = indexed.commit
-        if (commit is StableContextCompaction) null else commit
+        indexed.commit.takeUnless {
+            it is StableContextCompaction ||
+                (lastPlainSummary != null && indexed.index == startIndex && indexed.ordinal < lastPlainSummary.ordinal)
+        }
     }
 }
 
@@ -70,13 +81,12 @@ public suspend fun readPlaintextCommitsForHandoff(
 public fun projectPlaintextHistoryForCompaction(
     commits: List<AgentCommit>,
     environmentNames: Map<String, String> = emptyMap(),
-): List<ResponseItem.HistoryItem> {
-    val sanitized = commits.filterNot { it is StableContextCompaction }
-    return ModelHistoryProjection(
+): List<ResponseItem.HistoryItem> =
+    ModelHistoryProjection(
         environmentNames = environmentNames,
         includeEncryptedReasoning = false,
-    ).project(sanitized)
-}
+        includeNativeCompaction = false,
+    ).project(commits)
 
 /**
  * Builds a deterministic plaintext handoff summary directly from commits when no LLM summary call
@@ -85,7 +95,7 @@ public fun projectPlaintextHistoryForCompaction(
 public fun buildDeterministicPlaintextSummary(commits: List<AgentCommit>): String {
     if (commits.isEmpty()) return "Previous conversation history was compacted."
     val lines = mutableListOf<String>()
-    for (commit in commits.takeLast(40)) {
+    for (commit in commits.filter { it.commitType.track == AgentCommitTrack.State }.takeLast(40)) {
         when (commit) {
             is StableSummaryCompaction -> {
                 if (commit.summary.isNotBlank()) lines += "Prior summary:\n${commit.summary.take(1500)}"

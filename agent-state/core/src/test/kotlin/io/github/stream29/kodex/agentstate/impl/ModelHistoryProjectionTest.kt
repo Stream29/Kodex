@@ -1,20 +1,29 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.ProviderTurn
+import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdFailure
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
@@ -29,8 +38,6 @@ import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -42,7 +49,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
-import kotlin.time.Instant
 
 val modelHistoryProjectionTest by testSuite {
     test("projects structured, legacy, invalid, retained, and namespaced set_cwd commits safely") {
@@ -176,75 +182,76 @@ val modelHistoryProjectionTest by testSuite {
         assertEquals("opaque-blob", projected.filterIsInstance<ResponseItem.Compaction>().single().encryptedContent)
     }
 
-    testFixture {
-        testSuiteCoroutineScope.supervisorChildScope()
-    } closeWith {
-        cancelAndJoin()
-    } asContextForEach {
-        test("KodexAgentStateImpl projects set_cwd history for both requestResponseApi and compact inputs") {
-            val initialSettings = testResponsesSettings(model = OpenAiModelId("test"))
-            val storage = InMemoryKodexAgentStorage(initialSettings, AgentId(9))
-            val setCwdCommit = StableSetCwd(
-                callId = "call-live",
-                target = SetCwdWorkspace("env-live", "/work"),
-                result = StableSetCwdResult.Success(
-                    previous = SetCwdWorkspace("env-old", "/start"),
-                    updated = SetCwdWorkspace("env-live", "/work"),
-                ),
-            )
-            storage.commit(listOf(StableUserMessage(listOf(ContentItem.InputText("hi"))), setCwdCommit))
+    test("only state-track commits become model input and their order is preserved") {
+        val settings = testResponsesSettings()
+        val user = StableUserMessage(listOf(ContentItem.InputText("real input")))
+        val checkpoint = StableContextCompaction(
+            encryptedContent = "native checkpoint",
+            retainedItems = listOf(user),
+        )
+        val cursor = StableContinuation(
+            ContinuationCursor.Responses("test-provider", OpenAiModelId("test-model"), settings.cwd, previousResponseId = "remote"),
+            revertClock = 1,
+        )
+        val projected = ModelHistoryProjection(emptyMap()).project(listOf(
+            settings, UnstableSnapshot(emptyList()), cursor, checkpoint, StableRetry(1, "retry"),
+            LlmRequestMeta.Usage(42), AskUserSnapshot(emptyList()), StableError("error"),
+            StableContinuationInvalid(), user,
+        ))
+        assertEquals(checkpoint.toResponseHistoryItems() + user.toResponseHistoryItems(), projected)
+    }
 
-            val responseRequests = mutableListOf<ResponsesApiRequest>()
-            val compactInputs = mutableListOf<List<ResponseItem>>()
-            val turnStore = InMemoryTurnStore()
-            val state = KodexAgentState(
-                client = mockOpenAiClient {
-                    createResponse { req ->
-                        responseRequests.add(req)
-                        flowOf(ResponsesStreamEvent.Completed(Response(id = "resp-1", endTurn = true)))
-                    }
-                    createRemoteCompactionV2Response { req ->
-                        compactInputs.add(req.input)
-                        RemoteCompactionV2Response(
-                            compactionOutput = ResponseItem.Compaction(encryptedContent = "next-blob"),
-                            completedResponse = null,
-                        )
-                    }
-                },
-                storage = storage,
-                contextSettings = TestAgentContextSettings,
-                turnStore = turnStore,
-                registeredEnvironmentNames = { mapOf("env-old" to "oldbox", "env-live" to "livebox") },
-            )
-            try {
-                state.requestResponseApi()
-                state.compact(
-                    trigger = CompactionTrigger.Auto,
-                    reason = CompactionReason.ContextLimit,
-                    phase = CompactionPhase.PreTurn,
-                )
-                storage.appendCompaction(
-                    output = StableContextCompaction(encryptedContent = "blob", retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("retained-after"))))),
-                    timestamp = Instant.fromEpochSeconds(1),
-                    nextWindowId = "w2",
-                    previousSettings = initialSettings,
-                )
-                storage.commit(listOf(setCwdCommit))
-                state.requestResponseApi()
-
-                assertEquals(2, responseRequests.size)
-                for (captured in listOf(responseRequests[0].input, responseRequests[1].input, compactInputs.single())) {
-                    val serialized = captured.toString()
-                    assertFalse("env-old" in serialized)
-                    assertFalse("env-live" in serialized)
-                    assertTrue("livebox:/work" in serialized)
-                    assertTrue("oldbox:/start" in serialized)
-                }
-            } finally {
-                turnStore.close()
+    test("Responses provider projects set_cwd history for both request and compact inputs") {
+        val initialSettings = testResponsesSettings(model = OpenAiModelId("test"))
+        val storage = InMemoryKodexAgentStorage(initialSettings, AgentId(9))
+        val setCwdCommit = StableSetCwd(
+            callId = "call-live",
+            target = SetCwdWorkspace("env-live", "/work"),
+            result = StableSetCwdResult.Success(
+                previous = SetCwdWorkspace("env-old", "/start"),
+                updated = SetCwdWorkspace("env-live", "/work"),
+            ),
+        )
+        val host = ProjectionTestHost(storage)
+        host.acquire()
+        host.commit(host.currentFrontier(), listOf(StableUserMessage(listOf(ContentItem.InputText("hi"))), setCwdCommit))
+        val responseRequests = mutableListOf<ResponsesApiRequest>()
+        val compactInputs = mutableListOf<List<ResponseItem>>()
+        suspend fun turn() = ProviderTurn(emptyList(), host.currentFrontier().mainTrackIndex)
+        mockOpenAiClient {
+            createResponse { req ->
+                responseRequests.add(req)
+                flowOf(ResponsesStreamEvent.Completed(Response(id = "resp-1", endTurn = true)))
             }
+            createRemoteCompactionV2Response { req ->
+                compactInputs.add(req.input)
+                RemoteCompactionV2Response(
+                    compactionOutput = ResponseItem.Compaction(encryptedContent = "next-blob"),
+                    completedResponse = null,
+                )
+            }
+        }.use { client ->
+            val provider = ResponsesLlmProvider(client, environmentNames = { mapOf("env-old" to "oldbox", "env-live" to "livebox") })
+            assertEquals(RequestFinish.Finish, provider.requestLlm(host, turn()) { emptyList() })
+            provider.compact(
+                host = host,
+                turn = turn(),
+                trigger = CompactionTrigger.Auto,
+                reason = CompactionReason.ContextLimit,
+                phase = CompactionPhase.PreTurn,
+            )
+            host.commit(host.currentFrontier(), listOf(setCwdCommit.copy(callId = "call-after-compaction")))
+            assertEquals(RequestFinish.Finish, provider.requestLlm(host, turn()) { emptyList() })
         }
+
+        assertEquals(2, responseRequests.size)
+        for (captured in listOf(responseRequests[0].input, responseRequests[1].input, compactInputs.single())) {
+            val serialized = captured.toString()
+            assertFalse("env-old" in serialized)
+            assertFalse("env-live" in serialized)
+            assertTrue("livebox:/work" in serialized)
+            assertTrue("oldbox:/start" in serialized)
+        }
+        assertEquals("next-blob", responseRequests[1].input.filterIsInstance<ResponseItem.Compaction>().single().encryptedContent)
     }
 }
-
-
