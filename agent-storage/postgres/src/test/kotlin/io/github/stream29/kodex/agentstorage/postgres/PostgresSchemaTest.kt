@@ -4,11 +4,11 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.core.LongColumnType
 import org.jetbrains.exposed.v1.core.VarCharColumnType
@@ -34,16 +34,8 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 private fun JdbcTransaction.rootAgent(id: Int) {
-    AgentsTable.insert {
-        it[agentId] = id
-        it[rootAgentId] = id
-        it[parentAgentId] = null
-    }
-    SessionsTable.insert {
-        it[rootAgentId] = id
-        it[environmentId] = StorageTestDaemonId
-        it[runnerKind] = SessionsTable.ResponsesKind
-    }
+    insertTestAgent(id)
+    insertTestSession(id)
 }
 
 private fun JdbcTransaction.put(
@@ -65,10 +57,9 @@ private fun JdbcTransaction.put(
 private fun settingsPayload(name: String, cwd: String): String = OpenAiJsonCodec.encodeToString(
     KodexAgentSettings.serializer(),
     KodexAgentSettings(
-        environmentId = StorageTestDaemonId,
-        cwd = cwd,
+        cwd = AgentCwd(StorageTestDaemonId, cwd),
         name = name,
-        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("synthetic")),
+        runner = AgentRunnerSettings.Responses(StorageTestProvider),
     ),
 )
 
@@ -80,9 +71,9 @@ private fun JdbcTransaction.catalog(id: Int): List<Any?> =
         .let { row ->
             listOf(
                 row[SessionCatalogViewTable.rootAgentId],
-                row[SessionCatalogViewTable.environmentId],
+                row[SessionCatalogViewTable.cwdEnvironment],
                 row[SessionCatalogViewTable.name],
-                row[SessionCatalogViewTable.cwd],
+                row[SessionCatalogViewTable.cwdPath],
                 row[SessionCatalogViewTable.createdAt],
                 row[SessionCatalogViewTable.updatedAt],
             )
@@ -125,7 +116,9 @@ val postgresSchemaTest by testSuite {
             assertEquals(
                 setOf(
                     "agents",
+                    "schema_version",
                     "agent_commits",
+                    "agent_control_settlements",
                     "acp_client_configs",
                     "sessions",
                     "schedules",
@@ -212,33 +205,21 @@ val postgresSchemaTest by testSuite {
 
             val badChildRoot = assertFailsWith<PostgresFailure> {
                 db.transaction {
-                    AgentsTable.insert {
-                        it[agentId] = 5
-                        it[rootAgentId] = 0
-                        it[parentAgentId] = null
-                    }
+                    insertTestAgent(5, root = 0)
                 }
             }
             assertEquals(PostgresErrorKind.CheckViolation, badChildRoot.kind)
 
             val badChildSelfRoot = assertFailsWith<PostgresFailure> {
                 db.transaction {
-                    AgentsTable.insert {
-                        it[agentId] = 6
-                        it[rootAgentId] = 6
-                        it[parentAgentId] = 0
-                    }
+                    insertTestAgent(6, parent = 0)
                 }
             }
             assertEquals(PostgresErrorKind.CheckViolation, badChildSelfRoot.kind)
 
             val badParentFk = assertFailsWith<PostgresFailure> {
                 db.transaction {
-                    AgentsTable.insert {
-                        it[agentId] = 99
-                        it[rootAgentId] = 0
-                        it[parentAgentId] = 888
-                    }
+                    insertTestAgent(99, root = 0, parent = 888)
                 }
             }
             assertEquals(PostgresErrorKind.ForeignKeyViolation, badParentFk.kind)
@@ -373,13 +354,19 @@ val postgresSchemaTest by testSuite {
         withIsolatedPostgresDatabase { db ->
             db.transaction {
                 rootAgent(1)
-                exec("INSERT INTO agents (agent_id, root_agent_id, parent_agent_id, completed) VALUES (9, 1, 1, TRUE)")
+                insertTestAgent(9, 1, 1)
+                exec("UPDATE agents SET completed = TRUE WHERE agent_id = 9")
             }
             fun reject(sql: String, state: String) =
                 assertEquals(state, assertFailsWith<PostgresFailure> { db.transaction { exec(sql) } }.sqlState)
-            reject("INSERT INTO sessions (root_agent_id, environment_id, runner_kind) VALUES (9, 'env', 'responses')", "23503")
+            reject("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (9, 'env', '.')", "23503")
             reject("INSERT INTO schedules (root_agent_id, description, created_at) VALUES (9, 'child', now())", "23503")
             reject("UPDATE agents SET completed = TRUE WHERE agent_id = 1", "23514")
+            reject("UPDATE agents SET cwd_environment = E' \\t' WHERE agent_id = 1", "23514")
+            reject("UPDATE agents SET cwd_path = '' WHERE agent_id = 1", "23514")
+            reject("UPDATE agents SET provider_config = '{}' WHERE agent_id = 1", "23514")
+            reject("""UPDATE agents SET provider_config = '{"type":"acp"}' WHERE agent_id = 1""", "23514")
+            reject("""UPDATE agents SET provider_config = '{"type":"acp","clientConfigId":"  "}' WHERE agent_id = 1""", "23514")
             reject("UPDATE session_catalog_view SET name = 'forbidden' WHERE root_agent_id = 1", "55000")
             db.transaction { assertEquals(1, SessionCatalogViewTable.selectAll().single()[SessionCatalogViewTable.rootAgentId]) }
         }
@@ -389,12 +376,12 @@ val postgresSchemaTest by testSuite {
         withIsolatedPostgresDatabase { db ->
             db.transaction {
                 rootAgent(0)
-                assertEquals(listOf(0, StorageTestDaemonId, null, null, null, null), catalog(0))
+                assertEquals(listOf(0, StorageTestDaemonId, null, ".", null, null), catalog(0))
 
-                val defaultPayload = """{"environmentId":"$StorageTestDaemonId","runner":{"type":"responses","model":"synthetic"}}"""
+                val defaultPayload = """{"cwd":{"environmentId":"$StorageTestDaemonId","path":"."},"runner":{"type":"responses","providerConfig":{"model":"synthetic","providerId":"${StorageTestProvider.providerId}"}}}"""
                 val t2 = Instant.fromEpochSeconds(100, 999_000)
                 put(0, "settings_snapshot", 2, defaultPayload, createdAt = t2)
-                recomputeSessionCatalog(AgentId(0))
+                recomputeAgentExecution(AgentId(0), isRoot = true)
                 assertEquals(listOf("", "."), catalog(0).subList(2, 4))
                 assertNull(catalog(0)[4]) // created_at requires exact commit_index 0.
                 assertEquals(t2, catalog(0)[5])
@@ -404,25 +391,21 @@ val postgresSchemaTest by testSuite {
                 put(0, "user_message", 0, "{}", createdAt = t0)
                 put(0, "settings_snapshot", 12, settingsPayload("new", "/new"), createdAt = t2)
                 put(0, "user_message", 15, "{}", createdAt = t15)
-                recomputeSessionCatalog(AgentId(0))
+                recomputeAgentExecution(AgentId(0), isRoot = true)
                 assertEquals(listOf(0, StorageTestDaemonId, "new", "/new", t0, t15), catalog(0))
 
                 AgentCommitsTable.deleteWhere {
                     (agentId eq 0) and (commitIndex greaterEq 12)
                 }
-                recomputeSessionCatalog(AgentId(0))
+                recomputeAgentExecution(AgentId(0), isRoot = true)
                 assertEquals(listOf(0, StorageTestDaemonId, "", ".", t0, t2), catalog(0))
 
                 put(0, "assistant_message_final", 0, "{}", createdAt = t15)
-                AgentsTable.insert {
-                    it[agentId] = 100
-                    it[rootAgentId] = 0
-                    it[parentAgentId] = 0
-                }
+                insertTestAgent(100, 0, 0)
                 put(100, "assistant_message_final", 0, "{}")
                 put(100, "settings_snapshot", 20, settingsPayload("child", "/child"), createdAt = Instant.fromEpochSeconds(1000))
-                recomputeSessionCatalog(AgentId(100))
-                recomputeSessionCatalog(AgentId(0))
+                recomputeAgentExecution(AgentId(100), isRoot = false)
+                recomputeAgentExecution(AgentId(0), isRoot = true)
                 assertEquals(listOf(0, StorageTestDaemonId, "", ".", t15, t2), catalog(0))
                 assertTrue(
                     SessionCatalogViewTable
@@ -461,14 +444,10 @@ val postgresSchemaTest by testSuite {
                         AgentCommitsTable.payloadJson,
                     ),
                 )
-                recomputeSessionCatalog(AgentId(1))
+                recomputeAgentExecution(AgentId(1), isRoot = true)
                 assertEquals(listOf("forkable", "/kept", t0, t0), catalog(1).subList(2, 6))
 
-                AgentsTable.insert {
-                    it[agentId] = 10
-                    it[rootAgentId] = 0
-                    it[parentAgentId] = 0
-                }
+                insertTestAgent(10, 0, 0)
                 alignAgentIdSequenceForTest()
                 AgentsTable.deleteWhere { agentId eq 0 }
                 assertTrue(AgentsTable.selectAll().where { AgentsTable.agentId eq 10 }.empty())
@@ -496,12 +475,12 @@ val postgresSchemaTest by testSuite {
 
             ensureKodexPostgresSchema(db)
             ensureKodexPostgresSchema(db)
-            db.transaction { exec("DROP INDEX idx_schedules_root_agent_id") }
+            db.transaction { exec("DROP INDEX idx_agents_acp_client_config") }
             val missingIndex = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
-            assertTrue(missingIndex.message.orEmpty().contains("idx_schedules_root_agent_id"))
-            db.transaction { exec("ALTER TABLE sessions DROP CONSTRAINT sessions_runner_client_check") }
+            assertTrue(missingIndex.message.orEmpty().contains("idx_agents_acp_client_config"))
+            db.transaction { exec("ALTER TABLE agents DROP CONSTRAINT agents_provider_config_check") }
             val missingCheck = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
-            assertTrue(missingCheck.message.orEmpty().contains("sessions_runner_client_check"))
+            assertTrue(missingCheck.message.orEmpty().contains("agents_provider_config_check"))
         }
     }
 }

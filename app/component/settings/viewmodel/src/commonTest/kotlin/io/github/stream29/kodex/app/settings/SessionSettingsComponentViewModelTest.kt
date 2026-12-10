@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.settings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
@@ -11,7 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
@@ -73,22 +74,21 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 runCurrent()
 
                 assertEquals(4, source.reconfigures.size)
-                val provSwitch = assertIs<AgentRunnerSettings.Responses>(source.reconfigures[0].second.targetRunner)
+                val provSwitch = assertIs<AgentProviderConfig.Responses>(source.reconfigures[0].second.targetProviderConfig)
                 assertEquals("prov-2", provSwitch.providerId)
                 assertEquals(OpenAiModelId("p2-first"), provSwitch.model)
-                assertNull(provSwitch.turnState)
 
                 assertEquals(
                     OpenAiModelId("next"),
-                    assertIs<AgentRunnerSettings.Responses>(source.reconfigures[1].second.targetRunner).model,
+                    assertIs<AgentProviderConfig.Responses>(source.reconfigures[1].second.targetProviderConfig).model,
                 )
                 assertEquals(
                     ReasoningEffort.Max,
-                    assertIs<AgentRunnerSettings.Responses>(source.reconfigures[2].second.targetRunner).reasoning.effort,
+                    assertIs<AgentProviderConfig.Responses>(source.reconfigures[2].second.targetProviderConfig).reasoningEffort,
                 )
                 assertEquals(
                     ServiceTier.Flex,
-                    assertIs<AgentRunnerSettings.Responses>(source.reconfigures[3].second.targetRunner).serviceTier,
+                    assertIs<AgentProviderConfig.Responses>(source.reconfigures[3].second.targetProviderConfig).serviceTier,
                 )
 
                 assertEquals(2, source.settingsWrites.size)
@@ -133,12 +133,13 @@ val sessionSettingsComponentViewModelTest by testSuite {
             )
             val source = SettingsSource(
                 initialSettings = KodexAgentSettings(
-                    environmentId = "env-thinkpad",
-                    cwd = "/repo",
+                    cwd = AgentCwd("env-thinkpad", "/repo"),
                     name = "ACP Session",
                     runner = AgentRunnerSettings.Acp(
-                        clientConfigId = "acp-agy",
-                        configOverrides = mapOf("model" to "gemini-4-carbon"),
+                        AgentProviderConfig.Acp(
+                            clientConfigId = "acp-agy",
+                            configOverrides = mapOf("model" to "gemini-4-carbon"),
+                        ),
                     ),
                 ),
             )
@@ -163,16 +164,16 @@ val sessionSettingsComponentViewModelTest by testSuite {
 
                 assertEquals(3, source.reconfigures.size)
                 val optReq = source.reconfigures[0].second
-                val optRunner = assertIs<AgentRunnerSettings.Acp>(optReq.targetRunner)
+                val optRunner = assertIs<AgentProviderConfig.Acp>(optReq.targetProviderConfig)
                 assertEquals("gemini-4-neon", optRunner.configOverrides["model"])
 
                 val switchClientReq = source.reconfigures[1].second
-                assertEquals("env-mac", switchClientReq.targetEnvironmentId)
-                assertEquals("acp-claude", assertIs<AgentRunnerSettings.Acp>(switchClientReq.targetRunner).clientConfigId)
+                assertEquals("env-mac", switchClientReq.targetCwd.environmentId)
+                assertEquals("acp-claude", assertIs<AgentProviderConfig.Acp>(switchClientReq.targetProviderConfig).clientConfigId)
 
                 val toResponsesReq = source.reconfigures[2].second
-                assertEquals("env-thinkpad", toResponsesReq.targetEnvironmentId)
-                val responsesRunner = assertIs<AgentRunnerSettings.Responses>(toResponsesReq.targetRunner)
+                assertEquals("env-thinkpad", toResponsesReq.targetCwd.environmentId)
+                val responsesRunner = assertIs<AgentProviderConfig.Responses>(toResponsesReq.targetProviderConfig)
                 assertEquals("prov-1", responsesRunner.providerId)
                 assertEquals(OpenAiModelId("gpt-5.6-sol"), responsesRunner.model)
             } finally {
@@ -336,7 +337,7 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 assertNull(vm.directoryPicker.value)
                 assertEquals(1, browsers[1].closes)
                 runCurrent()
-                assertEquals("/chosen", source.reconfigures.single().second.targetCwd)
+                assertEquals("/chosen", source.reconfigures.single().second.targetCwd.path)
             } finally {
                 vm.close()
             }
@@ -393,14 +394,15 @@ private fun sessionCatalog(id: String, models: List<ModelInfo>) = ProviderCatalo
 
 private class SettingsSource(
     initialSettings: KodexAgentSettings = KodexAgentSettings(
-        environmentId = "env-1",
-        cwd = "/initial",
+        cwd = AgentCwd("env-1", "/initial"),
         name = "Original",
         runner = AgentRunnerSettings.Responses(
-            providerId = "prov-1",
-            model = OpenAiModelId("current"),
-            reasoning = Reasoning(effort = ReasoningEffort.Medium),
-            serviceTier = ServiceTier.Default,
+            AgentProviderConfig.Responses(
+                providerId = "prov-1",
+                model = OpenAiModelId("current"),
+                reasoningEffort = ReasoningEffort.Medium,
+                serviceTier = ServiceTier.Default,
+            ),
             turnState = "ts-1",
         ),
         requestUserInputMode = RequestUserInputMode.AskUser,
@@ -417,9 +419,9 @@ private class SettingsSource(
     var reconfigureResult: ReconfigureAgentExecutionResult? = null
     var onWrite: suspend () -> Unit = {}
 
-    fun publish(revision: Long = 7, editable: Boolean = true, cwd: String = settings.cwd) {
+    fun publish(revision: Long = 7, editable: Boolean = true, cwd: String = settings.cwd.path) {
         state.value = SessionSettingsDataState.Available(
-            initial.copy(revision = revision, editable = editable, settings = settings.copy(cwd = cwd)),
+            initial.copy(revision = revision, editable = editable, settings = settings.copy(cwd = settings.cwd.copy(path = cwd))),
         )
     }
 
@@ -437,8 +439,8 @@ private class SettingsSource(
         onWrite()
         return reconfigureResult ?: ReconfigureAgentExecutionResult.Updated(
             commitIndex = 1,
-            workspace = AgentWorkspaceSnapshot(request.targetEnvironmentId, request.targetCwd),
-            runner = request.targetRunner,
+            workspace = request.targetCwd,
+            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
         )
     }
 

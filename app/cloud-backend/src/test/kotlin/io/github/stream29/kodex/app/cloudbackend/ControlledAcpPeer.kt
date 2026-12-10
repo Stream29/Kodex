@@ -86,7 +86,7 @@ internal class ControlledAcpPeer(
                                     is EnvironmentOperation.ScanEnvironmentContext ->
                                         EnvironmentOperationResult.EnvironmentContextScanned(op.workingDirectory, emptyList())
                                     is EnvironmentOperation.ValidateDirectory ->
-                                        EnvironmentOperationResult.DirectoryValidation(true, op.path)
+                                        EnvironmentOperationResult.DirectoryValidation(true, if (op.path == "~") "/fixture" else op.path)
                                     else -> error("Unexpected environment operation $op")
                                 }
                                 sendControl(EnvironmentControlFrame.CallResult(frame.callId, generation, EnvironmentCallOutcome.Succeeded(result)))

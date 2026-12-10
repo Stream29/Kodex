@@ -12,12 +12,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ControlCommandStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
+import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CoroutineScope
@@ -134,8 +136,7 @@ public val KodexAgentStateValue.isStableState: Boolean
     }
 
 /**
- * Scope handed to a polymorphic [TurnDriver] (`ResponsesTurnDriver` or `AcpBridgeTurnDriver`)
- * inside [KodexAgentState.withStreamingTurn].
+ * Scope handed to an [AgentLlmProvider] inside [ProviderHost.withStreamingTurn].
  *
  * State ownership is held as [KodexAgentStateValue.RequestResponse] outside the short write lock;
  * every storage commit reacquires the write lock and advances [KodexAgentState.latestIndex].
@@ -206,8 +207,12 @@ public interface KodexAgentState : CoroutineScope {
     /** Appends the delegation's history anchor without changing the current conversation phase. */
     public suspend fun recordSubagentCreation(event: StableSubagentCreatedEvent)
 
+    /** Runs a command effect under the state write boundary and refreshes the local projection. */
+    public suspend fun <T> modifyControl(block: suspend (ControlCommandStorage) -> T): T =
+        modify { block(storage.requireControlCommandStorage()) }
+
     /**
-     * Generic streaming turn primitive shared by both `ResponsesTurnDriver` and `AcpBridgeTurnDriver`.
+     * Generic streaming turn primitive shared by Responses and ACP providers.
      *
      * Claims [KodexAgentStateValue.RequestResponse.Started] under the write lock, runs [block]
      * outside the write lock, and restores [latestIndex] and [state] from durable storage on exit.
@@ -228,10 +233,18 @@ public interface KodexAgentState : CoroutineScope {
         produceCheckpoint: suspend (snapshotIndex: Int, settings: KodexAgentSettings) -> CompactionCheckpoint,
     ): Int
 
+    /** State-side compaction primitive for [ProviderHost.withCompactingTurn]. */
+    public suspend fun withProviderCompaction(
+        produce: suspend (snapshotIndex: Int, settings: KodexAgentSettings) -> ProviderCompaction,
+    ): Int = throw UnsupportedOperationException("Provider compaction is not implemented.")
+
     /**
      * Legacy Responses API execution entry point (delegates to [withStreamingTurn]).
      */
     public suspend fun requestResponseApi(): RequestFinish
+
+    /** Resolves the transient prefix for a provider that uses host context. */
+    public suspend fun resolveLlmRequestPrefix(settings: KodexAgentSettings): List<ResponseItem.HistoryItem> = emptyList()
 
     /**
      * Requests context compaction using the configured compaction strategy.
@@ -268,7 +281,7 @@ public interface KodexAgentState : CoroutineScope {
      * Compares and sets non-execution settings (`name`, `requestUserInputMode`, `autoCompactionTokenLimit`,
      * `plan`, `goal`, `instructions`, `subagentCreationMode`).
      *
-     * Rejects changes to `environmentId`, `cwd`, or `runner` — use [reconfigureExecution] instead.
+     * Rejects changes to `cwd` or `runner` — use [switchLlm] instead.
      */
     public suspend fun compareAndSetSettings(
         expect: KodexAgentSettings,
@@ -276,7 +289,7 @@ public interface KodexAgentState : CoroutineScope {
     ): Boolean
 
     /**
-     * Atomically updates `(environmentId, cwd, runner)` (and optional handoff [checkpoint] / window
+     * Atomically updates the Agent's cwd and runner (and optional handoff [checkpoint] / window
      * advancement) when the current frontier matches [expectNonce], state is stable non-`ToolPending`,
      * and there are no unanswered `AskUser` entries.
      */
@@ -288,6 +301,16 @@ public interface KodexAgentState : CoroutineScope {
         advanceWindow: Boolean = false,
         checkpoint: CompactionCheckpoint? = null,
     ): ReconfigureExecutionResult
+
+    /**
+     * Plans a switch at a safe point using only local history and the [targetCodec].
+     * On success, settings, cursor, optional replay checkpoint, usage and any enclosing
+     * control receipt are committed at one index against the captured frontier and owner.
+     * A rejection leaves history unchanged. Cancellation and unknown storage outcomes are
+     * not business rejections and must follow the normal control recovery path.
+     */
+    public suspend fun switchLlm(request: SwitchLlmRequest, targetCodec: SwitchCodec): SwitchLlmResult =
+        SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported)
 
     public suspend fun createAskUser(
         questions: RequestUserInputArgs,

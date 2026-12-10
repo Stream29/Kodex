@@ -2,11 +2,16 @@ package io.github.stream29.kodex.agentturn.redis
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.StopInputPolicy
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlEnvelope
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
+import io.github.stream29.kodex.agentturn.contract.TurnReleaseResult
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
@@ -29,6 +34,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 private val logger = KotlinLogging.logger {}
@@ -65,7 +71,7 @@ internal class RedisTurnStoreImpl(
         val stateJson = encodeTurnLeaseState(TurnLeaseState(turnId = turnId, cancelling = false))
         val result = evalValue(
             LUA_START_TURN,
-            arrayOf(keys.turnKey(agentId), keys.watchdogZSetKey()),
+            arrayOf(keys.turnKey(agentId), keys.watchdogZSetKey(), keys.watchdogClaimsKey()),
             arrayOf(
                 keys.watchdogMember(agentId),
                 turnId,
@@ -182,6 +188,7 @@ internal class RedisTurnStoreImpl(
                 keys.controlsKey(agentId),
                 keys.watchdogZSetKey(),
                 keys.wakeupStreamKey,
+                keys.stoppedInputsKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -207,6 +214,7 @@ internal class RedisTurnStoreImpl(
                 keys.controlsKey(agentId),
                 keys.watchdogZSetKey(),
                 keys.wakeupStreamKey,
+                keys.stoppedInputsKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -237,6 +245,7 @@ internal class RedisTurnStoreImpl(
                 keys.watchdogZSetKey(),
                 keys.wakeupStreamKey,
                 keys.scheduleReceiptsKey(agentId),
+                keys.stoppedInputsKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -267,16 +276,43 @@ internal class RedisTurnStoreImpl(
         ) == 1L
     }
 
-    override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean) =
+    override suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?, inputPolicy: StopInputPolicy): StopResult =
+        when (val result = evalValue(
+            LUA_STOP,
+            arrayOf(keys.turnKey(agentId), keys.controlsKey(agentId), keys.stoppedInputsKey(agentId)),
+            arrayOf(
+                expectedLeaseId?.value.orEmpty(),
+                keys.turnPubSubChannel(agentId),
+                keys.controlsPubSubChannel(agentId),
+                if (inputPolicy == StopInputPolicy.CancelQueuedUserInputs) "1" else "0",
+            ),
+        )) {
+            "REQUESTED" -> StopResult.Requested
+            "ALREADY_REQUESTED" -> StopResult.AlreadyRequested
+            "NO_ACTIVE_LEASE" -> StopResult.NoActiveLease
+            "LEASE_CHANGED" -> StopResult.LeaseChanged
+            else -> error("Unexpected Stop result: $result")
+        }
+
+    override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean) {
         releaseTurn(agentId, turnId, if (force) "force" else "idle", nowMs() + claimTtlMs)
+    }
 
-    override suspend fun finishTurnAndWake(agentId: AgentId, turnId: String) =
+    override suspend fun finishTurnAndWake(agentId: AgentId, turnId: String) {
         releaseTurn(agentId, turnId, "wake", nowMs() + claimTtlMs)
+    }
 
-    override suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String) =
+    override suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String) {
         releaseTurn(agentId, turnId, "recover", nowMs())
+    }
 
-    private suspend fun releaseTurn(agentId: AgentId, turnId: String, mode: String, deadlineMs: Long) {
+    override suspend fun releaseIfIdle(agentId: AgentId, leaseId: TurnLeaseId): TurnReleaseResult =
+        releaseTurn(agentId, leaseId.value, "try_idle", nowMs() + claimTtlMs)
+
+    override suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId): TurnReleaseResult =
+        releaseTurn(agentId, leaseId.value, "force", nowMs() + claimTtlMs)
+
+    private suspend fun releaseTurn(agentId: AgentId, turnId: String, mode: String, deadlineMs: Long): TurnReleaseResult {
         checkNotClosed()
         val result = evalValue(
             LUA_FINISH_TURN,
@@ -285,6 +321,7 @@ internal class RedisTurnStoreImpl(
                 keys.controlsKey(agentId),
                 keys.watchdogZSetKey(),
                 keys.wakeupStreamKey,
+                keys.stoppedInputsKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -296,8 +333,43 @@ internal class RedisTurnStoreImpl(
                 RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(),
             ),
         )
-        decodeFinishTurnResult(result, agentId, turnId)
+        return decodeFinishTurnResult(result, agentId, turnId)
     }
+
+    override suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId): TurnControlEnvelope? =
+        readOwnedQueue(agentId, leaseId, "head").singleOrNull()
+
+    override suspend fun claimLeadingSteers(agentId: AgentId, leaseId: TurnLeaseId): List<TurnControlEnvelope> =
+        readOwnedQueue(agentId, leaseId, "steers").takeWhile { it.control is TurnControl.Steer }
+
+    override suspend fun peekStoppedInput(agentId: AgentId, leaseId: TurnLeaseId): TurnControlEnvelope? =
+        readOwnedQueue(agentId, leaseId, "stopped").singleOrNull()
+
+    private suspend fun readOwnedQueue(agentId: AgentId, leaseId: TurnLeaseId, mode: String): List<TurnControlEnvelope> {
+        val queue = if (mode == "stopped") keys.stoppedInputsKey(agentId) else keys.controlsKey(agentId)
+        val result = evalMulti(LUA_READ_OWNED_QUEUE, arrayOf(keys.turnKey(agentId), queue), arrayOf(leaseId.value, mode))
+        return when (result.firstOrNull()) {
+            "OK" -> result.drop(1).map { item ->
+                checkNotNull(decodeEnvelopeOrNull(item as String)) { "Invalid queued control for agent ${agentId.value}" }
+            }
+            "INVALID_TURN" -> throw TurnInvalidException()
+            "CANCELLING" -> throw TurnCancellingException()
+            else -> error("Unexpected result reading the owned queue")
+        }
+    }
+
+    override suspend fun ackHead(agentId: AgentId, leaseId: TurnLeaseId, commandId: String): Boolean =
+        ackOwnedHead(agentId, leaseId, commandId, stopped = false)
+
+    override suspend fun ackStoppedInput(agentId: AgentId, leaseId: TurnLeaseId, commandId: String): Boolean =
+        ackOwnedHead(agentId, leaseId, commandId, stopped = true)
+
+    private suspend fun ackOwnedHead(agentId: AgentId, leaseId: TurnLeaseId, commandId: String, stopped: Boolean): Boolean =
+        evalInt(
+            LUA_ACK_OWNED_HEAD,
+            arrayOf(keys.turnKey(agentId), if (stopped) keys.stoppedInputsKey(agentId) else keys.controlsKey(agentId)),
+            arrayOf(leaseId.value, commandId, if (stopped) "" else keys.controlsPubSubChannel(agentId)),
+        ) == 1L
 
     override suspend fun peekControl(agentId: AgentId): TurnControlEnvelope? {
         checkNotClosed()
@@ -369,7 +441,11 @@ internal class RedisTurnStoreImpl(
 
     override suspend fun hasPendingControls(agentId: AgentId): Boolean {
         checkNotClosed()
-        return getSharedConnection().async().llen(keys.controlsKey(agentId)).awaitRedisCancellable() > 0L
+        return (evalInt(
+            LUA_HAS_PENDING_CONTROL_WORK,
+            arrayOf(keys.controlsKey(agentId), keys.stoppedInputsKey(agentId)),
+            emptyArray(),
+        ) ?: 0L) > 0L
     }
 
     override suspend fun claimExpiredWatchdog(limit: Int): List<WatchdogEntry> {
@@ -377,32 +453,82 @@ internal class RedisTurnStoreImpl(
         val effectiveLimit = if (limit <= 0) 64 else limit
         val now = nowMs()
         val claimUntilMs = now + claimTtlMs
+        val claimId = UUID.randomUUID().toString()
         return evalMulti(
             LUA_CLAIM_EXPIRED_WATCHDOG,
-            arrayOf(keys.watchdogZSetKey()),
+            arrayOf(keys.watchdogZSetKey(), keys.watchdogClaimsKey()),
             arrayOf(
                 now.toString(),
                 claimUntilMs.toString(),
                 effectiveLimit.toString(),
                 keys.prefix,
                 keys.activeLeasesPubSubChannel(),
+                claimId,
             ),
-        ).mapNotNull { item ->
-            val id = (item as? String)?.toIntOrNull()?.takeIf { it >= 0 } ?: return@mapNotNull null
-            WatchdogEntry(agentId = AgentId(id), expectedDeadlineMs = claimUntilMs)
+        ).chunked(2).mapNotNull { (member, cancelled) ->
+            val id = (member as? String)?.toIntOrNull()?.takeIf { it >= 0 } ?: return@mapNotNull null
+            WatchdogEntry(AgentId(id), claimUntilMs, wasCancelling = cancelled == "1", claimId = claimId)
         }
     }
 
-    override suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean {
+    override suspend fun wakeWatchdogWorkIfClaimed(
+        entry: WatchdogEntry,
+        recovery: TurnControl.Resume?,
+    ): Boolean {
+        checkNotClosed()
+        val agentId = entry.agentId
+        val resume = recovery?.takeUnless { entry.wasCancelling }
+        if (resume != null) validateControl(resume)
+        return evalInt(
+            LUA_WAKE_WATCHDOG_WORK_IF_CLAIMED,
+            arrayOf(
+                keys.turnKey(agentId),
+                keys.controlsKey(agentId),
+                keys.watchdogZSetKey(),
+                keys.wakeupStreamKey,
+                keys.stoppedInputsKey(agentId),
+                keys.watchdogClaimsKey(),
+            ),
+            arrayOf(
+                keys.watchdogMember(agentId),
+                entry.expectedDeadlineMs.toString(),
+                resume?.let(::encodeControl).orEmpty(),
+                resume?.targetEpoch?.toString().orEmpty(),
+                keys.controlsPubSubChannel(agentId),
+                RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(),
+                entry.redisClaimIdentity(),
+            ),
+        ) == 1L
+    }
+
+    override suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean =
+        resolveWatchdogWork(entry.agentId, entry, discardWork = false)
+
+    override suspend fun discardWatchdogWorkIfClaimed(entry: WatchdogEntry): Boolean =
+        resolveWatchdogWork(entry.agentId, entry, discardWork = true)
+
+    override suspend fun discardTerminalWorkIfIdle(agentId: AgentId) {
+        resolveWatchdogWork(agentId, entry = null, discardWork = true)
+    }
+
+    private suspend fun resolveWatchdogWork(agentId: AgentId, entry: WatchdogEntry?, discardWork: Boolean): Boolean {
         checkNotClosed()
         return evalInt(
-            LUA_REMOVE_WATCHDOG_IF_CLAIMED,
+            LUA_RESOLVE_WATCHDOG_WORK,
             arrayOf(
-                keys.turnKey(entry.agentId),
-                keys.controlsKey(entry.agentId),
+                keys.turnKey(agentId),
+                keys.controlsKey(agentId),
                 keys.watchdogZSetKey(),
+                keys.stoppedInputsKey(agentId),
+                keys.watchdogClaimsKey(),
             ),
-            arrayOf(keys.watchdogMember(entry.agentId), entry.expectedDeadlineMs.toString()),
+            arrayOf(
+                keys.watchdogMember(agentId),
+                entry?.expectedDeadlineMs?.toString().orEmpty(),
+                entry?.redisClaimIdentity().orEmpty(),
+                if (discardWork) "1" else "0",
+                keys.controlsPubSubChannel(agentId),
+            ),
         ) == 1L
     }
 
@@ -415,6 +541,8 @@ internal class RedisTurnStoreImpl(
                 keys.controlsKey(agentId),
                 keys.watchdogZSetKey(),
                 keys.scheduleReceiptsKey(agentId),
+                keys.stoppedInputsKey(agentId),
+                keys.watchdogClaimsKey(),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -424,6 +552,9 @@ internal class RedisTurnStoreImpl(
             ),
         )
     }
+
+    private fun WatchdogEntry.redisClaimIdentity(): String =
+        "${if (wasCancelling) '1' else '0'}:${claimId.orEmpty()}"
 
     override suspend fun reconcileLegacyStateOnStartup() {
         checkNotClosed()

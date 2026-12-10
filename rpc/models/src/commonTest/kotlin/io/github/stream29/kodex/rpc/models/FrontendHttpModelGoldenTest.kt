@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.acp.contract.AcpSessionStateValue
 import io.github.stream29.kodex.backend.http.BusinessJson
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -10,10 +9,10 @@ import kotlin.test.assertIs
 
 class FrontendHttpModelGoldenTest {
     @Test
-    fun explicitAcpStopRoundTripsThroughAwaitEvents() {
+    fun agentStopRoundTripsThroughAwaitEvents() {
         val serializer = AwaitTriggeredEvent.serializer()
-        val stopped = AwaitTriggeredEvent.AcpSessionStopped(12, AcpSessionStateValue.Stopped, null, "user_stop", 31)
-        val wire = """{"type":"acp_session_stopped","acp_session_id":12,"state":{"type":"stopped"},"turn_id":null,"stop_reason":"user_stop","latest_seq":31}"""
+        val stopped = AwaitTriggeredEvent.AgentStopped(12, AwaitAgentPhase.AssistantMessage, 9_007_199_254_740_993L)
+        val wire = """{"type":"agent_stopped","agent_id":12,"state":"assistant_message","cache_nonce":"9007199254740993"}"""
         assertEquals(wire, BusinessJson.encode(serializer, stopped))
         assertEquals(stopped, BusinessJson.decode(serializer, wire))
     }

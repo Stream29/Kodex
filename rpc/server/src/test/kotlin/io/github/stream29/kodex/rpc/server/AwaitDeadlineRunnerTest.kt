@@ -100,16 +100,11 @@ val awaitDeadlineRunnerTest by testSuite(
                     val agentId = try {
                         val repository = first.sessions
                         first.startAwaitDeadlineRunner(AgentEventBus(first.sessionRepository))
-                        val rootId = repository.create()
-                        val id = repository.createChild(rootId).agentId
+                        val rootId = repository.seedTestAgent()
+                        val id = repository.seedTestChild(rootId).agentId
                         val runtime = checkNotNull(repository.openAgent(id)).runtime
                         runtime.modify {
-                            it.initialize(
-                                KodexAgentSettings(
-                                    environmentId = FixtureDaemonId,
-                                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
-                                ),
-                            )
+                            it.initialize(FixtureAgentSettings)
                         }
                         runtime.appendUserMessage(listOf(ContentItem.InputText("wait")))
                         runtime.resume()
@@ -190,16 +185,11 @@ val awaitDeadlineRunnerTest by testSuite(
                     try {
                         val repository = backend.sessions
                         backend.startAwaitDeadlineRunner(AgentEventBus(backend.sessionRepository))
-                        val ids = List(2) { repository.create() }
+                        val ids = List(2) { repository.seedTestAgent() }
                         val sessions = ids.map { id ->
                             repository.open(id).also { session ->
                                 session.runtime.modify {
-                                    it.initialize(
-                                        KodexAgentSettings(
-                                            environmentId = FixtureDaemonId,
-                                            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
-                                        ),
-                                    )
+                                    it.initialize(FixtureAgentSettings)
                                 }
                                 session.runtime.appendUserMessage(listOf(ContentItem.InputText("wait")))
                                 session.runtime.resume()

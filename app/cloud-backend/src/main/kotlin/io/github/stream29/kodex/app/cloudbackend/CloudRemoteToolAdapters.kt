@@ -7,17 +7,17 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.acp.backend.AcpBridgeTurnDriver
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
+import io.github.stream29.kodex.acp.backend.AcpLlmProvider
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
-import io.github.stream29.kodex.agentruntime.contract.AcpTurnDriver
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
@@ -27,7 +27,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentWorkspace
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -251,17 +250,34 @@ public class CloudEnvironmentRuntimeBridge(
         clock = base.clock,
         turnStore = base.turnStore,
         additionalToolSpecs = if (base.toolSetFactory == null) base.additionalToolSpecs + SetCwdSpec else base.additionalToolSpecs,
-        toolSetFactory = { state, dependencies, invocationId, boundEnvironmentId ->
-            base.toolSetFactory?.invoke(state, dependencies, invocationId, boundEnvironmentId)
-                ?: createRemoteToolSet(state, invocationId, boundEnvironmentId, dependencies.clock)
+        toolSetFactory = { state, dependencies, invocationId ->
+            base.toolSetFactory?.invoke(state, dependencies, invocationId)
+                ?: createRemoteToolSet(state, invocationId, dependencies.clock)
         },
-        acpDriverFactory = { state, dependencies ->
-            base.acpDriverFactory?.invoke(state, dependencies)
-                ?: createAcpTurnDriver(state, dependencies.clock, configService, envProvider, injectKodexSystemPrompt, loadAgentPath)
+        acpProviderFactory = { state, agentId, cwd, config, dependencies ->
+            base.acpProviderFactory?.create(state, agentId, cwd, config, dependencies)
+                ?: AcpLlmProvider(
+                    scope = state,
+                    agentId = agentId,
+                    configService = configService,
+                    envProvider = envProvider,
+                    injectKodexSystemPrompt = injectKodexSystemPrompt,
+                    onAutoTitleUpdate = updateTitle@{ title ->
+                        val id = agentId ?: return@updateTitle
+                        if (isSessionManuallyRenamed(id)) return@updateTitle
+                        val latest = state.storage.latestIndex()
+                        if (latest < 0) return@updateTitle
+                        val current = state.storage.getSettingsAt(latest)
+                        if (current.name != title) {
+                            state.compareAndSetSettings(current, current.copy(name = title))
+                        }
+                    },
+                    loadAgentPath = { if (agentId == null) emptyList() else loadAgentPath(agentId) },
+                )
         },
-        remoteContextProvider = { agentId, boundEnvironmentId, cwd, sources ->
-            base.remoteContextProvider?.invoke(agentId, boundEnvironmentId, cwd, sources)
-                ?: provideRemoteContext(agentId, boundEnvironmentId, cwd, sources)
+        remoteContextProvider = { agentId, cwd, sources ->
+            base.remoteContextProvider?.invoke(agentId, cwd, sources)
+                ?: provideRemoteContext(agentId, cwd, sources)
         },
         registeredEnvironmentNames = {
             currentHub()?.listEnvironments().orEmpty().associate { it.environmentId.value to it.displayName }
@@ -270,50 +286,16 @@ public class CloudEnvironmentRuntimeBridge(
         modelResolver = base.modelResolver,
     )
 
-    private fun createAcpTurnDriver(
-        state: KodexAgentState,
-        clock: Clock,
-        configService: AcpClientConfigService,
-        envProvider: AcpEnvironmentBridgeProvider,
-        injectKodexSystemPrompt: Boolean,
-        loadAgentPath: suspend (AgentId) -> List<Int>,
-    ): AcpTurnDriver {
-        val agentId = state.agentId
-        return AcpBridgeTurnDriver(
-            scope = state,
-            agentId = agentId,
-            configService = configService,
-            envProvider = envProvider,
-            injectKodexSystemPrompt = injectKodexSystemPrompt,
-            onAutoTitleUpdate = { title ->
-                val id = agentId ?: return@AcpBridgeTurnDriver
-                if (isSessionManuallyRenamed(id)) return@AcpBridgeTurnDriver
-                val latest = state.storage.latestIndex()
-                if (latest < 0) return@AcpBridgeTurnDriver
-                val current = state.storage.getSettingsAt(latest)
-                if (current.name != title) {
-                    state.compareAndSetSettings(current, current.copy(name = title))
-                }
-            },
-            clock = clock,
-            loadAgentPath = { if (agentId == null) emptyList() else loadAgentPath(agentId) },
-        )
-    }
-
     internal fun createRemoteToolSet(
         state: KodexAgentState,
         invocationId: String,
-        boundEnvironmentId: String,
         clock: Clock,
     ): Pair<List<Tool>, UnifiedExecClient> {
         val agentId = checkNotNull(state.agentId) { "Remote execution requires a stored agent." }
-        val sessionEnvId = boundEnvironmentId.trim()
-        require(sessionEnvId.isNotEmpty()) { "Missing environment binding for agent $agentId." }
-
         val workspaceStorage = state.storage as? PostgresAgentStorage
         val targetProvider: suspend () -> RemoteWorkspaceTarget = {
             val workspace = workspaceStorage?.getWorkspace()
-                ?: PostgresAgentWorkspace(sessionEnvId, state.storage.getSettingsAt(state.storage.latestIndex()).cwd)
+                ?: state.storage.getSettingsAt(state.storage.latestIndex()).cwd
             val environmentId = EnvironmentId(workspace.environmentId)
             val gateway = currentHub()?.let { hub ->
                 RemoteEnvironmentExecutionGateway(
@@ -323,7 +305,7 @@ public class CloudEnvironmentRuntimeBridge(
                     invocationId = invocationId,
                 )
             }
-            RemoteWorkspaceTarget(environmentId, workspace.cwd, gateway)
+            RemoteWorkspaceTarget(environmentId, workspace.path, gateway)
         }
         val execClient = RemoteUnifiedExecClient(
             parentScope = state,
@@ -342,14 +324,11 @@ public class CloudEnvironmentRuntimeBridge(
 
     internal suspend fun provideRemoteContext(
         agentId: AgentId,
-        boundEnvironmentId: String,
-        cwd: String,
+        workspace: AgentCwd,
         sources: AgentContextSourceSettings,
     ): RemoteContextScan {
-        val sessionEnvId = boundEnvironmentId.trim()
-        require(sessionEnvId.isNotEmpty()) { "Missing environment binding for agent $agentId." }
-
-        val targetEnvId = EnvironmentId(sessionEnvId)
+        val targetEnvId = EnvironmentId(workspace.environmentId)
+        val cwd = workspace.path
         val hub = currentHub() ?: return RemoteContextScan.Offline(null, emptyList())
         val gateway = RemoteEnvironmentExecutionGateway(
             hub = hub,

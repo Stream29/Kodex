@@ -3,18 +3,30 @@ package io.github.stream29.kodex.agentturn.redis
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
+import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
+import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
+import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -25,6 +37,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -161,6 +175,14 @@ val redisTurnStoreIntegrationTest by testSuite(
         stop()
     }
 
+    test("FIFO claims, lease-bound Stop, crash recovery and release") {
+        val redis = redisFixture()
+        val now = AtomicLong(1_000_000L)
+        RedisTurnStore(RedisTurnStoreConfig(uri = redis.uri, keyPrefix = uniquePrefix()), nowMs = now::get).use { store ->
+            TurnStoreContractTests.testFifoClaimsAndScopedStop(store) { now.addAndGet(it) }
+        }
+    }
+
     test("startTurn uniqueness and heartbeatTurn renewal") {
         val redis = redisFixture()
         val now = AtomicLong(1_000_000L)
@@ -248,6 +270,112 @@ val redisTurnStoreIntegrationTest by testSuite(
             TurnStoreContractTests.testWatchdogClaimAndConditionalRemove(store) { delta -> now.addAndGet(delta) }
         } finally {
             store.close()
+        }
+    }
+
+    test("terminal watchdog cleanup discards both work queues only under the current idle claim") {
+        val redis = redisFixture()
+        val now = AtomicLong(1_000_000L)
+        RedisTurnStore(RedisTurnStoreConfig(uri = redis.uri, keyPrefix = uniquePrefix()), nowMs = now::get).use { store ->
+            TurnStoreContractTests.testWatchdogDiscardFencesStaleClaims(store) { now.addAndGet(it) }
+        }
+    }
+
+    test("completed child gets no event steers and one sweep cleans preexisting Redis work without another wakeup") {
+        val redis = redisFixture()
+        val keys = RedisTurnKeys(uniquePrefix())
+        val now = AtomicLong(1_000_000L)
+        val claimTtlMs = 500L
+        SharedRedisClient.open(RedisConnectionConfig(uri = redis.uri)).use { client ->
+            client.connectStrings().use { connection ->
+                RedisTurnStore(
+                    client, keys.prefix, keys.wakeupStreamKey, claimTtlMs = claimTtlMs, nowMs = now::get,
+                ).use { store ->
+                    val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(turnStore = store))
+                    try {
+                        val cwd = AgentCwd("test-env", "/test")
+                        val provider = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))
+                        val parent = repository.create(cwd, provider)
+                        val child = repository.createChild(parent, cwd, provider).agentId
+                        val grandchild = repository.createChild(child, cwd, provider).agentId
+                        assertEquals(child, repository.markChildCompleted(grandchild))
+                        assertEquals(parent, repository.markChildCompleted(child))
+                        val bus = AgentEventBus(
+                            repository, turnStore = store,
+                            readTargetEpoch = { error("No frontier read for skipped events") },
+                        )
+                        val commands = connection.sync()
+                        val member = keys.watchdogMember(child)
+                        val watchdogKey = keys.watchdogZSetKey()
+
+                        bus.submitSubagentCompletion(child, grandchild)
+                        bus.submitScheduleTrigger(child, 7L, "late schedule")
+                        assertEquals(0L, commands.exists(keys.controlsKey(child)))
+                        assertNull(commands.zscore(watchdogKey, member))
+                        assertEquals(0L, commands.xlen(keys.wakeupStreamKey))
+
+                        // Bypass ingress to model data left by a pre-fix producer.
+                        val stale = TurnControl.Steer("late", 3L, listOf(StableSubagentCompletedEvent(grandchild)))
+                        store.enqueueControl(child, stale)
+                        store.enqueueControl(child, TurnControl.Resume("old-recovery", targetEpoch = 2L))
+                        assertEquals(2L, commands.llen(keys.controlsKey(child)))
+                        assertNotNull(commands.zscore(watchdogKey, member))
+                        val wakeups = commands.xlen(keys.wakeupStreamKey)
+                        assertEquals(2L, wakeups)
+                        now.addAndGet(claimTtlMs + 1)
+                        val watchdog = TurnWatchdog(store) {
+                            assertEquals(child, it)
+                            TurnAgentSnapshot(
+                                frontier = StorageFrontier(epoch = 3L, latestIndex = 5),
+                                hasNonAwaitPending = false,
+                                hasOnlyAwaitPending = false,
+                                isLegallyParked = false,
+                                pendingCalls = emptyList(),
+                                isCompletedChild = true,
+                            )
+                        }
+                        assertEquals(1, watchdog.reconcileExpired())
+                        assertEquals(0L, commands.exists(keys.controlsKey(child)))
+                        assertNull(commands.zscore(watchdogKey, member))
+                        assertNull(commands.hget(keys.watchdogClaimsKey(), member))
+                        now.addAndGet(claimTtlMs + 1)
+                        assertEquals(0, watchdog.reconcileExpired())
+                        assertEquals(wakeups, commands.xlen(keys.wakeupStreamKey))
+                    } finally {
+                        repository.coroutineContext[Job]?.cancelAndJoin()
+                    }
+                }
+            }
+        }
+    }
+
+    test("watchdog wakes without queue mutation and appends at most one epoch-matching recovery marker") {
+        val redis = redisFixture()
+        val now = AtomicLong(1_000_000L)
+        RedisTurnStore(RedisTurnStoreConfig(uri = redis.uri, keyPrefix = uniquePrefix()), nowMs = now::get).use { store ->
+            val agentId = AgentId(78)
+            val lease = store.startTurn(agentId, "expired")
+            val epoch = Long.MAX_VALUE - 5
+            val compact = TurnControl.Compact("compact-first", targetEpoch = epoch)
+            val staleResume = TurnControl.Resume("stale", targetEpoch = epoch - 1)
+            val recovery = TurnControl.Resume("recover", targetEpoch = epoch, interruptedAtIndex = 17)
+            store.enqueueControl(agentId, compact)
+            store.enqueueControl(agentId, staleResume)
+            now.set(lease.deadlineEpochMs + 1)
+            val claim = store.claimExpiredWatchdog().single()
+
+            assertTrue(store.wakeWatchdogWorkIfClaimed(claim))
+            assertEquals(listOf(compact, staleResume), store.listControls(agentId).map { it.control })
+            assertTrue(store.wakeWatchdogWorkIfClaimed(claim, recovery))
+            assertTrue(store.wakeWatchdogWorkIfClaimed(claim, recovery.copy(commandId = "duplicate")))
+            assertEquals(listOf(compact, staleResume, recovery), store.listControls(agentId).map { it.control })
+
+            store.startTurn(agentId, "new-owner")
+            assertFalse(store.wakeWatchdogWorkIfClaimed(claim))
+            store.finishTurnAndWake(agentId, "new-owner")
+            assertFalse(store.wakeWatchdogWorkIfClaimed(claim, recovery), "The same score cannot revive an invalidated claim")
+            store.clearControls(agentId)
+            assertTrue(store.listControls(agentId).isEmpty())
         }
     }
 

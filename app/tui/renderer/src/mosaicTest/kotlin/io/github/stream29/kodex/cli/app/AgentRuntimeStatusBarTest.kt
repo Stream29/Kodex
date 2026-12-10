@@ -142,7 +142,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
             fixture.services.runtime.submit(tab.rootAgentId, listOf(ContentItem.InputText("Metrics history")))
             real.composer.update("Metrics draft")
             val settings = real.settings.value
-            val runnerModel = (settings.runner as AgentRunnerSettings.Responses).model
+            val runnerModel = (settings.runner as AgentRunnerSettings.Responses).providerConfig.model
             val sample = ResponseTpsSample(40, 2_000_000_000)
             val agent = object : AgentViewModel by real {
                 override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.AssistantMessage)
@@ -239,7 +239,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                             snapshot.lines().size,
                             "Row count parity failed for columns=$columns status=$status:\n$snapshot",
                         )
-                        val expectedLabel = workspaceButtonLabel("MacBook Pro", settings.cwd, columns)
+                        val expectedLabel = workspaceButtonLabel("MacBook Pro", settings.cwd.path, columns)
                         assertTrue("[$expectedLabel]" in snapshot, snapshot)
                         assertFalse("env:" in snapshot, snapshot)
                     }

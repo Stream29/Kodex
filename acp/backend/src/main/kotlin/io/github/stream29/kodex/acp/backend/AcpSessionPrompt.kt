@@ -9,11 +9,9 @@ import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstruction
 internal fun renderAcpSessionRuntimeInstructions(): String = """
     <acp_session_runtime_instructions>
     Run `kodex` using your shell tool. Subprocesses inherit `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, `KODEX_BACKEND_URL`, and `KODEX_BACKEND_TOKEN`.
-    - Subagent delegation: Create subagents only by running `kodex agent spawn --name "<name>" --message "<task>"` with your shell tool. Give each child a self-contained task. If the command fails, report the CLI error.
-    - Environments & terminals: Your shell tool runs on this host; use `kodex environment list` and `kodex terminal spawn --env <env> [--cwd <dir>] <command>` (plus `list`/`read`/`write`/`kill`) to run commands on any connected environment. Pass `--env` when multiple environments are online.
-    - MCP & cloud tools: Run `kodex tool list` to discover backend MCP servers (`kodex <server> <tool>`, including servers hosted on other environments), plus `kodex search` and `kodex image`.
-    - Session, ask & schedules: `KODEX_AGENT_ID` targets this session by default for `kodex agent`, `kodex ask`, and `kodex schedule`. Use `kodex ask create --wait` with a question payload to ask the operator and wait for their answer.
-    - Multi-session & events: Use `kodex session` and `kodex agent` (including `kodex agent sql`) to inspect or drive other sessions, and `kodex event await` to wait for terminals, agents, or timeouts without polling.
+    - Do not use the ACP host's native subagent tools to delegate work; they do not create Kodex children.
+    - Your shell tool runs on this host. For another environment, use `kodex terminal spawn --env <env> [--cwd <dir>] <command>`. Backend MCP servers can also be hosted on other environments.
+    - `kodex ask` and `kodex schedule create`/`list` use `KODEX_AGENT_ID` when no `--agent` is given. To ask the operator and wait for their answer, use `kodex ask create --wait` with `--json JSON` or `--stdin`.
     </acp_session_runtime_instructions>
 """.trimIndent()
 

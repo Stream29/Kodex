@@ -39,5 +39,6 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
         providers.environmentVariable(envName).orNull?.let { value ->
             environment(envName, value)
         }
+        inputs.property(envName, providers.environmentVariable(envName).orElse(""))
     }
 }

@@ -5,7 +5,7 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
@@ -13,7 +13,7 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 @Composable
 public expect fun NewSessionStatusBar(
     columns: Int,
-    settings: KodexAgentSettings,
+    settings: NewSessionDraftSettings,
     runtimeConfiguration: RuntimeConfigurationViewModel,
     dropdowns: RuntimeConfigurationDropdowns,
     onBrowseWorkingDirectory: () -> Unit,
@@ -24,7 +24,7 @@ public expect fun NewSessionStatusBar(
 
 public expect fun newSessionStatusBarRows(
     columns: Int,
-    settings: KodexAgentSettings,
+    settings: NewSessionDraftSettings,
     selectedEnvironmentId: String = "",
     environments: List<EnvironmentDescriptor> = emptyList(),
 ): Int

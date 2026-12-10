@@ -28,7 +28,7 @@ val responseTpsSampleTest by testSuite {
         val older = parent.commit(LlmRequestMeta.Response(totalTokens = 200, elapsedNanoseconds = 15, outputTokens = 4))
         parent.commit(LlmRequestMeta.Compaction(totalTokens = 90))
         val latest = parent.commit(LlmRequestMeta.Response(totalTokens = 100, elapsedNanoseconds = 20, outputTokens = 0))
-        parent.commit(LlmRequestMeta.Legacy(totalTokens = 101))
+        parent.commit(LlmRequestMeta.Usage(totalTokens = 101))
         assertEquals(15L to 4L, parent.latestResponseMetaAt(older)?.let { it.elapsedNanoseconds to it.outputTokens })
         assertEquals(20L to 0L, parent.latestResponseMetaAt(parent.latestIndex())?.let { it.elapsedNanoseconds to it.outputTokens })
         parent.revert(latest)

@@ -561,7 +561,7 @@ val kodexToolRuntimeTest by testSuite {
             )
             try {
                 val runtime = RequestOnlyRuntime(fixture.state).testToolRuntime()
-                fixture.state.updateSettings(initialSettings.copy(cwd = updatedRoot.toString()))
+                fixture.state.updateSettings(initialSettings.copy(cwd = initialSettings.cwd.copy(path = updatedRoot.toString())))
 
                 runtime.resume()
 
@@ -719,12 +719,12 @@ private class ToolRuntimeTestContext(
     fun ResumableAgentLayer.testToolRuntime(
         extraTools: List<Tool> = emptyList(),
         baseLogger: KLogger = TestLogger,
-    ): KodexToolRuntime {
+    ): ResumableAgentLayer {
         val tools = buildList {
             add(
                 ApplyPatchTool(
                     ApplyPatchToolClient(
-                        workingDirectoryProvider = { Path(storage.getSettingsAt(storage.latestIndex()).cwd) },
+                        workingDirectoryProvider = { Path(storage.getSettingsAt(storage.latestIndex()).cwd.path) },
                     ),
                 ),
             )
@@ -735,14 +735,32 @@ private class ToolRuntimeTestContext(
         coroutineContext.job.invokeOnCompletion {
             tools.asReversed().forEach { tool -> runCatching { tool.close() } }
         }
-        return toolRuntime(
+        val dispatcher = KodexToolRuntime(
+            state = this,
+            completeToolCall = ::completeToolCall,
             tools = tools,
             logger = baseLogger
                 .global()
                 .session(storage.agentId?.value)
                 .agent(),
         )
+        return object : ResumableAgentLayer by this {
+            override suspend fun resume() {
+                while (true) {
+                    val pending = state.value as? KodexAgentStateValue.ToolPending ?: run {
+                        this@testToolRuntime.resume()
+                        state.value as? KodexAgentStateValue.ToolPending ?: return
+                    }
+                    dispatcher.handlePendingTools(pending)
+                    if (state.value is KodexAgentStateValue.ToolPending) return
+                }
+            }
+        }
     }
+}
+
+private interface ResumableAgentLayer : KodexAgentStateContract {
+    suspend fun resume()
 }
 
 private class RequestOnlyRuntime(

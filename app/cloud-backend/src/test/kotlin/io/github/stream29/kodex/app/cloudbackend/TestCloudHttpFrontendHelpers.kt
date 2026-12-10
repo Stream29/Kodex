@@ -3,7 +3,13 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessJsonContentType
-import io.github.stream29.kodex.cli.app.globalBusinessViewPort
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
@@ -19,10 +25,12 @@ import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import io.ktor.client.engine.cio.CIO
@@ -68,8 +76,44 @@ internal class TestBusinessPorts(val http: BusinessHttpClient) {
     val oauth: OAuthAttemptBusiness = httpOAuthAttemptBusiness(http)
     val global: GlobalBusiness = httpGlobalBusiness(http, oauth)
     val agent: AgentBusiness = httpAgentBusiness(http, httpAgentPreview(http))
-    val globalRpc: GlobalRpc = globalBusinessViewPort(global)
 }
+
+internal suspend fun GlobalBusiness.spawnTestSession(
+    cwd: String,
+    environmentId: String,
+    providerConfig: AgentProviderSelection? = null,
+): AgentId = when (val result = spawnSession(SessionSpawnRequest(AgentCwd(environmentId, cwd), providerConfig))) {
+    is SessionSpawnResult.Created -> result.rootAgentId
+    is SessionSpawnResult.Rejected -> error("Test session creation failed: ${result.reason}")
+}
+
+internal suspend fun GlobalRpc.spawnTestSession(cwd: String, environmentId: String): AgentId =
+    when (val result = spawnSession(SessionSpawnRequest(AgentCwd(environmentId, cwd)))) {
+        is SessionSpawnResult.Created -> result.rootAgentId
+        is SessionSpawnResult.Rejected -> error("Test session creation failed: ${result.reason}")
+    }
+
+internal fun cloudResponsesSettings(
+    environmentId: String,
+    path: String,
+    model: OpenAiModelId = OpenAiModelId("test-model"),
+    name: String = "",
+    providerId: String = "test-provider",
+): KodexAgentSettings = KodexAgentSettings(
+    cwd = AgentCwd(environmentId, path),
+    name = name,
+    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = providerId, model = model)),
+)
+
+internal suspend fun cloudTestProviderRepository(): io.github.stream29.kodex.cli.auth.InMemoryProviderRepository =
+    io.github.stream29.kodex.cli.auth.InMemoryProviderRepository().apply {
+        upsertCodexApi(io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest(
+            label = "Test Responses Provider",
+            baseUrl = "https://fixture.invalid/v1",
+            apiKey = "sk-fixture-0000",
+            capabilities = setOf(io.github.stream29.kodex.app.settings.contract.ProviderCapability.Llm),
+        ), now = kotlin.time.Clock.System.now())
+    }
 
 internal fun createTestBusinessHttpClient(
     trustCertFile: File? = null,

@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
@@ -335,8 +338,9 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                             agentsHome = Path(File(tempRoot, "agents").absolutePath),
                             defaults = defaultBackendSettings().copy(
                                 sessionTitle = SessionTitleSettings(enabled = false),
-                                newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                                newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                             ),
+                            providerRepository = cloudTestProviderRepository(),
                             createLoginClient = { ConnectStubLoginClient },
                             turnStore = InMemoryTurnStore(),
                             createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
@@ -455,7 +459,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                             assertEquals(EnvironmentStatus.Online, online.status)
 
                                             // AgentCli is permitted to list environments and issue connect onboarding commands, while revoke/rename remain forbidden
-                                            val rootId = global.createSession(tempRoot.absolutePath, redeemed.environmentId.value)
+                                            val rootId = global.spawnTestSession(tempRoot.absolutePath, redeemed.environmentId.value)
                                             val rootInv = services.sessionRepository.openSessions.value.getValue(rootId).runtime.invocationId
                                             val cliCred = registry.issue(
                                                 AgentCliHostKey(

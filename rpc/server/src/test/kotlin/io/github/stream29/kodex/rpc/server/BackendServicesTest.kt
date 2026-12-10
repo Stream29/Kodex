@@ -3,6 +3,10 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
@@ -11,8 +15,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
@@ -72,7 +79,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val groupChanged = async(start = CoroutineStart.UNDISPATCHED) {
                 services.global.getSessionGroupsNonceFlow().first { it != groupNonce }
             }
-            val agentId = services.global.createSession(home.toString(), FixtureDaemonId)
+            val agentId = services.global.spawnTestSession(home.toString())
             groupChanged.await()
             assertEquals(agentId, services.global.getSessionCatalog(false).single().rootAgentId)
 
@@ -95,9 +102,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                     agentId = id,
                     rootAgentId = id,
                     parentAgentId = null,
-                    initialSettings = KodexAgentSettings(
-                        environmentId = FixtureDaemonId,
-                        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                    initialSettings = FixtureAgentSettings.copy(
                         name = title,
                         requestUserInputMode = RequestUserInputMode.AskUser,
                     ),
@@ -107,9 +112,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 agentId = AgentId(91),
                 rootAgentId = AgentId(90),
                 parentAgentId = AgentId(90),
-                initialSettings = KodexAgentSettings(
-                    environmentId = FixtureDaemonId,
-                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                initialSettings = FixtureAgentSettings.copy(
                     name = "The child",
                     requestUserInputMode = RequestUserInputMode.AskUser,
                 ),
@@ -228,6 +231,36 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             }
         }
     }
+    test("creation binds a default once and rejects unavailable explicit or inherited bindings without allocating") {
+        withServices(seedDefaultProvider = false) { services, _ ->
+            val cwd = AgentCwd(FixtureDaemonId, "/daemon/workspace")
+            val unavailable = SessionSpawnResult.Rejected(SessionSpawnRejection.ProviderUnavailable)
+            assertEquals(unavailable, services.global.spawnSession(SessionSpawnRequest(cwd)))
+            assertTrue(services.global.getSessionCatalog(includeArchived = true).isEmpty())
+
+            suspend fun register(label: String) = services.providerStore.upsertCodexApiProvider(
+                UpsertCodexApiProviderRequest(label = label, baseUrl = "https://fixture.invalid/v1",
+                    apiKey = "sk-fixture-0000", capabilities = setOf(ProviderCapability.Llm)),
+            )
+            val bound = register("bound")
+            val created = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(SessionSpawnRequest(cwd)))
+            val session = services.sessionRepository.openSessions.value.getValue(created.rootAgentId)
+            val settings = session.storage.getSettingsAtOrNull(0)!!
+            assertEquals(bound.id, assertIs<AgentProviderConfig.Responses>(settings.runner.providerConfig).providerId)
+            register("replacement")
+            assertTrue(services.providerStore.deleteProvider(bound.id))
+
+            val request = SessionSpawnRequest(cwd, AgentProviderSelection.Responses(bound.id, OpenAiModelId("test-model")))
+            assertEquals(unavailable, services.global.spawnSession(request))
+            val source = SessionSpawnSource(created.rootAgentId, created.invocationId)
+            assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.ProviderUnavailable),
+                services.runtime.spawnSubagent(SubagentSpawnRequest(source, "child", "fixture")))
+            assertEquals(listOf(created.rootAgentId), services.global.getSessionCatalog(includeArchived = true).map { it.rootAgentId })
+            assertEquals(settings, session.storage.getSettingsAtOrNull(0))
+            assertNull(services.providerStore.resolveLlmExecutionTarget(bound.id))
+        }
+    }
+
     test("real JSON GlobalRpc creation uses backend defaults despite an intentionally stale frontend snapshot") {
         withServices { services, _ ->
             withInMemoryRpc(services::register) { raw ->
@@ -236,13 +269,16 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val runtime = client.withService<AgentRuntimeRpc>()
                 val staleFrontend = global.getSettings()
                 val firstCwd = "/daemon/workspace/旧目录 with spaces"
-                val first = global.createSession(firstCwd, FixtureDaemonId)
+                val first = global.spawnTestSession(firstCwd)
                 val firstNonce = runtime.getCacheNonce(first)
                 val original = runtime.getLastCommitsIn(first, firstNonce, 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings
                 val defaults = KodexNewSessionSettings(
-                    model = OpenAiModelId("backend-only-model"),
-                    reasoningEffort = ReasoningEffort.High,
-                    serviceTier = ServiceTier.Ultrafast,
+                    providerConfig = AgentProviderSelection.Responses(
+                        providerId = original.runner.providerConfig.let { assertIs<AgentProviderConfig.Responses>(it).providerId },
+                        model = OpenAiModelId("backend-only-model"),
+                        reasoningEffort = ReasoningEffort.High,
+                        serviceTier = ServiceTier.Ultrafast,
+                    ),
                     requestUserInputMode = RequestUserInputMode.NoQuestion,
                 )
                 // Another backend-side edit has arrived. Deliberately do not subscribe or
@@ -252,22 +288,22 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 ))
                 assertNotEquals(defaults, staleFrontend.newSession)
                 val cwd = "/daemon/workspace/新目录 with spaces"
-                val second = global.createSession(cwd, FixtureDaemonId)
+                val second = global.spawnTestSession(cwd)
                 val current = runtime.getLastCommitsIn(second, runtime.getCacheNonce(second), 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings
                 val currentRunner = assertIs<AgentRunnerSettings.Responses>(current.runner)
                 val originalRunner = assertIs<AgentRunnerSettings.Responses>(original.runner)
-                assertEquals(defaults.model, currentRunner.model)
-                assertEquals(defaults.reasoningEffort, currentRunner.reasoning.effort)
-                assertEquals(defaults.serviceTier, currentRunner.serviceTier)
+                assertEquals(defaults.providerConfig, currentRunner.providerConfig.toSelection())
                 assertEquals(defaults.requestUserInputMode, current.requestUserInputMode)
-                assertEquals(cwd, current.cwd)
+                assertEquals(AgentCwd(FixtureDaemonId, cwd), current.cwd)
                 assertEquals("Session $second", current.name)
                 assertNotEquals(original.turnId, current.turnId)
                 assertNotEquals(original.windowId, current.windowId)
                 assertEquals(0, services.runtime.getLatestIndex(second))
                 assertFalse(services.runtime.getRunningTurn(second))
-                assertEquals(firstCwd, original.cwd)
-                assertEquals(staleFrontend.newSession.model, originalRunner.model)
+                assertEquals(AgentCwd(FixtureDaemonId, firstCwd), original.cwd)
+                assertEquals(staleFrontend.newSession.providerConfig, originalRunner.providerConfig.toSelection().copy(
+                    providerId = (staleFrontend.newSession.providerConfig as AgentProviderSelection.Responses).providerId,
+                ))
                 assertEquals(original, runtime.getLastCommitsIn(first, firstNonce, 0, 0, AgentCommitType.SettingsTypes, 1).single().commit as KodexAgentSettings)
             }
         }
@@ -283,11 +319,11 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val global = RestoringRpcClient(raw).withService<GlobalRpc>()
                 val before = global.getSettings()
                 val front = global.getFrontendSettings()
-                val index = global.createSession(".", FixtureDaemonId)
+                val index = global.spawnTestSession()
                 admitted = false // The graph/transport are deliberately still alive.
                 assertTrue(coroutineContext[Job]!!.isActive)
                 // Unknown RPC failures do not promise a concrete Exception type on Native.
-                assertTrue(runCatching { global.createSession(".", FixtureDaemonId) }.isFailure)
+                assertTrue(runCatching { global.spawnTestSession() }.isFailure)
                 assertTrue(runCatching { global.archiveSession(index) }.isFailure)
                 assertTrue(runCatching { global.compareAndSetSettings(before, before.copy(sessionTitle = SessionTitleSettings(enabled = !before.sessionTitle.enabled))) }.isFailure)
                 assertTrue(runCatching { global.compareAndSetFrontendSettings(front, front.copy(newLineKey = io.github.stream29.kodex.cli.settings.NewLineKey.Enter)) }.isFailure)
@@ -312,7 +348,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.compareAndSetSettings(settings, settings.copy(sessionTitle = SessionTitleSettings(true))))
                 assertFalse(global.compareAndSetSettings(settings, settings))
                 assertEquals(emptyList(), global.getSessionCatalog(false))
-                val agentId = global.createSession(".", FixtureDaemonId)
+                val agentId = global.spawnTestSession()
                 runtime.keepAgentAlive(agentId)
                 assertEquals(0, runtime.getLatestIndex(agentId))
                 assertTrue(global.getSessionCatalog(false).single().isActive)
@@ -355,7 +391,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertTrue(global.compareAndSetSettings(before, updatedSettings))
                 val settingsFile = Path(home, "settings.yml")
                 assertTrue(fs.readString(settingsFile).contains("cred-updated"))
-                val agentId = global.createSession(".", FixtureDaemonId)
+                val agentId = global.spawnTestSession()
                 runtime.submit(agentId, listOf(ContentItem.InputText("Persistence mutation")))
                 runtime.getRunningTurnFlow(agentId).first { !it }
                 assertNull(fs.metadataOrNull(Path(home, "sessions")))
@@ -400,7 +436,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val agentId = global.createSession(".", FixtureDaemonId)
+                val agentId = global.spawnTestSession()
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
                 runtime.submit(agentId, listOf(ContentItem.InputText("question")))
@@ -419,7 +455,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val index = global.createSession(".", FixtureDaemonId)
+                val index = global.spawnTestSession()
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
 
@@ -478,7 +514,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 val client = RestoringRpcClient(raw)
                 val global = client.withService<GlobalRpc>()
                 val runtime = client.withService<AgentRuntimeRpc>()
-                val index = global.createSession(".", FixtureDaemonId)
+                val index = global.spawnTestSession()
                 val event = async(start = CoroutineStart.UNDISPATCHED) { services.notifications.first() }
                 services.notificationSubscriptionCount.first { it > 0 }
 
@@ -622,7 +658,7 @@ internal suspend fun withServices(
         withInMemoryBackendServices(
             home = root, codexHome = Path(root, "codex"), agentsHome = Path(root, "agents"),
             defaults = defaultBackendSettings().copy(
-                newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                newSession = KodexNewSessionSettings(providerConfig = FixtureProvider.toSelection().copy(providerId = null)),
                 sessionTitle = SessionTitleSettings(titleGenerator != null),
             ),
             createLoginClient = { login }, createClient = { client },

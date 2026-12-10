@@ -192,16 +192,15 @@ internal fun KodexAgentStateContract.integrationResumableAgent(
             modelCatalog = modelCatalog,
             contextSettings = TestAgentContextSettings,
             shellSettings = MutableStateFlow(IntegrationShellSettings),
-            toolSetFactory = { state, _, _, _ ->
+            toolSetFactory = { state, _, _ ->
                 val media = ReadMediaTools.createTool(ReadMediaToolClient(
                     workingDirectoryProvider = {
-                        Path(state.storage.getSettingsAt(state.storage.latestIndex()).cwd)
+                        Path(state.storage.getSettingsAt(state.storage.latestIndex()).cwd.path)
                     },
                 ))
                 listOf(media) to IntegrationFixtureExecClient
             },
         ),
-        environmentId = "conversation-test-daemon",
     )
 
 private object IntegrationFixtureExecClient : UnifiedExecClient {

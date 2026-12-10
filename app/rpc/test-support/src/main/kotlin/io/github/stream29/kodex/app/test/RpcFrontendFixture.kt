@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -41,7 +46,7 @@ public class RpcFrontendFixture internal constructor(
     internal lateinit var completion: Deferred<Unit>
 
     public suspend fun create(name: String = "Test Session"): PersistedSessionViewModel {
-        val session = sessions.open(services.global.createSession(root.toString(), io.github.stream29.kodex.agentsession.test.TestDaemonId))
+        val session = sessions.open(services.global.spawnSession(SessionSpawnRequest(cwd = AgentCwd(io.github.stream29.kodex.agentsession.test.TestDaemonId, root.toString()))).let { (it as SessionSpawnResult.Created).rootAgentId })
         session.rename(name)
         session.settings.first { it.name == name }
         return session
@@ -58,10 +63,9 @@ public class RpcFrontendFixture internal constructor(
 
 public fun testSettings(name: String = "", cwd: Path = Path(".")): KodexAgentSettings =
     KodexAgentSettings(
-        environmentId = io.github.stream29.kodex.agentsession.test.TestDaemonId,
-        cwd = cwd.toString(),
+        cwd = AgentCwd(io.github.stream29.kodex.agentsession.test.TestDaemonId, cwd.toString()),
         name = name,
-        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model"))),
     )
 
 /**
@@ -97,7 +101,7 @@ public suspend fun startRpcFrontendFixture(
                 defaults = defaultBackendSettings().let {
                     it.copy(
                         sessionTitle = SessionTitleSettings(false),
-                        newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
+                        newSession = it.newSession.copy(providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("test-model"))),
                     )
                 },
                 createClient = { client },
@@ -183,10 +187,11 @@ public suspend fun seedTestHistory(
     name: String,
     events: Map<Int, IndexCommit>,
 ): AgentId {
-    val index = repository.create()
+    val settings = testSettings(name, cwd)
+    val index = repository.create(settings.cwd, settings.runner.providerConfig)
     try {
         repository.open(index).runtime.modify { storage ->
-            storage.initialize(testSettings(name, cwd))
+            storage.initialize(settings)
             events.entries.sortedBy { it.key }.forEach { (at, event) ->
                 while (storage.latestIndex() + 1 < at) {
                     storage.commit(UnstableSnapshot(emptyList()))

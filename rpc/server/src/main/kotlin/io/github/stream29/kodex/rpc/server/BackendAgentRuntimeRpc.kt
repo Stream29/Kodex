@@ -5,21 +5,19 @@ package io.github.stream29.kodex.rpc.server
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstate.contract.clearPending
-import io.github.stream29.kodex.agentstate.contract.forcedCompact
+import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.isStableState
-import io.github.stream29.kodex.agentstate.impl.buildDeterministicPlaintextSummary
-import io.github.stream29.kodex.agentstate.impl.projectPlaintextHistoryForCompaction
-import io.github.stream29.kodex.agentstate.impl.readPlaintextCommitsForHandoff
-import io.github.stream29.kodex.agentstate.impl.requestLocalCompactionSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -29,29 +27,40 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
-import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
-import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ControlRejection
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
+import io.github.stream29.kodex.rpc.models.AgentControlLease
+import io.github.stream29.kodex.rpc.models.AgentControlStopResult
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -77,11 +86,14 @@ import io.github.stream29.kodex.utils.rpcexception.NoMatchException
 import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.*
@@ -111,15 +123,19 @@ internal class BackendAgentRuntimeRpc(
     activeTextSink: ActiveTextSink? = null,
 ) : AgentRuntimeRpc, ActiveTextRuntime {
     private val effectiveTurnStore: TurnStore = turnStore ?: repository.turnStore
-    private val hasSharedTurnStore: Boolean = turnStore != null
+    private val controls = eventBus.controlSubmission
     private val activeTextSinkRef = AtomicReference(activeTextSink)
     private val viewsMutex = Mutex()
     private val views = mutableMapOf<KodexAgentSession, RuntimeView>()
 
     init {
+        controls.configureLocalRuntime = ::configureControlExecutor
         repository.launch(start = CoroutineStart.UNDISPATCHED) {
             repository.openSessions.collect { sessions ->
-                for ((agentId, session) in sessions) getOrCreateView(agentId, session)
+                for ((agentId, session) in sessions) {
+                    configureControlExecutor(session)
+                    getOrCreateView(agentId, session)
+                }
             }
         }
     }
@@ -146,6 +162,8 @@ internal class BackendAgentRuntimeRpc(
             }
         } ?: return@command
         try {
+            val parentRecord = repository.getAgentRecord(parent)
+            if (parentRecord?.parentAgentId != null && parentRecord.completed) return@command
             eventBus.submitSubagentCompletion(parent, agentId)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -159,6 +177,26 @@ internal class BackendAgentRuntimeRpc(
         val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
         if (record.parentAgentId != null && record.completed) throw AgentCompleted()
         return record
+    }
+
+    private suspend fun submitAndWait(agentId: AgentId, command: TurnControl): ControlResult =
+        when (val admission = controls.submitControl(agentId, command)) {
+            ControlAdmission.Accepted -> controls.awaitResult(agentId, command)
+            is ControlAdmission.AlreadySettled -> admission.result
+            ControlAdmission.PayloadConflict -> error("Control command identity conflict.")
+        }
+
+    private fun ControlResult.requireApplied(): ControlResult.Applied = when (this) {
+        is ControlResult.Applied -> this
+        is ControlResult.Rejected -> when (reason) {
+            ControlRejection.StaleEpoch -> throw CacheNonceMismatch()
+            ControlRejection.InvalidPayload -> throw AgentHistoryBoundaryInvalid(detail ?: "Invalid control payload.")
+            ControlRejection.Unsupported -> throw AgentHistoryBoundaryInvalid(detail ?: "Unsupported control.")
+            ControlRejection.PreconditionFailed -> throw AgentTurnBusy(detail ?: "Control precondition failed.")
+            ControlRejection.ExecutionFailed -> throw IllegalStateException(detail ?: "Control execution failed.")
+        }
+        ControlResult.Cancelled -> throw CancellationException("Control was cancelled.")
+        is ControlResult.OutcomeUnknown -> throw IllegalStateException(detail ?: "Control outcome is unknown.")
     }
 
     override suspend fun keepAgentAlive(agentId: AgentId) {
@@ -337,34 +375,64 @@ internal class BackendAgentRuntimeRpc(
         configId: String,
         value: String,
     ): List<AcpConfigOption> {
-        ensureOpenSession(agentId)
-        return command(agentId) {
-            runtime.setAcpConfigOption(configId, value)
-        }
+        requireIncompleteAgent(agentId)
+        submitAndWait(agentId, TurnControl.ReconfigureExecution(
+            Uuid.generateV7().toString(), controls.targetEpoch(agentId),
+            ExecutionConfigurationIntent.Patch.AcpOption(configId, value),
+        )).requireApplied()
+        return getAcpConfigOptions(agentId)
     }
 
     override suspend fun reconfigureAgentExecution(
         agentId: AgentId,
         request: ReconfigureAgentExecutionRequest,
     ): ReconfigureAgentExecutionResult {
-        ensureOpenSession(agentId)
-        return command(agentId) {
-            exclusive {
-                reconfigureExecutionInternal(agentId, request)
+        checkAdmission()
+        requireIncompleteAgent(agentId)
+        val epoch = request.expectNonce?.let {
+            it.toLongOrNull() ?: return ReconfigureAgentExecutionResult.Rejected(
+                ReconfigureAgentExecutionRejection.BaselineMismatch, "Invalid expectNonce.",
+            )
+        } ?: controls.targetEpoch(agentId)
+        val command = TurnControl.ReconfigureExecution(
+            commandId = Uuid.generateV7().toString(),
+            targetEpoch = epoch,
+            intent = ExecutionConfigurationIntent.Target(
+                request.targetCwd, AgentRunnerSettings.fresh(request.targetProviderConfig).toTarget(),
+            ),
+        )
+        return when (val result = submitAndWait(agentId, command)) {
+            is ControlResult.Applied -> {
+                val storage = controls.storage(agentId) ?: throw AgentNotFound()
+                val settings = storage.getSettingsAt(result.commitIndex)
+                ReconfigureAgentExecutionResult.Updated(
+                    result.commitIndex,
+                    settings.cwd,
+                    settings.runner,
+                    result.executionCompacted ?: false,
+                )
             }
+            is ControlResult.Rejected -> result.toLegacyReconfigureRejection()
+            ControlResult.Cancelled -> ReconfigureAgentExecutionResult.Rejected(
+                ReconfigureAgentExecutionRejection.AgentBusy, "Execution reconfiguration was cancelled.",
+            )
+            is ControlResult.OutcomeUnknown -> throw IllegalStateException(result.detail ?: "Execution reconfiguration outcome is unknown.")
         }
     }
 
-    private suspend fun RuntimeView.reconfigureExecutionInternal(
-        agentId: AgentId,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult {
-        if (runtime.runningTurn.value != null || effectiveTurnStore.getTurnState(agentId) != null) {
-            return ReconfigureAgentExecutionResult.Rejected(
-                ReconfigureAgentExecutionRejection.AgentBusy,
-                "Cannot reconfigure execution while a turn is running.",
-            )
+    /** Must run before a worker calls drainControls; the executor never acquires a second lease. */
+    internal fun configureControlExecutor(session: KodexAgentSession) {
+        val agentId = requireNotNull(session.storage.agentId)
+        session.runtime.configureControlExecutor { command ->
+            reconfigureExecutionInternal(agentId, session.runtime, command).toControlResult(session.runtime)
         }
+    }
+
+    private suspend fun reconfigureExecutionInternal(
+        agentId: AgentId,
+        runtime: AgentRuntime,
+        command: TurnControl.ReconfigureExecution,
+    ): ReconfigureAgentExecutionResult {
         val stateVal = runtime.state.value
         if (!stateVal.isStableState || stateVal is KodexAgentStateValue.ToolPending) {
             return ReconfigureAgentExecutionResult.Rejected(
@@ -372,21 +440,17 @@ internal class BackendAgentRuntimeRpc(
                 "Cannot reconfigure execution while tools or streaming operations are pending.",
             )
         }
-        val storage = runtime.storage as ObservableKodexAgentStorage
-        val observedNonce = storage.cacheNonce.value
-        val expectedNonce = request.expectNonce?.let { raw ->
-            raw.toLongOrNull() ?: return ReconfigureAgentExecutionResult.Rejected(
-                ReconfigureAgentExecutionRejection.BaselineMismatch,
-                "Invalid expectNonce.",
-            )
-        }
+        val storage = runtime.storage
+        val frontier = storage.currentFrontier()
+        val observedNonce = frontier.epoch
+        val expectedNonce = command.targetEpoch
         if (expectedNonce != null && observedNonce != expectedNonce) {
             return ReconfigureAgentExecutionResult.Rejected(
                 ReconfigureAgentExecutionRejection.BaselineMismatch,
                 "Agent frontier changed before reconfiguration.",
             )
         }
-        val latest = storage.latestIndex()
+        val latest = frontier.latestIndex
         if (latest < 0) {
             return ReconfigureAgentExecutionResult.Rejected(
                 ReconfigureAgentExecutionRejection.Unsupported,
@@ -401,12 +465,27 @@ internal class BackendAgentRuntimeRpc(
             )
         }
         val currentSettings = storage.getSettingsAt(latest)
-        val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
-        val targetEnvId = request.targetEnvironmentId.trim()
-        if (record.parentAgentId != null && targetEnvId != currentSettings.environmentId) {
+        val responsesTarget = when (val intent = command.intent) {
+            is ExecutionConfigurationIntent.Target -> intent.runner
+            is ExecutionConfigurationIntent.Patch.Runner -> intent.value
+            else -> null
+        } as? ExecutionRunnerTarget.Responses
+        val inheritedId = (currentSettings.runner.providerConfig as? AgentProviderConfig.Responses)?.providerId
+        val targetId = if (responsesTarget != null) {
+            val candidate = responsesTarget.providerId ?: inheritedId ?: providerStore?.resolveDefaultExecutionLlmProviderId()
+            candidate?.takeIf(String::isNotBlank) ?: return ReconfigureAgentExecutionResult.Rejected(
+                ReconfigureAgentExecutionRejection.ProviderUnavailable, "No usable Responses provider matches the target.",
+            )
+        } else null
+        val request = currentSettings.resolveIntent(command.intent, targetId) ?: return ReconfigureAgentExecutionResult.Rejected(
+            ReconfigureAgentExecutionRejection.Unsupported, "The configuration patch is not supported by the current runner.",
+        )
+        val targetEnvId = request.cwd.environmentId
+        val crossEnvironment = targetEnvId != currentSettings.cwd.environmentId
+        if (crossEnvironment && !isAbsoluteOrHome(request.cwd.path)) {
             return ReconfigureAgentExecutionResult.Rejected(
-                ReconfigureAgentExecutionRejection.ChildEnvironmentChangeForbidden,
-                "Subagents cannot change their bound execution environment.",
+                ReconfigureAgentExecutionRejection.InvalidPath,
+                "Use an absolute path or ~ when changing environments.",
             )
         }
 
@@ -415,8 +494,8 @@ internal class BackendAgentRuntimeRpc(
             val dirResult = persistence?.validateEnvironmentDirectory(
                 targetEnvId,
                 DirectoryQuery(
-                    path = request.targetCwd,
-                    launchBaseDirectory = if (targetEnvId == currentSettings.environmentId) currentSettings.cwd else "",
+                    path = request.cwd.path,
+                    launchBaseDirectory = if (crossEnvironment) "" else currentSettings.cwd.path,
                     environmentId = targetEnvId,
                 ),
             )
@@ -424,7 +503,7 @@ internal class BackendAgentRuntimeRpc(
             is DirectoryValidationResult.Directory -> dirResult.path
             is DirectoryValidationResult.Failure -> return ReconfigureAgentExecutionResult.Rejected(
                 dirResult.reason.toReconfigureRejection(),
-                "Working directory '${request.targetCwd}' is invalid on '$targetEnvId': ${dirResult.reason}.",
+                "Working directory '${request.cwd.path}' is invalid on '$targetEnvId': ${dirResult.reason}.",
             )
             null -> {
                 if (persistence != null) {
@@ -433,17 +512,21 @@ internal class BackendAgentRuntimeRpc(
                         "Environment '$targetEnvId' is offline.",
                     )
                 }
-                request.targetCwd.trim()
+                request.cwd.path
             }
         }
 
         // Validate target runner availability and environment consistency.
-        val targetRunner = when (val requested = request.targetRunner) {
+        val targetRunner = when (val requested = request.runner) {
             is AgentRunnerSettings.Responses -> requested
             is AgentRunnerSettings.Acp -> when (
-                val binding = persistence?.acpClientConfigService.resolveBinding(requested.clientConfigId, targetEnvId)
+                val binding = persistence?.acpClientConfigService.resolveBinding(requested.providerConfig.clientConfigId, targetEnvId)
             ) {
-                is AcpClientBinding.Valid -> requested.copy(configOverrides = binding.config.defaults + requested.configOverrides)
+                is AcpClientBinding.Valid -> requested.copy(
+                    providerConfig = requested.providerConfig.copy(
+                        configOverrides = binding.config.defaults + requested.providerConfig.configOverrides,
+                    ),
+                )
                 is AcpClientBinding.Unknown -> return ReconfigureAgentExecutionResult.Rejected(
                     ReconfigureAgentExecutionRejection.AcpClientUnavailable, binding.message,
                 )
@@ -455,193 +538,76 @@ internal class BackendAgentRuntimeRpc(
                 )
             }
         }
-        val targetLlmExecution = when (targetRunner) {
-            is AgentRunnerSettings.Responses -> {
-                val resolved = providerStore?.resolveLlmExecutionTarget(targetRunner.providerId)
-                if (providerStore != null && resolved == null) {
-                    return ReconfigureAgentExecutionResult.Rejected(
-                        ReconfigureAgentExecutionRejection.ProviderUnavailable,
-                        "Target LLM provider '${targetRunner.providerId ?: "default"}' is unavailable.",
-                    )
-                }
-                resolved
-            }
-
-            is AgentRunnerSettings.Acp -> null
+        if (targetRunner is AgentRunnerSettings.Responses &&
+            providerStore != null && providerStore.resolveLlmExecutionTarget(targetRunner.providerConfig.providerId) == null
+        ) {
+            return ReconfigureAgentExecutionResult.Rejected(
+                ReconfigureAgentExecutionRejection.ProviderUnavailable,
+                "Target LLM provider '${targetRunner.providerConfig.providerId}' is unavailable.",
+            )
         }
 
-        val currentRunner = currentSettings.runner
-        val activeWindow = storage.activeMessageWindowAt(latest)
-        val sameWorkspace = targetEnvId == currentSettings.environmentId && resolvedCwd == currentSettings.cwd
-        val sameResponsesProvider = currentRunner is AgentRunnerSettings.Responses &&
-            targetRunner is AgentRunnerSettings.Responses &&
-            currentRunner.providerId == targetRunner.providerId
-        val sameAcpClient = currentRunner is AgentRunnerSettings.Acp &&
-            targetRunner is AgentRunnerSettings.Acp &&
-            currentRunner.clientConfigId == targetRunner.clientConfigId
+        val targetCwd = AgentCwd(targetEnvId, resolvedCwd)
 
-        val isNoOp = sameWorkspace && currentRunner == targetRunner
-        if (isNoOp) {
+        // A live ACP setter must be executed by the worker, under its terminal-control scope.
+        val acpOption = command.intent as? ExecutionConfigurationIntent.Patch.AcpOption
+        val optionValue = acpOption?.value
+        if (acpOption != null && optionValue != null) {
+            runtime.setAcpConfigOption(acpOption.id, optionValue)
+            val committed = storage.currentFrontier().latestIndex
+            val settings = storage.getSettingsAt(committed)
             return ReconfigureAgentExecutionResult.Updated(
-                commitIndex = latest,
-                workspace = AgentWorkspaceSnapshot(currentSettings.environmentId, currentSettings.cwd),
-                runner = currentRunner,
+                commitIndex = committed,
+                workspace = settings.cwd,
+                runner = settings.runner,
                 compacted = false,
             )
         }
 
-        // 5-tier compatibility ladder:
-        // Tier 1: empty conversation history -> direct switch, no compaction.
-        // Tier 2: same Responses provider + same (env, cwd) -> preserve thread/turn/window, no compaction.
-        //         same ACP client + same (env, cwd) -> only configOverrides changed, no compaction.
-        // Tier 3/4/5: cross-provider, cross-runner, different ACP client, or workspace change with history
-        //         -> generate StableSummaryCompaction checkpoint + advance window + clear upstream state.
-        val needsCompaction = activeWindow.isNotEmpty() && !(sameWorkspace && (sameResponsesProvider || sameAcpClient))
-
-        val normalizedRunner: AgentRunnerSettings = when (targetRunner) {
-            is AgentRunnerSettings.Responses -> {
-                if (!needsCompaction && currentRunner is AgentRunnerSettings.Responses) {
-                    targetRunner.copy(
-                        turnState = currentRunner.turnState,
-                        previousResponseId = currentRunner.previousResponseId,
+        val switched = runtime.switchLlm(
+            SwitchLlmRequest(
+                cwd = targetCwd,
+                providerConfig = targetRunner.providerConfig,
+                expectedEpoch = command.expectedEpoch,
+                responsesOptions = (targetRunner as? AgentRunnerSettings.Responses)?.run {
+                    ResponsesExecutionOptions(
+                        reasoningSummary, reasoningContext, toolChoice, parallelToolCalls, include, text, promptCacheKey,
                     )
-                } else {
-                    targetRunner.copy(
-                        turnState = null,
-                        previousResponseId = null,
-                    )
-                }
-            }
-
-            is AgentRunnerSettings.Acp -> {
-                if (!needsCompaction && currentRunner is AgentRunnerSettings.Acp && sameWorkspace && sameAcpClient) {
-                    targetRunner.copy(externalSessionId = currentRunner.externalSessionId)
-                } else {
-                    targetRunner.copy(externalSessionId = null)
-                }
-            }
-        }
-
-        val checkpoint: StableSummaryCompaction? = if (needsCompaction) {
-            try {
-                buildReconfigureHandoffCheckpoint(
-                    storage = storage,
-                    latestIndex = latest,
-                    currentRunner = currentRunner,
-                    targetRunner = targetRunner,
-                    targetLlmTarget = targetLlmExecution?.target,
-                )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                ReconfigureLogger.warn(failure) { "Failed to generate handoff summary for agent $agentId." }
-                return ReconfigureAgentExecutionResult.Rejected(
-                    ReconfigureAgentExecutionRejection.CompactionFailed,
-                    failure.message ?: "Failed to generate handoff summary.",
-                )
-            }
-        } else {
-            null
-        }
-
-        val commitResult = runtime.reconfigureExecution(
-            expectNonce = observedNonce,
-            targetEnvironmentId = targetEnvId,
-            targetCwd = resolvedCwd,
-            targetRunner = normalizedRunner,
-            advanceWindow = needsCompaction,
-            checkpoint = checkpoint,
+                },
+            ),
         )
-        if (!commitResult.matched) {
+        if (switched is SwitchLlmResult.Rejected) {
             return ReconfigureAgentExecutionResult.Rejected(
-                ReconfigureAgentExecutionRejection.BaselineMismatch,
-                "Agent state changed concurrently during reconfiguration.",
+                when (switched.reason) {
+                    SwitchLlmRejection.StaleEpoch, SwitchLlmRejection.FrontierChanged ->
+                        ReconfigureAgentExecutionRejection.BaselineMismatch
+                    SwitchLlmRejection.InvalidState, SwitchLlmRejection.PendingTools ->
+                        ReconfigureAgentExecutionRejection.AgentBusy
+                    SwitchLlmRejection.UnansweredAsk -> ReconfigureAgentExecutionRejection.PendingAskUnanswered
+                    SwitchLlmRejection.TargetUnavailable -> when (targetRunner) {
+                        is AgentRunnerSettings.Responses -> ReconfigureAgentExecutionRejection.ProviderUnavailable
+                        is AgentRunnerSettings.Acp -> ReconfigureAgentExecutionRejection.AcpClientUnavailable
+                    }
+                    SwitchLlmRejection.MigrationFailed -> ReconfigureAgentExecutionRejection.CompactionFailed
+                    SwitchLlmRejection.Unsupported -> ReconfigureAgentExecutionRejection.Unsupported
+                },
+                switched.detail,
             )
         }
-        if (targetEnvId != currentSettings.environmentId) {
+        switched as SwitchLlmResult.Applied
+        if (crossEnvironment) {
             withContext(NonCancellable) {
                 runCatching {
-                    persistence?.onAgentEnvironmentChanged(agentId, currentSettings.environmentId, targetEnvId)
+                    persistence?.onAgentEnvironmentChanged(agentId, currentSettings.cwd.environmentId, targetEnvId)
                 }
             }
         }
+        val settings = storage.getSettingsAt(switched.commitIndex)
         return ReconfigureAgentExecutionResult.Updated(
-            commitIndex = commitResult.committedIndex,
-            workspace = AgentWorkspaceSnapshot(targetEnvId, resolvedCwd),
-            runner = commitResult.settings.runner,
-            compacted = checkpoint != null,
-        )
-    }
-
-    private suspend fun RuntimeView.buildReconfigureHandoffCheckpoint(
-        storage: ObservableKodexAgentStorage,
-        latestIndex: Int,
-        currentRunner: AgentRunnerSettings,
-        targetRunner: AgentRunnerSettings,
-        targetLlmTarget: io.github.stream29.kodex.openai.ProviderTarget?,
-    ): StableSummaryCompaction {
-        val retainedItems = storage.buildCompactionRetainedItems(latestIndex)
-        val envNames = persistence?.getEnvironments()?.associate { it.environmentId.value to it.displayName }.orEmpty()
-
-        val summary: String = when (targetRunner) {
-            is AgentRunnerSettings.Responses -> {
-                val commits = readPlaintextCommitsForHandoff(storage, latestIndex)
-                val openAi = client
-                if (openAi != null && commits.isNotEmpty()) {
-                    val historyInput = projectPlaintextHistoryForCompaction(commits, envNames)
-                    if (historyInput.isNotEmpty()) {
-                        requestLocalCompactionSummary(
-                            client = openAi,
-                            target = targetLlmTarget,
-                            model = targetRunner.model,
-                            historyInput = historyInput,
-                        )
-                    } else {
-                        buildDeterministicPlaintextSummary(commits)
-                    }
-                } else {
-                    buildDeterministicPlaintextSummary(commits)
-                }
-            }
-
-            is AgentRunnerSettings.Acp -> {
-                if (currentRunner is AgentRunnerSettings.Acp) {
-                    runtime.produceAcpHandoffSummary(latestIndex)
-                        ?: buildDeterministicPlaintextSummary(readPlaintextCommitsForHandoff(storage, latestIndex))
-                } else {
-                    val commits = readPlaintextCommitsForHandoff(storage, latestIndex)
-                    val sourceResponses = currentRunner as? AgentRunnerSettings.Responses
-                    val sourceExec = sourceResponses?.let { providerStore?.resolveLlmExecutionTarget(it.providerId) }
-                    val openAi = client
-                    val llmSummary = if (openAi != null && sourceExec != null && commits.isNotEmpty()) {
-                        runCatching {
-                            val historyInput = projectPlaintextHistoryForCompaction(commits, envNames)
-                            if (historyInput.isNotEmpty()) {
-                                requestLocalCompactionSummary(
-                                    client = openAi,
-                                    target = sourceExec.target,
-                                    model = sourceResponses.model,
-                                    historyInput = historyInput,
-                                )
-                            } else {
-                                null
-                            }
-                        }.onFailure { failure ->
-                            if (failure is CancellationException) throw failure
-                            ReconfigureLogger.warn(failure) {
-                                "Source Responses summary failed while switching to ACP; falling back to deterministic summary."
-                            }
-                        }.getOrNull()
-                    } else {
-                        null
-                    }
-                    llmSummary ?: buildDeterministicPlaintextSummary(commits)
-                }
-            }
-        }
-        return StableSummaryCompaction(
-            summary = summary,
-            retainedItems = retainedItems,
+            commitIndex = switched.commitIndex,
+            workspace = settings.cwd,
+            runner = settings.runner,
+            compacted = switched.compacted,
         )
     }
 
@@ -715,26 +681,19 @@ internal class BackendAgentRuntimeRpc(
     }
 
     override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?) {
-        if (activeLocalSession(agentId) == null && hasSharedTurnStore) {
-            checkAdmission()
-            if (expectedInvocationId != null) throw AgentNotActive()
-            requireIncompleteAgent(agentId)
-            if (content.isEmpty()) return
-            persistence?.readAgentFrontier(agentId)?.let { frontier ->
-                require(frontier.latestIndex >= 0) { "Steer updates require an existing state index." }
-            }
-            eventBus.submitUserMessage(agentId, content)
-            return
-        }
-        command(agentId) {
-            if (content.isEmpty()) return@command
-            if (expectedInvocationId != null && runtime.invocationId != expectedInvocationId) {
-                throw AgentNotActive()
-            }
-            newWorkAdmission.withLock {
+        checkAdmission()
+        requireIncompleteAgent(agentId)
+        if (content.isEmpty()) return
+        val session = activeLocalSession(agentId)
+        if (expectedInvocationId != null && session?.runtime?.invocationId != expectedInvocationId) throw AgentNotActive()
+        if (session != null) {
+            val view = getOrCreateView(agentId, session) ?: throw AgentNotActive()
+            view.newWorkAdmission.withLock {
                 requireIncompleteAgent(agentId)
                 eventBus.submitUserMessage(session, content)
             }
+        } else {
+            eventBus.submitUserMessage(agentId, content)
         }
     }
 
@@ -831,117 +790,106 @@ internal class BackendAgentRuntimeRpc(
             )
         }
 
-    override suspend fun resume(agentId: AgentId): Unit = command(agentId) {
+    override suspend fun resume(agentId: AgentId) {
+        checkAdmission()
         requireIncompleteAgent(agentId)
-        exclusive {
-            var reported = false
-            try {
-                resumeBeforeCompletion(agentId, onFailureReported = { reported = true })
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (rejected: ConcurrentAgentRuntimeResumeException) {
-                throw rejected
-            } catch (completed: AgentCompleted) {
-                throw completed
-            } catch (missing: AgentNotFound) {
-                throw missing
-            } catch (failure: Throwable) {
-                if (reported) {
-                    throw AgentRunFailureReported(failure.message).also { it.addSuppressed(failure) }
+        val session = ensureOpenSession(agentId)
+        if (session.runtime.runningTurn.value != null || effectiveTurnStore.getTurnState(agentId) != null) {
+            throw ConcurrentAgentRuntimeResumeException()
+        }
+        coroutineScope {
+            val failure = CompletableDeferred<AgentStopEvent.UnhandledError>()
+            val turnJob = CompletableDeferred<kotlinx.coroutines.Job>()
+            val observation = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    session.runtime.runningTurn.collect { job ->
+                        if (job != null) turnJob.complete(job)
+                    }
                 }
-                throw failure
+                session.runtime.stopEvents.collect { event ->
+                    if (event is AgentStopEvent.UnhandledError) failure.complete(event)
+                }
+            }
+            try {
+                val command = TurnControl.Resume(Uuid.generateV7().toString(), controls.targetEpoch(agentId))
+                submitAndWait(agentId, command).requireApplied()
+                // The durable Resume receipt confirms its queue effect, not completion of the
+                // inference obligation. Preserve this legacy API's blocking behavior by waiting
+                // for the runtime job that consumed the command (or the exact lease remotely),
+                // and retain its original failure as a suppressed cause of the redacted RPC error.
+                val activeJob = turnJob.takeIf { it.isCompleted }?.await() ?: session.runtime.runningTurn.value
+                if (activeJob != null) {
+                    val completion = CompletableDeferred<Throwable?>()
+                    activeJob.invokeOnCompletion { cause -> completion.complete(cause) }
+                    activeJob.join()
+                    val cause = completion.await()
+                    if (cause is CancellationException) throw cause
+                    // The worker can handle the exception and finish its Job normally after the
+                    // runtime published a failure. Job completion is not the inference outcome.
+                    if (failure.isCompleted) {
+                        throw AgentRunFailureReported(failure.await().message).also { reported ->
+                            if (cause != null && cause !== reported) reported.addSuppressed(cause)
+                        }
+                    }
+                    if (cause != null) throw cause
+                } else {
+                    effectiveTurnStore.getTurnState(agentId)?.let { lease ->
+                        effectiveTurnStore.subscribeTurnState(agentId).first { it?.leaseId != lease.leaseId }
+                    }
+                    if (failure.isCompleted) throw AgentRunFailureReported(failure.await().message)
+                }
+            } finally {
+                observation.cancelAndJoin()
             }
         }
     }
 
     override suspend fun forcedCompact(agentId: AgentId): Int {
-        if (hasSharedTurnStore && activeLocalSession(agentId) == null) {
-            requireExistingAgent(agentId)
-            if (effectiveTurnStore.getTurnState(agentId) != null) throw ConcurrentAgentRuntimeResumeException()
-            repository.openAgent(agentId) ?: throw AgentNotFound()
-        }
-        return command(agentId) {
-            exclusive { runtime.forcedCompact() }
+        requireExistingAgent(agentId)
+        return when (val result = submitAndWait(
+            agentId, TurnControl.Compact(Uuid.generateV7().toString(), controls.targetEpoch(agentId)),
+        )) {
+            is ControlResult.Applied -> result.commitIndex
+            is ControlResult.Rejected -> {
+                val failureCode = result.failureCode
+                if (failureCode?.startsWith("OPENAI_MODERATION_BLOCKED:") == true) {
+                    val reason = failureCode.substringAfter(':').takeIf(String::isNotEmpty)
+                        ?.let { runCatching { OpenAiFailureReason.valueOf(it) }.getOrNull() }
+                    throw OpenAiModerationBlockedException(reason)
+                }
+                throw IllegalStateException(result.detail ?: "Manual compaction was rejected: ${result.reason}.")
+            }
+            ControlResult.Cancelled -> throw IllegalStateException("Manual compaction was cancelled.")
+            is ControlResult.OutcomeUnknown ->
+                throw IllegalStateException(result.detail ?: "Manual compaction outcome is unknown.")
         }
     }
 
     override suspend fun requestResume(agentId: AgentId): Boolean {
-        if (activeLocalSession(agentId) == null) {
-            checkAdmission()
-            requireIncompleteAgent(agentId)
-            if (effectiveTurnStore.getTurnState(agentId) != null) return false
-            repository.openAgent(agentId) ?: throw AgentNotFound()
-        }
-        val accepted = CompletableDeferred<Boolean>()
-        val run = startCommand(agentId, CoroutineStart.DEFAULT) {
-            val completed = tryExclusive {
-                resumeBeforeCompletion(agentId, onAccepted = { accepted.complete(true) })
-                true
-            }
-            if (completed == null) {
-                requireIncompleteAgent(agentId)
-                accepted.complete(false)
-            }
-        }
-        run.invokeOnCompletion { failure ->
-            when (failure) {
-                is ConcurrentAgentRuntimeResumeException, is AgentResumeNotAdmittedException -> accepted.complete(false)
-                null -> if (!accepted.isCompleted) accepted.complete(false) else Unit
-                else -> accepted.completeExceptionally(failure)
-            }
-        }
-        return accepted.await()
-    }
-
-    private suspend fun RuntimeView.resumeBeforeCompletion(
-        agentId: AgentId,
-        onAccepted: (() -> Unit)? = null,
-        onFailureReported: () -> Unit = {},
-    ) {
-        newWorkAdmission.lock()
-        var locked = true
-        fun release() {
-            locked = false
-            newWorkAdmission.unlock()
-        }
-        try {
-            val record = requireIncompleteAgent(agentId)
-            if (record.parentAgentId == null && onAccepted == null) {
-                release()
-                runtime.resumeWithFailureObservation(onAccepted = null, onFailureReported = onFailureReported)
-            } else {
-                runtime.resumeWithFailureObservation(onFailureReported = onFailureReported, onAccepted = {
-                    release()
-                    onAccepted?.invoke()
-                })
-            }
-        } finally {
-            if (locked) release()
+        checkAdmission()
+        requireIncompleteAgent(agentId)
+        if (activeLocalSession(agentId)?.runtime?.runningTurn?.value != null ||
+            effectiveTurnStore.getTurnState(agentId) != null
+        ) return false
+        val frontier = controls.frontier(agentId)
+        if (frontier != null && frontier.latestIndex <= 0) return false
+        val command = TurnControl.Resume(Uuid.generateV7().toString(), controls.targetEpoch(agentId))
+        return when (val result = submitAndWait(agentId, command)) {
+            is ControlResult.Applied -> true
+            is ControlResult.Rejected, ControlResult.Cancelled -> false
+            is ControlResult.OutcomeUnknown -> throw IllegalStateException(result.detail ?: "Resume outcome is unknown.")
         }
     }
 
     override suspend fun clearPending(agentId: AgentId): Int {
-        if (activeLocalSession(agentId) == null) {
-            requireExistingAgent(agentId)
-            if (effectiveTurnStore.getTurnState(agentId) != null) {
-                throw AgentTurnBusy("Cannot clear pending tool calls while a Turn is active.")
-            }
-            repository.openAgent(agentId) ?: throw AgentNotFound()
+        requireExistingAgent(agentId)
+        val result = submitAndWait(
+            agentId, TurnControl.ClearPending(Uuid.generateV7().toString(), controls.targetEpoch(agentId)),
+        )
+        if (result is ControlResult.Rejected && result.failureCode == PendingClearPartiallyCommittedCode) {
+            throw AgentPendingClearPartiallyCommitted(IllegalStateException("Pending clear did not finish."))
         }
-        return command(agentId) {
-            if (effectiveTurnStore.getTurnState(agentId) != null) {
-                throw AgentTurnBusy("Cannot clear pending tool calls while a Turn is active.")
-            }
-            var committed = false
-            try {
-                runtime.clearPending { committed = true }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                if (committed) throw AgentPendingClearPartiallyCommitted(failure)
-                throw failure
-            }
-        }
+        return result.requireApplied().commitIndex
     }
 
     override suspend fun revertHistory(
@@ -949,38 +897,10 @@ internal class BackendAgentRuntimeRpc(
         untilExclusive: Int,
         expectedCacheNonce: Long,
     ) {
-        if (activeLocalSession(agentId) == null) {
-            requireExistingAgent(agentId)
-            if (effectiveTurnStore.getTurnState(agentId) != null) throw AgentTurnBusy("Cannot replace running Agent history.")
-            repository.openAgent(agentId) ?: throw AgentNotFound()
-        }
-        command(agentId) {
-            exclusive {
-                if (runtime.runningTurn.value != null || effectiveTurnStore.getTurnState(agentId) != null) {
-                    throw AgentTurnBusy("Cannot replace running Agent history.")
-                }
-                runtime.modify { storage ->
-                    if (runtime.runningTurn.value != null || effectiveTurnStore.getTurnState(agentId) != null) {
-                        throw AgentTurnBusy("Cannot replace running Agent history.")
-                    }
-                    val observable = runtime.storage as ObservableKodexAgentStorage
-                    if (observable.cacheNonce.value != expectedCacheNonce) throw CacheNonceMismatch()
-                    val latest = storage.latestIndex()
-                    if (latest >= 0 && storage.getSettingsAt(latest).runner is AgentRunnerSettings.Acp) {
-                        throw AgentHistoryBoundaryInvalid("History revert is not supported for ACP sessions.")
-                    }
-                    if (untilExclusive <= 0 || untilExclusive.toLong() > latest.toLong() + 1L) {
-                        throw AgentHistoryBoundaryInvalid("History boundary must retain initialization and lie within storage.")
-                    }
-                    try {
-                        storage.revertIfAt(expectedCacheNonce, untilExclusive)
-                    } catch (_: StorageFrontierMismatchException) {
-                        throw CacheNonceMismatch()
-                    }
-                }
-                runCatching { effectiveTurnStore.pruneControls(agentId, expectedCacheNonce) }
-            }
-        }
+        requireExistingAgent(agentId)
+        submitAndWait(
+            agentId, TurnControl.Revert(Uuid.generateV7().toString(), expectedCacheNonce, untilExclusive),
+        ).requireApplied()
     }
 
     override suspend fun getRunningTurn(agentId: AgentId): Boolean {
@@ -1004,26 +924,73 @@ internal class BackendAgentRuntimeRpc(
 
     override suspend fun cancelRunningTurn(agentId: AgentId) {
         checkAdmission()
-        currentCoroutineContext().ensureActive()
-        val local = activeLocalSession(agentId)
-        val capturedJob = local?.runtime?.runningTurn?.value
-        if (capturedJob != null) {
-            val capturedTurnId = local.runtime.acquiredTurnId(capturedJob)
-            command(agentId) {
-                if (capturedTurnId != null) {
-                    effectiveTurnStore.signalCancel(agentId, expectedTurnId = capturedTurnId)
-                }
-                capturedJob.cancel()
-            }
+        requireExistingAgent(agentId)
+        val runtime = activeLocalSession(agentId)?.runtime
+        val localTurn = runtime?.runningTurn?.value
+        if (localTurn != null) {
+            // A replacement lease may already exist. Stop only the lease associated with the
+            // captured local job, and cancel that job even if it no longer owns the lease.
+            val leaseId = runtime.acquiredTurnId(localTurn)?.let(::TurnLeaseId)
+            controls.stop(agentId, leaseId)
+            localTurn.cancel()
             return
         }
-        val currentLease = effectiveTurnStore.getTurnState(agentId)
-        if (local == null && repository.getAgentRecord(agentId) == null) throw AgentNotFound()
-        if (currentLease != null) {
-            effectiveTurnStore.signalCancel(agentId, expectedTurnId = currentLease.turnId)
+        controls.stop(agentId)
+    }
+
+    override suspend fun submitControl(
+        agentId: AgentId,
+        command: TurnControl,
+        expectedInvocationId: String?,
+    ): ControlAdmission {
+        if (command is TurnControl.Steer) {
+            val child = repository.getAgentRecord(agentId)?.parentAgentId != null
+            if (child || expectedInvocationId != null) {
+                val session = activeLocalSession(agentId)
+                if (expectedInvocationId == null || session?.runtime?.invocationId != expectedInvocationId) {
+                    throw AgentNotActive()
+                }
+            }
+        } else if (expectedInvocationId != null) {
+            throw AgentNotActive()
+        }
+        return controls.submitControl(agentId, command)
+    }
+
+    override fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot> =
+        controls.observeControls(agentId)
+
+    override suspend fun getControlResult(agentId: AgentId, commandId: String): ControlResult? {
+        requireExistingAgent(agentId)
+        return controls.getControlResult(agentId, commandId)
+    }
+
+    override suspend fun getControlLease(agentId: AgentId): AgentControlLease? {
+        requireExistingAgent(agentId)
+        return effectiveTurnStore.getTurnState(agentId)?.toRpcLease()
+    }
+
+    override fun observeControlLease(agentId: AgentId): Flow<AgentControlLease?> =
+        observeTurnStore(agentId) {
+            effectiveTurnStore.subscribeTurnState(agentId).map { it?.toRpcLease() }.distinctUntilChanged()
+        }
+
+    override suspend fun stopTurn(
+        agentId: AgentId,
+        expectedLeaseId: TurnLeaseId?,
+    ): AgentControlStopResult {
+        requireExistingAgent(agentId)
+        return when (controls.stop(agentId, expectedLeaseId)) {
+            StopResult.Requested -> AgentControlStopResult.Requested
+            StopResult.AlreadyRequested -> AgentControlStopResult.AlreadyRequested
+            StopResult.NoActiveLease -> AgentControlStopResult.NoActiveLease
+            StopResult.LeaseChanged -> AgentControlStopResult.LeaseChanged
         }
     }
 }
+
+private fun io.github.stream29.kodex.agentturn.contract.TurnLeaseState.toRpcLease(): AgentControlLease =
+    AgentControlLease(leaseId = leaseId, cancelling = cancelling)
 
 private fun DirectoryQueryFailure.toReconfigureRejection(): ReconfigureAgentExecutionRejection = when (this) {
     DirectoryQueryFailure.UnknownEnvironment -> ReconfigureAgentExecutionRejection.UnknownEnvironment
@@ -1032,6 +999,101 @@ private fun DirectoryQueryFailure.toReconfigureRejection(): ReconfigureAgentExec
     DirectoryQueryFailure.NotDirectory -> ReconfigureAgentExecutionRejection.NotDirectory
     DirectoryQueryFailure.InvalidPath -> ReconfigureAgentExecutionRejection.InvalidPath
     else -> ReconfigureAgentExecutionRejection.DirectoryUnavailable
+}
+
+private data class ResolvedExecution(val cwd: AgentCwd, val runner: AgentRunnerSettings)
+
+/** The worker resolves field patches against committed settings, never a frontend's stale snapshot. */
+private fun KodexAgentSettings.resolveIntent(intent: ExecutionConfigurationIntent, targetId: String?): ResolvedExecution? {
+    if (intent is ExecutionConfigurationIntent.Target) {
+        return ResolvedExecution(intent.cwd, intent.runner.toSettings(targetId))
+    }
+    val responses = runner as? AgentRunnerSettings.Responses
+    val acp = runner as? AgentRunnerSettings.Acp
+    val targetRunner = when (intent) {
+        is ExecutionConfigurationIntent.Target -> error("Target handled above.")
+        is ExecutionConfigurationIntent.Patch.Model -> responses?.let { it.copy(providerConfig = it.providerConfig.copy(model = intent.value)) }
+        is ExecutionConfigurationIntent.Patch.Provider -> responses?.let {
+            val id = intent.value ?: it.providerConfig.providerId
+            if (id.isBlank()) null else it.copy(providerConfig = it.providerConfig.copy(providerId = id))
+        }
+        is ExecutionConfigurationIntent.Patch.ReasoningOptions -> responses?.let {
+            it.copy(
+                providerConfig = it.providerConfig.copy(reasoningEffort = intent.value.effort),
+                reasoningSummary = intent.value.summary,
+                reasoningContext = intent.value.context,
+            )
+        }
+        is ExecutionConfigurationIntent.Patch.Tier -> responses?.let { it.copy(providerConfig = it.providerConfig.copy(serviceTier = intent.value)) }
+        is ExecutionConfigurationIntent.Patch.Tools -> responses?.copy(toolChoice = intent.value)
+        is ExecutionConfigurationIntent.Patch.ParallelToolCalls -> responses?.copy(parallelToolCalls = intent.value)
+        is ExecutionConfigurationIntent.Patch.Includes -> responses?.copy(include = intent.value)
+        is ExecutionConfigurationIntent.Patch.Text -> responses?.copy(text = intent.value)
+        is ExecutionConfigurationIntent.Patch.PromptCacheKey -> responses?.copy(promptCacheKey = intent.value)
+        is ExecutionConfigurationIntent.Patch.AcpOption -> acp?.let {
+            val value = intent.value
+            val overrides = it.providerConfig.configOverrides
+            it.copy(providerConfig = it.providerConfig.copy(
+                configOverrides = if (value == null) overrides - intent.id else overrides + (intent.id to value),
+            ))
+        }
+        is ExecutionConfigurationIntent.Patch.Runner -> intent.value.toSettings(targetId)
+        is ExecutionConfigurationIntent.Patch.Environment,
+        is ExecutionConfigurationIntent.Patch.WorkingDirectory -> runner
+    } ?: return null
+    val targetEnvironment = (intent as? ExecutionConfigurationIntent.Patch.Environment)?.value ?: cwd.environmentId
+    val targetCwd = (intent as? ExecutionConfigurationIntent.Patch.WorkingDirectory)?.value ?: cwd.path
+    if (targetEnvironment.isBlank() || targetCwd.isBlank()) return null
+    return ResolvedExecution(AgentCwd(targetEnvironment, targetCwd), targetRunner)
+}
+
+private fun AgentRunnerSettings.toTarget(): ExecutionRunnerTarget = when (this) {
+    is AgentRunnerSettings.Responses -> ExecutionRunnerTarget.Responses(
+        providerConfig.model, providerConfig.providerId, reasoning, providerConfig.serviceTier,
+        toolChoice, parallelToolCalls, include, text, promptCacheKey,
+    )
+    is AgentRunnerSettings.Acp -> ExecutionRunnerTarget.Acp(providerConfig.clientConfigId, providerConfig.configOverrides)
+}
+
+private fun ExecutionRunnerTarget.toSettings(targetId: String?): AgentRunnerSettings = when (this) {
+    is ExecutionRunnerTarget.Responses -> AgentRunnerSettings.Responses(
+        providerConfig = AgentProviderConfig.Responses(checkNotNull(targetId), model, reasoning.effort, serviceTier),
+        reasoningSummary = reasoning.summary, reasoningContext = reasoning.context,
+        toolChoice = toolChoice, parallelToolCalls = parallelToolCalls, include = include,
+        text = text, promptCacheKey = promptCacheKey,
+    )
+    is ExecutionRunnerTarget.Acp -> AgentRunnerSettings.Acp(AgentProviderConfig.Acp(clientConfigId, configOverrides))
+}
+
+private suspend fun ReconfigureAgentExecutionResult.toControlResult(runtime: AgentRuntime): ControlResult = when (this) {
+    is ReconfigureAgentExecutionResult.Updated -> ControlResult.Applied(
+        runtime.storage.currentFrontier().epoch, commitIndex, executionCompacted = compacted,
+    )
+    is ReconfigureAgentExecutionResult.Rejected -> ControlResult.Rejected(
+        reason = when (reason) {
+            ReconfigureAgentExecutionRejection.BaselineMismatch -> ControlRejection.StaleEpoch
+            ReconfigureAgentExecutionRejection.InvalidPath -> ControlRejection.InvalidPayload
+            ReconfigureAgentExecutionRejection.Unsupported -> ControlRejection.Unsupported
+            else -> ControlRejection.PreconditionFailed
+        },
+        detail = "${reason.name}:${message.orEmpty()}",
+    )
+}
+
+private fun ControlResult.Rejected.toLegacyReconfigureRejection(): ReconfigureAgentExecutionResult.Rejected {
+    val legacyReason = detail?.substringBefore(':')?.let { name ->
+        ReconfigureAgentExecutionRejection.entries.firstOrNull { it.name == name }
+    }
+    return ReconfigureAgentExecutionResult.Rejected(
+        legacyReason ?: when (reason) {
+            ControlRejection.StaleEpoch -> ReconfigureAgentExecutionRejection.BaselineMismatch
+            ControlRejection.InvalidPayload -> ReconfigureAgentExecutionRejection.InvalidPath
+            ControlRejection.Unsupported -> ReconfigureAgentExecutionRejection.Unsupported
+            ControlRejection.PreconditionFailed -> ReconfigureAgentExecutionRejection.AgentBusy
+            ControlRejection.ExecutionFailed -> ReconfigureAgentExecutionRejection.Unsupported
+        },
+        if (legacyReason != null) detail?.substringAfter(':')?.ifBlank { null } else detail,
+    )
 }
 
 internal fun <T> KodexAgentSession.observeActive(
@@ -1060,7 +1122,6 @@ internal fun <T> KodexAgentSession.observeActive(
 }
 
 private val CompletionLogger = KotlinLogging.logger("SubagentCompletion")
-private val ReconfigureLogger = KotlinLogging.logger("AgentReconfigure")
 
 private class RuntimeView(
     agentId: AgentId,
@@ -1070,24 +1131,5 @@ private class RuntimeView(
     val operations: CoroutineScope = session.supervisorChildScope()
     val runtime: AgentRuntime get() = session.runtime
     val newWorkAdmission = Mutex()
-    private val admission = Mutex()
     val streams = RuntimeStreams(session, operations, agentId, activeTextSinkProvider)
-
-    suspend fun <T> exclusive(block: suspend () -> T): T {
-        if (!admission.tryLock()) throw AgentTurnBusy("This Agent already has a running or history operation.")
-        try {
-            return block()
-        } finally {
-            admission.unlock()
-        }
-    }
-
-    suspend fun <T : Any> tryExclusive(block: suspend () -> T): T? {
-        if (!admission.tryLock()) return null
-        try {
-            return block()
-        } finally {
-            admission.unlock()
-        }
-    }
 }

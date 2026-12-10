@@ -1,0 +1,110 @@
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: Kodex Phase 1
+    folder: Kodex
+    interval: 30s
+    rules:
+      # Each rule evaluates the canonical Prometheus recording expression.
+      - &rule
+        uid: kodex-phase1-provider-400
+        title: Upstream provider 400 rate
+        condition: B
+        for: 2m
+        noDataState: OK
+        execErrState: Error
+        labels: {severity: warning}
+        annotations:
+          summary: "Upstream provider 400 rate is elevated"
+          description: ">10%, >=20 attempts and >=3 provider 400s in 5m for 2m. Recovers when any gate clears."
+        data:
+          - &query
+            refId: A
+            datasourceUid: kodex-prometheus
+            relativeTimeRange: {from: 300, to: 0}
+            model:
+              <<: &instant
+                datasource: {type: prometheus, uid: kodex-prometheus}
+                refId: A
+                instant: true
+                range: false
+              expr: kodex:provider_400:breach
+          - &condition
+            refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: {from: 0, to: 0}
+            model:
+              datasource: {type: __expr__, uid: __expr__}
+              expression: A
+              refId: B
+              type: threshold
+              conditions:
+                - evaluator: {type: gt, params: [0]}
+      - <<: *rule
+        uid: kodex-phase1-turn-failure
+        title: Turn final failure rate
+        for: 5m
+        annotations:
+          summary: "Final turn failure rate is elevated"
+          description: ">5% of >=10 finished turns in 10m for 5m. Recovers at <=5% or below the volume gate."
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:turn_failures:breach"}
+          - *condition
+      - <<: *rule
+        uid: kodex-phase1-sse-disconnect
+        title: SSE disconnect rate
+        for: 5m
+        annotations:
+          summary: "SSE error or timeout termination rate is elevated"
+          description: ">5% of >=10 terminations in 10m for 5m. Recovers at <=5% or below the volume gate."
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:sse_disconnects:breach"}
+          - *condition
+      - <<: *rule
+        uid: kodex-phase1-telemetry-loss
+        title: Telemetry loss
+        for: 1m
+        annotations:
+          summary: "Telemetry refused, dropped, or failed to export"
+          description: "Positive 5m rate for 1m. Recovers at zero; Collector scrape loss alerts separately."
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:telemetry_loss_per_second:rate5m"}
+          - *condition
+      - <<: *rule
+        uid: kodex-phase1-probe-unavailable
+        title: Independent probe unavailable
+        for: 45s
+        labels: {severity: critical}
+        annotations:
+          summary: "Independent probe observed an unavailable Kodex endpoint"
+          description: "Fresh non-2xx/no response for 45s. Recovers on a fresh 2xx; missing samples alert separately."
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:probe_unavailable:breach"}
+          - *condition
+      - <<: *rule
+        uid: kodex-phase1-probe-missing
+        title: Independent probe missing data
+        for: 45s
+        labels: {severity: critical}
+        annotations:
+          summary: "Independent probe scrape or fresh samples missing"
+          description: "Failed/absent scrape or absent endpoint sample for 45s. Recovers when scrape and both samples return."
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:probe_missing:breach"}
+          - *condition
+      - <<: *rule
+        uid: kodex-phase1-collector-missing
+        title: Collector scrape missing
+        for: 1m
+        annotations:
+          summary: "Collector application or internal metrics scrape missing"
+          description: "Missing or failing scrape for 1m. Recovers when both Collector scrapes resume."
+        data:
+          - <<: *query
+            model: {<<: *instant, expr: "kodex:collector_missing:breach"}
+          - *condition

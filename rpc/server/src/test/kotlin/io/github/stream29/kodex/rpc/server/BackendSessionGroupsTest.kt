@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import kotlin.test.assertNull
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -72,11 +78,11 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
 
                     assertTrue(observer.listSessionGroups().isEmpty())
                     var root: AgentId? = null
-                    change(observer.getSessionGroupsNonceFlow()) { root = mutator.createSession(oldCwd.toString(), FixtureDaemonId) }
+                    change(observer.getSessionGroupsNonceFlow()) { root = mutator.spawnTestSession(oldPath) }
                     val sessionId = checkNotNull(root)
-                    assertEquals(FixtureDaemonId, observer.getSessionEnvironmentId(sessionId))
+                    assertEquals(AgentCwd(FixtureDaemonId, oldPath), observer.getSessionCatalog(false).single().cwd)
                     val page = observer.listSessionsInGroup(oldPath, false, 5, FixtureDaemonId)
-                    assertEquals(FixtureDaemonId, page.environmentId)
+                    assertEquals(AgentCwd(FixtureDaemonId, oldPath), page.cwd)
                     assertEquals(sessionId, page.entries.single().rootAgentId)
                     assertEquals(0, page.hiddenCount)
 
@@ -92,18 +98,17 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                         val reconfigured = runtime.reconfigureAgentExecution(
                             sessionId,
                             ReconfigureAgentExecutionRequest(
-                                targetEnvironmentId = FixtureDaemonId,
-                                targetCwd = newCwd.toString(),
-                                targetRunner = renamed.runner,
+                                targetCwd = AgentCwd(FixtureDaemonId, newPath),
+                                targetProviderConfig = renamed.runner.providerConfig,
                             ),
                         )
                         assertIs<ReconfigureAgentExecutionResult.Updated>(reconfigured)
                     }
-                    assertEquals(listOf(newPath), observer.listSessionGroups().map { it.cwd })
+                    assertEquals(listOf(AgentCwd(FixtureDaemonId, newPath)), observer.listSessionGroups().map { it.cwd })
                     assertTrue(observer.listSessionGroups().single().hasUnarchived)
                     assertTrue(observer.listSessionsInGroup(oldPath, true, environmentId = FixtureDaemonId).entries.isEmpty())
                     change(observer.getSessionGroupsNonceFlow()) { mutator.archiveSession(sessionId) }
-                    assertEquals(newPath, observer.listSessionGroups().single().cwd)
+                    assertEquals(AgentCwd(FixtureDaemonId, newPath), observer.listSessionGroups().single().cwd)
                     assertFalse(observer.listSessionGroups().single().hasUnarchived)
                     assertTrue(observer.listSessionsInGroup(newPath, false, 5, FixtureDaemonId).entries.isEmpty())
                     assertTrue(observer.listSessionsInGroup(newPath, true, 5, FixtureDaemonId).entries.single().archived)
@@ -126,6 +131,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                 home = Path(tempRoot, "kodex"),
                 codexHome = Path(tempRoot, "codex"),
                 agentsHome = Path(tempRoot, "agents"),
+                providerRepository = testLlmProviderRepository(),
                 onPersistenceCreated = { capturedPersistence = it },
             ) { services ->
                 val persistence = checkNotNull(capturedPersistence)
@@ -181,14 +187,14 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
 
                             // 2. Identical cwd="/workspace/repo" on env-a vs env-b NEVER merges!
                             val sharedRepo = "/workspace/repo"
-                            val rootA = global.createSession(sharedRepo, environmentId = "env-a")
-                            val rootB = global.createSession(sharedRepo, environmentId = "env-b")
+                            val rootA = global.spawnTestSession(sharedRepo, environmentId = "env-a")
+                            val rootB = global.spawnTestSession(sharedRepo, environmentId = "env-b")
 
-                            assertEquals("env-a", global.getSessionEnvironmentId(rootA))
-                            assertEquals("env-b", global.getSessionEnvironmentId(rootB))
-                            assertFailsWith<SessionNotFound> { global.getSessionEnvironmentId(AgentId(999_999)) }
+                            assertEquals("env-a", persistence.sessionRepository.getAgentCwd(rootA)?.environmentId)
+                            assertEquals("env-b", persistence.sessionRepository.getAgentCwd(rootB)?.environmentId)
+                            assertNull(persistence.sessionRepository.getAgentCwd(AgentId(999_999)))
 
-                            // Child subagent resolves its root session's environmentId (§3.2)
+                            // The child's own workspace does not create a sidebar group.
                             runtime.keepAgentAlive(rootA)
                             val rootAInvocationId = persistence.sessionRepository.openSessions.value.getValue(rootA).runtime.invocationId
                             val childSpawn = assertIs<SubagentSpawnResult.Created>(
@@ -197,13 +203,15 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                                         source = SessionSpawnSource(rootA, rootAInvocationId),
                                         message = "check child",
                                         name = "worker",
+                                        cwd = AgentCwd("env-b", "/child/work"),
                                     ),
                                 ),
                             )
-                            assertEquals("env-a", global.getSessionEnvironmentId(childSpawn.agentId))
+                            assertEquals(AgentCwd("env-b", "/child/work"), persistence.sessionRepository.getAgentCwd(childSpawn.agentId))
+                            assertTrue(global.listSessionGroups().none { it.cwd.path == "/child/work" })
 
                             // Remote "~" resolves via validateEnvironmentDirectory on target host!
-                            val tildeRootB = global.createSession("~/proj", environmentId = "env-b")
+                            val tildeRootB = global.spawnTestSession("~/proj", environmentId = "env-b")
                             runtime.keepAgentAlive(tildeRootB)
                             val tildeSettings = runtime.getLastCommitsIn(
                                 tildeRootB,
@@ -213,12 +221,12 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                                 setOf(AgentCommitType.SettingsSnapshot),
                                 1,
                             ).single().commit as KodexAgentSettings
-                            assertEquals("/home/bravo/proj", tildeSettings.cwd)
+                            assertEquals(AgentCwd("env-b", "/home/bravo/proj"), tildeSettings.cwd)
 
                             val groups = global.listSessionGroups()
-                            val repoGroups = groups.filter { it.cwd == "/workspace/repo" }
+                            val repoGroups = groups.filter { it.cwd.path == "/workspace/repo" }
                             assertEquals(2, repoGroups.size)
-                            assertEquals(setOf("env-a", "env-b"), repoGroups.map { it.environmentId }.toSet())
+                            assertEquals(setOf("env-a", "env-b"), repoGroups.map { it.cwd.environmentId }.toSet())
 
                             val pageA = global.listSessionsInGroup("/workspace/repo", includeArchived = true, environmentId = "env-a")
                             val pageB = global.listSessionsInGroup("/workspace/repo", includeArchived = true, environmentId = "env-b")
@@ -256,9 +264,8 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                                 afterRevoke.single { it.environmentId == EnvironmentId("env-b") }.status,
                             )
                             assertFalse(global.revokeEnvironment(EnvironmentId("env-b")))
-                            assertFailsWith<IllegalArgumentException> {
-                                global.createSession("/workspace/repo", environmentId = "env-b")
-                            }
+                            assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRevoked),
+                                global.spawnSession(SessionSpawnRequest(AgentCwd("env-b", "/workspace/repo"))))
                         } finally {
                             envEvents.cancel()
                         }

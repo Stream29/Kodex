@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -44,7 +45,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
@@ -60,8 +61,8 @@ val offscreenWorkspaceSyncTest by testSuite {
                 capabilities = EnvironmentCapabilities(),
                 status = EnvironmentStatus.Online,
             )
-            val workspaceFlow = MutableStateFlow<AgentWorkspaceSnapshot?>(
-                AgentWorkspaceSnapshot("macbook", "/workspace/app"),
+            val workspaceFlow = MutableStateFlow<AgentCwd?>(
+                AgentCwd("macbook", "/workspace/app"),
             )
             val syncStateFlow = MutableStateFlow<AgentWorkspaceSyncState>(AgentWorkspaceSyncState.Synced)
             var retryCalls = 0
@@ -185,7 +186,7 @@ val offscreenWorkspaceSyncTest by testSuite {
 
                 // Returning to Synced clears the warning and re-enables directory change on the confirmed workspace.
                 val updatedWorkspace = "MacBook Pro:/workspace/updated"
-                workspaceFlow.value = AgentWorkspaceSnapshot("macbook", "/workspace/updated")
+                workspaceFlow.value = AgentCwd("macbook", "/workspace/updated")
                 syncStateFlow.value = AgentWorkspaceSyncState.Synced
                 scene.settle("synced state restored") {
                     scene.hasText(updatedWorkspace) &&
@@ -232,10 +233,12 @@ val offscreenWorkspaceSyncTest by testSuite {
                                 state = AgentStateValue.AssistantMessage,
                                 running = false,
                                 settings = KodexAgentSettings(
-                                    environmentId = "linux-box",
-                                    cwd = "/repo/kodex",
+                                    cwd = AgentCwd("linux-box", "/repo/kodex"),
                                     runner = AgentRunnerSettings.Responses(
-                                        model = checkNotNull(child.state.value.responsesConfiguration).model,
+                                        AgentProviderConfig.Responses(
+                                            providerId = "test-provider",
+                                            model = checkNotNull(child.state.value.responsesConfiguration).model,
+                                        ),
                                     ),
                                 ),
                                 metrics = AgentStatusMetrics(12L, null, null),

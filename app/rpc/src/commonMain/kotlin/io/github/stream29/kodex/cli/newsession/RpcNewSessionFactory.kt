@@ -4,7 +4,7 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRe
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.rpc.RpcSessionDraft
 import io.github.stream29.kodex.cli.rpc.RpcSessionViews
-import io.github.stream29.kodex.cli.rpc.createBoundRuntimeConfigurationViewModel
+import io.github.stream29.kodex.cli.rpc.createDraftRuntimeConfigurationViewModel
 import kotlinx.coroutines.CoroutineScope
 
 public actual fun DefaultNewSessionViewModelFactory(
@@ -25,7 +25,7 @@ public actual fun DefaultNewSessionViewModelFactory(
     },
     models = global.models,
     sessions = sessions,
-    createRuntimeConfiguration = { target, owner -> createBoundRuntimeConfigurationViewModel(target, owner) },
+    createRuntimeConfiguration = ::createDraftRuntimeConfigurationViewModel,
     scope = scope,
     acpClients = acpClients,
 )

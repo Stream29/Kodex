@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.acp.backend.AcpBridgeTurnDriver
+import io.github.stream29.kodex.acp.backend.AcpLlmProvider
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
@@ -27,6 +30,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCal
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
@@ -66,6 +70,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 val acpWatchdogEndToEndRecoveryTest by testSuite {
@@ -129,9 +134,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             configService.upsertClientConfig("agy-cfg", "Agy", "env-e2e", "agy", listOf("acp"), emptyMap())
 
             val initialSettings = KodexAgentSettings(
-                environmentId = "env-e2e",
-                cwd = "/repo",
-                runner = AgentRunnerSettings.Acp(clientConfigId = "agy-cfg", externalSessionId = "ext-e2e"),
+                cwd = AgentCwd("env-e2e", "/repo"),
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg"), externalSessionId = "ext-e2e"),
             )
             val storage = InMemoryKodexAgentStorage(initialSettings, agentId = agentId)
             val turnStore = InMemoryTurnStore()
@@ -151,9 +155,9 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     override val shell: Shell = Shell(ShellType.Sh, Path("/bin/sh"))
                 }).asStateFlow(),
                 turnStore = turnStore,
-                toolSetFactory = { _, _, _, _ -> emptyList<Tool>() to UnusedUnifiedExecClient() },
-                acpDriverFactory = { _, _ ->
-                    AcpBridgeTurnDriver(
+                toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedUnifiedExecClient() },
+                acpProviderFactory = { _, _, _, _, _ ->
+                    AcpLlmProvider(
                         scope = backgroundScope,
                         agentId = agentId,
                         configService = configService,
@@ -165,7 +169,6 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             val runtime = state.buildMasterAgentRuntime(
                 dependencies = dependencies,
                 turnStore = turnStore,
-                environmentId = "env-e2e",
                 recoverInterruptedTurns = true,
             )
 
@@ -199,7 +202,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 state.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("Deploy v0.12.1")))))
                 val initialTurn = launch {
                     assertFailsWith<RecoverableTurnInterruptionException> {
-                        runtime.resume()
+                        runtime.drainControls()
                     }
                 }
                 firstPromptStreaming.await()
@@ -212,16 +215,17 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
 
                 // 2. Watchdog sweep #1 while environment is STILL offline -> enqueues Resume, attempt fails recoverably and re-arms Watchdog.
                 assertEquals(1, watchdog.reconcileExpired())
-                assertTrue(turnStore.hasPendingControls(agentId))
+                val obligation = assertIs<TurnControl.Resume>(turnStore.listControls(agentId).single().control)
+                assertEquals(storage.latestIndex(), obligation.interruptedAtIndex)
                 assertFailsWith<RecoverableTurnInterruptionException> {
-                    runtime.resume()
+                    runtime.drainControls()
                 }
                 assertFalse(checkNotNull(inspectInMemorySnapshot(agentId)).isLegallyParked)
 
                 // 3. Environment comes back online -> Watchdog sweep #2 enqueues Resume -> continuation prompt completes the turn.
                 envOnline.set(true)
                 assertEquals(1, watchdog.reconcileExpired())
-                runtime.resume()
+                runtime.drainControls()
 
                 assertEquals(2, promptsSeen.size)
                 assertEquals("ext-e2e" to listOf("Deploy v0.12.1"), promptsSeen[0])
@@ -237,7 +241,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 state.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("Long turn to cancel")))))
                 val stoppedTurn = launch {
                     try {
-                        runtime.resume()
+                        runtime.drainControls()
                     } catch (_: CancellationException) {
                         // Expected on explicit Stop.
                     }

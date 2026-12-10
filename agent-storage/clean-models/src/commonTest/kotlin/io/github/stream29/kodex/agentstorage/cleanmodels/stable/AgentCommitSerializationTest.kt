@@ -12,6 +12,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -124,18 +125,20 @@ val agentCommitSerializationTest by testSuite {
         assertEquals(false, type in AgentCommitType.CompactionRetainedTypes)
     }
 
-    test("agent settings serialize environmentId, cwd, and polymorphic runner cleanly") {
+    test("agent settings serialize cwd and provider configuration separately from runner state") {
         for (rawCwd in listOf("/workspace/project", "C:\\", "\\\\server\\share\\repo", "//server/share/repo", "/dir with spaces/a")) {
             val settings = KodexAgentSettings(
-                environmentId = "env-local",
-                cwd = rawCwd,
-                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                cwd = AgentCwd("env-local", rawCwd),
+                runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
             )
             val encoded = OpenAiJsonCodec
                 .encodeToJsonElement(KodexAgentSettings.serializer(), settings)
                 .jsonObject
-            assertEquals(JsonPrimitive(rawCwd), encoded["cwd"])
-            assertEquals(JsonPrimitive("env-local"), encoded["environmentId"])
+            assertEquals(
+                JsonObject(mapOf("environmentId" to JsonPrimitive("env-local"), "path" to JsonPrimitive(rawCwd))),
+                encoded["cwd"],
+            )
+            assertTrue("environmentId" !in encoded)
             assertEquals(
                 settings,
                 OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded),
@@ -143,38 +146,50 @@ val agentCommitSerializationTest by testSuite {
         }
 
         val acpSettings = KodexAgentSettings(
-            environmentId = "env-mac",
-            cwd = "/repo",
+            cwd = AgentCwd("env-mac", "/repo"),
             name = "ACP Task",
             runner = AgentRunnerSettings.Acp(
-                clientConfigId = "agy-mac",
-                configOverrides = mapOf("model" to "claude"),
+                providerConfig = AgentProviderConfig.Acp("agy-mac", mapOf("model" to "claude")),
                 externalSessionId = "ext-123",
             ),
         )
-        val encodedAcp = OpenAiJsonCodec.encodeToString(KodexAgentSettings.serializer(), acpSettings)
-        assertEquals(acpSettings, OpenAiJsonCodec.decodeFromString(KodexAgentSettings.serializer(), encodedAcp))
+        val encodedAcp = OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), acpSettings)
+        val acpRunner = encodedAcp.jsonObject.getValue("runner").jsonObject
+        val acpProvider = acpRunner.getValue("providerConfig").jsonObject
+        assertEquals(JsonPrimitive("agy-mac"), acpProvider["clientConfigId"])
+        assertEquals(JsonPrimitive("ext-123"), acpRunner["externalSessionId"])
+        assertTrue("externalSessionId" !in acpProvider)
+        assertEquals(acpSettings, OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encodedAcp))
 
         val decoded = OpenAiJsonCodec.decodeFromString(
             KodexAgentSettings.serializer(),
-            """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model"}}""",
+            """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"}}}""",
         )
-        assertEquals(".", decoded.cwd)
+        assertEquals(AgentCwd("env-1", "."), decoded.cwd)
         assertEquals(RequestUserInputMode.AskUser, decoded.requestUserInputMode)
+        for (cwd in listOf("""{"environmentId":"","path":"."}""", """{"environmentId":"env-1","path":" "}""")) {
+            assertFailsWith<IllegalArgumentException> {
+                OpenAiJsonCodec.decodeFromString<KodexAgentSettings>(
+                    """{"cwd":$cwd,"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"}}}""",
+                )
+            }
+        }
     }
 
     test("responses runner retains reasoning medium defaults and serializes service tiers") {
-        for (source in listOf(
-            """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model"}}""",
-            """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model","reasoning":{}}}""",
-            """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model","reasoning":{"effort":"low"}}}""",
+        for ((effortField, expectedEffort) in listOf(
+            "" to ReasoningEffort.Medium,
+            ""","reasoningEffort":"low"""" to ReasoningEffort.Low,
         )) {
+            val source = """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"$effortField}}}"""
             val settings = OpenAiJsonCodec.decodeFromString(KodexAgentSettings.serializer(), source)
             val encoded = OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), settings)
             val runnerObj = encoded.jsonObject["runner"]!!.jsonObject
+            val runner = assertIs<AgentRunnerSettings.Responses>(settings.runner)
+            assertEquals(expectedEffort, runner.reasoning.effort)
             assertEquals(
-                JsonPrimitive(if ("low" in source) "low" else "medium"),
-                runnerObj["reasoning"]!!.jsonObject["effort"],
+                JsonPrimitive(if (expectedEffort == ReasoningEffort.Low) "low" else "medium"),
+                runnerObj["providerConfig"]!!.jsonObject["reasoningEffort"],
             )
             assertEquals(settings, OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded))
         }
@@ -188,33 +203,33 @@ val agentCommitSerializationTest by testSuite {
                 ServiceTier.Ultrafast to "ultrafast",
             )) {
                 val settings = KodexAgentSettings(
-                    environmentId = "env-1",
+                    cwd = AgentCwd("env-1", "."),
                     runner = AgentRunnerSettings.Responses(
-                        model = OpenAiModelId("original"),
-                        serviceTier = tier,
+                        AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("original"), serviceTier = tier),
                     ),
                 )
                 val encoded = codec.encodeToJsonElement(KodexAgentSettings.serializer(), settings)
                 if (tier != ServiceTier.Default) {
-                    assertEquals(JsonPrimitive(wireValue), encoded.jsonObject["runner"]!!.jsonObject["serviceTier"])
+                    val provider = encoded.jsonObject.getValue("runner").jsonObject.getValue("providerConfig").jsonObject
+                    assertEquals(JsonPrimitive(wireValue), provider["serviceTier"])
                 }
                 assertEquals(settings, codec.decodeFromJsonElement(KodexAgentSettings.serializer(), encoded))
             }
             val decoded = codec.decodeFromString<KodexAgentSettings>(
-                """{"environmentId":"env-1","runner":{"type":"responses","model":"fixture"}}""",
+                """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"fixture"}}}""",
             )
-            assertEquals(ServiceTier.Default, assertIs<AgentRunnerSettings.Responses>(decoded.runner).serviceTier)
+            assertEquals(ServiceTier.Default, assertIs<AgentRunnerSettings.Responses>(decoded.runner).providerConfig.serviceTier)
         }
     }
 
     test("stored settings use only the canonical name") {
-        val oldJson = """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model"},"threadName":"old"}"""
+        val oldJson = """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"}},"threadName":"old"}"""
         val legacy = AgentCommitType.SettingsSnapshot.decodePayloadJson(oldJson) as KodexAgentSettings
         assertEquals("", legacy.name)
         assertEquals(
             "new",
             (AgentCommitType.SettingsSnapshot.decodePayloadJson(
-                """{"environmentId":"env-1","runner":{"type":"responses","model":"test-model"},"name":"new","threadName":"old"}""",
+                """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"}},"name":"new","threadName":"old"}""",
             ) as KodexAgentSettings).name,
         )
         val named = legacy.copy(name = "canonical")
@@ -336,8 +351,8 @@ val agentCommitSerializationTest by testSuite {
                 result = StableAwaitEventResult.Output(AwaitEventOutput(Instant.parse("2026-11-15T10:00:00Z"))),
             ),
             KodexAgentSettings(
-                environmentId = "env-1",
-                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("gpt-5")),
+                cwd = AgentCwd("env-1", "."),
+                runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("gpt-5"))),
             ),
             LlmRequestMeta.Initialization(0),
             LlmRequestMeta.Usage(42, contextWindowTokens = 128_000),

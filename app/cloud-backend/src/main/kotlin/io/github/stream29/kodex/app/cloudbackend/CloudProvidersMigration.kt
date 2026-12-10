@@ -11,6 +11,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import java.sql.Connection
 
 private val MigrationJson = Json { ignoreUnknownKeys = true }
@@ -22,7 +24,7 @@ private val MigrationJson = Json { ignoreUnknownKeys = true }
  * 2. Copies all `N >= 0` rows from legacy `cloud_openai_credentials` (when present) into `cloud_providers`
  *    preserving original UUIDs, labels, OAuth tokens, and refresh status.
  * 3. Upgrades raw `cloud_settings.backend_json` (which is later decoded with `ignoreUnknownKeys = false`):
- *    removes `activeCredentialId` and populates `toolRouting`, `newSession.providerId`, and `sessionTitle.providerId`.
+ *    removes `activeCredentialId` and populates `toolRouting`, the creation preference, and `sessionTitle.providerId`.
  */
 public suspend fun migrateCloudProvidersAndSettingsBeforeLoad(database: PostgresDatabase) {
     withContext(database.ioDispatcher) {
@@ -131,12 +133,19 @@ internal fun migrateCloudProvidersAndSettings(conn: Connection) {
             when (key) {
                 "newSession" -> {
                     val ns = value as? JsonObject
-                    if (ns != null && !ns.containsKey("providerId")) {
+                    if (ns != null && !ns.containsKey("providerConfig")) {
+                        val legacyFields = setOf("providerId", "model", "reasoningEffort", "serviceTier")
+                        val defaults = KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
                         put(
                             key,
                             buildJsonObject {
-                                for ((nk, nv) in ns) put(nk, nv)
-                                put("providerId", defaultProviderId?.let(::JsonPrimitive) ?: JsonNull)
+                                for ((nk, nv) in ns) if (nk !in legacyFields) put(nk, nv)
+                                put("providerConfig", buildJsonObject {
+                                    put("type", "responses")
+                                    put("model", ns["model"] ?: JsonPrimitive(defaults.model.value))
+                                    for (field in legacyFields - "model") ns[field]?.let { put(field, it) }
+                                    if ("providerId" !in ns) defaultProviderId?.let { put("providerId", it) }
+                                })
                             },
                         )
                     } else {

@@ -6,6 +6,8 @@ import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
@@ -48,11 +50,9 @@ val reconfigureExecutionTest by testSuite {
     } asContextForEach {
         test("empty session reconfigures environment, cwd, and runner without advancing window and respects nonce fencing") {
             val initial = testResponsesSettings(
-                environmentId = "env-a",
-                cwd = "/repo/a",
+                cwd = AgentCwd("env-a", "/repo/a"),
                 runner = AgentRunnerSettings.Responses(
-                    providerId = "provider-a",
-                    model = OpenAiModelId("model-a"),
+                    AgentProviderConfig.Responses(providerId = "provider-a", model = OpenAiModelId("model-a")),
                     turnState = "ts-1",
                 ),
             )
@@ -64,13 +64,13 @@ val reconfigureExecutionTest by testSuite {
                 expectNonce = storage.cacheNonce() + 1L,
                 targetEnvironmentId = "env-b",
                 targetCwd = "/repo/b",
-                targetRunner = AgentRunnerSettings.Acp(clientConfigId = "acp-1"),
+                targetRunner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp-1")),
             )
             assertFalse(stale.matched)
             assertEquals(0, stale.committedIndex)
             assertEquals(before, storage.getSettingsAt(0))
 
-            val targetRunner = AgentRunnerSettings.Acp(clientConfigId = "acp-1", externalSessionId = "ext-1")
+            val targetRunner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp-1"), externalSessionId = "ext-1")
             val result = agent.reconfigureExecution(
                 expectNonce = storage.cacheNonce(),
                 targetEnvironmentId = "env-b",
@@ -81,8 +81,7 @@ val reconfigureExecutionTest by testSuite {
             )
             assertTrue(result.matched)
             assertEquals(1, result.committedIndex)
-            assertEquals("env-b", result.settings.environmentId)
-            assertEquals("/repo/b", result.settings.cwd)
+            assertEquals(AgentCwd("env-b", "/repo/b"), result.settings.cwd)
             assertEquals(targetRunner, result.settings.runner)
             assertEquals(before.windowNumber, result.settings.windowNumber)
             assertEquals(before.windowId, result.settings.windowId)
@@ -91,11 +90,9 @@ val reconfigureExecutionTest by testSuite {
 
         test("same-provider reconfiguration updates model in place and rejects ToolPending or unanswered ask_user") {
             val initial = testResponsesSettings(
-                environmentId = "env-a",
-                cwd = "/repo/a",
+                cwd = AgentCwd("env-a", "/repo/a"),
                 runner = AgentRunnerSettings.Responses(
-                    providerId = "provider-a",
-                    model = OpenAiModelId("model-1"),
+                    AgentProviderConfig.Responses(providerId = "provider-a", model = OpenAiModelId("model-1")),
                     turnState = "keep-turn-state",
                     previousResponseId = "resp-1",
                 ),
@@ -104,8 +101,9 @@ val reconfigureExecutionTest by testSuite {
             val agent = KodexAgentState(mockOpenAiClient(), storage)
             agent.appendUserMessage(listOf(ContentItem.InputText("Hello")))
 
-            val updatedRunner = storage.getSettingsAt(agent.latestIndex.value).responsesRunner.copy(
-                model = OpenAiModelId("model-2"),
+            val currentRunner = storage.getSettingsAt(agent.latestIndex.value).responsesRunner
+            val updatedRunner = currentRunner.copy(
+                providerConfig = currentRunner.providerConfig.copy(model = OpenAiModelId("model-2")),
             )
             val result = agent.reconfigureExecution(
                 expectNonce = storage.cacheNonce(),
@@ -116,7 +114,7 @@ val reconfigureExecutionTest by testSuite {
             )
             assertTrue(result.matched)
             val committed = storage.getSettingsAt(result.committedIndex)
-            assertEquals(OpenAiModelId("model-2"), committed.responsesRunner.model)
+            assertEquals(OpenAiModelId("model-2"), committed.responsesRunner.providerConfig.model)
             assertEquals("keep-turn-state", committed.responsesRunner.turnState)
             assertEquals("resp-1", committed.responsesRunner.previousResponseId)
             assertEquals(0L, committed.windowNumber)
@@ -158,11 +156,9 @@ val reconfigureExecutionTest by testSuite {
 
         test("cross-provider LocalSummary compaction produces StableSummaryCompaction and reconfigureExecution advances window") {
             val initial = testResponsesSettings(
-                environmentId = "env-a",
-                cwd = "/repo/a",
+                cwd = AgentCwd("env-a", "/repo/a"),
                 runner = AgentRunnerSettings.Responses(
-                    providerId = "provider-local",
-                    model = OpenAiModelId("main-model"),
+                    AgentProviderConfig.Responses(providerId = "provider-local", model = OpenAiModelId("main-model")),
                     turnState = "old-turn-state",
                     previousResponseId = "old-resp",
                 ),
@@ -210,8 +206,7 @@ val reconfigureExecutionTest by testSuite {
                 targetEnvironmentId = "env-b",
                 targetCwd = "/repo/b",
                 targetRunner = AgentRunnerSettings.Responses(
-                    providerId = "provider-b",
-                    model = OpenAiModelId("model-b"),
+                    AgentProviderConfig.Responses(providerId = "provider-b", model = OpenAiModelId("model-b")),
                     turnState = "should-be-cleared",
                     previousResponseId = "should-be-cleared",
                 ),
@@ -230,9 +225,8 @@ val reconfigureExecutionTest by testSuite {
 
         test("backtracking past encrypted StableContextCompaction recovers plaintext history for cross-provider handoff") {
             val initial = testResponsesSettings(
-                environmentId = "env-a",
-                cwd = "/repo/a",
-                runner = AgentRunnerSettings.Responses(providerId = "openai", model = OpenAiModelId("gpt-5")),
+                cwd = AgentCwd("env-a", "/repo/a"),
+                runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "openai", model = OpenAiModelId("gpt-5"))),
             )
             val storage = InMemoryKodexAgentStorage(initial)
             val earlyUser = StableUserMessage(listOf(ContentItem.InputText("Very early user request")))
@@ -298,7 +292,7 @@ val reconfigureExecutionTest by testSuite {
                 expectNonce = storageWithPlainSummary.cacheNonce(),
                 targetEnvironmentId = "env-a",
                 targetCwd = "/repo/a",
-                targetRunner = AgentRunnerSettings.Acp(clientConfigId = "claude-acp", externalSessionId = "stale-ext"),
+                targetRunner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("claude-acp"), externalSessionId = "stale-ext"),
                 advanceWindow = true,
                 checkpoint = checkpoint,
             )

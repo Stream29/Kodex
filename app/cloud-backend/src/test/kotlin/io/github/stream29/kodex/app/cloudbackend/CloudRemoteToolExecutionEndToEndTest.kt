@@ -2,6 +2,10 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
@@ -22,7 +26,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -70,6 +73,7 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
@@ -527,7 +531,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         SharedRedisClient.open(RedisConnectionConfig(uri = it))
                     }
                     val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedis)
-                    val turnStore = InMemoryTurnStore()
+                    val localTurns = InMemoryTurnStore()
                     try {
                     withBackendServicesWithPersistence(
                         home = Path(File(tempRoot, "home").absolutePath),
@@ -535,11 +539,12 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         agentsHome = Path(File(tempRoot, "agents").absolutePath),
                         defaults = defaultBackendSettings().copy(
                             sessionTitle = SessionTitleSettings(enabled = false),
-                            newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                            newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                         ),
+                        providerRepository = cloudTestProviderRepository(),
                         createLoginClient = { RemoteToolStubLoginClient },
                         createClient = { openAiClient },
-                        turnStore = turnStore,
+                        turnStore = null,
                         openOAuthListener = { scope, target, candidates ->
                             oauthHub.openListener(scope, target, candidates)
                         },
@@ -547,7 +552,16 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             createPostgresBackendPersistence(
                                 owner = owner,
                                 database = database,
-                                dependencies = deps,
+                                dependencies = io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies(
+                                    client = deps.client,
+                                    modelCatalog = deps.modelCatalog,
+                                    contextSettings = deps.contextSettings,
+                                    shellSettings = deps.shellSettings,
+                                    clock = deps.clock,
+                                    turnStore = localTurns,
+                                    providerResolver = deps.providerResolver,
+                                    modelResolver = deps.modelResolver,
+                                ),
                                 checkAdmission = admission,
                                 environmentBridge = environmentBridge,
                             )
@@ -669,16 +683,14 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val spawned = assertIs<SessionSpawnResult.Created>(
                                         globalRpc.spawnSession(
                                             SessionSpawnRequest(
-                                                launchDirectory = remoteWorkspace.absolutePath,
-                                                workingDirectory = remoteWorkspace.absolutePath,
-                                                environmentId = remoteEnvId.value,
+                                                cwd = AgentCwd(remoteEnvId.value, remoteWorkspace.absolutePath),
                                             ),
                                         ),
                                     )
                                     val rootAgentId: AgentId = spawned.rootAgentId
                                     assertEquals(
                                         remoteEnvId.value,
-                                        services.sessionRepository.getSessionEnvironmentId(rootAgentId),
+                                        services.sessionRepository.getAgentCwd(rootAgentId)?.environmentId,
                                     )
                                     val groupPage = globalRpc.listSessionsInGroup(
                                         cwd = remoteWorkspace.canonicalPath,
@@ -687,7 +699,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         environmentId = remoteEnvId.value,
                                     )
                                     val catalogEntry = groupPage.entries.single { it.rootAgentId == rootAgentId }
-                                    assertEquals(remoteEnvId.value, catalogEntry.environmentId)
+                                    assertEquals(remoteEnvId.value, catalogEntry.cwd.environmentId)
 
                                     // 3. Spawn child subagent with remote subdirectory override; inherits environmentId
                                     val subSpawn = assertIs<SubagentSpawnResult.Created>(
@@ -696,13 +708,13 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                                 source = SessionSpawnSource(rootAgentId, spawned.invocationId),
                                                 message = "SUBAGENT_BOOTSTRAP_PROMPT",
                                                 name = "remote-worker",
-                                                workingDirectory = remoteSubdir.absolutePath,
+                                                cwd = AgentCwd(remoteEnvId.value, remoteSubdir.absolutePath),
                                             ),
                                         ),
                                     )
                                     assertEquals(
                                         remoteEnvId.value,
-                                        services.sessionRepository.getSessionEnvironmentId(subSpawn.agentId),
+                                        services.sessionRepository.getAgentCwd(subSpawn.agentId)?.environmentId,
                                     )
                                     withTimeout(15.seconds) {
                                         childTurnFinished.await()
@@ -822,10 +834,10 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val rootSession = services.sessionRepository.open(rootAgentId)
                                     val latestIdx = rootSession.storage.latestIndex()
                                     assertEquals(rootRuntime.invocationId, rootSession.runtime.invocationId)
-                                    assertEquals(recoveryEnvId.value, globalRpc.getSessionEnvironmentId(rootAgentId))
-                                    assertEquals(recoveryEnvId.value, services.sessionRepository.getSessionEnvironmentId(subSpawn.agentId))
+                                    assertEquals(recoveryEnvId.value, services.sessionRepository.getAgentCwd(rootAgentId)?.environmentId)
+                                    assertEquals(remoteEnvId.value, services.sessionRepository.getAgentCwd(subSpawn.agentId)?.environmentId)
                                     assertEquals(rootAgentId, services.sessionRepository.getAgentRecord(subSpawn.agentId)?.parentAgentId)
-                                    assertEquals(recoveryWorkspace.canonicalPath, rootSession.storage.getSettingsAt(latestIdx).cwd)
+                                    assertEquals(AgentCwd(recoveryEnvId.value, recoveryWorkspace.canonicalPath), rootSession.storage.getSettingsAt(latestIdx).cwd)
                                     assertTrue(globalRpc.listSessionsInGroup(remoteWorkspace.canonicalPath, false, 20, remoteEnvId.value).entries.isEmpty())
                                     assertEquals(listOf(rootAgentId), globalRpc.listSessionsInGroup(
                                         recoveryWorkspace.canonicalPath, false, 20, recoveryEnvId.value,
@@ -906,7 +918,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                     }
                     } finally {
                         sharedRedis?.close()
-                        turnStore.close()
+                        localTurns.close()
                     }
                 }
             } finally {

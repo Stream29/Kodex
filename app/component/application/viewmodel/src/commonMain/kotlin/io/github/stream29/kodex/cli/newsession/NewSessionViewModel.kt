@@ -3,8 +3,7 @@
 package io.github.stream29.kodex.cli.newsession
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
@@ -24,7 +23,7 @@ public actual class DefaultNewSessionViewModelFactory actual constructor(
     private val createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     private val models: StateFlow<List<ModelInfo>>,
     private val sessions: PersistedSessionViewModelRegistry,
-    private val createRuntimeConfiguration: (AgentSettingsViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
+    private val createRuntimeConfiguration: (NewSessionViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
     private val scope: CoroutineScope,
     private val acpClients: NewSessionAcpClientsPort?,
 ) : NewSessionViewModelFactory {
@@ -32,19 +31,12 @@ public actual class DefaultNewSessionViewModelFactory actual constructor(
         DefaultNewSessionViewModel(arguments, createDraft, models, sessions, createRuntimeConfiguration, scope, acpClients)
 }
 
-private data class ModelConfigurationSelection(
-    val providerId: String?,
-    val model: OpenAiModelId,
-    val reasoningEffort: ReasoningEffort,
-    val serviceTier: ServiceTier,
-)
-
 private class DefaultNewSessionViewModel(
     arguments: NewSessionViewModelArguments,
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     override val models: StateFlow<List<ModelInfo>>,
     private val sessions: PersistedSessionViewModelRegistry,
-    createRuntimeConfiguration: (AgentSettingsViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
+    createRuntimeConfiguration: (NewSessionViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
     scope: CoroutineScope,
     private val acpClients: NewSessionAcpClientsPort?,
 ) : NewSessionViewModel {
@@ -53,7 +45,7 @@ private class DefaultNewSessionViewModel(
     })
     private val local = CoroutineScope(scope.coroutineContext + owner)
     private val draft: NewSessionDraftPort = createDraft(arguments, local)
-    override val settings: StateFlow<KodexAgentSettings> = draft.settings
+    override val settings: StateFlow<NewSessionDraftSettings> = draft.settings
     override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = draft.providerCatalog
     override val environmentId: StateFlow<String> = draft.environmentId
     override val workspace: StateFlow<NewSessionWorkspace>? = draft.workspace
@@ -106,7 +98,8 @@ private class DefaultNewSessionViewModel(
                         configuration.update { previous ->
                             AcpNewSessionConfiguration(
                                 target, client?.cachedConfigOptions.orEmpty(),
-                                previous?.takeIf { it.target == target }?.configOverrides.orEmpty(),
+                                previous?.takeIf { it.target == target }?.configOverrides
+                                    ?: defaultAcpOverrides(target),
                                 client?.defaults.orEmpty(), probe, online = client?.online == true,
                             )
                         }
@@ -153,8 +146,13 @@ private class DefaultNewSessionViewModel(
             it.id == target.clientConfigId && it.environmentId == target.environmentId && it.online
         }
 
+    private fun defaultAcpOverrides(target: WorkspaceTarget.AcpClient): Map<String, String> =
+        (settings.value.providerConfig as? AgentProviderConfig.Acp)
+            ?.takeIf { it.clientConfigId == target.clientConfigId && settings.value.cwd.environmentId == target.environmentId }
+            ?.configOverrides.orEmpty()
+
     override suspend fun updateModel(model: OpenAiModelId): Unit =
-        draft.editDefaults({ it.model }, { it.copy(model = model) })
+        draft.editResponses({ it.model }, { it.copy(model = model) })
     override suspend fun updateWorkingDirectory(workingDirectory: String): Unit =
         draft.updateWorkingDirectory(workingDirectory)
     override suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: String): Unit =
@@ -162,13 +160,13 @@ private class DefaultNewSessionViewModel(
     override suspend fun selectEnvironment(environmentId: String): Unit =
         draft.selectEnvironment(environmentId)
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
-        draft.editDefaults({ it.reasoningEffort }, { it.copy(reasoningEffort = reasoningEffort) })
+        draft.editResponses({ it.reasoningEffort }, { it.copy(reasoningEffort = reasoningEffort) })
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
-        draft.editDefaults({ it.serviceTier }, { it.copy(serviceTier = serviceTier) })
+        draft.editResponses({ it.serviceTier }, { it.copy(serviceTier = serviceTier) })
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit =
         draft.editDefaults({ it.requestUserInputMode }, { it.copy(requestUserInputMode = mode) })
     override suspend fun updateModelConfiguration(model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier): Unit =
-        draft.editDefaults(
+        draft.editResponses(
             { Triple(it.model, it.reasoningEffort, it.serviceTier) },
             { it.copy(model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier) },
         )
@@ -177,8 +175,8 @@ private class DefaultNewSessionViewModel(
         model: OpenAiModelId,
         reasoningEffort: ReasoningEffort,
         serviceTier: ServiceTier,
-    ): Unit = draft.editDefaults(
-        { ModelConfigurationSelection(it.providerId, it.model, it.reasoningEffort, it.serviceTier) },
+    ): Unit = draft.editResponses(
+        { it },
         { it.copy(providerId = providerId, model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier) },
     )
     override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? {
@@ -198,12 +196,12 @@ private class DefaultNewSessionViewModel(
             val created = draft.submitAcp(
                 expectedRevision = expectedRevision,
                 clientConfigId = target.clientConfigId,
-                configOverrides = config?.configOverrides.orEmpty(),
+                configOverrides = config?.configOverrides ?: defaultAcpOverrides(target),
                 open = sessions::open,
             ) ?: return null
             currentCoroutineContext().ensureActive()
             owner.ensureActive()
-            configuration.compareAndSet(config, config?.copy(configOverrides = emptyMap()))
+            configuration.compareAndSet(config, config?.copy(configOverrides = defaultAcpOverrides(target)))
             return created
         } finally {
             submission.unlock()

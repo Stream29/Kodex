@@ -6,6 +6,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -21,12 +23,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ControlSettlementWrite
+import io.github.stream29.kodex.agentstorage.contract.StorageOwnerMismatchException
+import io.github.stream29.kodex.agentstorage.contract.withOwnerFence
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrAfter
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlRejection
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -56,21 +66,14 @@ import kotlin.time.Instant
 
 private fun pgSettings(model: String): KodexAgentSettings =
     KodexAgentSettings(
-        environmentId = StorageTestDaemonId,
-        runner = AgentRunnerSettings.Responses(model = OpenAiModelId(model)),
+        cwd = AgentCwd(StorageTestDaemonId, "."),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId(model))),
     )
 
 private fun PostgresDatabase.seedRootZero() {
     transaction {
-        AgentsTable.insert {
-            it[agentId] = 0
-            it[rootAgentId] = 0
-        }
-        SessionsTable.insert {
-            it[rootAgentId] = 0
-            it[environmentId] = StorageTestDaemonId
-            it[runnerKind] = SessionsTable.ResponsesKind
-        }
+        insertTestAgent(0)
+        insertTestSession(0)
     }
 }
 
@@ -130,24 +133,62 @@ private suspend fun checkSparseFamily(
 }
 
 val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("command effects and receipts commit atomically under the durable owner fence") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val oldStorage = PostgresAgentStorage.open(db, AgentId(0))
+            val newStorage = PostgresAgentStorage.open(db, AgentId(0))
+            oldStorage.initialize(pgSettings("initial"))
+            val initial = oldStorage.currentFrontier()
+            val old = assertNotNull(oldStorage.compareAndSetOwnerFence(oldStorage.currentOwnerFence(), TurnLeaseId("old")))
+            val next = assertNotNull(newStorage.compareAndSetOwnerFence(old, TurnLeaseId("new")))
+            assertNull(oldStorage.compareAndSetOwnerFence(old, null))
+            val message = StableUserMessage(listOf(ContentItem.InputText("input")))
+            val command = TurnControl.Steer("input", initial.epoch, listOf(message))
+            val batches = listOf(listOf(message), listOf(message))
+            assertFailsWith<StorageOwnerMismatchException> { oldStorage.commitIfAt(initial, old, command, batches) }
+            assertFailsWith<StorageOwnerMismatchException> { oldStorage.withOwnerFence(old) { oldStorage.commit(message) } }
+            assertEquals(initial, newStorage.currentFrontier())
+            assertNull(oldStorage.getControlResult(command.commandId))
+
+            val rollback = TurnControl.Compact("rollback", initial.epoch)
+            db.transaction {
+                exec("ALTER TABLE agent_control_settlements ADD CHECK (command_id <> 'rollback')")
+            }
+            assertFailsWith<PostgresFailure> { newStorage.commitIfAt(initial, next, rollback, batches) }
+            assertEquals(initial, oldStorage.currentFrontier())
+            assertNull(newStorage.getControlResult(rollback.commandId))
+
+            val applied = ControlResult.Applied(initial.epoch, initial.latestIndex + 2)
+            assertEquals(ControlSettlementWrite.Recorded(applied), newStorage.commitIfAt(initial, next, command, batches))
+            assertEquals(ControlSettlementWrite.Existing(applied), oldStorage.commitIfAt(initial, old, command, batches))
+            assertEquals(ControlAdmission.PayloadConflict, newStorage.getControlAdmission(command.copy(targetEpoch = null)))
+            val revert = TurnControl.Revert("revert", initial.epoch, initial.latestIndex + 1)
+            val prior = newStorage.currentFrontier()
+            val reverted = ControlResult.Applied(initial.epoch + 1, initial.latestIndex)
+            assertEquals(ControlSettlementWrite.Recorded(reverted), newStorage.revertIfAt(prior, next, revert))
+            assertEquals(ControlSettlementWrite.Existing(reverted), newStorage.revertIfAt(prior, next, revert))
+            assertEquals(applied, oldStorage.getControlResult(command.commandId))
+
+            val stale = TurnControl.Compact("stale", initial.epoch)
+            val current = newStorage.currentFrontier()
+            assertFailsWith<StorageFrontierMismatchException> { newStorage.commitIfAt(current, next, stale, emptyList()) }
+            val rejected = ControlResult.Rejected(ControlRejection.StaleEpoch)
+            assertEquals(ControlSettlementWrite.Recorded(rejected), newStorage.settleControl(current, next, stale, rejected))
+            assertEquals(ControlAdmission.AlreadySettled(rejected), oldStorage.getControlAdmission(stale))
+        }
+    }
+
     test("subagent creation and completion stay on the direct parent's correct timelines") {
         withIsolatedPostgresDatabaseSuspend { db ->
             val spawn = StableSubagentCreatedEvent(AgentId(92))
             val completion = StableSubagentCompletedEvent(AgentId(92))
             db.transaction {
                 for ((id, root, parent) in listOf(Triple(90, 90, null), Triple(91, 90, 90), Triple(92, 90, 91), Triple(12, 12, null))) {
-                    AgentsTable.insert {
-                        it[agentId] = id
-                        it[rootAgentId] = root
-                        it[parentAgentId] = parent
-                    }
+                    insertTestAgent(id, root, parent)
                 }
                 for (root in listOf(12, 90)) {
-                    SessionsTable.insert {
-                        it[rootAgentId] = root
-                        it[environmentId] = StorageTestDaemonId
-                        it[runnerKind] = SessionsTable.ResponsesKind
-                    }
+                    insertTestSession(root)
                 }
             }
             val directParent = PostgresAgentStorage(db, AgentId(91))

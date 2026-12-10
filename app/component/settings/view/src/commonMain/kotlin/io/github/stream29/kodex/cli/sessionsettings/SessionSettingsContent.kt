@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.sessionsettings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.settings.KnownReasoningEfforts
@@ -23,20 +23,20 @@ public actual fun SessionSettingsContent(
             is SessionSettingsState.Available -> UiColumn {
                 val snapshot = current.snapshot
                 val settings = snapshot.settings
-                val runner = settings.runner
+                val runner = settings.runner.providerConfig
                 val envLabel = current.environmentOptions
-                    .firstOrNull { it.environmentId.value == settings.environmentId }
+                    .firstOrNull { it.environmentId.value == settings.cwd.environmentId }
                     ?.displayName
                     ?.takeIf(String::isNotBlank)
-                    ?: settings.environmentId
-                val activeAcpClient = (runner as? AgentRunnerSettings.Acp)?.let { acp ->
+                    ?: settings.cwd.environmentId
+                val activeAcpClient = (runner as? AgentProviderConfig.Acp)?.let { acp ->
                     current.acpClientOptions.firstOrNull { it.id == acp.clientConfigId }
                 }
                 val workspaceDisplayText = when (runner) {
-                    is AgentRunnerSettings.Responses -> "$envLabel: ${settings.cwd}"
-                    is AgentRunnerSettings.Acp -> {
+                    is AgentProviderConfig.Responses -> "$envLabel: ${settings.cwd.path}"
+                    is AgentProviderConfig.Acp -> {
                         val clientName = activeAcpClient?.name ?: runner.clientConfigId
-                        "$envLabel ($clientName): ${settings.cwd}"
+                        "$envLabel ($clientName): ${settings.cwd.path}"
                     }
                 }
 
@@ -77,8 +77,8 @@ public actual fun SessionSettingsContent(
                         )
                     }
                     val selectedRunnerKey = when (runner) {
-                        is AgentRunnerSettings.Responses -> RunnerKeyResponses
-                        is AgentRunnerSettings.Acp -> "$RunnerKeyAcpPrefix${runner.clientConfigId}"
+                        is AgentProviderConfig.Responses -> RunnerKeyResponses
+                        is AgentProviderConfig.Acp -> "$RunnerKeyAcpPrefix${runner.clientConfigId}"
                     }
                     val runnerOptions = buildList {
                         add(UiChoiceOption(RunnerKeyResponses, "Built-in (Responses)"))
@@ -87,7 +87,7 @@ public actual fun SessionSettingsContent(
                             val suffix = if (client.online) clientEnv else "$clientEnv, offline"
                             add(UiChoiceOption("$RunnerKeyAcpPrefix${client.id}", "ACP: ${client.name} ($suffix)"))
                         }
-                        if (runner is AgentRunnerSettings.Acp &&
+                        if (runner is AgentProviderConfig.Acp &&
                             current.acpClientOptions.none { it.id == runner.clientConfigId }
                         ) {
                             add(
@@ -105,12 +105,12 @@ public actual fun SessionSettingsContent(
                         selectedKey = selectedRunnerKey,
                         onSelect = { selected ->
                             if (selected == RunnerKeyResponses) {
-                                if (runner !is AgentRunnerSettings.Responses) {
-                                    viewModel.switchRunnerToResponses(snapshot.revision, settings.environmentId)
+                                if (runner !is AgentProviderConfig.Responses) {
+                                    viewModel.switchRunnerToResponses(snapshot.revision, settings.cwd.environmentId)
                                 }
                             } else if (selected.startsWith(RunnerKeyAcpPrefix)) {
                                 val clientId = selected.removePrefix(RunnerKeyAcpPrefix)
-                                if (runner !is AgentRunnerSettings.Acp || runner.clientConfigId != clientId) {
+                                if (runner !is AgentProviderConfig.Acp || runner.clientConfigId != clientId) {
                                     viewModel.switchRunnerToAcp(snapshot.revision, clientId)
                                 }
                             }
@@ -121,17 +121,15 @@ public actual fun SessionSettingsContent(
                 }
 
                 when (runner) {
-                    is AgentRunnerSettings.Responses -> {
+                    is AgentProviderConfig.Responses -> {
                         renderer.Section("Model behavior") {
                             val selectedProviderId = runner.providerId
-                            val providerMissing = selectedProviderId != null &&
-                                current.providerOptions.none { it.id == selectedProviderId }
+                            val providerMissing = current.providerOptions.none { it.id == selectedProviderId }
                             val providerChoices = buildList {
-                                add(UiChoiceOption("", "Default (unselected)"))
                                 current.providerOptions.forEach { provider ->
                                     add(UiChoiceOption(provider.id, provider.choiceLabel()))
                                 }
-                                if (selectedProviderId != null && providerMissing) {
+                                if (providerMissing) {
                                     add(UiChoiceOption(selectedProviderId, "Unavailable ($selectedProviderId)"))
                                 }
                             }
@@ -139,9 +137,9 @@ public actual fun SessionSettingsContent(
                                 fieldKey = SessionChoiceField.Provider.name,
                                 label = "Provider",
                                 options = providerChoices,
-                                selectedKey = selectedProviderId.orEmpty(),
+                                selectedKey = selectedProviderId,
                                 onSelect = { selected ->
-                                    viewModel.updateProvider(snapshot.revision, selected.takeIf(String::isNotBlank))
+                                    viewModel.updateProvider(snapshot.revision, selected)
                                 },
                                 enabled = snapshot.editable,
                                 supportingText = if (providerMissing) {
@@ -167,7 +165,7 @@ public actual fun SessionSettingsContent(
                                 fieldKey = SessionChoiceField.Reasoning.name,
                                 label = "Reasoning",
                                 options = KnownReasoningEfforts.map { UiChoiceOption(it.wireName, it.wireName) },
-                                selectedKey = runner.reasoning.effort.wireName,
+                                selectedKey = runner.reasoningEffort.wireName,
                                 onSelect = { selected ->
                                     KnownReasoningEfforts.firstOrNull { it.wireName == selected }?.let {
                                         viewModel.updateReasoningEffort(snapshot.revision, it)
@@ -192,7 +190,7 @@ public actual fun SessionSettingsContent(
                         }
                     }
 
-                    is AgentRunnerSettings.Acp -> {
+                    is AgentProviderConfig.Acp -> {
                         renderer.Section("ACP options") {
                             val clientName = activeAcpClient?.name ?: runner.clientConfigId
                             val clientStatus = activeAcpClient?.let { if (it.online) "Online" else "Offline" } ?: "Unavailable"
@@ -252,7 +250,7 @@ public actual fun SessionSettingsContent(
                     val storedLimitText = settings.autoCompactionTokenLimit?.toString().orEmpty()
                     var limitDraft by remember(snapshot.revision, storedLimitText) { mutableStateOf(storedLimitText) }
                     var limitError by remember(snapshot.revision, storedLimitText) { mutableStateOf<String?>(null) }
-                    val limitSupport = if (runner is AgentRunnerSettings.Acp) {
+                    val limitSupport = if (runner is AgentProviderConfig.Acp) {
                         "Optional token threshold for automatic summary compaction. Leave blank to let the ACP client manage context."
                     } else {
                         "Optional token threshold overriding the model default. Leave blank for automatic default."

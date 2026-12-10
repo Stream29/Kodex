@@ -11,29 +11,32 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentWorkspace
-import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
-import io.github.stream29.kodex.cli.app.httpFrontendServices
-import io.github.stream29.kodex.cli.app.withFrontendApplication
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.channels.Channel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
+import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -231,6 +234,7 @@ internal suspend fun withStage404LiveServer(
     hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
     onTerminalExited: (suspend (EnvironmentTerminalExitedEvent) -> Unit)? = null,
     useRedisTurns: Boolean = false,
+    enableTurnWakeups: Boolean = false,
     block: suspend (
         database: PostgresDatabase,
         tokenStore: PostgresDeviceTokenStore,
@@ -252,9 +256,19 @@ internal suspend fun withStage404LiveServer(
             val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedis)
             val turnPrefix = if (useRedisTurns) "kodex:catalog-test:${UUID.randomUUID()}"
                 else CloudBackendServerConfig.DefaultTurnKeyPrefix
+            val wakeupStreamKey = "$turnPrefix:wakeups"
+            val wakeups = Channel<AgentId>(Channel.UNLIMITED)
             val turnStore = if (useRedisTurns) {
-                RedisTurnStore(checkNotNull(sharedRedis), keyPrefix = turnPrefix, leaseTtlMs = 60_000)
-            } else InMemoryTurnStore()
+                RedisTurnStore(
+                    client = checkNotNull(sharedRedis),
+                    keyPrefix = turnPrefix,
+                    wakeupStreamKey = wakeupStreamKey,
+                    leaseTtlMs = 60_000,
+                )
+            } else InMemoryTurnStore(onWakeup = { wakeups.trySend(it) })
+            val redisWakeups = if (useRedisTurns) {
+                RedisTurnWakeups(checkNotNull(sharedRedis), wakeupStreamKey)
+            } else null
             try {
             withBackendServicesWithPersistence(
                 home = Path(File(tempRoot, "home").absolutePath),
@@ -262,8 +276,9 @@ internal suspend fun withStage404LiveServer(
                 agentsHome = Path(File(tempRoot, "agents").absolutePath),
                 defaults = defaultBackendSettings().copy(
                     sessionTitle = SessionTitleSettings(enabled = false),
-                    newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                    newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                 ),
+                providerRepository = cloudTestProviderRepository(),
                 createLoginClient = { Stage404StubLoginClient },
                 createClient = {
                     mockOpenAiClient {
@@ -311,6 +326,17 @@ internal suspend fun withStage404LiveServer(
                     oauthCallbackHub = oauthHub,
                     checkRedisReady = { sharedRedis?.ping() ?: true },
                     checkTurnWakeupWorkerReady = { true },
+                    turnStore = turnStore,
+                    turnWakeupSource = redisWakeups?.asTurnWakeupSource() ?: if (enableTurnWakeups) object : TurnWakeupSource {
+                        override val isReady: Boolean = true
+
+                        override suspend fun consume(
+                            prefetch: Int,
+                            onWakeup: suspend (agentIdValue: String) -> Boolean,
+                        ) {
+                            for (agentId in wakeups) onWakeup(agentId.value.toString())
+                        }
+                    } else null,
                     environmentHub = customHub,
                     environmentBridge = environmentBridge,
                     sharedRedis = sharedRedis,
@@ -330,6 +356,8 @@ internal suspend fun withStage404LiveServer(
                 }
             }
             } finally {
+                redisWakeups?.close()
+                wakeups.close()
                 sharedRedis?.close()
                 turnStore.close()
             }
@@ -518,7 +546,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
                     for ((cwd, expected) in errorsByPath) {
                         val failure = assertFailsWith<IllegalStateException> {
-                            bridge.provideRemoteContext(AgentId(0), id.value, cwd, AgentContextSourceSettings())
+                            bridge.provideRemoteContext(AgentId(0), AgentCwd(id.value, cwd), AgentContextSourceSettings())
                         }
                         assertTrue(expected in failure.message.orEmpty(), failure.message)
                     }
@@ -556,11 +584,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         }
                     },
                 ) {
-                    val id = services.global.createSession("/start", a.value)
+                    val id = services.global.spawnTestSession("/start", a.value)
                     val owner = services.sessionRepository.open(id)
                     val storage = assertIs<PostgresAgentStorage>(owner.storage)
                     val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
-                    val (tools, execClient) = bridge.createRemoteToolSet(owner.runtime, owner.runtime.invocationId, a.value, Clock.System)
+                    val (tools, execClient) = bridge.createRemoteToolSet(owner.runtime, owner.runtime.invocationId, Clock.System)
                     val tool = tools.single { it.spec == SetCwdSpec }
                     suspend fun setCwd(cwd: String): StableSetCwd =
                         assertIs(tool.handle(PendingSetCwd(
@@ -580,7 +608,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val envBName = "Cloud test daemon ${b.value}"
                     try {
                         for ((path, canonical) in listOf("child" to "/canonical/child", "/absolute" to "/absolute", "~" to "/home/a")) {
-                            val before = storage.getWorkspace().cwd
+                            val before = storage.getWorkspace().path
                             val result = setCwd("$envAName:$path")
                             val success = assertIs<StableSetCwdResult.Success>(result.result)
                             assertEquals(SetCwdWorkspace(a.value, before), success.previous)
@@ -619,7 +647,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             val success = assertIs<StableSetCwdResult.Success>(result.result)
                             assertEquals(SetCwdWorkspace(a.value, "/home/a"), success.previous)
                             assertEquals(SetCwdWorkspace(b.value, "/home/b/new"), success.updated)
-                            assertEquals(PostgresAgentWorkspace(b.value, "/home/b/new"), storage.getWorkspace())
+                            assertEquals(AgentCwd(b.value, "/home/b/new"), storage.getWorkspace())
                             assertNotNull(oldTerminal.unavailableReason)
                             assertFailsWith<UnifiedExecToolException> { oldTerminal.writeStdin("ignored", false) }
                             assertEquals("first-terminal", closed.await().registrationNonce)
@@ -660,7 +688,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             }
                         },
                     ) {
-                        val id = services.global.createSession("/start", a.value)
+                        val id = services.global.spawnTestSession("/start", a.value)
                         val owner = services.sessionRepository.open(id)
                         val state = owner.runtime
                         val storage = assertIs<PostgresAgentStorage>(owner.storage)
@@ -674,7 +702,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         }
                         validating.await()
                         val winner = bridge.changeWorkspace(state, initial, "next", null, Clock.System) { retired.add(it) }
-                        val current = PostgresAgentWorkspace(a.value, "/start/next")
+                        val current = AgentCwd(a.value, "/start/next")
                         assertEquals(initial, winner.previous)
                         assertEquals(current, winner.updated)
                         val winningIndex = storage.latestIndex()
@@ -698,7 +726,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val target = EnvironmentId("workspace-known-daemon")
                 val token = tokens.createToken("workspace-known-daemon", TokenRole.EnvironmentAgent, target)
                 withTrackOneCloudTestDaemon(baseHttp, handle, target, token.plaintextToken, httpClient = http) {
-                    val id = services.global.createSession("/start", target.value)
+                    val id = services.global.spawnTestSession("/start", target.value)
                     val owner = services.sessionRepository.open(id)
                     val state = owner.runtime
                     val storage = assertIs<PostgresAgentStorage>(owner.storage)
@@ -722,10 +750,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
         }
     }
 
-    test("HTTP workspace endpoints support same-path cross-env switch, baseline conflict, subagent guard, terminal retirement, and ApplicationViewModel binding") {
+    test("root and child switch independently through A36, set_cwd and A38; only root moves sidebar groups") {
         val env = loadStage404PgEnvOrNull() ?: return@test
         withTimeout(60.seconds) {
-            withStage404LiveServer(env) { _, tokens, services, handle, http, baseHttp, _ ->
+            withStage404LiveServer(env, enableTurnWakeups = true) { _, tokens, services, handle, http, baseHttp, _ ->
                 val a = EnvironmentId("ws-http-a")
                 val b = EnvironmentId("ws-http-b")
                 val feToken = tokens.createToken("ws-http-fe", TokenRole.FrontendClient)
@@ -757,11 +785,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     withTrackOneCloudTestDaemon(baseHttp, handle, b, tokenB.plaintextToken, httpClient = http,
                         handleOperation = { op -> handleWsOp("B", op) },
                     ) {
-                        val rootId: Pair<AgentId, AgentId> = withTestBearerBusiness(baseHttp, feToken.plaintextToken) { ports ->
-                            val created = ports.global.createSession(sharedDir, a.value)
+                        withTestBearerBusiness(baseHttp, feToken.plaintextToken) { ports ->
+                            val created = ports.global.spawnTestSession(sharedDir, a.value)
                             ports.agent.keepAgentAlive(created)
                             val initial = ports.agent.getWorkspace(created)
-                            assertEquals(AgentWorkspaceSnapshot(a.value, sharedDir), initial)
+                            assertEquals(AgentCwd(a.value, sharedDir), initial)
 
                             // Start a live terminal on environment A; cross-env switch must retire it.
                             val owner = checkNotNull(services.sessionRepository.openSessions.value[created])
@@ -775,14 +803,14 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                 ports.agent.compareAndSetWorkspace(
                                     created,
                                     initial,
-                                    AgentWorkspaceSnapshot(b.value, sharedDir),
+                                    AgentCwd(b.value, sharedDir),
                                 ),
                             )
-                            assertEquals(AgentWorkspaceSnapshot(b.value, sharedDir), switched.workspace)
-                            assertEquals(AgentWorkspaceSnapshot(b.value, sharedDir), ports.agent.getWorkspace(created))
+                            assertEquals(AgentCwd(b.value, sharedDir), switched.workspace)
+                            assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
                             val groups = ports.global.listSessionGroups()
-                            assertTrue(groups.any { it.environmentId == b.value && it.cwd == sharedDir })
-                            assertFalse(groups.any { it.environmentId == a.value && it.cwd == sharedDir })
+                            assertTrue(groups.any { it.cwd == AgentCwd(b.value, sharedDir) })
+                            assertFalse(groups.any { it.cwd == AgentCwd(a.value, sharedDir) })
                             assertFailsWith<UnifiedExecToolException> {
                                 oldTerminal.writeStdin("after-switch", false)
                             }
@@ -792,13 +820,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                 ports.agent.compareAndSetWorkspace(
                                     created,
                                     initial,
-                                    AgentWorkspaceSnapshot(a.value, sharedDir),
+                                    AgentCwd(a.value, sharedDir),
                                 ),
                             )
                             assertEquals(AgentWorkspaceRejection.BaselineMismatch, stale.reason)
-                            assertEquals(AgentWorkspaceSnapshot(b.value, sharedDir), ports.agent.getWorkspace(created))
+                            assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
 
-                            // Subagent cannot switch environments even with forged baseline, but can change cwd within B.
+                            // Spawn on A while the root is on B; the token must bind to A, not the root's host.
                             val parentOwner = checkNotNull(services.sessionRepository.openSessions.value[created])
                             val spawned = assertIs<SubagentSpawnResult.Created>(
                                 ports.agent.spawnSubagent(
@@ -809,87 +837,62 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                         ),
                                         message = "child task",
                                         name = "worker",
+                                        cwd = AgentCwd(a.value, sharedDir),
                                     ),
                                 ),
                             )
                             val childId = spawned.agentId
                             val childInitial = ports.agent.getWorkspace(childId)
-                            assertEquals(AgentWorkspaceSnapshot(b.value, sharedDir), childInitial)
-                            val crossChild = assertIs<AgentWorkspaceUpdateResult.Rejected>(
-                                ports.agent.compareAndSetWorkspace(
-                                    childId,
-                                    childInitial,
-                                    AgentWorkspaceSnapshot(a.value, sharedDir),
-                                ),
+                            assertEquals(AgentCwd(a.value, sharedDir), childInitial)
+                            val childOwner = checkNotNull(services.sessionRepository.openSessions.value[childId])
+                            val registry = checkNotNull(handle.agentCliRegistry)
+                            fun host(environment: EnvironmentId) = AgentCliHostKey(
+                                childId, childOwner.runtime.invocationId, environment,
+                                checkNotNull(handle.environmentHub.activeGeneration(environment)),
                             )
-                            assertEquals(AgentWorkspaceRejection.ChildEnvironmentChangeForbidden, crossChild.reason)
+                            val correct = registry.issue(host(a)).plaintextToken
+                            val wrong = registry.issue(host(b)).plaintextToken
+                            withTestBearerBusiness(baseHttp, correct) { assertEquals(childInitial, it.agent.getWorkspace(childId)) }
+                            withTestBearerBusiness(baseHttp, wrong) {
+                                assertEquals(BusinessErrorCode.UNAUTHENTICATED,
+                                    assertIs<BusinessCallFailure.Reported>(
+                                        assertFailsWith<BusinessCallException> { it.agent.getWorkspace(childId) }.failure,
+                                    ).error.code)
+                            }
+                            ports.agent.getRunningTurnFlow(childId).first { !it }
                             val forgedChild = assertIs<AgentWorkspaceUpdateResult.Rejected>(
                                 ports.agent.compareAndSetWorkspace(
                                     childId,
-                                    AgentWorkspaceSnapshot(a.value, sharedDir),
-                                    AgentWorkspaceSnapshot(a.value, sharedDir),
+                                    AgentCwd(b.value, sharedDir),
+                                    AgentCwd(a.value, sharedDir),
                                 ),
                             )
-                            assertEquals(AgentWorkspaceRejection.ChildEnvironmentChangeForbidden, forgedChild.reason)
-                            val sameEnvChild = assertIs<AgentWorkspaceUpdateResult.Updated>(
-                                ports.agent.compareAndSetWorkspace(
-                                    childId,
-                                    childInitial,
-                                    AgentWorkspaceSnapshot(b.value, childDir),
-                                ),
+                            assertEquals(AgentWorkspaceRejection.BaselineMismatch, forgedChild.reason)
+                            val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
+                            val childExec = assertIs<RemoteUnifiedExecClient>(childOwner.runtime.unifiedExecToolClient)
+                            val change = bridge.createSetCwdTool(childOwner.runtime, Clock.System, childExec).handle(
+                                PendingSetCwd(callId = "change-child", rawCwd = "Cloud test daemon ${b.value}:$childDir"),
                             )
-                            assertEquals(AgentWorkspaceSnapshot(b.value, childDir), sameEnvChild.workspace)
-                            assertEquals(AgentWorkspaceSnapshot(b.value, sharedDir), ports.agent.getWorkspace(created))
+                            assertIs<StableSetCwdResult.Success>(assertIs<StableSetCwd>(change).result)
+                            assertEquals(AgentCwd(b.value, childDir), ports.agent.getWorkspace(childId))
+                            assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
+                            assertEquals("B", childExec.execCommand(ExecCommandArguments("cat", "child-terminal", yieldTimeMillis = 5)).output)
+                            assertEquals(listOf(AgentCwd(b.value, sharedDir)), ports.global.listSessionGroups().map { it.cwd })
 
-                            created to childId
-                        }
-
-                        // Verify shared ApplicationViewModel + httpFrontendServices UI binding end-to-end.
-                        val (sessionId, childId) = rootId
-                        withTestBearerBusiness(baseHttp, feToken.plaintextToken) { ports ->
-                            withFrontendApplication(httpFrontendServices(ports.http), backendUrl = baseHttp) { frontend ->
-                                val app = frontend.viewModel
-                                app.newSession.environments.first { list ->
-                                    list.any { it.environmentId == a && it.status == EnvironmentStatus.Online } &&
-                                        list.any { it.environmentId == b && it.status == EnvironmentStatus.Online }
-                                }
-                                val sessionTab = app.openSession(sessionId)
-                                val rootAgent = withTimeout(10.seconds) {
-                                    sessionTab.rootAgent.filterNotNull().first()
-                                }
-                                assertEquals(
-                                    AgentWorkspaceSnapshot(b.value, sharedDir),
-                                    withTimeout(10.seconds) { rootAgent.workspace.filterNotNull().first() },
-                                )
-                                val rootPopup = checkNotNull(
-                                    app.openAgentWorkingDirectoryPopup(AgentPageActionTarget(sessionTab, rootAgent) { true }),
-                                )
-                                val rootWsPicker = assertIs<WorkspaceDirectoryViewModel>(rootPopup.viewModel)
-                                assertTrue(rootWsPicker.canChangeEnvironment)
-                                rootWsPicker.chooseEnvironment(a.value)
-                                assertTrue(rootWsPicker.select(rootWsPicker.picker, sharedDir))
-                                assertEquals(
-                                    AgentWorkspaceSnapshot(a.value, sharedDir),
-                                    withTimeout(10.seconds) {
-                                        rootAgent.workspace.first { it == AgentWorkspaceSnapshot(a.value, sharedDir) }
-                                    },
-                                )
-                                assertEquals(a, rootAgent.environment.value?.environmentId)
-
-                                val childTab = app.openAgent(childId)
-                                val childAgent = withTimeout(10.seconds) {
-                                    childTab.agent.filterNotNull().first()
-                                }
-                                assertEquals(
-                                    AgentWorkspaceSnapshot(a.value, childDir),
-                                    withTimeout(10.seconds) { childAgent.workspace.filterNotNull().first() },
-                                )
-                                val childPopup = checkNotNull(
-                                    app.openAgentWorkingDirectoryPopup(AgentPageActionTarget(childTab, childAgent) { true }),
-                                )
-                                val childWsPicker = assertIs<WorkspaceDirectoryViewModel>(childPopup.viewModel)
-                                assertFalse(childWsPicker.canChangeEnvironment)
-                            }
+                            val profile = ports.global.upsertAcpClientConfig(
+                                null, "Workspace ACP", a.value, "fixture-acp", emptyList(), emptyMap(),
+                            )
+                            val provider = AgentProviderConfig.Acp(profile.id)
+                            val rootMoved = assertIs<ReconfigureAgentExecutionResult.Updated>(ports.agent.reconfigureAgentExecution(
+                                created, ReconfigureAgentExecutionRequest(targetCwd = AgentCwd(a.value, sharedDir), targetProviderConfig = provider),
+                            ))
+                            assertEquals(AgentCwd(a.value, sharedDir), rootMoved.workspace)
+                            assertEquals(AgentCwd(b.value, childDir), ports.agent.getWorkspace(childId))
+                            val childMoved = assertIs<ReconfigureAgentExecutionResult.Updated>(ports.agent.reconfigureAgentExecution(
+                                childId, ReconfigureAgentExecutionRequest(targetCwd = AgentCwd(a.value, childDir), targetProviderConfig = provider),
+                            ))
+                            assertEquals(AgentCwd(a.value, childDir), childMoved.workspace)
+                            assertEquals(listOf(AgentCwd(a.value, sharedDir)), ports.global.listSessionGroups().map { it.cwd })
                         }
                     }
                 }
@@ -1347,7 +1350,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val envId = EnvironmentId("env-happy-path")
                 val frontendTok = tokenStore.createToken("happy-fe", TokenRole.FrontendClient)
                 val agentTok = tokenStore.createToken("happy-agent", TokenRole.EnvironmentAgent, envId)
-                val liveAgentId = services.sessionRepository.create(environmentId = envId.value)
+                val settings = cloudResponsesSettings(envId.value, "/work",
+                    providerId = checkNotNull(services.providerStore.defaultLlmProviderId()))
+                val liveAgentId = services.sessionRepository.create(settings.cwd, settings.runner.providerConfig)
                 val liveAgentOwner = checkNotNull(services.sessionRepository.openAgent(liveAgentId))
                 val gateway = RemoteEnvironmentExecutionGateway(
                     hub = handle.environmentHub,
@@ -1949,8 +1954,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             val sessionId = wsA.withDirectoryValidation(
                                 expectedPath = cwd,
                                 result = EnvironmentOperationResult.DirectoryValidation(valid = true, canonicalPath = cwd),
-                            ) { ports.global.createSession(cwd, environmentId = envA.value) }
-                            val boundEnvironment = EnvironmentId(ports.global.getSessionEnvironmentId(sessionId))
+                            ) { ports.global.spawnTestSession(cwd, environmentId = envA.value) }
+                            val boundEnvironment = EnvironmentId(ports.agent.getWorkspace(sessionId).environmentId)
                             assertEquals(envA, boundEnvironment)
                             val sseJob = launch {
                                 ports.agent.getLatestIndexFlow(sessionId).collect {}
@@ -2073,12 +2078,12 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertDirectoryFailure(envMac.value, DirectoryQueryFailure.UnknownEnvironment)
                     assertEquals(
                         SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired),
-                        global.spawnSession(SessionSpawnRequest(launchDirectory = sharedPath)),
+                        global.spawnSession(SessionSpawnRequest()),
                     )
                     assertEquals(
                         SessionSpawnResult.Rejected(SessionSpawnRejection.UnknownEnvironment),
                         global.spawnSession(
-                            SessionSpawnRequest(launchDirectory = sharedPath, environmentId = envMac.value),
+                            SessionSpawnRequest(AgentCwd(envMac.value, sharedPath)),
                         ),
                     )
                     assertFalse(global.revokeEnvironment(EnvironmentId("never-registered-no-token")))
@@ -2130,31 +2135,30 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         canonicalPath = sharedPath,
                     )
                     val macRoot = connectedMac.withDirectoryValidation(sharedPath, validDirectory) {
-                        global.createSession(sharedPath, environmentId = envMac.value)
+                        global.spawnTestSession(sharedPath, environmentId = envMac.value)
                     }
                     val linuxRoot = connectedLinux.withDirectoryValidation(sharedPath, validDirectory) {
-                        global.createSession(sharedPath, environmentId = envLinux.value)
+                        global.spawnTestSession(sharedPath, environmentId = envLinux.value)
                     }
 
-                    assertEquals(envMac.value, global.getSessionEnvironmentId(macRoot))
-                    assertEquals(envLinux.value, global.getSessionEnvironmentId(linuxRoot))
+                    assertEquals(envMac.value, ports.agent.getWorkspace(macRoot).environmentId)
+                    assertEquals(envLinux.value, ports.agent.getWorkspace(linuxRoot).environmentId)
 
                     val missingPath = "$sharedPath/missing"
                     connectedMac.withDirectoryValidation(
                         expectedPath = missingPath,
                         result = EnvironmentOperationResult.DirectoryValidation(valid = false, canonicalPath = null),
                     ) {
-                        assertFailsWith<Exception> {
-                            global.createSession(missingPath, environmentId = envMac.value)
-                        }
+                        assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory),
+                            global.spawnSession(SessionSpawnRequest(AgentCwd(envMac.value, missingPath))))
                     }
 
                     // The (environmentId, cwd) key keeps the groups and their pages distinct.
-                    val allGroups = global.listSessionGroups().filter { it.cwd == sharedPath }
+                    val allGroups = global.listSessionGroups().filter { it.cwd.path == sharedPath }
                     assertEquals(2, allGroups.size)
                     assertEquals(
                         setOf(envMac.value, envLinux.value),
-                        allGroups.map { it.environmentId }.toSet(),
+                        allGroups.map { it.cwd.environmentId }.toSet(),
                     )
 
                     val macPage = global.listSessionsInGroup(
@@ -2169,9 +2173,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         limit = 10,
                         environmentId = envLinux.value,
                     )
-                    assertEquals(envMac.value, macPage.environmentId)
+                    assertEquals(envMac.value, macPage.cwd.environmentId)
                     assertEquals(listOf(macRoot), macPage.entries.map { it.rootAgentId })
-                    assertEquals(envLinux.value, linuxPage.environmentId)
+                    assertEquals(envLinux.value, linuxPage.cwd.environmentId)
                     assertEquals(listOf(linuxRoot), linuxPage.entries.map { it.rootAgentId })
 
                     // Revoking this daemon must not affect the other daemon or rebind its sessions.
@@ -2183,7 +2187,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
                     assertEquals(EnvironmentStatus.Online, postRevoke.single { it.environmentId == envLinux }.status)
                     assertDirectoryFailure(envMac.value, DirectoryQueryFailure.EnvironmentRevoked)
-                    assertEquals(envMac.value, global.getSessionEnvironmentId(macRoot))
+                    assertEquals(envMac.value, ports.agent.getWorkspace(macRoot).environmentId)
                     assertNull(connectedLinux.receiveNextNonHeartbeatFrameOrNull())
 
                     connectedLinux.close()
@@ -2193,7 +2197,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         }
                     }
                     assertDirectoryFailure(envLinux.value, DirectoryQueryFailure.EnvironmentOffline)
-                    assertEquals(envLinux.value, global.getSessionEnvironmentId(linuxRoot))
+                    assertEquals(envLinux.value, ports.agent.getWorkspace(linuxRoot).environmentId)
                     }
                 } finally {
                     withContext(NonCancellable) {

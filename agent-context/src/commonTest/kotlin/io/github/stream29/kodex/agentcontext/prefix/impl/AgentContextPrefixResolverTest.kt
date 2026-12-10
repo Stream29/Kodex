@@ -9,6 +9,9 @@ import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdIn
 import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ContentItem
@@ -41,7 +44,7 @@ val agentContextPrefixResolverTest by testSuite {
         }
 
         for (cwd in listOf("/daemon/repo-a", "/daemon/repo-b")) {
-            val prefix = resolver.resolve(KodexAgentSettings(OpenAiModelId("model"), cwd = cwd), agent)
+            val prefix = resolver.resolve(settings(cwd), agent)
             assertEquals(cwd, prefix.cwd)
             assertEquals(listOf("user rules"), prefix.agentMd.globalInstructions.map(AgentsMdInstruction::text))
             assertEquals(listOf("rules for $cwd"), prefix.agentMd.projectInstructions.map(AgentsMdInstruction::text))
@@ -51,7 +54,7 @@ val agentContextPrefixResolverTest by testSuite {
     }
 
     test("offline scans emit a transient system notice without reusing the previous daemon files") {
-        val settings = KodexAgentSettings(OpenAiModelId("model"), cwd = "/daemon/project")
+        val settings = settings("/daemon/project")
         var scan: RemoteContextScan = RemoteContextScan.Available(
             listOf(RemoteContextDocument("/daemon/project/AGENTS.md", "project", "agents_md", "stale project rules")),
         )
@@ -83,7 +86,7 @@ val agentContextPrefixResolverTest by testSuite {
         for (message in listOf("Invalid context root", "Context scan exceeds the 2 MiB cap")) {
             val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext())) { _, _, _ -> error(message) }
             val error = assertFailsWith<IllegalStateException> {
-                resolver.resolve(KodexAgentSettings(OpenAiModelId("model")), AgentId(8))
+                resolver.resolve(settings(), AgentId(8))
             }
             assertEquals(message, error.message)
         }
@@ -91,7 +94,7 @@ val agentContextPrefixResolverTest by testSuite {
 
     test("no provider supplies no files even for the build working directory") {
         val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext()))
-        val prefix = resolver.resolve(KodexAgentSettings(OpenAiModelId("model"), cwd = "."), null)
+        val prefix = resolver.resolve(settings(), null)
         assertTrue(prefix.agentMd.globalInstructions.isEmpty())
         assertTrue(prefix.agentMd.projectInstructions.isEmpty())
         assertTrue(prefix.availableSkills.isEmpty())
@@ -105,3 +108,7 @@ private data class TestContext(
     override val shell: Shell = Shell(ShellType.Bash, Path("/bin/bash")),
     override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
 ) : AgentContextSettings
+private fun settings(path: String = ".") = KodexAgentSettings(
+    cwd = AgentCwd("test-env", path),
+    runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("model"))),
+)

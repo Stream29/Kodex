@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.backend.http
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.serializer
@@ -14,6 +19,23 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BusinessWireGoldenTest {
+    @Test
+    fun newSessionDefaultsCarryEnvironmentAndPolymorphicProviderConfig() {
+        val serializer = KodexNewSessionSettings.serializer()
+        val acp = KodexNewSessionSettings(
+            defaultEnvironmentId = "env-remote",
+            providerConfig = AgentProviderConfig.Acp("client-1", mapOf("model" to "fixture")),
+            requestUserInputMode = RequestUserInputMode.NoQuestion,
+        )
+        val document = """{"defaultEnvironmentId":"env-remote","providerConfig":{"type":"acp","clientConfigId":"client-1","configOverrides":{"model":"fixture"}},"requestUserInputMode":"no_question"}"""
+        assertEquals(acp, BusinessJson.decode(serializer, document))
+        assertEquals(document, BusinessJson.encode(serializer, acp))
+        assertEquals(
+            KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("gpt-5.6-sol"))),
+            BusinessJson.decode(serializer, "{}"),
+        )
+    }
+
     @Serializable
     private data class WireValue(
         val min: Long,

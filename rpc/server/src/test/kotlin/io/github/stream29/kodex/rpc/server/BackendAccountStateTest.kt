@@ -205,7 +205,7 @@ private suspend fun createAccountTestStore(
             }
         },
         defaultBackendSettings().copy(
-            newSession = defaultBackendSettings().newSession.copy(providerId = "cred-1"),
+            newSession = defaultBackendSettings().newSession.copy(providerConfig = FixtureProvider.toSelection().copy(providerId = "cred-1")),
         ),
     )
     val loginClient = object : OpenAiLoginClient {

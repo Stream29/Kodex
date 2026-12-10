@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
@@ -9,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
@@ -39,7 +41,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -131,7 +133,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
         val a04Gate = http.gate("A04")
         val a06Gate = http.gate("A06")
         val a32Gate = http.gate("A32")
-        val a17Gate = http.gate("A17")
+        val controlsGate = http.gate(A.observeControls.id)
         val a12Gate = http.gate("A12")
         val a35Gate = http.gate("A35")
         val g64Gate = http.gate("G64")
@@ -176,7 +178,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     a04Gate.entered.await()
                     a06Gate.entered.await()
                     a32Gate.entered.await()
-                    a17Gate.entered.await()
+                    controlsGate.entered.await()
                     a12Gate.entered.await()
                     a35Gate.entered.await()
                     g64Gate.entered.await()
@@ -195,7 +197,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
 
                 // Release all core reads EXCEPT G54: tab must NOT become Open until G54 confirms receipt!
                 a32Gate.release.complete(Unit)
-                a17Gate.release.complete(Unit)
+                controlsGate.release.complete(Unit)
                 a12Gate.release.complete(Unit)
                 a35Gate.release.complete(Unit)
                 askGate.release.complete(Unit)
@@ -508,10 +510,9 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
     private val settingsCommit = IndexedAgentCommit(
         0,
         KodexAgentSettings(
-            environmentId = "local",
-            cwd = "/workspace",
+            cwd = AgentCwd("local", "/workspace"),
             name = "Alpha Session",
-            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("gpt-6.2-sol")),
+            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("gpt-6.2-sol"))),
         ),
         ts,
     )
@@ -593,7 +594,7 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
         mayRetry: () -> Boolean,
     ): R {
         val key = routeKey(route, body)
-        if (key in setOf("A03", "G54", "A04", "A06", "A32", "A17", "A12", "A15", "A35", "G64", "A10:ask", "A10:settings", "A10:token", "A10:sample")) {
+        if (key in setOf("A03", "G54", "A04", "A06", "A32", "A12", "A15", "A35", "G64", "A10:ask", "A10:settings", "A10:token", "A10:sample")) {
             enteredRoutesState.update { it + key }
         }
         gates[key]?.let { gate ->
@@ -655,9 +656,8 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
             A.getCacheNonce -> if ((parameters as BusinessParameters.Agent).agentId == SessionAId) nonceFlow.value else 100L
             A.getLatestIndex -> if ((parameters as BusinessParameters.Agent).agentId == SessionAId) tail.value else 1
             A.getRunningTurn -> false
-            A.getPendingSteer -> emptyList<Nothing>()
             A.getState -> AgentStateSnapshot.AssistantMessage
-            A.getWorkspace -> AgentWorkspaceSnapshot("local", "/workspace")
+            A.getWorkspace -> AgentCwd("local", "/workspace")
             A.countCommitsIn -> 0
             A.getFirstCommitsIn -> emptyList<IndexedAgentCommit>()
             A.getLastCommitsIn -> {
@@ -675,7 +675,7 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
     @Suppress("UNCHECKED_CAST")
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
         val isAgentStream = route in setOf<BusinessHttpRoute<*, *, *>>(
-            A.getCacheNonceFlow, A.getLatestIndexFlow, A.getRunningTurnFlow, A.getPendingSteerFlow,
+            A.getCacheNonceFlow, A.getLatestIndexFlow, A.getRunningTurnFlow, A.observeControls,
             A.getStateFlow, G.listEnvironmentTerminalsFlow,
         )
         if (isAgentStream) activeStreamsState.update { it + 1 }
@@ -692,7 +692,14 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
                     tail.collect { emit(it as R) }
                 } else emit(1 as R)
                 A.getRunningTurnFlow -> emit(false as R)
-                A.getPendingSteerFlow -> emit(emptyList<Nothing>() as R)
+                A.observeControls -> {
+                    enteredRoutesState.update { it + route.id }
+                    gates[route.id]?.let { gate ->
+                        gate.entered.complete(Unit)
+                        gate.release.await()
+                    }
+                    emit(ControlQueueSnapshot(emptyList()) as R)
+                }
                 A.getStateFlow -> {
                     val current = currentStateStream
                     current.entered.complete(Unit)

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.cli.sessionsettings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
@@ -26,7 +27,7 @@ import io.github.stream29.kodex.cli.sessionrename.SessionRenamePresentation
 import io.github.stream29.kodex.cli.settings.rememberChoiceDropdowns
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryPopup
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
@@ -104,12 +105,12 @@ val sessionSettingsComponentTest by testSuite {
                 snapshotWith("Questions [no question]")
                 assertEquals(4, ports.writes.size)
                 val settings = assertIs<SessionSettingsDataState.Available>(ports.state.value).snapshot.settings
-                val runner = assertIs<AgentRunnerSettings.Responses>(settings.runner)
+                val runner = assertIs<AgentRunnerSettings.Responses>(settings.runner).providerConfig
                 assertEquals(OpenAiModelId("catalog-a"), runner.model)
-                assertEquals(ReasoningEffort.Max, runner.reasoning.effort)
+                assertEquals(ReasoningEffort.Max, runner.reasoningEffort)
                 assertEquals(ServiceTier.Ultrafast, runner.serviceTier)
                 assertEquals(RequestUserInputMode.NoQuestion, settings.requestUserInputMode)
-                assertEquals("/original", settings.cwd)
+                assertEquals("/original", settings.cwd.path)
             }
         }
     }
@@ -352,13 +353,14 @@ private class SessionRenderSource : SessionSettingsDataSource {
         revision = 0,
         sessionName = "Target",
         settings = KodexAgentSettings(
-            environmentId = "local",
-            cwd = "/original",
+            cwd = AgentCwd("local", "/original"),
             runner = AgentRunnerSettings.Responses(
-                providerId = "provider-1",
-                model = OpenAiModelId("orphan"),
-                reasoning = Reasoning(effort = ReasoningEffort.Medium),
-                serviceTier = ServiceTier.Default,
+                AgentProviderConfig.Responses(
+                    providerId = "provider-1",
+                    model = OpenAiModelId("orphan"),
+                    reasoningEffort = ReasoningEffort.Medium,
+                    serviceTier = ServiceTier.Default,
+                ),
             ),
             requestUserInputMode = RequestUserInputMode.AskUser,
         ),
@@ -394,9 +396,9 @@ private class SessionRenderSource : SessionSettingsDataSource {
             return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch)
         }
         val updated = current.settings.copy(
-            environmentId = request.targetEnvironmentId,
+
             cwd = request.targetCwd,
-            runner = request.targetRunner,
+            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
         )
         writes += expectedRevision to updated
         state.value = SessionSettingsDataState.Available(
@@ -404,8 +406,8 @@ private class SessionRenderSource : SessionSettingsDataSource {
         )
         return ReconfigureAgentExecutionResult.Updated(
             commitIndex = 1,
-            workspace = AgentWorkspaceSnapshot(request.targetEnvironmentId, request.targetCwd),
-            runner = request.targetRunner,
+            workspace = request.targetCwd,
+            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
         )
     }
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean {

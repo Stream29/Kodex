@@ -114,13 +114,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.revokeEnvironment) { _, b -> legacy.global.revokeEnvironment(b.environmentId) }
     unary(G.renameEnvironment) { _, b -> globalOutcome { legacy.global.renameEnvironment(b.environmentId, b.displayName) } }
     unary(G.createEnvironmentConnectCommand) { _, b -> globalOutcome { legacy.global.createEnvironmentConnectCommand(b) } }
-    unary(G.getSessionEnvironmentId) { p, _ -> globalOutcome { legacy.global.getSessionEnvironmentId(p.agentId) } }
     unary(G.isRootAgent) { p, _ -> legacy.global.isRootAgent(p.agentId) }
-    unary(G.createSession) { _, b ->
-        globalOutcome {
-            legacy.global.createSession(b.cwd, b.environmentId, b.providerId, b.acpClientConfigId, b.acpConfigOverrides)
-        }
-    }
     unary(G.spawnSession) { _, b -> legacy.global.spawnSession(b) }
 
     unary(G.queryAgentSql) { _, b -> legacy.global.queryAgentSql(b.sql) }

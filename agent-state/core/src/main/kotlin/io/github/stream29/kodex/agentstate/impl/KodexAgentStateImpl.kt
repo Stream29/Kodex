@@ -19,17 +19,21 @@ import io.github.stream29.kodex.agentstate.contract.canAppendUserMessage
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canRequestResponseApi
 import io.github.stream29.kodex.agentstate.contract.isStableState
+import io.github.stream29.kodex.agentstate.contract.providerContinuation
+import io.github.stream29.kodex.agentstate.contract.withProviderContinuation
 import io.github.stream29.kodex.agentstate.tool.toPendingToolEvent
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -72,6 +76,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ControlCommandStorage
+import io.github.stream29.kodex.agentstorage.contract.ControlSettlementWrite
+import io.github.stream29.kodex.agentstorage.contract.scopedOwnerFence
+import io.github.stream29.kodex.agentstate.contract.commitControlEffect
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ControlRejection
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
@@ -97,6 +107,7 @@ import io.github.stream29.kodex.openai.CompactionTurnMetadata
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -107,6 +118,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.ToolSpec
+import io.github.stream29.kodex.openai.effectiveContextWindow
 import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
 import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
@@ -146,7 +158,8 @@ public suspend fun CoroutineScope.KodexAgentState(
     remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
     additionalToolSpecs: List<ToolSpec> = emptyList(),
     registeredEnvironmentNames: () -> Map<String, String> = { emptyMap() },
-    providerResolver: (suspend (providerId: String?) -> ProviderExecutionTarget?)? = null,
+    providerResolver: (suspend (providerId: String) -> ProviderExecutionTarget?)? = null,
+    modelResolver: ((providerId: String, model: OpenAiModelId) -> ModelInfo)? = null,
 ): KodexAgentState {
     val stateScope = supervisorChildScope()
     try {
@@ -160,6 +173,7 @@ public suspend fun CoroutineScope.KodexAgentState(
             remoteContextProvider = remoteContextProvider,
             registeredEnvironmentNames = registeredEnvironmentNames,
             providerResolver = providerResolver,
+            modelResolver = modelResolver,
             toolSpecs = visibleToolSpecs() + additionalToolSpecs,
             clock = clock,
             fallbackThreadId = Uuid.random().toString(),
@@ -180,13 +194,14 @@ private class KodexAgentStateImpl(
     contextSettings: StateFlow<AgentContextSettings>,
     remoteContextProvider: (suspend (agentId: AgentId, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)?,
     private val registeredEnvironmentNames: () -> Map<String, String>,
-    private val providerResolver: (suspend (providerId: String?) -> ProviderExecutionTarget?)?,
+    private val providerResolver: (suspend (providerId: String) -> ProviderExecutionTarget?)?,
+    modelResolver: ((providerId: String, model: OpenAiModelId) -> ModelInfo)?,
     private val toolSpecs: List<ToolSpec>,
     private val clock: Clock,
     private val fallbackThreadId: String,
     loadedLatestIndex: Int,
     initialState: KodexAgentStateValue,
-) : KodexAgentState, CoroutineScope by scope {
+) : KodexAgentState, io.github.stream29.kodex.agentstate.contract.AgentLlmProvider, CoroutineScope by scope {
     private val contextPrefixResolver = AgentContextPrefixResolver(
         contextSettings = contextSettings,
         remoteContextProvider = remoteContextProvider?.let { provider ->
@@ -197,6 +212,58 @@ private class KodexAgentStateImpl(
     private val turnAgentId: AgentId = storage.agentId ?: AgentId(0)
     private val modifyStorage: MutableKodexAgentStorage = RevertPruningStorage(storage, turnStore, turnAgentId)
     private fun now(): Instant = clock.now()
+
+    private val residentResponsesProvider: ResponsesLlmProvider by lazy {
+        ResponsesLlmProvider(
+            switchCodec = ResponsesSwitchCodec(
+                client = client,
+                providerResolver = providerResolver,
+                registeredEnvironmentNames = registeredEnvironmentNames,
+                contextBudgetTokens = { target ->
+                    val config = target.providerConfig as AgentProviderConfig.Responses
+                    modelResolver?.invoke(config.providerId, config.model)?.effectiveContextWindow()
+                },
+            ),
+            request = { _, _, _ -> requestResponseApi() },
+            compact = { _, _, trigger, reason, phase -> compact(trigger, reason, phase) },
+            completeTool = { _, completed -> completeToolCall(completed) },
+            clear = { _, message, includeAwaits, onCommitted ->
+                healOrphanedPendingRecords(message, includeAwaits, onCommitted)
+            },
+        )
+    }
+
+    override val switchCodec: io.github.stream29.kodex.agentstate.contract.SwitchCodec
+        get() = residentResponsesProvider.switchCodec
+
+    override suspend fun requestLlm(
+        host: io.github.stream29.kodex.agentstate.contract.ProviderHost,
+        turn: io.github.stream29.kodex.agentstate.contract.ProviderTurn,
+        prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+    ): RequestFinish = residentResponsesProvider.requestLlm(host, turn, prefix)
+
+    override suspend fun compact(
+        host: io.github.stream29.kodex.agentstate.contract.ProviderHost,
+        turn: io.github.stream29.kodex.agentstate.contract.ProviderTurn,
+        trigger: CompactionTrigger,
+        reason: CompactionReason,
+        phase: CompactionPhase,
+    ): Int = residentResponsesProvider.compact(host, turn, trigger, reason, phase)
+
+    override suspend fun completeToolCall(
+        host: io.github.stream29.kodex.agentstate.contract.ProviderHost,
+        completed: AgentCommit.CompletedTool,
+    ): Int = residentResponsesProvider.completeToolCall(host, completed)
+
+    override suspend fun clearPending(
+        host: io.github.stream29.kodex.agentstate.contract.ProviderHost,
+        message: String,
+        includeAwaits: Boolean,
+        onCommitted: (Int) -> Unit,
+    ): Int = residentResponsesProvider.clearPending(host, message, includeAwaits, onCommitted)
+
+    override fun supportsAutoCompaction(settings: KodexAgentSettings): Boolean =
+        residentResponsesProvider.supportsAutoCompaction(settings)
 
     override var lastResponseFailure: OpenAiFailureDiagnostic? = null
         private set
@@ -301,13 +368,47 @@ private class KodexAgentStateImpl(
                     "Compaction ownership was lost before its result was committed."
                 }
                 val currentLatest = storage.latestIndex()
-                val index = storage.appendCompaction(
+                val effectStorage = object : MutableKodexAgentStorage by storage {
+                    override suspend fun commit(commits: List<AgentCommit>, timestamp: Instant): Int =
+                        storage.commitControlEffect(commits, timestamp)
+                }
+                val index = effectStorage.appendCompaction(
                     output = checkpoint,
                     timestamp = now(),
                     nextWindowId = Uuid.generateV7().toString(),
                     previousSettings = storage.getSettingsAt(currentLatest),
                 )
                 latestIndex.value = index
+                index
+            }
+        } finally {
+            finishCompaction()
+        }
+    }
+
+    @OptIn(ExperimentalUuidApi::class)
+    override suspend fun withProviderCompaction(
+        produce: suspend (snapshotIndex: Int, settings: KodexAgentSettings) -> io.github.stream29.kodex.agentstate.contract.ProviderCompaction,
+    ): Int {
+        val snapshot = startCompaction()
+        val frontier = storage.currentFrontier()
+        return try {
+            val output = produce(snapshot.index, snapshot.settings)
+            writeMutex.withLock {
+                check(state.value == KodexAgentStateValue.Compacting) {
+                    "Compaction ownership was lost before its result was committed."
+                }
+                val nextRunner = snapshot.settings.runner.withProviderContinuation(output.continuation)
+                val nextSettings = snapshot.settings.copy(
+                    runner = nextRunner,
+                    windowNumber = snapshot.settings.windowNumber + 1,
+                    previousWindowId = snapshot.settings.windowId,
+                    windowId = Uuid.generateV7().toString(),
+                )
+                val commits = listOf(output.checkpoint, nextSettings, output.usage)
+                val index = storage.commitControlEffect(commits, now(), frontier)
+                latestIndex.value = index
+                state.value = storage.stateAt(index)
                 index
             }
         } finally {
@@ -367,9 +468,9 @@ private class KodexAgentStateImpl(
                 val contextPrefix = contextPrefixResolver.resolve(settings, storage.agentId).render()
                 val threadId = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { fallbackThreadId } }
                 val windowId = settings.codexRequestWindowId(threadId)
-                val resolvedTarget = resolveProviderOrNull(responsesRunner.providerId)?.target
+                val resolvedTarget = resolveProviderOrNull(responsesRunner.providerConfig.providerId)?.target
                 client.createResponse(
-                    model = responsesRunner.model,
+                    model = responsesRunner.providerConfig.model,
                     input = contextPrefix + durableInput,
                     instructions = settings.instructions,
                     store = false,
@@ -379,7 +480,7 @@ private class KodexAgentStateImpl(
                     parallelToolCalls = responsesRunner.parallelToolCalls,
                     reasoning = responsesRunner.reasoning,
                     include = responsesRunner.include,
-                    serviceTier = responsesRunner.serviceTier,
+                    serviceTier = responsesRunner.providerConfig.serviceTier,
                     promptCacheKey = responsesRunner.promptCacheKey ?: threadId,
                     text = responsesRunner.text,
                     installationId = responsesRunner.installationId,
@@ -541,14 +642,14 @@ private class KodexAgentStateImpl(
         val settings = storage.getSettingsAt(latest)
         return when (val runner = settings.runner) {
             is AgentRunnerSettings.Responses -> {
-                val resolved = resolver(runner.providerId) ?: return false
+                val resolved = resolver(runner.providerConfig.providerId) ?: return false
                 resolved.compactionMode != ResponsesCompactionMode.Disabled
             }
-            is AgentRunnerSettings.Acp -> settings.autoCompactionTokenLimit != null
+            is AgentRunnerSettings.Acp -> false
         }
     }
 
-    private suspend fun resolveProviderOrNull(providerId: String?): ProviderExecutionTarget? {
+    private suspend fun resolveProviderOrNull(providerId: String): ProviderExecutionTarget? {
         val resolver = providerResolver ?: return null
         return resolver(providerId) ?: throw ProviderUnavailableException(providerId)
     }
@@ -560,20 +661,20 @@ private class KodexAgentStateImpl(
         phase: CompactionPhase,
     ): Int = withCompactingTurn { snapshotIndex, snapshotSettings ->
         val responsesRunner = requireNotNull(snapshotSettings.runner as? AgentRunnerSettings.Responses) {
-            "Default compact() requires a Responses runner; ACP compaction must use AcpBridgeTurnDriver."
+            "Default compact() requires a Responses runner; ACP compaction uses its resident provider."
         }
-        val resolvedProvider = resolveProviderOrNull(responsesRunner.providerId)
+        val resolvedProvider = resolveProviderOrNull(responsesRunner.providerConfig.providerId)
         val compactionMode = resolvedProvider?.compactionMode ?: ResponsesCompactionMode.RemoteV2
         val retainedItems = storage.buildCompactionRetainedItems(upToIndex = storage.latestIndex())
 
         when (compactionMode) {
             ResponsesCompactionMode.Disabled -> {
                 throw IllegalStateException(
-                    "Context compaction is disabled for provider '${responsesRunner.providerId ?: "default"}'.",
+                    "Context compaction is disabled for provider '${responsesRunner.providerConfig.providerId}'.",
                 )
             }
             is ResponsesCompactionMode.LocalSummary -> {
-                val summaryModel = compactionMode.summaryModel ?: responsesRunner.model
+                val summaryModel = compactionMode.summaryModel ?: responsesRunner.providerConfig.model
                 val plaintextCommits = readPlaintextCommitsForHandoff(storage, snapshotIndex)
                 val plaintextInput = projectPlaintextHistoryForCompaction(
                     commits = plaintextCommits,
@@ -653,6 +754,11 @@ private class KodexAgentStateImpl(
 
     @OptIn(ExperimentalUuidApi::class)
     override suspend fun consumeSteer(): List<AgentCommit.Steerable> {
+        val commandStorage = storage as? ControlCommandStorage
+        val owner = commandStorage?.scopedOwnerFence()
+        if (commandStorage != null && owner != null) {
+            return consumeOwnedSteer(commandStorage, owner)
+        }
         writeMutex.lock()
         try {
             val currentState = state.value
@@ -759,6 +865,71 @@ private class KodexAgentStateImpl(
         }
     }
 
+    @OptIn(ExperimentalUuidApi::class)
+    private suspend fun consumeOwnedSteer(
+        commandStorage: ControlCommandStorage,
+        owner: io.github.stream29.kodex.agentstorage.contract.StorageOwnerFence,
+    ): List<AgentCommit.Steerable> = writeMutex.withLock {
+        state.value.requireCanAppendUserMessage()
+        val leaseId = checkNotNull(owner.leaseId)
+        val accepted = mutableListOf<AgentCommit.Steerable>()
+        while (true) {
+            val envelope = turnStore.claimHead(turnAgentId, leaseId) ?: break
+            val command = envelope.control as? TurnControl.Steer ?: break
+            if (commandStorage.getControlResult(command.commandId) != null) {
+                turnStore.ackHead(turnAgentId, leaseId, command.commandId)
+                continue
+            }
+            val frontier = storage.currentFrontier()
+            if (command.targetEpoch != null && command.targetEpoch != frontier.epoch) {
+                commandStorage.settleControl(frontier, owner, command, ControlResult.Rejected(ControlRejection.StaleEpoch))
+                turnStore.ackHead(turnAgentId, leaseId, command.commandId)
+                continue
+            }
+            if (frontier.latestIndex < 0) {
+                commandStorage.settleControl(frontier, owner, command, ControlResult.Rejected(ControlRejection.PreconditionFailed))
+                turnStore.ackHead(turnAgentId, leaseId, command.commandId)
+                continue
+            }
+            require(storage.pendingToolEventsAt(frontier.latestIndex).isEmpty())
+            val asks = storage.getAskUsersAt(frontier.latestIndex).associateBy { it.askId }
+            val delivered = storage.getCommitsIn(0..frontier.latestIndex, setOf(AgentCommitType.EventAskUser))
+                .mapNotNullTo(mutableSetOf()) { (it.commit as? StableAskUserEvent)?.askId }
+            val events = command.events.filter { event ->
+                event !is StableAskUserEvent ||
+                    (asks[event.askId]?.answer?.response == event.response && delivered.add(event.askId))
+            }
+            var settings = storage.getSettingsAt(frontier.latestIndex)
+            var startsNewTurn = storage.startsNewTurnAfter(frontier.latestIndex)
+            val batches = events.map { event ->
+                val userInput = event is StableUserMessage || event is StableAskUserEvent ||
+                    event is StableScheduleEvent || event is StableSubagentCompletedEvent || event is StableTerminalExitedEvent
+                buildList<AgentCommit> {
+                    if (userInput && startsNewTurn) {
+                        settings = settings.copy(turnId = Uuid.generateV7().toString())
+                        add(settings)
+                    }
+                    add(event)
+                    startsNewTurn = when {
+                        event is StableAssistantMessage -> event.phase != MessagePhase.Commentary
+                        userInput -> false
+                        else -> startsNewTurn
+                    }
+                }
+            }
+            val result = commandStorage.commitIfAt(frontier, owner, command, batches, now())
+            if (result is ControlSettlementWrite.Recorded) {
+                if (events.isNotEmpty()) kotlin.coroutines.coroutineContext[TurnExecutionObservation]?.command(command)
+                accepted += events
+            }
+            val index = storage.latestIndex()
+            latestIndex.value = index
+            state.value = storage.stateAt(index)
+            turnStore.ackHead(turnAgentId, leaseId, command.commandId)
+        }
+        accepted
+    }
+
     override suspend fun completeToolCall(completed: AgentCommit.CompletedTool): Int {
         var pendingEvents = emptyList<PendingToolCall>()
         return mutate(
@@ -844,11 +1015,10 @@ private class KodexAgentStateImpl(
         if (current != expect) return@withLock false
         if (current == update) return@withLock true
         require(
-            expect.environmentId == update.environmentId &&
-                expect.cwd == update.cwd &&
+            expect.cwd == update.cwd &&
                 expect.runner == update.runner,
         ) {
-            "Use reconfigureAgentExecution to change environmentId, cwd, or runner."
+            "Use reconfigureAgentExecution to change cwd or runner."
         }
         appendSettings(update)
         true
@@ -890,8 +1060,7 @@ private class KodexAgentStateImpl(
         }
         val nextSettings = if (advanceWindow) {
             current.copy(
-                environmentId = targetEnvironmentId,
-                cwd = targetCwd,
+                cwd = AgentCwd(targetEnvironmentId, targetCwd),
                 runner = normalizedRunner,
                 windowNumber = current.windowNumber + 1,
                 previousWindowId = current.windowId,
@@ -899,12 +1068,12 @@ private class KodexAgentStateImpl(
             )
         } else {
             current.copy(
-                environmentId = targetEnvironmentId,
-                cwd = targetCwd,
+                cwd = AgentCwd(targetEnvironmentId, targetCwd),
                 runner = normalizedRunner,
             )
         }
         if (nextSettings == current && checkpoint == null) {
+            storage.commitControlEffect(emptyList(), now())
             return@withLock ReconfigureExecutionResult(
                 matched = true,
                 committedIndex = frontier.latestIndex,
@@ -916,7 +1085,7 @@ private class KodexAgentStateImpl(
             add(nextSettings)
             if (checkpoint != null || advanceWindow) add(LlmRequestMeta.Compaction(0L))
         }
-        val committed = storage.commit(commits, now())
+        val committed = storage.commitControlEffect(commits, now())
         latestIndex.value = committed
         state.value = storage.stateAt(committed)
         ReconfigureExecutionResult(
@@ -924,6 +1093,130 @@ private class KodexAgentStateImpl(
             committedIndex = committed,
             settings = nextSettings,
         )
+    }
+
+    @OptIn(ExperimentalUuidApi::class)
+    override suspend fun switchLlm(
+        request: io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest,
+        targetCodec: io.github.stream29.kodex.agentstate.contract.SwitchCodec,
+    ): io.github.stream29.kodex.agentstate.contract.SwitchLlmResult = writeMutex.withLock {
+        val currentState = state.value
+        if (currentState is KodexAgentStateValue.ToolPending) {
+            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
+                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.PendingTools,
+            )
+        }
+        if (!currentState.isStableState) {
+            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
+                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.InvalidState,
+            )
+        }
+
+        val frontier = storage.currentFrontier()
+        if (frontier.latestIndex < 0) {
+            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
+                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.InvalidState,
+                "Execution switching requires initialized settings.",
+            )
+        }
+        if (request.expectedEpoch != null && frontier.epoch != request.expectedEpoch) {
+            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
+                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.StaleEpoch,
+            )
+        }
+        val source = storage.getSettingsAt(frontier.latestIndex)
+        val sourceRunner = source.runner
+        val hasUnansweredAsk = storage.getAskUsersAt(frontier.latestIndex).any { it.answer == null }
+        if (hasUnansweredAsk) {
+            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
+                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.UnansweredAsk,
+            )
+        }
+        val targetProviderConfig = request.providerConfig
+        val targetRunner = when (targetProviderConfig) {
+            is io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig.Responses -> {
+                val sameProtocol = sourceRunner as? AgentRunnerSettings.Responses
+                val sameBinding = sameProtocol?.takeIf {
+                    source.cwd == request.cwd && it.providerConfig.providerId == targetProviderConfig.providerId
+                }
+                val options = request.responsesOptions
+                AgentRunnerSettings.Responses(
+                    providerConfig = targetProviderConfig,
+                    reasoningSummary = options?.reasoningSummary ?: sameProtocol?.reasoningSummary
+                        ?: io.github.stream29.kodex.openai.ReasoningSummary.Auto,
+                    reasoningContext = options?.reasoningContext ?: sameProtocol?.reasoningContext
+                        ?: io.github.stream29.kodex.openai.ReasoningContext.Auto,
+                    toolChoice = options?.toolChoice ?: sameProtocol?.toolChoice
+                        ?: io.github.stream29.kodex.openai.ToolChoice.Auto,
+                    parallelToolCalls = options?.parallelToolCalls ?: sameProtocol?.parallelToolCalls ?: false,
+                    include = options?.include ?: sameProtocol?.include.orEmpty(),
+                    text = options?.text ?: sameProtocol?.text ?: io.github.stream29.kodex.openai.TextControls(),
+                    promptCacheKey = if (options != null) options.promptCacheKey else sameProtocol?.promptCacheKey,
+                    installationId = sameBinding?.installationId,
+                    sessionId = sameBinding?.sessionId,
+                )
+            }
+            is io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig.Acp ->
+                AgentRunnerSettings.Acp(targetProviderConfig)
+        }
+        val continuation = sourceRunner.providerContinuation
+        if (source.cwd == request.cwd && sourceRunner.withProviderContinuation(null) == targetRunner) {
+            storage.commitControlEffect(emptyList(), now(), frontier)
+            return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Applied(
+                frontier.latestIndex,
+                compacted = false,
+                continuationReused = continuation != null,
+            )
+        }
+        val replayWindow = storage.activeMessageWindowAt(frontier.latestIndex)
+        val targetCanReuse = continuation != null &&
+            targetCodec.canReuseContinuation(source, continuation, request)
+        var replayCheckpoint: io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction? = null
+        var reuse = targetCanReuse
+        if (!targetCanReuse) {
+            if (!targetCodec.canReplayDirectly(replayWindow, request)) {
+                replayCheckpoint = targetCodec.repairForReplay(replayWindow, request)
+                if (replayCheckpoint == null) {
+                    replayCheckpoint = targetCodec.summarize(replayWindow, request)
+                        ?: return@withLock io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
+                            io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.MigrationFailed,
+                        )
+                }
+            }
+        }
+
+        val advancesWindow = replayCheckpoint != null
+        val runnerWithContinuation = if (reuse) targetRunner.withProviderContinuation(continuation) else targetRunner
+        val targetSettings = source.copy(
+            cwd = request.cwd,
+            runner = runnerWithContinuation,
+            windowNumber = if (advancesWindow) source.windowNumber + 1 else source.windowNumber,
+            previousWindowId = if (advancesWindow) source.windowId else source.previousWindowId,
+            windowId = if (advancesWindow) Uuid.generateV7().toString() else source.windowId,
+        )
+        val commits = buildList<AgentCommit> {
+            replayCheckpoint?.let(::add)
+            add(targetSettings)
+            if (replayCheckpoint != null) add(LlmRequestMeta.Compaction(0L))
+        }
+        try {
+            val index = storage.commitControlEffect(commits, now(), frontier)
+            latestIndex.value = index
+            state.value = storage.stateAt(index)
+            io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Applied(
+                commitIndex = index,
+                compacted = replayCheckpoint != null,
+                continuationReused = reuse,
+            )
+        } catch (_: io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException) {
+            io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
+                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.FrontierChanged,
+            )
+        } catch (_: IllegalStateException) {
+            io.github.stream29.kodex.agentstate.contract.SwitchLlmResult.Rejected(
+                io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection.TargetUnavailable,
+            )
+        }
     }
 
     override suspend fun createAskUser(
@@ -1129,9 +1422,9 @@ private class KodexAgentStateImpl(
                     diagnostics = TokenCountDiagnostics(
                         turnId = settings.turnId,
                         windowId = requestWindowId,
-                        requestedModel = responsesRunner.model.value,
+                        requestedModel = responsesRunner.providerConfig.model.value,
                         requestedReasoningEffort = responsesRunner.reasoning.effort.wireName,
-                        requestedServiceTier = responsesRunner.serviceTier.requestValue,
+                        requestedServiceTier = responsesRunner.providerConfig.serviceTier.requestValue,
                         responseId = response.id,
                         requestId = responseHeaders?.requestId,
                         model = response.model,

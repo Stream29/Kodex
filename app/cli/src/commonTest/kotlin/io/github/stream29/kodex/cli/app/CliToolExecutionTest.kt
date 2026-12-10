@@ -10,7 +10,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -37,8 +42,11 @@ import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
@@ -49,6 +57,7 @@ import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlResultJson
+import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand as RpcEnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
@@ -101,7 +110,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.int
 
 val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("session spawn selects exactly one online daemon without rebasing the directory") {
+    test("session spawn resolves an explicit workspace and leaves omitted overrides to the backend") {
         val home = Path(SystemTemporaryDirectory, "kodex-cli-environment-${Random.nextLong().toULong()}")
         withFakeBackendServices(home = home) { backend ->
             fun daemon(id: String, name: String, status: EnvironmentStatus) = EnvironmentDescriptor(
@@ -113,12 +122,26 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
             val win = daemon("id-win-secret", "win11", EnvironmentStatus.Online)
             var inventory = listOf(alice.copy(status = EnvironmentStatus.Offline), bob.copy(status = EnvironmentStatus.Revoked))
             var inventoryReads = 0
+            var settingsReads = 0
+            val responses = AgentProviderSelection.Responses(
+                providerId = "default-provider", model = OpenAiModelId("default-model"),
+                reasoningEffort = ReasoningEffort.High, serviceTier = ServiceTier.Fast,
+            )
+            val acp = AgentProviderConfig.Acp("default-acp", mapOf("mode" to "old", "profile-only" to "keep"))
+            var defaults = fakeDefaultBackendSettings().newSession.copy(
+                defaultEnvironmentId = win.environmentId.value, providerConfig = responses,
+            )
             val requests = mutableListOf<SessionSpawnRequest>()
             var reply: SessionSpawnResult = SessionSpawnResult.Created(AgentId(42), "fixture-invocation")
             val global = object : GlobalRpc by backend.global {
                 override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
                     inventoryReads++
                     return inventory
+                }
+
+                override suspend fun getSettings(): BackendSettings {
+                    settingsReads++
+                    return backend.global.getSettings().copy(newSession = defaults)
                 }
 
                 override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult {
@@ -146,21 +169,11 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     return CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), lines.single())
                 }
 
-                val none = checkNotNull(spawn(expectedExit = 1).error)
-                assertEquals("environment_required", none.code)
-                assertEquals(CliOperationOutcome.Rejected, none.outcome)
-                assertContains(none.message, "kodex environment list")
-                assertFalse("--env-id" in none.message)
-
-                inventory = listOf(bob, alice)
-                val multiple = checkNotNull(spawn(expectedExit = 1).error)
-                assertEquals("environment_required", multiple.code)
-                assertContains(multiple.message, "kodex environment list")
-                assertContains(multiple.message, "--cwd <env_name>:<path>")
-                assertFalse("id-alice-secret" in multiple.message)
-                assertFalse("id-bob-secret" in multiple.message)
-                assertFalse("--env-id" in multiple.message)
-                assertTrue(requests.isEmpty())
+                assertTrue(spawn().ok)
+                assertEquals(SessionSpawnRequest(), requests.single())
+                assertEquals(0, inventoryReads)
+                assertEquals(0, settingsReads)
+                requests.clear()
 
                 // Ambiguity checks before availability: duplicate display name rejects even when only one is online.
                 inventory = listOf(alice, alice.copy(environmentId = EnvironmentId("id-alice-offline"), status = EnvironmentStatus.Offline))
@@ -180,34 +193,44 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertEquals("environment_offline", spawn("--cwd", "Bob:/repo", expectedExit = 1).error?.code)
                 assertTrue(requests.isEmpty())
 
-                // Exact match sends selected ID and preserves the raw path verbatim after first ':'.
-                assertTrue(spawn("--cwd", "win11:C:\\repo with space:v1 ").ok)
-                assertEquals("id-win-secret", requests.last().environmentId)
-                assertEquals("C:\\repo with space:v1 ", requests.last().workingDirectory)
-                assertEquals("", requests.last().launchDirectory)
+                val caller = mapOf(KodexAgentIdEnvironmentVariable to "21", KodexInvocationIdEnvironmentVariable to "calling-owner")
+                val missingInvocation = checkNotNull(spawn(
+                    expectedExit = 1, env = mapOf(KodexAgentIdEnvironmentVariable to "21"),
+                ).error)
+                assertEquals("invalid_source", missingInvocation.code)
+                assertContains(missingInvocation.message, "KODEX_INVOCATION_ID is missing or blank")
+                assertContains(missingInvocation.message, "Report the broken invocation context")
+                assertTrue(requests.isEmpty())
+                val source = SessionSpawnSource(AgentId(21), "calling-owner")
+                assertTrue(spawn("--cwd", "win11:C:\\repo with space:v1 ", env = caller).ok)
+                assertEquals(SessionSpawnRequest(cwd = AgentCwd("id-win-secret", "C:\\repo with space:v1 "), source = source), requests.last())
+                assertEquals(0, settingsReads)
 
-                // Omitting --cwd with exactly 1 online daemon still picks the sole online daemon.
-                assertTrue(spawn().ok)
-                assertEquals("id-win-secret", requests.last().environmentId)
-                assertEquals(null, requests.last().workingDirectory)
+                val shortName = daemon("one-letter-id", "x", EnvironmentStatus.Online)
+                inventory = listOf(win, alice, shortName)
+                assertTrue(spawn("--cwd", "x:/repo").ok)
+                assertEquals(AgentCwd(shortName.environmentId.value, "/repo"), requests.last().cwd)
+                val readsBeforeBarePath = inventoryReads
+                assertTrue(spawn("--cwd", "./work").ok)
+                assertEquals(AgentCwd("id-win-secret", "./work"), requests.last().cwd)
+                assertEquals(readsBeforeBarePath, inventoryReads, "A configured default environment needs no inventory scan for a plain path.")
+                assertTrue(spawn("--cwd", "C:\\default work").ok)
+                assertEquals(AgentCwd("id-win-secret", "C:\\default work"), requests.last().cwd)
+                assertEquals(readsBeforeBarePath + 1, inventoryReads, "Check if the drive letter names a registered environment.")
 
-                // --provider and --acp-client / --acp-config are forwarded onto SessionSpawnRequest.
-                assertTrue(spawn("--provider", "prov-codex-1").ok)
-                assertEquals("prov-codex-1", requests.last().providerId)
-                assertEquals(null, requests.last().acpClientConfigId)
-                assertEquals(emptyMap(), requests.last().acpConfigOverrides)
+                assertTrue(spawn("--model", "override-model").ok)
+                assertEquals(responses.copy(providerId = null, model = OpenAiModelId("override-model")), requests.last().providerConfig)
+                assertNull(requests.last().cwd)
 
+                defaults = defaults.copy(providerConfig = acp)
+                assertTrue(spawn("--acp-config", "mode=review").ok)
+                assertEquals(acp.copy(configOverrides = acp.configOverrides + ("mode" to "review")), requests.last().providerConfig)
                 assertTrue(spawn("--acp-client", "acp-claude", "--acp-config", "mode=review", "--acp-config", "model=v2").ok)
-                assertEquals(null, requests.last().providerId)
-                assertEquals("acp-claude", requests.last().acpClientConfigId)
-                assertEquals(mapOf("mode" to "review", "model" to "v2"), requests.last().acpConfigOverrides)
+                assertEquals(AgentProviderConfig.Acp("acp-claude", mapOf("mode" to "review", "model" to "v2")), requests.last().providerConfig)
 
                 val readsBeforeCaller = inventoryReads
-                val caller = mapOf(KodexAgentIdEnvironmentVariable to "21", KodexInvocationIdEnvironmentVariable to "calling-owner")
                 assertTrue(spawn(env = caller).ok)
-                assertEquals(SessionSpawnSource(AgentId(21), "calling-owner"), requests.last().source)
-                assertEquals(null, requests.last().environmentId)
-                assertEquals(null, requests.last().workingDirectory)
+                assertEquals(SessionSpawnRequest(source = source), requests.last())
                 assertEquals(readsBeforeCaller, inventoryReads, "Inherited target without --cwd must not probe operator inventory.")
 
                 for ((reason, code) in listOf(
@@ -237,9 +260,13 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 home = root,
                 response = { awaitCancellation() },
             ) { backend ->
-                val response = backend.global.spawnSession(
-                    SessionSpawnRequest("", workingDirectory = root.toString(), environmentId = FakeDaemonId),
+                val callerProvider = AgentProviderSelection.Responses(
+                    providerId = "caller-provider", model = OpenAiModelId("caller-model"),
+                    reasoningEffort = ReasoningEffort.High, serviceTier = ServiceTier.Fast,
                 )
+                val response = backend.global.spawnSession(SessionSpawnRequest(
+                    cwd = AgentCwd(FakeDaemonId, root.toString()), providerConfig = callerProvider,
+                ))
                 val created = assertIs<SessionSpawnResult.Created>(response, response.toString())
                 val recordedSubagentRequests = mutableListOf<SubagentSpawnRequest>()
                 val runtime = object : AgentRuntimeRpc by backend.runtime {
@@ -252,7 +279,10 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         return SubagentSpawnResult.Partial(answer.rootAgentId, answer.parentAgentId, answer.agentId, SubagentSpawnStage.Submit)
                     }
                 }
-                withInMemoryRpc(registerServices = { registerService(AgentRuntimeRpc::class) { runtime } }) { raw ->
+                withInMemoryRpc(registerServices = {
+                    registerService(GlobalRpc::class) { backend.global }
+                    registerService(AgentRuntimeRpc::class) { runtime }
+                }) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
                     suspend fun spawn(
                         text: String,
@@ -276,7 +306,13 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                         assertEquals(expectedExit, exit, lines.toString())
                         return CliToolJson.decodeFromString(CliOperationEnvelope.serializer(), lines.single())
                     }
-                    assertEquals("invalid_source", spawn("task", null, 1).error?.code)
+                    for (invocation in listOf(null, "")) {
+                        val missingInvocation = checkNotNull(spawn("task", invocation, 1).error)
+                        assertEquals("invalid_source", missingInvocation.code)
+                        assertContains(missingInvocation.message, "KODEX_INVOCATION_ID is missing or blank")
+                        assertContains(missingInvocation.message, "Report the broken invocation context")
+                    }
+                    assertTrue(recordedSubagentRequests.isEmpty())
                     assertEquals("invalid_source", spawn("task", "stale", 1).error?.code)
                     val receipt = checkNotNull(spawn("valid fixture", created.invocationId, 0).result).jsonObject
                     assertEquals(created.rootAgentId.value, receipt.getValue("root_agent_id").jsonPrimitive.int)
@@ -284,22 +320,29 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     val id = AgentId(receipt.getValue("agent_id").jsonPrimitive.int)
                     assertTrue(id != created.rootAgentId)
                     withTimeout(10_000) { backend.runtime.getRunningTurnFlow(id).first { it } }
-                    assertTrue(
-                        spawn("provider override", created.invocationId, 0, listOf("--provider", "prov-codex-1")).ok,
+                    assertNull(recordedSubagentRequests.last().providerConfig)
+                    assertNull(recordedSubagentRequests.last().cwd)
+                    assertNull(recordedSubagentRequests.last().requestUserInputMode)
+                    assertTrue(spawn(
+                        "model override", created.invocationId, 0,
+                        listOf("--model", "child-model", "--cwd", "./relative:work", "--request-user-input-mode", "no_question"),
+                    ).ok)
+                    assertEquals(
+                        callerProvider.copy(providerId = null, model = OpenAiModelId("child-model")),
+                        recordedSubagentRequests.last().providerConfig,
                     )
-                    assertEquals("prov-codex-1", recordedSubagentRequests.last().providerId)
-                    assertNull(recordedSubagentRequests.last().acpClientConfigId)
+                    assertEquals(AgentCwd(FakeDaemonId, "./relative:work"), recordedSubagentRequests.last().cwd)
+                    assertEquals(RequestUserInputMode.NoQuestion, recordedSubagentRequests.last().requestUserInputMode)
                     assertTrue(
                         spawn(
                             "acp override",
                             created.invocationId,
                             0,
-                            listOf("--acp-client", "acp-worker", "--acp-config", "mode=fast"),
+                            listOf("--acp-client", "acp-worker", "--acp-config", "mode=fast", "--request-user-input-mode", "ask_user"),
                         ).ok,
                     )
-                    assertNull(recordedSubagentRequests.last().providerId)
-                    assertEquals("acp-worker", recordedSubagentRequests.last().acpClientConfigId)
-                    assertEquals(mapOf("mode" to "fast"), recordedSubagentRequests.last().acpConfigOverrides)
+                    assertEquals(AgentProviderConfig.Acp("acp-worker", mapOf("mode" to "fast")), recordedSubagentRequests.last().providerConfig)
+                    assertEquals(RequestUserInputMode.AskUser, recordedSubagentRequests.last().requestUserInputMode)
                     val partial = checkNotNull(spawn("partial fixture", created.invocationId, 1).error)
                     assertEquals("subagent_partial", partial.code)
                     assertEquals("submit", partial.phase)
@@ -328,7 +371,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
             ) { backend ->
                 suspend fun newSession() = assertIs<SessionSpawnResult.Created>(
                     backend.global.spawnSession(
-                        SessionSpawnRequest("", workingDirectory = root.toString(), environmentId = FakeDaemonId),
+                        SessionSpawnRequest(cwd = AgentCwd(FakeDaemonId, root.toString())),
                     ),
                 )
                 val caller = newSession()
@@ -382,10 +425,15 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 response = { awaitCancellation() },
             ) { backend ->
                 val runtime = object : AgentRuntimeRpc by backend.runtime {
-                    override suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String?) {
-                        submits++
-                        backend.runtime.submit(agentId, content, expectedInvocationId)
-                        if (loseSubmitReply) error("Fixture reply lost")
+                    override suspend fun submitControl(
+                        agentId: AgentId,
+                        command: TurnControl,
+                        expectedInvocationId: String?,
+                    ): ControlAdmission {
+                        if (command is TurnControl.Steer) submits++
+                        val admitted = backend.runtime.submitControl(agentId, command, expectedInvocationId)
+                        if (loseSubmitReply && command is TurnControl.Steer) error("Fixture reply lost")
+                        return admitted
                     }
                 }
                 suspend fun cli(args: List<String>, stdin: String, expectedExit: Int): CliOperationEnvelope {
@@ -1027,7 +1075,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                 withInMemoryRpc(backend::register) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
                     services.global.getProviderCatalogsFlow().first { catalogs -> catalogs.any { it.models.isNotEmpty() } }
-                    val rootId = services.global.createSession(root.toString(), FakeDaemonId)
+                    val rootId = services.global.spawnFixtureSession(root)
                     val envMap = mapOf(
                         KodexAgentIdEnvironmentVariable to rootId.toString(),
                         KodexHomeEnvironmentVariable to root.toString(),
@@ -1058,7 +1106,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                             assertTrue(it.ok)
                         }
 
-                    val archived = services.global.createSession(root.toString(), FakeDaemonId)
+                    val archived = services.global.spawnFixtureSession(root)
                     services.global.archiveSession(archived)
                     val expectedCatalog = services.global.getSessionCatalog(includeArchived = true)
                     val catalogResult = checkNotNull(query(listOf("session", "list")).result)
@@ -1189,7 +1237,7 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
             withFakeBackendServices(home = root) { backend ->
                 withInMemoryRpc(backend::register) { raw ->
                     val base = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
-                    val rootId = base.global.createSession(root.toString(), FakeDaemonId)
+                    val rootId = base.global.spawnFixtureSession(root)
 
                     fun business(
                         overrideGlobal: (GlobalBusiness) -> GlobalBusiness = { it },
@@ -1225,6 +1273,17 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                                 expectedInvocationId: String?,
                             ) {
                                 throw BusinessCallException(BusinessCallFailure.Unconfirmed)
+                            }
+
+                            override suspend fun submitControl(
+                                agentId: AgentId,
+                                command: TurnControl,
+                                expectedInvocationId: String?,
+                            ): ControlAdmission {
+                                if (command is TurnControl.Steer) {
+                                    throw BusinessCallException(BusinessCallFailure.Unconfirmed)
+                                }
+                                return delegate.submitControl(agentId, command, expectedInvocationId)
                             }
                         }
                     })
@@ -1594,21 +1653,33 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("agent spawn forwards --cwd env_name and raw path verbatim without calling getEnvironments and reports rejection") {
+    test("agent spawn resolves a cross-environment cwd and folds partial ACP options from its caller") {
         val home = Path(SystemTemporaryDirectory, "kodex-cli-agent-spawn-${Random.nextLong().toULong()}")
         try {
             withFakeBackendServices(home = home) { backend ->
+                val cwd = AgentCwd(FakeDaemonId, home.toString())
+                val caller = assertIs<SessionSpawnResult.Created>(backend.global.spawnSession(SessionSpawnRequest(cwd = cwd)))
+                val profile = backend.global.upsertAcpClientConfig(
+                    null, "Caller ACP", FakeDaemonId, "acp-fixture", emptyList(), emptyMap(),
+                )
+                val acp = AgentProviderConfig.Acp(profile.id, mapOf("mode" to "old", "model" to "keep"))
+                val acpCaller = assertIs<SessionSpawnResult.Created>(
+                    backend.global.spawnSession(SessionSpawnRequest(cwd = cwd, providerConfig = acp)),
+                )
                 var getEnvironmentsCalls = 0
                 val requests = mutableListOf<SubagentSpawnRequest>()
                 var reply: SubagentSpawnResult = SubagentSpawnResult.Created(
-                    rootAgentId = AgentId(21),
-                    parentAgentId = AgentId(21),
+                    rootAgentId = caller.rootAgentId,
+                    parentAgentId = caller.rootAgentId,
                     agentId = AgentId(88),
                 )
                 val global = object : GlobalRpc by backend.global {
                     override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
                         getEnvironmentsCalls++
-                        error("agent spawn must not inspect global environment inventory")
+                        return backend.global.getEnvironments() + EnvironmentDescriptor(
+                            EnvironmentId("windows-id"), "win11", OsPlatform.Windows, "fixture-windows",
+                            EnvironmentCapabilities(), status = EnvironmentStatus.Online,
+                        )
                     }
                 }
                 val runtime = object : AgentRuntimeRpc by backend.runtime {
@@ -1624,11 +1695,13 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
                     },
                 ) { raw ->
                     val services = RpcServices(RestoringRpcClient(raw)).asFrontendBusiness()
-                    val callerEnv = mapOf(
-                        KodexAgentIdEnvironmentVariable to "21",
-                        KodexInvocationIdEnvironmentVariable to "calling-owner",
-                    )
-                    suspend fun spawnAgent(vararg args: String, expectedExit: Int = 0): CliOperationEnvelope {
+                    suspend fun spawnAgent(
+                        vararg args: String, expectedExit: Int = 0, source: SessionSpawnResult.Created = caller,
+                    ): CliOperationEnvelope {
+                        val callerEnv = mapOf(
+                            KodexAgentIdEnvironmentVariable to source.rootAgentId.toString(),
+                            KodexInvocationIdEnvironmentVariable to source.invocationId,
+                        )
                         val stdout = mutableListOf<String>()
                         val exit = dispatchCli(listOf("agent", "spawn") + args, { diagnostic, _ -> error(diagnostic) }) { leaf ->
                             executeCliToolCommand(
@@ -1645,29 +1718,29 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
 
                     val okEnvelope = spawnAgent("--name", "worker", "--cwd", "win11:C:\\repo with space:v1 ", "--stdin")
                     assertTrue(okEnvelope.ok)
-                    assertEquals(0, getEnvironmentsCalls)
+                    assertEquals(1, getEnvironmentsCalls)
                     assertEquals(
                         SubagentSpawnRequest(
-                            source = SessionSpawnSource(AgentId(21), "calling-owner"),
+                            source = SessionSpawnSource(caller.rootAgentId, caller.invocationId),
                             message = "hello",
                             name = "worker",
-                            workingDirectory = "C:\\repo with space:v1 ",
-                            expectedEnvironmentName = "win11",
+                            cwd = AgentCwd("windows-id", "C:\\repo with space:v1 "),
                         ),
                         requests.single(),
                     )
 
-                    reply = SubagentSpawnResult.Rejected(
-                        reason = SubagentSpawnRejection.EnvironmentNameMismatch,
-                    )
+                    assertTrue(spawnAgent("--name", "worker", "--acp-config", "mode=review", "--stdin", source = acpCaller).ok)
+                    assertEquals(acp.copy(configOverrides = acp.configOverrides + ("mode" to "review")), requests.last().providerConfig)
+                    assertNull(requests.last().cwd)
+                    assertEquals(1, getEnvironmentsCalls)
+
+                    reply = SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidDirectory)
                     val rejected = checkNotNull(
-                        spawnAgent("--name", "worker", "--cwd", "other-host:/tmp", "--stdin", expectedExit = 1).error,
+                        spawnAgent("--name", "worker", "--cwd", "win11:relative", "--stdin", expectedExit = 1).error,
                     )
-                    assertEquals(0, getEnvironmentsCalls)
-                    assertEquals("environment_name_mismatch", rejected.code)
+                    assertEquals(2, getEnvironmentsCalls)
+                    assertEquals("invalid_directory", rejected.code)
                     assertEquals(CliOperationOutcome.Rejected, rejected.outcome)
-                    assertFalse("other-host" in rejected.message)
-                    assertFalse("win11" in rejected.message)
                 }
             }
         } finally {
@@ -1734,3 +1807,8 @@ val cliToolExecutionTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 }
+
+private suspend fun GlobalBusiness.spawnFixtureSession(root: Path): AgentId =
+    assertIs<SessionSpawnResult.Created>(
+        spawnSession(SessionSpawnRequest(cwd = AgentCwd(FakeDaemonId, root.toString()))),
+    ).rootAgentId

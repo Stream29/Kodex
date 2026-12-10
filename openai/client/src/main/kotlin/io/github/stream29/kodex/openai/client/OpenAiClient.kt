@@ -13,6 +13,7 @@ import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiErrorResponse
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
+import io.github.stream29.kodex.openai.OpenAiErrorParam
 import io.github.stream29.kodex.openai.codexTurnClientMetadataOrNull
 import io.github.stream29.kodex.openai.escapeOpenAiDiagnosticText
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
@@ -139,17 +140,22 @@ private const val MaxOpenAiErrorJsonDepth: Int = 64
 private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
     on(Send) { request ->
         request.attributes.getOrNull(RemoteCompactionRetryBudgetKey)?.beginHttpAttempt()
+        val observed = request.attributes.getOrNull(ObservedOpenAiCallKey)
+        observed?.beginAttempt()
+        try {
         val call = try {
             proceed(request)
         } catch (cause: Throwable) {
             currentCoroutineContext().ensureActive()
             if (cause is CancellationException) throw cause
             val response = cause.openAiHttpResponse()
+            if (observed != null && response != null) observed.headers(response.status.value, response.headers)
             if (
                 request.attributes.contains(OpenAiStreamingRequestKey) &&
                 response != null && response.status.value !in 200..299
             ) {
                 val diagnostic = response.httpFailureDiagnostic()
+                observed?.diagnostic(diagnostic)
                 if (diagnostic?.reason == OpenAiFailureReason.ContentPolicyViolation) {
                     val failure = OpenAiModerationBlockedException(OpenAiFailureReason.ContentPolicyViolation)
                     failure.failureDiagnostic = diagnostic.copy(
@@ -163,6 +169,7 @@ private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
             }
             throw cause
         }
+        observed?.headers(call.response.status.value, call.response.headers)
         if (!request.attributes.contains(OpenAiStreamingRequestKey) || call.response.status.value in 200..299) {
             call
         } else {
@@ -178,6 +185,7 @@ private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
                 throw OpenAiHttpStreamException(response.status.value, response.providerRequestId())
             }
             val diagnostic = errorBody.httpFailureDiagnostic()
+            observed?.diagnostic(diagnostic)
             if (diagnostic?.reason == OpenAiFailureReason.ContentPolicyViolation) {
                 val failure = OpenAiModerationBlockedException(OpenAiFailureReason.ContentPolicyViolation)
                 failure.failureDiagnostic = diagnostic.copy(
@@ -188,7 +196,12 @@ private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
                 )
                 throw failure
             }
+            observed?.endAttempt()
             call.replaceResponse { ByteReadChannel(bytes) }
+        }
+        } catch (failure: Throwable) {
+            observed?.endAttempt(failure)
+            throw failure
         }
     }
 }
@@ -267,6 +280,7 @@ internal fun HttpClientConfig<*>.configureOpenAiClient(config: OpenAiClientConfi
 public class OpenAiClient(
     private val authStore: OpenAiAuthStore? = null,
     private val config: OpenAiClientConfig = OpenAiClientConfig(),
+    private val transportObserver: OpenAiTransportObserver? = null,
 ) : OpenAiClientContract {
     private val httpClient: HttpClient = createPlatformHttpClient { configureOpenAiClient(config) }
 
@@ -423,6 +437,12 @@ public class OpenAiClient(
             socketTimeoutMillis = config.sseSocketTimeoutMillis,
             retry = config.retry,
             onResponseHeaders = onResponseHeaders,
+            beginObservation = transportObserver?.let { observer ->
+                {
+                    val operation = currentCoroutineContext()[OpenAiOperationContext]?.operation ?: OpenAiOperation.Responses
+                    observer.begin(request, target, operation, turnState != null)
+                }
+            },
         ) {
             authenticate(target)
             url(endpoint(target, "responses"))
@@ -439,13 +459,19 @@ public class OpenAiClient(
     override suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
         target: ProviderTarget?,
-    ): RemoteCompactionV2Response =
-        retryOpenAiStreamingTransportWithBudget(
+    ): RemoteCompactionV2Response {
+        val observed = transportObserver?.begin(request, target, OpenAiOperation.Compaction, false)
+        var finalFailure: Throwable? = null
+        try {
+        return retryOpenAiStreamingTransportWithBudget(
             retry = config.retry.copy(maxRetries = config.remoteCompactionMaxRetries),
         ) { budget ->
+            var attemptFailure: Throwable? = null
+            try {
             httpClient.streamRemoteCompactionEvents(
                 budget = budget,
                 socketTimeoutMillis = config.sseSocketTimeoutMillis,
+                observed = observed,
             ) {
                 authenticate(target)
                 url(endpoint(target, "responses"))
@@ -457,7 +483,20 @@ public class OpenAiClient(
                 ultrafastRouting(request)
                 setBody(request)
             }.collectRemoteCompactionV2Response()
+            } catch (failure: Throwable) {
+                attemptFailure = failure
+                throw failure
+            } finally {
+                observed?.endAttempt(attemptFailure)
+            }
         }
+        } catch (failure: Throwable) {
+            finalFailure = failure
+            throw failure
+        } finally {
+            observed?.finish(finalFailure)
+        }
+    }
 
     override suspend fun generateImage(
         request: ImageGenerationRequest,
@@ -585,9 +624,12 @@ internal fun HttpClient.streamResponseEvents(
     socketTimeoutMillis: Long,
     retry: OpenAiClientRetryConfig,
     onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
+    beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
     configureRequest: HttpRequestBuilder.() -> Unit,
 ): Flow<ResponsesStreamEvent> {
-    val observed = streamObservedResponseEvents(socketTimeoutMillis, retry, onResponseHeaders, configureRequest = configureRequest)
+    val observed = streamObservedResponseEvents(
+        socketTimeoutMillis, retry, onResponseHeaders, beginObservation = beginObservation, configureRequest = configureRequest,
+    )
     val wire = observed.map { it.event }
     return object : Flow<ResponsesStreamEvent> by wire, OpenAiResponseObservationSource {
         override val eventsWithObservations = observed
@@ -600,9 +642,13 @@ internal fun HttpClient.streamObservedResponseEvents(
     retry: OpenAiClientRetryConfig,
     onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
     clock: TimeSource.WithComparableMarks = TimeSource.Monotonic,
+    beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
     configureRequest: HttpRequestBuilder.() -> Unit,
 ): Flow<ObservedResponseEvent> =
     flow {
+        val telemetry = beginObservation?.invoke()
+        var finalFailure: Throwable? = null
+        try {
         var acceptedStatus: Int? = null
         var providerRequestId: String? = null
         var observedResponseId: String? = null
@@ -626,6 +672,7 @@ internal fun HttpClient.streamObservedResponseEvents(
                 configureRequest = {
                     configureRequest()
                     attributes.put(OpenAiStreamingRequestKey, Unit)
+                    telemetry?.let { attributes.put(ObservedOpenAiCallKey, it) }
                 },
             )
                 .mapNotNull { frame ->
@@ -636,6 +683,7 @@ internal fun HttpClient.streamObservedResponseEvents(
                     }
                     val decoded = decodeObservedResponseEvent(data)
                     val event = decoded.event
+                    telemetry?.event(event)
                     val responseId = event.responseIdentifier()
                     if (!responseId.isNullOrEmpty() && responseId != observedResponseId) {
                         observedResponseId = responseId
@@ -708,6 +756,12 @@ internal fun HttpClient.streamObservedResponseEvents(
                     throw failure
                 },
         )
+        } catch (failure: Throwable) {
+            finalFailure = failure
+            throw failure
+        } finally {
+            telemetry?.finish(finalFailure)
+        }
     }
 
 internal sealed interface RemoteCompactionStreamEvent {
@@ -945,6 +999,7 @@ internal class RemoteCompactionRetryBudget(
 internal fun HttpClient.streamRemoteCompactionEvents(
     budget: RemoteCompactionRetryBudget,
     socketTimeoutMillis: Long,
+    observed: ObservedOpenAiCall? = null,
     configureRequest: HttpRequestBuilder.() -> Unit,
 ): Flow<RemoteCompactionStreamEvent> =
     postSseEventsWithHeaders(
@@ -957,6 +1012,7 @@ internal fun HttpClient.streamRemoteCompactionEvents(
             configureRequest()
             attributes.put(OpenAiStreamingRequestKey, Unit)
             attributes.put(RemoteCompactionRetryBudgetKey, budget)
+            observed?.let { attributes.put(ObservedOpenAiCallKey, it) }
         },
     ).mapNotNull { event ->
         val data = event.data ?: return@mapNotNull null
@@ -971,6 +1027,7 @@ internal fun HttpClient.streamRemoteCompactionEvents(
             } catch (_: Exception) {
                 throw OpenAiRemoteCompactionV2ProtocolException("Remote compaction v2 received an invalid event.")
             }
+            observed?.event(responseEvent)
             budget.recordEvent(responseEvent::class.simpleName ?: "unknown")
             budget.recordResponseId(responseEvent.responseIdentifier())
             if (responseEvent is ResponsesStreamEvent.Completed) budget.clearFailure()
@@ -1266,7 +1323,12 @@ internal suspend fun Throwable.httpFailureDiagnostic(): OpenAiFailureDiagnostic?
 
 private suspend fun HttpResponse.httpFailureDiagnostic(): OpenAiFailureDiagnostic? =
     try {
-        bodyAsText().httpFailureDiagnostic()?.copy(httpStatus = status.value)
+        bodyAsText().httpFailureDiagnostic()?.copy(
+            httpStatus = status.value,
+            requestId = headers["x-request-id"] ?: headers["x-oai-request-id"],
+            oaiRequestId = headers["x-oai-request-id"],
+            cfRay = headers["cf-ray"],
+        )
     } catch (cancellation: CancellationException) {
         throw cancellation
     } catch (_: Exception) {
@@ -1281,6 +1343,7 @@ internal fun String.httpFailureDiagnostic(): OpenAiFailureDiagnostic? {
         val code = (error?.get("code") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
         val type = (error?.get("type") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
         val message = (error?.get("message") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        val param = (error?.get("param") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
         val reason = if (code == "content_policy_violation" || type == "content_policy_violation") {
             OpenAiFailureReason.ContentPolicyViolation
         } else {
@@ -1292,6 +1355,7 @@ internal fun String.httpFailureDiagnostic(): OpenAiFailureDiagnostic? {
             errorCode = code,
             errorType = type,
             errorMessage = message,
+            errorParam = OpenAiErrorParam.allowlisted(param),
         )
     } catch (_: Exception) {
         null

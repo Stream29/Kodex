@@ -13,10 +13,9 @@ internal data class KodexAgentFixedTools(
 internal fun KodexAgentState.fixedTools(
     dependencies: KodexAgentDependencies,
     invocationId: String,
-    environmentId: String,
 ): KodexAgentFixedTools {
     val (tools, execClient) = checkNotNull(
-        dependencies.toolSetFactory?.invoke(this, dependencies, invocationId, environmentId),
-    ) { "No tool set configured for environment '$environmentId'." }
+        dependencies.toolSetFactory?.invoke(this, dependencies, invocationId),
+    ) { "No tool set configured for this Agent runtime." }
     return KodexAgentFixedTools(tools, execClient)
 }

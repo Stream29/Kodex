@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.test.deleteTestDirectory
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.ToolWindowId
@@ -55,7 +55,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     createClient = { applicationClient() }, createLoginClient = { ApplicationLoginClient },
                 ) {
                     assertFalse(Fs.exists(Path(home, "missing-agents")))
-                    assertEquals(Fs.resolve(home).toString(), it.viewModel.newSession.settings.value.cwd)
+                    assertEquals(Fs.resolve(home).toString(), it.viewModel.newSession.settings.value.cwd.path)
                     "rendered"
                 }
                 assertEquals("rendered", value)
@@ -84,7 +84,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     assertFalse(Fs.exists(Path(home, "settings.frontend.cli.yml")))
                     assertEquals(
                         "configured-model",
-                        assertIs<AgentRunnerSettings.Responses>(it.viewModel.newSession.settings.value.runner).model.value,
+                        assertIs<AgentProviderSelection.Responses>(it.viewModel.newSession.settings.value.providerConfig).model.value,
                     )
                     assertEquals(NewLineKey.Enter, it.newLineKey.value)
                     assertEquals(null, it.sidebarSettings.state.value.activeLeft)
@@ -93,7 +93,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     // Select the mock catalog's model before starting the first real backend turn.
                     it.viewModel.newSession.updateModel(OpenAiModelId("test-model"))
                     it.viewModel.newSession.settings.first { value ->
-                        (value.runner as? AgentRunnerSettings.Responses)?.model == OpenAiModelId("test-model")
+                        (value.providerConfig as? AgentProviderSelection.Responses)?.model == OpenAiModelId("test-model")
                     }
                     val session = it.viewModel.submitTestSession()
                     assertTrue(session.rootAgentId.value >= 0)

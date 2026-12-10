@@ -14,11 +14,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
+import io.github.stream29.kodex.rpc.models.AgentControlLease
+import io.github.stream29.kodex.rpc.models.AgentControlStopResult
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
@@ -47,6 +54,15 @@ internal abstract class StubAgentRuntimeRpc : AgentRuntimeRpc {
     ): io.github.stream29.kodex.rpc.models.SubagentSpawnResult = error("Unexpected spawn in timeline probe")
     override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?): Unit =
         error("Unexpected completion in timeline probe")
+    override suspend fun submitControl(agentId: AgentId, command: TurnControl, expectedInvocationId: String?): ControlAdmission =
+        throw UnsupportedOperationException()
+    override fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot> = throw UnsupportedOperationException()
+    override suspend fun getControlResult(agentId: AgentId, commandId: String): ControlResult? =
+        throw UnsupportedOperationException()
+    override suspend fun getControlLease(agentId: AgentId): AgentControlLease? = throw UnsupportedOperationException()
+    override fun observeControlLease(agentId: AgentId): Flow<AgentControlLease?> = throw UnsupportedOperationException()
+    override suspend fun stopTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): AgentControlStopResult =
+        throw UnsupportedOperationException()
     override suspend fun getState(agentId: AgentId): AgentStateValue = throw UnsupportedOperationException()
     override fun getStateFlow(agentId: AgentId): Flow<AgentStateValue> = throw UnsupportedOperationException()
     override fun currentFlow(agentId: AgentId, nonce: Long): Flow<AgentStreamEvent> =

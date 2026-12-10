@@ -12,11 +12,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
@@ -129,7 +135,6 @@ public interface GlobalBusiness {
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
     public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
-    public suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String
     public fun getSessionGroupsNonceFlow(): Flow<Long>
     public fun unifiedSessionCatalogNonce(): Flow<Long>
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
@@ -141,13 +146,6 @@ public interface GlobalBusiness {
         cwd: String?, includeArchived: Boolean, limit: Int? = null, environmentId: String = "",
     ): SessionGroupPage
     public suspend fun isRootAgent(agentId: AgentId): Boolean
-    public suspend fun createSession(
-        cwd: String,
-        environmentId: String,
-        providerId: String? = null,
-        acpClientConfigId: String? = null,
-        acpConfigOverrides: Map<String, String> = emptyMap(),
-    ): AgentId
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     public suspend fun queryAgentSql(sql: String): AgentSqlQueryResult
     public suspend fun getAgentSqlSchema(): AgentSqlSchemaResult
@@ -232,10 +230,10 @@ public interface AgentBusiness {
         agentId: AgentId, cacheNonce: Long, ranges: List<WorkIntervalRange>,
     ): List<WorkIntervalSummary>
     public suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean
-    public suspend fun getWorkspace(agentId: AgentId): AgentWorkspaceSnapshot =
+    public suspend fun getWorkspace(agentId: AgentId): AgentCwd =
         error("Workspace read is unavailable.")
     public suspend fun compareAndSetWorkspace(
-        agentId: AgentId, expect: AgentWorkspaceSnapshot, update: AgentWorkspaceSnapshot,
+        agentId: AgentId, expect: AgentCwd, update: AgentCwd,
     ): AgentWorkspaceUpdateResult = error("Workspace update is unavailable.")
     public suspend fun reconfigureAgentExecution(
         agentId: AgentId,
@@ -272,4 +270,14 @@ public interface AgentBusiness {
     public fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean>
     /** Requests cancellation of the current turn; does not wait for the slot to clear. */
     public suspend fun cancelRunningTurn(agentId: AgentId)
+    public suspend fun submitControl(
+        agentId: AgentId,
+        command: TurnControl,
+        expectedInvocationId: String? = null,
+    ): ControlAdmission
+    public fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot>
+    public suspend fun getControlResult(agentId: AgentId, commandId: String): ControlResult?
+    public suspend fun getControlLease(agentId: AgentId): AgentControlLease?
+    public fun observeControlLease(agentId: AgentId): Flow<AgentControlLease?>
+    public suspend fun stopTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): AgentControlStopResult
 }

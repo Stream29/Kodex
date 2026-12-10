@@ -28,7 +28,7 @@ public actual class AgentContextPrefixResolver actual constructor(
     public actual suspend fun resolve(settings: KodexAgentSettings, agentId: AgentId?): AgentContextPrefix {
         val context = contextSettings.value
         val scan = if (remoteContextProvider == null) null else checkNotNull(
-            remoteContextProvider.invoke(agentId, settings.cwd, context.sources),
+            remoteContextProvider.invoke(agentId, settings.cwd.path, context.sources),
         ) { "No daemon context available for agent $agentId." }
         return resolveRemotePrefix(
             context = context,
@@ -105,7 +105,7 @@ public actual class AgentContextPrefixResolver actual constructor(
                 .thenBy { it.path.toString() },
         )
         return AgentContextPrefix(
-            cwd = scan?.qualifiedCwd?.path ?: settings.cwd,
+            cwd = scan?.qualifiedCwd?.path ?: settings.cwd.path,
             shell = context.shell,
             agentMd = AgentsMdInstructions(
                 globalInstructions = globalInstructions,

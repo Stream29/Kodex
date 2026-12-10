@@ -18,7 +18,7 @@ internal fun KodexAgentSettings.toResponsesApiRequest(
         "Cannot build a ResponsesApiRequest for non-Responses runner: ${runner::class.simpleName}."
     }
     return ResponsesApiRequest(
-        model = responses.model,
+        model = responses.providerConfig.model,
         input = input,
         instructions = instructions,
         store = false,
@@ -28,7 +28,7 @@ internal fun KodexAgentSettings.toResponsesApiRequest(
         parallelToolCalls = responses.parallelToolCalls,
         reasoning = responses.reasoning,
         include = responses.include,
-        serviceTier = responses.serviceTier,
+        serviceTier = responses.providerConfig.serviceTier,
         promptCacheKey = responses.promptCacheKey ?: clientMetadata.threadId,
         text = responses.text,
         clientMetadata = clientMetadata,

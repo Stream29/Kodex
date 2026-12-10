@@ -100,6 +100,14 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(A.clearPending) { p, _ -> legacy.agent.clearPending(p.agentId) }
     agentUnary(A.getRunningTurn) { p, _ -> legacy.agent.getRunningTurn(p.agentId) }
     agentStream(A.getRunningTurnFlow) { p, _ -> legacy.agent.getRunningTurnFlow(p.agentId) }
+    agentUnary(A.submitControl) { p, b ->
+        legacy.agent.submitControl(p.agentId, b.command, b.expectedInvocationId)
+    }
+    agentStream(A.observeControls) { p, _ -> legacy.agent.observeControls(p.agentId) }
+    agentUnary(A.getControlResult) { p, _ -> legacy.agent.getControlResult(p.agentId, p.commandId) }
+    agentUnary(A.getControlLease) { p, _ -> legacy.agent.getControlLease(p.agentId) }
+    agentStream(A.observeControlLease) { p, _ -> legacy.agent.observeControlLease(p.agentId) }
+    agentUnary(A.stopTurn) { p, b -> legacy.agent.stopTurn(p.agentId, b.expectedLeaseId) }
 
     agentUnary(A.getWorkspace) { p, _ ->
         requireNotNull(workspaceService) { "Workspace service is not configured." }.getWorkspace(p.agentId)

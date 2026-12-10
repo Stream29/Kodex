@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.Button
@@ -50,7 +51,7 @@ val offscreenSessionConfigPanelTest by testSuite {
                 override fun cancel() { cancels++ }
                 override fun forceCompact() { compacts++ }
             }
-            val initialModel = (base.settings.value.runner as AgentRunnerSettings.Responses).model
+            val initialModel = (base.settings.value.runner as AgentRunnerSettings.Responses).providerConfig.model
             base.models.value = listOf(
                 ModelInfo(initialModel, "Test", contextWindow = 320_000, effectiveContextWindowPercent = 80),
             )
@@ -151,7 +152,10 @@ val offscreenSessionConfigPanelTest by testSuite {
     test("ACP Session Config panel exposes client info, usage, dynamic configOptions, and New Session shows placeholder") {
         runtimeScene { _, runtime, owner ->
             val draftAgent = pageAgent("acp-placeholder-draft", runtime, owner)
-            val draft = object : NewSessionViewModel, AgentSettingsViewModel by draftAgent {
+            val draft = object : NewSessionViewModel, io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor by draftAgent {
+                override val settings = MutableStateFlow(io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
+                    draftAgent.settings.value.cwd, io.github.stream29.kodex.cli.settings.KodexNewSessionSettings().providerConfig,
+                ))
                 override val composer = draftAgent.composer
                 override val runtimeConfiguration = runtime
                 override val environments = MutableStateFlow(emptyList<EnvironmentDescriptor>())
@@ -193,7 +197,7 @@ val offscreenSessionConfigPanelTest by testSuite {
             val acpRuntime = createRuntimeConfigurationViewModel(acpRuntimePorts, owner)
             val acpBase = pageAgent("acp-config", acpRuntime, owner)
             acpBase.settings.value = acpBase.settings.value.copy(
-                runner = AgentRunnerSettings.Acp(clientConfigId = "acp-agy"),
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp(clientConfigId = "acp-agy")),
             )
             val acpAgent = object : AgentViewModel by acpBase {
                 override val llmRequestMeta = MutableStateFlow<LlmRequestMeta?>(

@@ -2,6 +2,11 @@
 
 package io.github.stream29.kodex.cli.auth
 
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.rpc.models.BackendSettings
+
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -61,8 +66,12 @@ import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
+
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
+
+private val BackendSettings.preferredLlmProviderId: String?
+    get() = (newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId
 
 private val ProviderStoreLogger = KotlinLogging.logger {}
 internal const val DefaultChatGptBaseUrl: String = "https://chatgpt.com/backend-api/codex"
@@ -131,7 +140,7 @@ public class BackendProviderStore(
                 }
             }.collect { entries ->
                 mutableProviderCatalogs.value = entries
-                val preferredId = settingsStore.settings.value.newSession.providerId
+                val preferredId = settingsStore.settings.value.preferredLlmProviderId
                 val chosen = preferredId?.let { id -> entries.firstOrNull { it.provider.id == id } }
                     ?: entries.firstOrNull { ProviderCapability.Llm in it.provider.capabilities }
                     ?: entries.firstOrNull()
@@ -163,25 +172,20 @@ public class BackendProviderStore(
 
     // --- Resolution for Execution, Tools & Titles ---
 
-    /**
-     * Resolves an LLM [ProviderExecutionTarget].
-     *
-     * Non-null [providerId] NEVER drifts silently to another provider if deleted or LLM-disabled.
-     * Null [providerId] (legacy sessions) falls back to `newSession.providerId` or first active LLM provider.
-     */
-    public suspend fun resolveLlmExecutionTarget(providerId: String?): ProviderExecutionTarget? = writes.withLock {
-        if (providerId != null) {
-            return@withLock loadedRecords[providerId]?.toLlmExecutionTarget(
-                defaultChatGptBaseUrl,
-                defaultChatGptAccountBaseUrl,
-            )
-        }
-        val preferredId = settingsStore.settings.value.newSession.providerId
-        preferredId?.let { loadedRecords[it]?.toLlmExecutionTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl) }
-            ?: loadedRecords.values.firstNotNullOfOrNull {
-                it.toLlmExecutionTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
-            }
+    /** Resolves only the bound ID, even if another provider is available. */
+    public suspend fun resolveLlmExecutionTarget(providerId: String): ProviderExecutionTarget? = writes.withLock {
+        loadedRecords[providerId]?.toLlmExecutionTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
     }
+
+    internal suspend fun resolveCreationLlmProviderId(providerId: String?): String? = writes.withLock {
+        fun StoredProvider.isUsable(): Boolean =
+            toLlmExecutionTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl) != null
+        if (providerId != null) loadedRecords[providerId]?.takeIf { it.isUsable() }?.id
+        else loadedRecords.values.firstOrNull { it.isUsable() }?.id
+    }
+
+    internal suspend fun resolveDefaultExecutionLlmProviderId(): String? =
+        resolveCreationLlmProviderId(settingsStore.settings.value.preferredLlmProviderId)
 
     public suspend fun resolveWebSearchTarget(): ProviderTarget? = writes.withLock {
         val id = settingsStore.settings.value.toolRouting.webSearchProviderId ?: return@withLock null
@@ -213,15 +217,26 @@ public class BackendProviderStore(
     }
 
     public suspend fun defaultLlmProviderId(): String? = writes.withLock {
-        val configured = settingsStore.settings.value.newSession.providerId
+        val configured = settingsStore.settings.value.preferredLlmProviderId
         if (configured != null && loadedRecords[configured]?.let { ProviderCapability.Llm in it.capabilities } == true) {
             return@withLock configured
         }
         loadedRecords.values.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
     }
 
+    internal suspend fun validateNewSessionProvider(settings: BackendSettings, acpService: AcpClientConfigService?) {
+        val acp = settings.newSession.providerConfig as? AgentProviderConfig.Acp ?: return
+        val config = acpService?.getClientConfig(acp.clientConfigId)
+        if (config == null || config.environmentId != settings.newSession.defaultEnvironmentId) {
+            throw globalRejection(
+                BusinessErrorCode.INVALID_SETTINGS,
+                "The default session environment must match the environment of ACP client profile '${acp.clientConfigId}'.",
+            )
+        }
+    }
+
     public fun defaultOAuthProviderIdOrNull(): String? {
-        val preferred = settingsStore.settings.value.newSession.providerId
+        val preferred = settingsStore.settings.value.preferredLlmProviderId
         val entries = mutableProviders.value
         val matchPreferred = preferred?.let { id ->
             entries.firstOrNull { it.id == id && it.protocol == ProviderProtocol.ChatGptOAuth }
@@ -230,19 +245,24 @@ public class BackendProviderStore(
     }
 
     public fun modelsForProvider(providerId: String?): List<ModelInfo> {
-        val targetId = providerId ?: settingsStore.settings.value.newSession.providerId
-            ?: mutableProviders.value.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
+        val targetId = providerId ?: defaultCatalogProviderId()
         return targetId?.let { catalogManager.snapshots.value[it]?.models }.orEmpty()
     }
 
     public fun resolveModelInfo(providerId: String?, model: OpenAiModelId): ModelInfo {
-        val targetId = providerId ?: settingsStore.settings.value.newSession.providerId
-            ?: mutableProviders.value.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
+        val targetId = providerId ?: defaultCatalogProviderId()
         return if (targetId != null) {
             catalogManager.resolve(targetId, model)
         } else {
             resolveModelInfo(mutableDefaultModels.value, model)
         }
+    }
+
+    private fun defaultCatalogProviderId(): String? {
+        val preferred = settingsStore.settings.value.preferredLlmProviderId
+        val entries = mutableProviders.value
+        return entries.firstOrNull { it.id == preferred && ProviderCapability.Llm in it.capabilities }?.id
+            ?: entries.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
     }
 
     public fun asDefaultModelCatalogStore(): OpenAiModelCatalogStore = object : OpenAiModelCatalogStore {
@@ -472,7 +492,7 @@ public class BackendProviderStore(
                     }
                 }
             }
-            val preferredId = settingsStore.settings.value.newSession.providerId
+            val preferredId = settingsStore.settings.value.preferredLlmProviderId
             val preferredOAuth = preferredId?.let { loadedRecords[it] }?.takeIf { it.protocol == ProviderProtocol.ChatGptOAuth }
                 ?: loadedRecords.values.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }
             val nextAuthState = preferredOAuth?.toOpenAiAuthState() ?: OpenAiAuthState.Unavailable.NotSelected
@@ -486,7 +506,7 @@ public class BackendProviderStore(
     /**
      * Enforces Section 2.1 reference closure atomically:
      * - `toolRouting.webSearchProviderId` / `imageProviderId` -> `null` when provider deleted or capability disabled
-     * - `newSession.providerId` / `sessionTitle.providerId` -> deterministic fallback to first remaining LLM provider (or `null`)
+     * - Responses new-session and title provider IDs -> first remaining LLM provider (or `null`)
      */
     private suspend fun reconcileSettingsReferences() {
         val snapshot = writes.withLock { loadedRecords.toMap() }
@@ -499,9 +519,12 @@ public class BackendProviderStore(
             val validImage = current.toolRouting.imageProviderId?.takeIf { id ->
                 snapshot[id]?.let { ProviderCapability.Image in it.capabilities } == true
             }
-            val validNewSession = current.newSession.providerId?.takeIf { id ->
-                snapshot[id]?.let { ProviderCapability.Llm in it.capabilities } == true
-            } ?: firstLlmId
+            val currentProvider = current.newSession.providerConfig
+            val validNewSession = if (currentProvider is AgentProviderSelection.Responses) {
+                currentProvider.copy(providerId = currentProvider.providerId?.takeIf { id ->
+                    snapshot[id]?.let { ProviderCapability.Llm in it.capabilities } == true
+                } ?: firstLlmId)
+            } else currentProvider
             val validSessionTitle = current.sessionTitle.providerId?.takeIf { id ->
                 snapshot[id]?.let { ProviderCapability.Llm in it.capabilities } == true
             } ?: firstLlmId
@@ -511,7 +534,7 @@ public class BackendProviderStore(
                     webSearchProviderId = validWebSearch,
                     imageProviderId = validImage,
                 ),
-                newSession = current.newSession.copy(providerId = validNewSession),
+                newSession = current.newSession.copy(providerConfig = validNewSession),
                 sessionTitle = current.sessionTitle.copy(providerId = validSessionTitle),
             )
             next
@@ -524,8 +547,10 @@ public class BackendProviderStore(
                 ?: record.id.takeIf { ProviderCapability.WebSearch in record.capabilities }
             val nextImage = current.toolRouting.imageProviderId
                 ?: record.id.takeIf { ProviderCapability.Image in record.capabilities }
-            val nextNewSession = current.newSession.providerId
-                ?: record.id.takeIf { ProviderCapability.Llm in record.capabilities }
+            val currentProvider = current.newSession.providerConfig
+            val nextNewSession = if (currentProvider is AgentProviderSelection.Responses && currentProvider.providerId == null &&
+                ProviderCapability.Llm in record.capabilities
+            ) currentProvider.copy(providerId = record.id) else currentProvider
             val nextTitle = current.sessionTitle.providerId
                 ?: record.id.takeIf { ProviderCapability.Llm in record.capabilities }
             current.copy(
@@ -533,7 +558,7 @@ public class BackendProviderStore(
                     webSearchProviderId = nextWebSearch,
                     imageProviderId = nextImage,
                 ),
-                newSession = current.newSession.copy(providerId = nextNewSession),
+                newSession = current.newSession.copy(providerConfig = nextNewSession),
                 sessionTitle = current.sessionTitle.copy(providerId = nextTitle),
             )
         }

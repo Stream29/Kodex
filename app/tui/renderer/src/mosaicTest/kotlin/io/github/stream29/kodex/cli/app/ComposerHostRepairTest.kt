@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -464,7 +467,7 @@ private suspend fun composerHost(
                 val views = RpcSessionViews(this, services, models,
                     reportUnhandledError = { error -> failures.update { it + error } })
                 try {
-                    val index = seededIndex ?: services.global.createSession(root.toString(), "test-daemon")
+                    val index = seededIndex ?: services.global.spawnSession(SessionSpawnRequest(cwd = AgentCwd("test-daemon", root.toString()))).let { (it as SessionSpawnResult.Created).rootAgentId }
                     val view = views.open(index)
                     ComposerHostFixture(services, view, view, failures).block()
                 } finally { withContext(NonCancellable) { views.shutdown() } }

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstate.contract.forcedCompact
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.codexRequestWindowId
@@ -54,8 +55,11 @@ val compactionSettingsConsistencyTest by testSuite {
                     testResponsesSettings(
                         name = "before",
                         runner = AgentRunnerSettings.Responses(
-                            model = OpenAiModelId("initial"),
-                            serviceTier = ServiceTier.Ultrafast,
+                            providerConfig = AgentProviderConfig.Responses(
+                                providerId = "test-provider",
+                                model = OpenAiModelId("initial"),
+                                serviceTier = ServiceTier.Ultrafast,
+                            ),
                         ),
                     ),
                 )
@@ -93,13 +97,15 @@ val compactionSettingsConsistencyTest by testSuite {
                     assertEquals(snapshotIndex + 1, agent.latestIndex.value)
                     val selected = renamed.copy(
                         requestUserInputMode = RequestUserInputMode.NoQuestion,
-                        cwd = "different-cwd",
+                        cwd = renamed.cwd.copy(path = "different-cwd"),
                         instructions = "next request only",
                         autoCompactionTokenLimit = 321L,
                         runner = renamed.responsesRunner.copy(
-                            model = OpenAiModelId("selected"),
-                            serviceTier = ServiceTier.Fast,
-                            reasoning = Reasoning(effort = ReasoningEffort.High),
+                            providerConfig = renamed.responsesRunner.providerConfig.copy(
+                                model = OpenAiModelId("selected"),
+                                serviceTier = ServiceTier.Fast,
+                                reasoningEffort = ReasoningEffort.High,
+                            ),
                             turnState = "latest-routing",
                         ),
                     )
@@ -133,9 +139,9 @@ val compactionSettingsConsistencyTest by testSuite {
                     assertEquals(0L, storage.getLlmRequestMetaAt(checkpoint).totalTokens)
                     assertEquals(KodexAgentStateValue.UserMessage, agent.state.value)
                     val request = requests.single()
-                    assertEquals(initial.responsesRunner.model, request.model)
+                    assertEquals(initial.responsesRunner.providerConfig.model, request.model)
                     assertEquals(initial.responsesRunner.reasoning, request.reasoning)
-                    assertEquals(initial.responsesRunner.serviceTier, request.serviceTier)
+                    assertEquals(initial.responsesRunner.providerConfig.serviceTier, request.serviceTier)
                     assertEquals(initial.instructions, request.instructions)
                     assertEquals(visibleToolSpecs(), request.tools)
                     val threadId = requireNotNull(request.clientMetadata?.threadId)

@@ -10,12 +10,14 @@ import kotlin.uuid.Uuid
 /** Publishes the required snapshot-zero state into an empty AgentStorage. */
 @OptIn(ExperimentalUuidApi::class)
 public actual suspend fun MutableKodexAgentStorage.initialize(initialSettings: KodexAgentSettings) {
-    require(latestIndex() < 0) { "AgentStorage is already initialized." }
+    val frontier = currentFrontier()
+    require(frontier.latestIndex < 0) { "AgentStorage is already initialized." }
     val threadId = Uuid.generateV7().toString()
     val windowId = Uuid.generateV7().toString()
     val turnId = Uuid.generateV7().toString()
     val initialTimestamp = Clock.System.now()
-    val committedIndex = commit(
+    val committedIndex = commitIfAt(
+        frontier,
         listOf(
             initialSettings.copy(
                 threadId = threadId,

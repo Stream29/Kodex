@@ -2,13 +2,14 @@
 
 package io.github.stream29.kodex.cli.settings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,12 +68,14 @@ private class RenameSettingsSource(revision: Long, name: String) : SessionSettin
             revision = revision,
             sessionName = name,
             settings = KodexAgentSettings(
-                environmentId = "local",
-                cwd = ".",
+                cwd = AgentCwd("local", "."),
                 runner = AgentRunnerSettings.Responses(
-                    model = OpenAiModelId("test"),
-                    reasoning = Reasoning(effort = ReasoningEffort.High),
-                    serviceTier = ServiceTier.Default,
+                    AgentProviderConfig.Responses(
+                        providerId = "test-provider",
+                        model = OpenAiModelId("test"),
+                        reasoningEffort = ReasoningEffort.High,
+                        serviceTier = ServiceTier.Default,
+                    ),
                 ),
                 requestUserInputMode = RequestUserInputMode.AskUser,
             ),
@@ -91,8 +94,8 @@ private class RenameSettingsSource(revision: Long, name: String) : SessionSettin
         request: ReconfigureAgentExecutionRequest,
     ): ReconfigureAgentExecutionResult = ReconfigureAgentExecutionResult.Updated(
         commitIndex = 1,
-        workspace = AgentWorkspaceSnapshot(request.targetEnvironmentId, request.targetCwd),
-        runner = request.targetRunner,
+        workspace = request.targetCwd,
+        runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
     )
     override fun close() { closed = true }
 }

@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.cli.settings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import com.charleskorn.kaml.Yaml
 import com.charleskorn.kaml.YamlMap
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -27,7 +30,7 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
             writeFixture(Path(codex, "config.toml"), "this is invalid TOML")
             writeFixture(Path(codex, "hooks.json"), "this is invalid JSON")
             val defaults = backendDefaults().copy(
-                newSession = KodexNewSessionSettings(model = OpenAiModelId("compiled-model")),
+                newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("compiled-model"))),
                 mcpServers = mapOf("compiled" to McpServerConfiguration.Stdio(command = "unused", environmentId = "dev")),
             )
             val unified = UnifiedSettingsStore.open(directory, defaults)
@@ -53,9 +56,10 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
             """.trimIndent()
             writeFixture(path, fixture)
             val store = UnifiedSettingsStore.open(directory, backendDefaults())
-            assertEquals(ReasoningEffort.Max, store.backendSettings.value.newSession.reasoningEffort)
+            val config = store.backendSettings.value.newSession.providerConfig as AgentProviderSelection.Responses
+            assertEquals(ReasoningEffort.Max, config.reasoningEffort)
             assertEquals(ReasoningEffort.Max, store.backendSettings.value.sessionTitle.reasoningEffort)
-            assertEquals(ServiceTier.Fast, store.backendSettings.value.newSession.serviceTier)
+            assertEquals(ServiceTier.Fast, config.serviceTier)
             assertEquals(ToolWindowId.TerminalSessions, store.frontendSettings.value.sidebars.activeRight)
             assertEquals(fixture, SystemCoroutineFileSystem.readString(path))
         }
@@ -140,8 +144,8 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
 
     test("original snake-case file golden remains distinct from camel-case RPC values") {
         val backendGolden = """
-            active_credential_id: cred-1
             new_session:
+              default_environment_id: remote
               model: golden-model
               reasoning_effort: high
               service_tier: flex
@@ -154,15 +158,18 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
         """.trimIndent()
         val defaults = backendDefaults()
         val expected = defaults.copy(
-            activeCredentialId = "cred-1",
             newSession = KodexNewSessionSettings(
-                OpenAiModelId("golden-model"), ReasoningEffort.High, ServiceTier.Flex, RequestUserInputMode.NoQuestion,
+                defaultEnvironmentId = "remote",
+                providerConfig = AgentProviderSelection.Responses(
+                    model = OpenAiModelId("golden-model"), reasoningEffort = ReasoningEffort.High, serviceTier = ServiceTier.Flex,
+                ),
+                requestUserInputMode = RequestUserInputMode.NoQuestion,
             ),
-            sessionTitle = SessionTitleSettings(false, null, ReasoningEffort.Medium),
+            sessionTitle = SessionTitleSettings(enabled = false, reasoningEffort = ReasoningEffort.Medium),
         )
         assertEquals(expected, decodeBackendSettingsFile(yamlMap(backendGolden), defaults))
         val encoded = encodeBackendSettingsFile(expected)
-        assertTrue("active_credential_id: cred-1" in encoded)
+        assertTrue("default_environment_id: remote" in encoded)
         assertTrue("request_user_input_mode: no_question" in encoded)
         assertTrue("model: null" in encoded)
         assertEquals(expected, decodeBackendSettingsFile(yamlMap(encoded), defaults))
@@ -175,6 +182,17 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
         assertEquals(frontend, decodeCliFrontendSettingsFile(
             yamlMap(encodeCliFrontendSettingsFile(frontend)), CliFrontendSettings(),
         ))
+    }
+
+    test("ACP default round-trips with its environment and config values") {
+        val defaults = backendDefaults()
+        val acpDefaults = KodexNewSessionSettings(
+            "remote",
+            AgentProviderConfig.Acp("remote-client", mapOf("mode" to "review")),
+            RequestUserInputMode.NoQuestion,
+        )
+        val value = defaults.copy(newSession = acpDefaults)
+        assertEquals(value, decodeBackendSettingsFile(yamlMap(encodeBackendSettingsFile(value)), defaults))
     }
 }
 

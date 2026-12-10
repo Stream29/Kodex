@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.flow.StateFlow
@@ -46,15 +47,12 @@ public data class ExecutionTargetOption(
 
 /** Atomic `(environmentId, cwd, runner)` commit payload for New Session and `reconfigureAgentExecution`. */
 public data class ExecutionTargetSelection(
-    public val environmentId: String,
-    public val cwd: String,
-    public val runner: AgentRunnerSettings,
+    public val cwd: AgentCwd,
+    public val providerConfig: AgentProviderConfig,
 ) {
     init {
-        require(environmentId.isNotBlank()) { "environmentId must not be blank." }
-        require(cwd.isNotBlank()) { "cwd must not be blank." }
-        if (runner is AgentRunnerSettings.Acp) {
-            require(runner.clientConfigId.isNotBlank()) { "ACP clientConfigId must not be blank." }
+        if (providerConfig is AgentProviderConfig.Acp) {
+            require(providerConfig.clientConfigId.isNotBlank()) { "ACP clientConfigId must not be blank." }
         }
     }
 }
@@ -88,8 +86,8 @@ public interface ExecutionTargetPickerDependencies {
     /** Returns the suggested directory when switching to a target on another host environment. */
     public fun defaultCwdFor(target: ExecutionTarget): String
 
-    /** Builds the target [AgentRunnerSettings] for [target] (preserving compatible runner fields). */
-    public fun resolveRunnerFor(target: ExecutionTarget): AgentRunnerSettings
+    /** Builds the target [AgentProviderConfig] for [target] (preserving compatible runner fields). */
+    public fun resolveProviderFor(target: ExecutionTarget): AgentProviderConfig
 
     /**
      * Validates and commits `(environmentId, cwd, runner)` atomically.
@@ -112,7 +110,7 @@ public interface ExecutionTargetPickerViewModel : AutoCloseable {
     public fun updateCwd(cwd: String): Unit
 
     /**
-     * Validates and commits `(selectedTarget.environmentId, cwd, resolveRunnerFor(selectedTarget))` atomically.
+     * Validates and commits `(selectedTarget.environmentId, cwd, resolveProviderFor(selectedTarget))` atomically.
      * Rejects blank paths, offline targets, or mismatched target/runner pairs before invoking commit.
      */
     public suspend fun submit(cwdOverride: String? = null): Boolean

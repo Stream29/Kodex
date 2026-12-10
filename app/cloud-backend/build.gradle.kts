@@ -274,6 +274,7 @@ dependencies {
     implementation(project(":agent-schedule-contract"))
     implementation(project(":agent-session-contract"))
     implementation(project(":agent-state-contract"))
+    implementation(project(":agent-state-core"))
     implementation(project(":agent-storage-clean-models"))
     implementation(project(":agent-storage-core"))
     implementation(project(":mcp-backend"))
@@ -323,13 +324,16 @@ dependencies {
     implementation(libs.postgresql)
     implementation(libs.hikaricp)
     implementation(libs.logback.classic)
+    implementation(libs.opentelemetry.api)
+    implementation(libs.opentelemetry.sdk)
+    implementation(libs.opentelemetry.exporter.otlp)
+    implementation(libs.opentelemetry.extension.kotlin)
     testImplementation(project(":agent-runtime-composition"))
     testImplementation(project(":agent-session-test"))
     testImplementation(project(":agent-state-core"))
     testImplementation(project(":agent-state-test"))
     testImplementation(project(":agent-turn-in-memory"))
     testImplementation(project(":app-client-agent"))
-    testImplementation(project(":app-rpc"))
     testImplementation(project(":openai-client-test"))
     testImplementation(project(":rpc-in-memory"))
     testImplementation(libs.kotlinx.coroutines.test)
@@ -338,6 +342,7 @@ dependencies {
     testImplementation(libs.ktor.client.mock)
     testImplementation(libs.ktor.client.websockets)
     testImplementation(libs.ktor.server.test.host)
+    testImplementation(libs.opentelemetry.proto)
 }
 
 val cloudE2eEnvNames = listOf(

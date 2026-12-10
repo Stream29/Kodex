@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -21,6 +23,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ControlSettlementWrite
+import io.github.stream29.kodex.agentstorage.contract.StorageOwnerMismatchException
+import io.github.stream29.kodex.agentstorage.contract.withOwnerFence
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlRejection
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
@@ -47,6 +57,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
@@ -58,8 +69,8 @@ private fun storage(
 
 private fun settings(model: String): KodexAgentSettings =
     KodexAgentSettings(
-        environmentId = "test-env",
-        runner = AgentRunnerSettings.Responses(model = OpenAiModelId(model)),
+        cwd = AgentCwd("test-env", "."),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId(model))),
     )
 
 private fun timestamp(seconds: Long): Instant =
@@ -67,6 +78,40 @@ private fun timestamp(seconds: Long): Instant =
 
 private fun userMessage(text: String): StableUserMessage =
     StableUserMessage(listOf(ContentItem.InputText(text)))
+
+val inMemoryControlCommandStorageTest by testSuite {
+    test("fenced effects, stale-epoch rejection and receipts survive revert but do not copy to fork") {
+        val storage = storage()
+        val initial = storage.currentFrontier()
+        val unowned = storage.currentOwnerFence()
+        val old = assertNotNull(storage.compareAndSetOwnerFence(unowned, TurnLeaseId("old")))
+        val next = assertNotNull(storage.compareAndSetOwnerFence(old, TurnLeaseId("new")))
+        assertNull(storage.compareAndSetOwnerFence(old, null))
+        val command = TurnControl.Steer("input", initial.epoch, listOf(userMessage("one"), userMessage("two")))
+        val batches = command.events.map { listOf(it) }
+        assertFailsWith<StorageOwnerMismatchException> { storage.commitIfAt(initial, old, command, batches) }
+        assertFailsWith<StorageOwnerMismatchException> { storage.withOwnerFence(old) { storage.commit(userMessage("late")) } }
+        assertEquals(initial, storage.currentFrontier())
+        val applied = ControlResult.Applied(initial.epoch, initial.latestIndex + 2)
+        assertEquals(ControlSettlementWrite.Recorded(applied), storage.commitIfAt(initial, next, command, batches))
+        assertEquals(ControlSettlementWrite.Existing(applied), storage.commitIfAt(initial, next, command, batches))
+        assertEquals(ControlAdmission.PayloadConflict, storage.getControlAdmission(command.copy(events = batches.first())))
+        val revert = TurnControl.Revert("revert", initial.epoch, initial.latestIndex + 1)
+        val beforeRevert = storage.currentFrontier()
+        val reverted = ControlResult.Applied(initial.epoch + 1, initial.latestIndex)
+        assertEquals(ControlSettlementWrite.Recorded(reverted), storage.revertIfAt(beforeRevert, next, revert))
+        assertEquals(ControlSettlementWrite.Existing(reverted), storage.revertIfAt(beforeRevert, next, revert))
+        assertEquals(applied, storage.getControlResult(command.commandId))
+        val stale = TurnControl.Compact("stale", initial.epoch)
+        val current = storage.currentFrontier()
+        assertFailsWith<StorageFrontierMismatchException> { storage.commitIfAt(current, next, stale, emptyList()) }
+        val rejected = ControlResult.Rejected(ControlRejection.StaleEpoch)
+        assertEquals(ControlSettlementWrite.Recorded(rejected), storage.settleControl(current, next, stale, rejected))
+        val fork = InMemoryKodexAgentStorage.importCommits(AgentId(55), storage.getCommitsIn(0..current.latestIndex))
+        assertNull(fork.getControlResult(command.commandId))
+        assertNull(fork.currentOwnerFence().leaseId)
+    }
+}
 
 private fun assistantMessage(text: String): StableAssistantMessage =
     StableAssistantMessage(listOf(ContentItem.OutputText(text)))
@@ -81,6 +126,28 @@ private fun pendingTool(callId: String): PendingToolCall =
     )
 
 val inMemoryKodexAgentStorageTest by testSuite {
+    test("a persisted execution binding follows workspace CAS, provider changes, and revert") {
+        val initial = settings("initial")
+        val provider = initial.runner.providerConfig
+        val storage = InMemoryKodexAgentStorage.empty(AgentId(14), initial.cwd, provider)
+        val handle = storage.withAccess(requireAccess = {})
+        assertEquals(-1, handle.latestIndex())
+        assertEquals(initial.cwd to provider, handle.getExecutionBinding())
+        handle.commit(initial)
+        val other = AgentCwd("other-env", "/other")
+        val timestamp = Instant.fromEpochSeconds(100)
+        assertTrue(handle.compareAndSetWorkspace(initial.cwd, other, timestamp))
+        assertEquals(other to provider, storage.getExecutionBinding())
+        assertEquals(false, handle.compareAndSetWorkspace(initial.cwd, other, timestamp))
+        val acp = AgentProviderConfig.Acp("acp-fixture")
+        handle.commit(initial.copy(cwd = other, runner = AgentRunnerSettings.fresh(acp)))
+        assertEquals(other to acp, storage.getExecutionBinding())
+        handle.revert(2)
+        assertEquals(other to provider, storage.getExecutionBinding())
+        handle.revert(1)
+        assertEquals(initial.cwd to provider, storage.getExecutionBinding())
+    }
+
     test("guarded handles share the tail and nonce across opening and destructive reverts") {
         val root = InMemoryKodexAgentStorage.empty()
         var active = true
@@ -117,7 +184,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
 
         assertNull(first.agentId)
         assertEquals(0, first.latestIndex())
-        assertEquals(OpenAiModelId("initial-model"), (first.getSettingsAt(0).runner as AgentRunnerSettings.Responses).model)
+        assertEquals(OpenAiModelId("initial-model"), (first.getSettingsAt(0).runner as AgentRunnerSettings.Responses).providerConfig.model)
         assertTrue(first.getSettingsAt(0).turnId.isNotEmpty())
         assertNull(first.getCommitAtOrBefore(0, AgentCommitType.IndexTypes))
         assertNull(first.getCommitExact(0, AgentCommitType.IndexTypes))

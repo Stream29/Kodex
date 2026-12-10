@@ -18,8 +18,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
@@ -47,7 +45,6 @@ import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CompletableDeferred
@@ -74,7 +71,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
                 storage = storage,
                 contextSettings = TestAgentContextSettings,
             )
-            val runtime: KodexAgentCompactionRuntime = state.compactionRuntime(
+            val runtime = state.composeTestRuntime(
                 modelCatalog = testModelCatalog(),
                 logger = TestLogger,
             )
@@ -94,7 +91,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
                 storage = storage,
                 contextSettings = TestAgentContextSettings,
             )
-            val runtime: ResumableAgentLayer = DelegatingRuntime(
+            val runtime = DelegatingRuntime(
                 KodexAgentCompactionRuntime(
                     delegate = state,
                     modelCatalog = testModelCatalog(),
@@ -616,7 +613,7 @@ val kodexAgentCompactionRuntimeTest by testSuite {
             assertEquals(StableAssistantMessage(final.content), storage.getCommitAtOrBefore(storage.latestIndex(), AgentCommitType.IndexTypes)?.commit)
         }
 
-        test("loop stops at pending tool call without issuing another request") {
+        test("loop settles an unowned tool call before issuing another request") {
             val storage = InMemoryKodexAgentStorage(testResponsesSettings())
             val requests = mutableListOf<ResponsesApiRequest>()
             val toolCall = ResponseItem.FunctionCall(
@@ -628,10 +625,10 @@ val kodexAgentCompactionRuntimeTest by testSuite {
                 client = mockOpenAiClient {
                     createResponse { request ->
                         requests += request
-                        flowOf(
+                        if (requests.size == 1) flowOf(
                             ResponsesStreamEvent.OutputItemDone(0, toolCall),
                             ResponsesStreamEvent.Completed(Response(id = "response_1", endTurn = false)),
-                        )
+                        ) else flowOf(ResponsesStreamEvent.Completed(Response(id = "response_2", endTurn = true)))
                     }
                 },
                 storage = storage,
@@ -642,20 +639,12 @@ val kodexAgentCompactionRuntimeTest by testSuite {
                 modelCatalog = testModelCatalog(),
                 logger = TestLogger,
             )
-            val pending = PendingCommandExecution(
-                callId = "call_1",
-                action = PendingCommandExecutionAction.ExecCommand(
-                    ExecCommandArguments(command = "date", name = "Check the date", yieldTimeMillis = 10_000),
-                ),
-            )
-
             state.appendUserMessage(userMessage("What time is it?"))
             runtime.resume()
-            runtime.resume()
 
-            assertEquals(1, requests.size)
-            assertEquals(KodexAgentStateValue.ToolPending(listOf(pending)), state.state.value)
-            assertEquals(pending, storage.getUnstableAtOrNull(storage.latestIndex())!!.single())
+            assertEquals(2, requests.size)
+            assertEquals("call_1", requests.last().input.filterIsInstance<ResponseItem.ToolCallOutput>().single().callId)
+            assertTrue(storage.getUnstableAtOrNull(storage.latestIndex()).isNullOrEmpty())
         }
     }
 }
@@ -694,8 +683,14 @@ private fun CoroutineScope.testModelCatalog(): OpenAiModelCatalogStore =
 private val TestLogger = KotlinLogging.logger {}
 
 private class DelegatingRuntime(
-    private val delegate: ResumableAgentLayer,
-) : ResumableAgentLayer by delegate
+    delegate: io.github.stream29.kodex.agentruntime.contract.AgentRuntime,
+) : io.github.stream29.kodex.agentruntime.contract.AgentRuntime by delegate
+
+private fun KodexAgentCompactionRuntime(
+    delegate: KodexAgentStateContract,
+    modelCatalog: OpenAiModelCatalogStore,
+    logger: KLogger,
+) = delegate.composeTestRuntime(modelCatalog, logger)
 
 private fun userMessage(text: String): ResponseItem.Message =
     ResponseItem.Message(

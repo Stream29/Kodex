@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
+import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
@@ -41,7 +41,7 @@ private class RootFrame(
 public actual fun collectSessionGroupFocus(viewModel: ApplicationViewModel, frame: ApplicationFrame): SessionGroupFocus? {
     val rootAgentId = frame.navigation.selectedRootAgentId ?: return null
     val group = frame.tabs.tabs.firstOrNull { it.target.agentId == rootAgentId }?.agent?.let {
-        SessionGroupKey(it.environmentId.collectAsState().value, it.settings.collectAsState().value.cwd)
+        it.settings.collectAsState().value.cwd.let { cwd -> SessionGroupKey(cwd.environmentId, cwd.path) }
     }
     return SessionGroupFocus(group, rootAgentId)
 }
@@ -147,7 +147,7 @@ public actual fun rememberApplicationRootActions(
                 }
             }
             override fun openNewSession() = command { viewModel.openNewSession() }
-            override fun browseWorkingDirectory(owner: AgentSettingsViewModel) = command {
+            override fun browseWorkingDirectory(owner: ExecutionSettingsEditor) = command {
                 viewModel.openWorkingDirectoryPopup(owner)
             }
             override fun openSettings(target: PersistedSessionViewModel?) = command {

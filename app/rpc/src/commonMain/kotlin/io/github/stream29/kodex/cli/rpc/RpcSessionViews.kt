@@ -4,6 +4,8 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -29,7 +31,8 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.local.BackendConnectionLost
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -74,16 +77,9 @@ internal interface SessionViewsBackend {
     suspend fun isRootAgent(agentId: AgentId): Boolean
     suspend fun archiveSession(rootAgentId: AgentId)
     suspend fun deleteSession(rootAgentId: AgentId): Boolean
-    suspend fun getSessionEnvironmentId(agentId: AgentId): String
     fun getSessionGroupsNonceFlow(): Flow<Long>
     suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
-    suspend fun createSession(
-        cwd: String,
-        environmentId: String,
-        providerId: String? = null,
-        acpClientConfigId: String? = null,
-        acpConfigOverrides: Map<String, String> = emptyMap(),
-    ): AgentId
+    suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     suspend fun openBinding(
         agentId: AgentId,
         scope: CoroutineScope,
@@ -147,13 +143,11 @@ public actual class RpcSessionViews private constructor(
     internal suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
         backend.validateDirectory(query)
 
-    internal suspend fun createSession(
-        cwd: String,
-        environmentId: String,
-        providerId: String? = null,
-        acpClientConfigId: String? = null,
-        acpConfigOverrides: Map<String, String> = emptyMap(),
-    ): AgentId = backend.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides)
+    internal suspend fun spawnSession(request: SessionSpawnRequest): AgentId =
+        when (val result = backend.spawnSession(request)) {
+            is SessionSpawnResult.Created -> result.rootAgentId
+            is SessionSpawnResult.Rejected -> error("Could not create the session: ${result.reason}.")
+        }
 
     internal companion object {
         fun createHttp(
@@ -173,18 +167,10 @@ public actual class RpcSessionViews private constructor(
                 override suspend fun isRootAgent(agentId: AgentId): Boolean = global.isRootAgent(agentId)
                 override suspend fun archiveSession(rootAgentId: AgentId) = global.archiveSession(rootAgentId)
                 override suspend fun deleteSession(rootAgentId: AgentId): Boolean = global.deleteSession(rootAgentId)
-                override suspend fun getSessionEnvironmentId(agentId: AgentId): String =
-                    global.getSessionEnvironmentId(agentId)
                 override fun getSessionGroupsNonceFlow(): Flow<Long> = global.getSessionGroupsNonceFlow()
                 override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
                     global.validateDirectory(query)
-                override suspend fun createSession(
-                    cwd: String,
-                    environmentId: String,
-                    providerId: String?,
-                    acpClientConfigId: String?,
-                    acpConfigOverrides: Map<String, String>,
-                ): AgentId = global.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides)
+                override suspend fun spawnSession(request: SessionSpawnRequest) = global.spawnSession(request)
                 override suspend fun openBinding(
                     agentId: AgentId,
                     scope: CoroutineScope,
@@ -331,7 +317,6 @@ public actual class RpcSessionViews private constructor(
         unarchivesOnFirstOpen = unarchive,
         backend = backend,
         scope = localScope,
-        models = models,
         environments = environments,
         providerCatalogs = providerCatalogs,
         acpClients = acpClients,
@@ -422,7 +407,6 @@ internal class RpcAgentTab(
     val unarchivesOnFirstOpen: Boolean,
     private val backend: SessionViewsBackend,
     scope: CoroutineScope,
-    private val models: StateFlow<List<ModelInfo>>,
     private val environments: StateFlow<List<EnvironmentDescriptor>>,
     private val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     private val acpClients: StateFlow<List<AcpClientConfig>?>,
@@ -447,10 +431,9 @@ internal class RpcAgentTab(
     // the replacement. It must not blank the tab name or become a writable second truth.
     private val mutableSettings = MutableStateFlow(
         KodexAgentSettings(
-            environmentId = initialEnvironmentId?.trim().orEmpty(),
-            cwd = ".",
+            cwd = AgentCwd(initialEnvironmentId?.takeIf(String::isNotBlank) ?: "unresolved", "."),
             name = initialName.orEmpty(),
-            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("placeholder")),
+            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("placeholder", OpenAiModelId("placeholder"))),
         ),
     )
     val settings: StateFlow<KodexAgentSettings> = mutableSettings.asStateFlow()
@@ -523,25 +506,21 @@ internal class RpcAgentTab(
                 }
                 owner.ensureActive()
                 bindingJob.ensureActive()
-                val initialWorkspace = next.initialWorkspace ?: if (next.hasWorkspaceApi) next.getWorkspace() else null
-                val resolvedEnv = initialWorkspace?.environmentId?.trim() ?: try {
-                    backend.getSessionEnvironmentId(agentId).trim()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    mutableEnvironmentId.value
-                }
-                mutableEnvironmentId.value = resolvedEnv
+                val initialWorkspace = next.initialWorkspace ?: next.settings.value.cwd
+                mutableEnvironmentId.value = initialWorkspace.environmentId
                 mutableSettings.value = next.settings.value
                 bindingScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    next.settings.collect { mutableSettings.value = it }
+                    next.settings.collect {
+                        mutableSettings.value = it
+                        if (!next.hasWorkspaceApi) mutableEnvironmentId.value = it.cwd.environmentId
+                    }
                 }
                 mutableBinding.value = next
                 val workspaceSyncCoordinator = if (next.hasWorkspaceApi) {
                     WorkspaceSyncCoordinator(
                         parentScope = bindingScope,
                         getWorkspace = next::getWorkspace,
-                        openGroupChangesFlow = backend::getSessionGroupsNonceFlow,
+                        openGroupChangesFlow = if (isRoot) backend::getSessionGroupsNonceFlow else null,
                         latestIndex = next.latestIndex,
                         isCurrentBinding = { isOpenBinding(next) },
                         onTerminalFailure = { terminal -> failed.complete(terminal) },
@@ -552,13 +531,12 @@ internal class RpcAgentTab(
                 val nextAgent = createRpcAgentViewModel(
                     next,
                     bindingScope,
-                    models,
                     reportUnhandledError,
                     mutableEnvironmentId,
                     environments,
                     providerCatalog = providerCatalogs,
                     acpClients = acpClients,
-                    initialWorkspace = initialWorkspace,
+                    initialWorkspace = initialWorkspace.takeIf { next.hasWorkspaceApi },
                     onWorkspaceUpdated = { updated ->
                         if (isOpenBinding(next)) {
                             mutableEnvironmentId.value = updated.environmentId.trim()
@@ -571,17 +549,7 @@ internal class RpcAgentTab(
                         workspaceSyncCoordinator?.reportExternalWorkspaceReadFailure(error, startedGeneration)
                     },
                 )
-                if (workspaceSyncCoordinator != null) {
-                    workspaceSyncCoordinator.start(nextAgent)
-                } else {
-                    bindingScope.launch {
-                        // Directory settings and the root binding are stored separately. In particular,
-                        // a move to the same path on another daemon need not change the settings value.
-                        backend.getSessionGroupsNonceFlow().drop(1).collect {
-                            mutableEnvironmentId.value = backend.getSessionEnvironmentId(agentId).trim()
-                        }
-                    }
-                }
+                workspaceSyncCoordinator?.start(nextAgent)
                 owner.ensureActive()
                 mutableAgent.value = nextAgent
                 mutableStatus.value = SessionViewStatus.Ready
@@ -754,8 +722,8 @@ private fun Throwable.remoteReason(): Throwable {
  */
 private class WorkspaceSyncCoordinator(
     parentScope: CoroutineScope,
-    private val getWorkspace: suspend () -> AgentWorkspaceSnapshot,
-    private val openGroupChangesFlow: () -> Flow<Long>,
+    private val getWorkspace: suspend () -> AgentCwd,
+    private val openGroupChangesFlow: (() -> Flow<Long>)?,
     private val latestIndex: StateFlow<Int>,
     private val isCurrentBinding: () -> Boolean,
     private val onTerminalFailure: (Throwable) -> Unit,
@@ -789,8 +757,10 @@ private class WorkspaceSyncCoordinator(
 
     fun start(agent: RpcAgentViewModel) {
         targetAgent = agent
-        launchG39Collector(subscriptionId = 1L, isResubscribe = false, start = CoroutineStart.DEFAULT)
-        coordinatorScope.launch {
+        if (openGroupChangesFlow != null) {
+            launchG39Collector(subscriptionId = 1L, isResubscribe = false, start = CoroutineStart.DEFAULT)
+        }
+        coordinatorScope.launch(start = CoroutineStart.UNDISPATCHED) {
             latestIndex.drop(1).collect {
                 onChangeNotification()
             }
@@ -864,7 +834,7 @@ private class WorkspaceSyncCoordinator(
     ): Job = coordinatorScope.launch(start = start) {
         var receivedFirstFrame = false
         try {
-            openGroupChangesFlow().collect {
+            requireNotNull(openGroupChangesFlow).invoke().collect {
                 currentCoroutineContext().ensureActive()
                 if (!receivedFirstFrame) {
                     receivedFirstFrame = true
@@ -1097,18 +1067,10 @@ private fun legacySessionViewsBackend(services: RpcServices): SessionViewsBacken
     override suspend fun isRootAgent(agentId: AgentId): Boolean = services.global.isRootAgent(agentId)
     override suspend fun archiveSession(rootAgentId: AgentId) = services.global.archiveSession(rootAgentId)
     override suspend fun deleteSession(rootAgentId: AgentId): Boolean = services.global.deleteSession(rootAgentId)
-    override suspend fun getSessionEnvironmentId(agentId: AgentId): String =
-        services.global.getSessionEnvironmentId(agentId)
     override fun getSessionGroupsNonceFlow(): Flow<Long> = services.global.getSessionGroupsNonceFlow()
     override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
         services.global.validateDirectory(query)
-    override suspend fun createSession(
-        cwd: String,
-        environmentId: String,
-        providerId: String?,
-        acpClientConfigId: String?,
-        acpConfigOverrides: Map<String, String>,
-    ): AgentId = services.global.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides)
+    override suspend fun spawnSession(request: SessionSpawnRequest) = services.global.spawnSession(request)
     override suspend fun openBinding(
         agentId: AgentId,
         scope: CoroutineScope,

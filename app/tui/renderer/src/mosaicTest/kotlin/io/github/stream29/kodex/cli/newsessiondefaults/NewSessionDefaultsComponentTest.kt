@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.newsessiondefaults
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
@@ -97,9 +99,11 @@ val newSessionDefaultsComponentTest by testSuite {
                 assertEquals(listOf("model", "effort", "tier", "questions"), ports.admissions)
                 assertEquals(
                     KodexNewSessionSettings(
-                        model = OpenAiModelId("catalog-b"),
-                        reasoningEffort = ReasoningEffort.Max,
-                        serviceTier = ServiceTier.Ultrafast,
+                        providerConfig = AgentProviderSelection.Responses(
+                            model = OpenAiModelId("catalog-b"),
+                            reasoningEffort = ReasoningEffort.Max,
+                            serviceTier = ServiceTier.Ultrafast,
+                        ),
                         requestUserInputMode = RequestUserInputMode.NoQuestion,
                     ),
                     ports.defaults.value,
@@ -135,7 +139,7 @@ val newSessionDefaultsComponentTest by testSuite {
     }
     test("custom stored effort is displayed but known menu remains fixed, catalog updates do not edit defaults") {
         val ports = DefaultsRenderPorts()
-        ports.defaults.value = ports.defaults.value.copy(reasoningEffort = ReasoningEffort.Custom("provider-effort"))
+        ports.defaults.value = ports.defaults.value.copy(providerConfig = (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).copy(reasoningEffort = ReasoningEffort.Custom("provider-effort")))
         withDefaults(ports) { vm ->
             runMosaicTest {
                 var snapshot = setContentAndSnapshot {
@@ -218,7 +222,7 @@ val newSessionDefaultsComponentTest by testSuite {
                 defaultsSnapshot("")
                 assertFalse(menus.dropdowns[0].expanded)
                 assertTrue(vm.state.value.active)
-                ports.defaults.value = ports.defaults.value.copy(serviceTier = ServiceTier.Fast)
+                ports.defaults.value = ports.defaults.value.copy(providerConfig = (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).copy(serviceTier = ServiceTier.Fast))
                 assertEquals(1L, vm.state.value.revision)
                 visible = true
                 defaultsSnapshot("Service tier [fast]")
@@ -229,7 +233,7 @@ val newSessionDefaultsComponentTest by testSuite {
                 assertFalse("[catalog-a" in next, next)
                 assertFalse(vm.state.value.active)
                 assertTrue(ports.admissions.isEmpty())
-                assertEquals(ServiceTier.Fast, ports.defaults.value.serviceTier)
+                assertEquals(ServiceTier.Fast, (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).serviceTier)
             }
         }
     }
@@ -280,7 +284,7 @@ private suspend fun TestMosaic<String>.clickDefaults(snapshot: String, text: Str
 }
 
 private class DefaultsRenderPorts : NewSessionDefaultsDependencies {
-    override val defaults = MutableStateFlow(KodexNewSessionSettings(model = OpenAiModelId("orphan")))
+    override val defaults = MutableStateFlow(KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("orphan"))))
     val models = MutableStateFlow(
         listOf(ModelInfo(OpenAiModelId("catalog-a"), "a"), ModelInfo(OpenAiModelId("catalog-b"), "b")),
     )
@@ -307,23 +311,23 @@ private class DefaultsRenderPorts : NewSessionDefaultsDependencies {
     val admissions = mutableListOf<String>()
     var dismissals = 0
     override fun admitProvider(expected: String?, requested: String?): Boolean {
-        assertEquals(defaults.value.providerId, expected)
-        admissions += "provider"; defaults.value = defaults.value.copy(providerId = requested)
+        assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).providerId, expected)
+        admissions += "provider"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(providerId = requested))
         return true
     }
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean {
-        assertEquals(defaults.value.model, expected)
-        admissions += "model"; defaults.value = defaults.value.copy(model = requested)
+        assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).model, expected)
+        admissions += "model"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(model = requested))
         return true
     }
     override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort): Boolean {
-        assertEquals(defaults.value.reasoningEffort, expected)
-        admissions += "effort"; defaults.value = defaults.value.copy(reasoningEffort = requested)
+        assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).reasoningEffort, expected)
+        admissions += "effort"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(reasoningEffort = requested))
         return true
     }
     override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier): Boolean {
-        assertEquals(defaults.value.serviceTier, expected)
-        admissions += "tier"; defaults.value = defaults.value.copy(serviceTier = requested)
+        assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).serviceTier, expected)
+        admissions += "tier"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(serviceTier = requested))
         return true
     }
     override fun admitRequestUserInputMode(

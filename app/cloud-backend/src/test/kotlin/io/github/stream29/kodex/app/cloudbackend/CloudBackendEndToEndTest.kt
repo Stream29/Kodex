@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
@@ -133,8 +136,9 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                             agentsHome = Path(File(tempRoot, "agents").absolutePath),
                             defaults = defaultBackendSettings().copy(
                                 sessionTitle = SessionTitleSettings(enabled = false),
-                                newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                                newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                             ),
+                            providerRepository = cloudTestProviderRepository(),
                             createLoginClient = { E2eStubLoginClient },
                             turnStore = InMemoryTurnStore(),
                             createClient = {
@@ -376,10 +380,10 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                                 assertEquals(daemonId, environment.environmentId)
                                                 assertEquals(EnvironmentStatus.Online, environment.status)
 
-                                                val sessionId = global.createSession(daemonCwd, daemonId.value)
+                                                val sessionId = global.spawnTestSession(daemonCwd, daemonId.value)
                                                 createdSessionId = sessionId.value
                                                 assertTrue(global.isRootAgent(sessionId))
-                                                assertEquals(daemonId.value, global.getSessionEnvironmentId(sessionId))
+                                                assertEquals(daemonId.value, agent.getWorkspace(sessionId).environmentId)
 
                                                 val catalog = global.getSessionCatalog(includeArchived = false)
                                                 assertTrue(catalog.any { it.rootAgentId == sessionId })

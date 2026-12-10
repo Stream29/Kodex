@@ -1,8 +1,32 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.openai.OpenAiModelId
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.insert
 import kotlin.random.Random
 
 internal const val StorageTestDaemonId: String = "storage-test-daemon"
+internal val StorageTestProvider = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("synthetic"))
+
+internal fun JdbcTransaction.insertTestAgent(id: Int, root: Int = id, parent: Int? = null, path: String = ".") {
+    AgentsTable.insert {
+        it[agentId] = id
+        it[rootAgentId] = root
+        it[parentAgentId] = parent
+        it[cwdEnvironment] = StorageTestDaemonId
+        it[cwdPath] = path
+        it[providerConfig] = StorageTestProvider
+    }
+}
+
+internal fun JdbcTransaction.insertTestSession(id: Int, path: String = ".") {
+    SessionsTable.insert {
+        it[rootAgentId] = id
+        it[cwdEnvironment] = StorageTestDaemonId
+        it[cwdPath] = path
+    }
+}
 
 internal data class PgTestEnv(
     val host: String,

@@ -1,9 +1,13 @@
 package io.github.stream29.kodex.cli.app
 
+import com.github.ajalt.clikt.core.UsageError
+import com.github.ajalt.clikt.parsers.CommandLineParser
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.openai.ServiceTier
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlinx.schema.json.ObjectPropertyDefinition
@@ -267,11 +271,11 @@ val cliCommandsTest by testSuite {
         })
     }
 
-    test("Session spawn and archive help explain how to close out temporary Sessions") {
-        suspend fun help(command: String): String {
+    test("spawn help distinguishes delegation from independent Sessions and documents their options") {
+        suspend fun help(group: String, command: String): String {
             val messages = mutableListOf<String>()
             assertEquals(0, dispatchCli(
-                arguments = listOf("session", command, "--help"),
+                arguments = listOf(group, command, "--help"),
                 output = { message, error ->
                     assertFalse(error)
                     messages += message
@@ -282,12 +286,20 @@ val cliCommandsTest by testSuite {
             return messages.single().replace(Regex("\\s+"), " ")
         }
 
-        val spawnHelp = help("spawn")
-        assertContains(spawnHelp, "For a temporary task, keep the returned `root_agent_id`.")
+        val spawnHelp = help("session", "spawn")
+        assertContains(spawnHelp, "Delegate subtasks with `kodex agent spawn`.")
+        assertContains(spawnHelp, "Do not use `kodex session spawn` as a fallback for subagent delegation.")
+        assertContains(spawnHelp, "Create an independent Session only when the user explicitly requests one.")
+        assertContains(spawnHelp, "For a temporary independent Session, keep the returned `root_agent_id`.")
         assertContains(spawnHelp, "After accepting the result, archive the Session with")
         assertContains(spawnHelp, "kodex session archive --agent <root_agent_id>")
 
-        val archiveHelp = help("archive")
+        val agentSpawnHelp = help("agent", "spawn")
+        assertContains(agentSpawnHelp, "--request-user-input-mode")
+        assertContains(agentSpawnHelp, "ask_user or no_question. Omit to inherit the caller's mode")
+        assertContains(agentSpawnHelp, "Use an absolute path or ~ across environments.")
+
+        val archiveHelp = help("session", "archive")
         assertContains(archiveHelp, "Archive the Session while preserving its history.")
         assertContains(archiveHelp, "Any running turn continues.")
         assertContains(archiveHelp, "--agent")
@@ -378,7 +390,6 @@ val cliCommandsTest by testSuite {
             listOf("agent", "status", "--agent", "1", "--url", "http://127.0.0.1:8000"),
             listOf("session", "status"), listOf("agent", "wait"), listOf("agent", "history"),
             listOf("session", "spawn", "--env-id", "env-macbook"),
-            listOf("session", "spawn", "--cwd", "/bare/path"),
             listOf("session", "spawn", "--cwd", ":path"),
             listOf("session", "spawn", "--cwd", "env:"),
             listOf("session", "spawn", "--cwd", "   :path"),
@@ -394,7 +405,7 @@ val cliCommandsTest by testSuite {
             listOf("agent", "spawn", "--name", " ", "--message", "text"),
             listOf("agent", "spawn", "--name", "child", "--message", "  "),
             listOf("agent", "spawn", "--name", "child", "--message", "text", "--stdin"),
-            listOf("agent", "spawn", "--name", "child", "--message", "text", "--cwd", "/bare/path"),
+            listOf("agent", "spawn", "--name", "child", "--message", "text", "--request-user-input-mode", "invalid"),
             listOf("agent", "spawn", "--name", "child", "--message", "text", "--agent", "0"),
             listOf("agent", "spawn", "--name", "child", "--message", "text", "--provider", "prov-1", "--acp-client", "acp-1"),
             listOf("agent", "spawn", "--name", "child", "--message", "text", "--provider", "   "),
@@ -790,5 +801,46 @@ val cliCommandsTest by testSuite {
         assertSame(failure, assertFailsWith<IllegalStateException> {
             dispatchCli(listOf("tui"), { _, _ -> fail("Unexpected parser output") }) { throw failure }
         })
+    }
+
+    test("both spawn commands reject every Responses and ACP flag combination before execution") {
+        val responses = listOf(
+            listOf("--provider", "response-provider"), listOf("--model", "test-model"),
+            listOf("--reasoning-effort", "high"), listOf("--service-tier", "priority"),
+        )
+        val acp = listOf(listOf("--acp-client", "acp-profile"), listOf("--acp-config", "mode=review"))
+        val commands = listOf(listOf("session", "spawn"), listOf("agent", "spawn", "--name", "worker", "--message", "run"))
+        for (command in commands) {
+            for (r in responses) for (a in acp) {
+                val diagnostics = mutableListOf<String>()
+                val code = dispatchCli(command + r + a, { message, error ->
+                    assertTrue(error)
+                    diagnostics += message
+                }) { fail("Mixed flags must not enter execution") }
+                assertNotEquals(0, code)
+                assertContains(diagnostics.single(), "cannot be used with ACP options")
+            }
+        }
+        assertFailsWith<UsageError> {
+            CommandLineParser.parseAndRun(
+                AgentSpawnCommand(),
+                listOf("--name", "worker", "--message", "run", "--model", "test-model", "--acp-config", "mode=review"),
+            ) { assertIs<AgentSpawnCommand>(it).validate() }
+        }
+    }
+
+    test("agent spawn parses service tier and optional request user input mode") {
+        for ((mode, value) in listOf(
+            null to null, "ask_user" to RequestUserInputMode.AskUser, "no_question" to RequestUserInputMode.NoQuestion,
+        )) {
+            val args = listOf("agent", "spawn", "--name", "worker", "--message", "task", "--service-tier", "priority") +
+                if (mode == null) emptyList() else listOf("--request-user-input-mode", mode)
+            assertEquals(0, dispatchCli(args, { msg, _ -> fail(msg) }) { leaf ->
+                val command = assertIs<AgentSpawnCommand>(leaf)
+                assertEquals(ServiceTier.Fast, command.serviceTier)
+                assertEquals(value, command.requestUserInputMode)
+                0
+            })
+        }
     }
 }

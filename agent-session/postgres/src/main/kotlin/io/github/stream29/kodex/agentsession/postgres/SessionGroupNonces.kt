@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -15,9 +15,9 @@ internal class SessionGroupNonces {
     private data class Snapshot(
         val epoch: Long = 0,
         val groupsEpoch: Long = 0,
-        val pages: Map<SessionCatalogGroup, PageToken> = emptyMap(),
-        val runningRows: Map<AgentId, SessionCatalogGroup> = emptyMap(),
-        val runningGroups: Set<SessionCatalogGroup> = emptySet(),
+        val pages: Map<AgentCwd, PageToken> = emptyMap(),
+        val runningRows: Map<AgentId, AgentCwd> = emptyMap(),
+        val runningGroups: Set<AgentCwd> = emptySet(),
     )
 
     private data class PageToken(val epoch: Long, val observers: Int)
@@ -27,17 +27,7 @@ internal class SessionGroupNonces {
     // Unlike heads, this includes row-only running changes within an already running group.
     val catalog: Flow<Long> = state.map { it.epoch }.distinctUntilChanged()
 
-    fun group(
-        cwd: String?,
-        environmentId: String,
-    ): Flow<Long> = group(
-        SessionCatalogGroup(
-            cwd = cwd,
-            environmentId = environmentId.trim(),
-        ),
-    )
-
-    fun group(group: SessionCatalogGroup): Flow<Long> = flow {
+    fun group(group: AgentCwd): Flow<Long> = flow {
         state.update { snapshot ->
             val old = snapshot.pages[group] ?: PageToken(snapshot.epoch, 0)
             snapshot.copy(pages = snapshot.pages + (group to old.copy(observers = old.observers + 1)))
@@ -58,7 +48,7 @@ internal class SessionGroupNonces {
     }
 
     /** Called after a normal write commits; invalidates heads and every affected old/new group key. */
-    fun committed(affected: Set<SessionCatalogGroup>, running: Map<AgentId, SessionCatalogGroup>) {
+    fun committed(affected: Set<AgentCwd>, running: Map<AgentId, AgentCwd>) {
         if (affected.isEmpty()) return
         state.update { before ->
             before.advance(mutatedGroups = affected, running = running, invalidateAllObservedPages = false)
@@ -69,22 +59,22 @@ internal class SessionGroupNonces {
      * A root turn transition always invalidates its row's observed page. Heads only refresh
      * when a group's aggregate running state changes.
      */
-    fun runningChanged(running: Map<AgentId, SessionCatalogGroup>) {
+    fun runningChanged(running: Map<AgentId, AgentCwd>) {
         state.update { before ->
             before.advance(mutatedGroups = emptySet(), running = running, invalidateAllObservedPages = false)
         }
     }
 
     /** Called after canonical reread during server `resync()`; invalidates heads and ALL observed pages. */
-    fun resynced(running: Map<AgentId, SessionCatalogGroup>) {
+    fun resynced(running: Map<AgentId, AgentCwd>) {
         state.update { before ->
             before.advance(mutatedGroups = emptySet(), running = running, invalidateAllObservedPages = true)
         }
     }
 
     private fun Snapshot.advance(
-        mutatedGroups: Set<SessionCatalogGroup>,
-        running: Map<AgentId, SessionCatalogGroup>,
+        mutatedGroups: Set<AgentCwd>,
+        running: Map<AgentId, AgentCwd>,
         invalidateAllObservedPages: Boolean,
     ): Snapshot {
         val nextRunningGroups = running.values.toSet()

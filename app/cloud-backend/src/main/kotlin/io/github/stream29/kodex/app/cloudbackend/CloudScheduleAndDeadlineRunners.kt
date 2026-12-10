@@ -80,27 +80,27 @@ internal fun launchCloudScheduleRunner(
                     val current = schedules.get(record.scheduleId)
                         ?.takeIf { it.triggerAt == record.triggerAt } ?: return@withHandoffLock
                     val receiptKey = "${current.scheduleId}:${current.triggerAt.toEpochMilliseconds()}"
-                    val targetExists = if (sessions.getAgentRecord(targetAgentId) == null) {
-                        false
-                    } else {
-                        sessions.turnStore.enqueueScheduleTriggerIfNotRecorded(
-                            agentId = targetAgentId,
-                            receiptKey = receiptKey,
-                            control = TurnControl.Steer(
-                                commandId = "schedule:$receiptKey",
-                                targetEpoch = null,
-                                events = listOf(StableScheduleEvent(current.scheduleId, current.description)),
-                            ),
-                        )
-                        true
-                    }
-                    if (!targetExists) {
+                    val target = sessions.getAgentRecord(targetAgentId)
+                    val completedChild = target?.parentAgentId != null && target.completed
+                    if (target == null || completedChild) {
                         runnerLogger.warn {
-                            "Dropping orphan schedule ${current.scheduleId} for missing target agent $targetAgentId."
+                            "Dropping schedule ${current.scheduleId} for missing or completed target agent $targetAgentId."
                         }
-                        schedules.deleteIfAt(current.scheduleId, current.triggerAt)
+                        withContext(NonCancellable) {
+                            schedules.deleteIfAt(current.scheduleId, current.triggerAt)
+                            sessions.turnStore.clearScheduleTriggerReceipt(targetAgentId, receiptKey)
+                        }
                         return@withHandoffLock
                     }
+                    sessions.turnStore.enqueueScheduleTriggerIfNotRecorded(
+                        agentId = targetAgentId,
+                        receiptKey = receiptKey,
+                        control = TurnControl.Steer(
+                            commandId = "schedule:$receiptKey",
+                            targetEpoch = null,
+                            events = listOf(StableScheduleEvent(current.scheduleId, current.description)),
+                        ),
+                    )
                     withContext(NonCancellable) {
                         val nextAt = current.cron?.let { cron ->
                             runCatching { nextCronTriggerAt(cron, maxOf(fireTime, current.triggerAt)) }.getOrNull()

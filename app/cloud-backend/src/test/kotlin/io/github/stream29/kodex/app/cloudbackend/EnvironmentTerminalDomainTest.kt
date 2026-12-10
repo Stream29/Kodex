@@ -153,7 +153,7 @@ val environmentTerminalEndToEndTest by testSuite(
                                 assertTrue((checkNotNull(g.getEnvironmentTerminalDetails(interactive.ref).expiresAt)).toEpochMilliseconds() > 0L)
 
                                 // 3. AgentCli allowed (defaults to bound env); EnvironmentAgent forbidden (403)
-                                val agentId = g.createSession("/work", envAlpha.value)
+                                val agentId = g.spawnTestSession("/work", envAlpha.value)
                                 val cliCred = restricted(agentId, envAlpha)
                                 business(cliCred.plaintextToken) { cli ->
                                     val ownSpawn = cli.spawnEnvironmentTerminal(EnvironmentTerminalSpawnRequest(command = "echo from-cli", cwd = "/work", yieldTimeMs = 5_000L, tty = false, login = false))

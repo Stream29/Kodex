@@ -27,7 +27,7 @@ import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.cli.components.rememberTuiDropdownState
 import io.github.stream29.kodex.cli.components.statusBarLayoutPlan
 import io.github.stream29.kodex.cli.components.statusBarWidth
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.cli.sessioncatalog.visiblePathText
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -60,7 +60,7 @@ public actual fun MosaicNewSessionPage(
     } else null
     val workspaceName = acpWorkspace ?: targets.firstOrNull { it.target == target }?.label
         ?: environmentId.takeIf(String::isNotBlank)
-    val cwd = workspace?.directory ?: settings.cwd
+    val cwd = workspace?.directory ?: settings.cwd.path
     val dropdowns = RuntimeConfigurationDropdowns.remember(viewModel.runtimeConfiguration)
     val options = acp?.configOptions.orEmpty()
     val menus = options.associate { option -> key(target, option.id) { option.id to rememberTuiDropdownState() } }
@@ -132,7 +132,7 @@ private fun AcpNewSessionConfiguration.label(option: AcpConfigOption, columns: I
 @Composable
 public actual fun NewSessionStatusBar(
     columns: Int,
-    settings: KodexAgentSettings,
+    settings: NewSessionDraftSettings,
     runtimeConfiguration: RuntimeConfigurationViewModel,
     dropdowns: RuntimeConfigurationDropdowns,
     onBrowseWorkingDirectory: () -> Unit,
@@ -150,12 +150,12 @@ public actual fun NewSessionStatusBar(
 
 public actual fun newSessionStatusBarRows(
     columns: Int,
-    settings: KodexAgentSettings,
+    settings: NewSessionDraftSettings,
     selectedEnvironmentId: String,
     environments: List<EnvironmentDescriptor>,
 ): Int {
     val environmentName = environments.firstOrNull { it.environmentId.value == selectedEnvironmentId }?.displayName
-    return draftStatusRows(columns, runtimeConfigurationButtonWidths(settings), environmentName, settings.cwd)
+    return draftStatusRows(columns, runtimeConfigurationButtonWidths(settings), environmentName, settings.cwd.path)
 }
 
 private fun draftStatusRows(

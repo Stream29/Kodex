@@ -2,6 +2,8 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
@@ -76,20 +78,22 @@ internal object PostgresAgentRecords {
             ?.toStoredAgent()
 
     fun JdbcTransaction.createRoot(
-        environmentId: String,
-        clientConfigId: String? = null,
+        cwd: AgentCwd,
+        providerConfig: AgentProviderConfig,
     ): AgentId {
         val nextId = Table.Dual.select(NextAgentIdExpr).single()[NextAgentIdExpr].toInt()
         AgentsTable.insert {
             it[agentId] = nextId
             it[rootAgentId] = nextId
             it[parentAgentId] = null
+            it[cwdEnvironment] = cwd.environmentId
+            it[cwdPath] = cwd.path
+            it[AgentsTable.providerConfig] = providerConfig
         }
         SessionsTable.insert {
             it[rootAgentId] = nextId
-            it[SessionsTable.environmentId] = environmentId
-            it[runnerKind] = if (clientConfigId == null) SessionsTable.ResponsesKind else SessionsTable.AcpKind
-            it[SessionsTable.clientConfigId] = clientConfigId
+            it[cwdEnvironment] = cwd.environmentId
+            it[cwdPath] = cwd.path
         }
         return AgentId(nextId)
     }
@@ -115,7 +119,7 @@ internal object PostgresAgentRecords {
             it[SessionsTable.manuallyRenamed] = true
         } != 0
 
-    fun JdbcTransaction.createChild(parentAgentId: AgentId): StoredAgent {
+    fun JdbcTransaction.createChild(parentAgentId: AgentId, cwd: AgentCwd, providerConfig: AgentProviderConfig): StoredAgent {
         val parentRootId = AgentsTable
             .select(AgentsTable.rootAgentId)
             .where { AgentsTable.agentId eq parentAgentId.value }
@@ -133,6 +137,9 @@ internal object PostgresAgentRecords {
         ) {
             it[rootAgentId] = parentRootId
             it[AgentsTable.parentAgentId] = parentAgentId.value
+            it[cwdEnvironment] = cwd.environmentId
+            it[cwdPath] = cwd.path
+            it[AgentsTable.providerConfig] = providerConfig
         }.single().toStoredAgent()
     }
 

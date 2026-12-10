@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.runtime.*
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.Role
@@ -38,7 +40,7 @@ val offscreenAgentPageTest by testSuite {
     test("model selection and compaction update usage without replacing the latest response speed") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("usage", runtime, owner)
         val initialRunner = agent.settings.value.runner as AgentRunnerSettings.Responses
-        val first = ModelInfo(initialRunner.model, "First", contextWindow = 320_000, effectiveContextWindowPercent = 80)
+        val first = ModelInfo(initialRunner.providerConfig.model, "First", contextWindow = 320_000, effectiveContextWindowPercent = 80)
         val second = first.copy(slug = OpenAiModelId("second"), contextWindow = 160_000)
         agent.models.value = listOf(first, second)
         agent.tokenCount.value = 64_000
@@ -46,7 +48,7 @@ val offscreenAgentPageTest by testSuite {
         val scene = OffscreenScene.create { ProbedAgentPage(agent, AgentPageProbe()) }
         try {
             scene.settle { scene.hasText("64000t/256000t(25%) 20tps") }
-            agent.settings.value = agent.settings.value.copy(runner = initialRunner.copy(model = second.slug))
+            agent.settings.value = agent.settings.value.copy(runner = initialRunner.copy(providerConfig = initialRunner.providerConfig.copy(model = second.slug)))
             scene.settle { scene.hasText("64000t/128000t(50%) 20tps") }
             agent.running.value = true
             agent.state.value = AgentStateValue.Compacting
@@ -293,8 +295,8 @@ private class AgentPageProbe {
 internal fun initializedTestStorage(): InMemoryKodexAgentStorage =
     InMemoryKodexAgentStorage(
         KodexAgentSettings(
-            environmentId = "local",
-            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("fixture")),
+            cwd = AgentCwd("local", "."),
+            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
         ),
     )
 
@@ -328,10 +330,9 @@ internal class PageTestAgent(
     override val models = MutableStateFlow<List<ModelInfo>>(emptyList())
     override val settings = MutableStateFlow(
         KodexAgentSettings(
-            environmentId = "local",
-            cwd = "/opaque/$name",
+            cwd = AgentCwd("local", "/opaque/$name"),
             name = name,
-            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
         ),
     )
     val inputPorts = InputPorts().also { it.pending.value = null }

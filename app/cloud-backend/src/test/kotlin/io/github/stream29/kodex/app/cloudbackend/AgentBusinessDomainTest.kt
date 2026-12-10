@@ -9,13 +9,19 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.StopInputPolicy
+import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnLease
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
@@ -67,7 +73,8 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
@@ -168,16 +175,15 @@ private object NoOAuthBusiness : OAuthAttemptBusiness {
 }
 
 private class ControlledTurnStore(val actual: TurnStore) : TurnStore by actual {
-    @Volatile var onSignal: suspend (AgentId, String?) -> Unit = { _, _ -> }
-    @Volatile var onStart: (AgentId) -> Unit = {}
+    @Volatile var onStop: suspend (AgentId, TurnLeaseId?) -> Unit = { _, _ -> }
     @Volatile var onEnqueue: (AgentId, TurnControl) -> Unit = { _, _ -> }
-    override suspend fun signalCancel(agentId: AgentId, expectedTurnId: String?): Boolean {
-        onSignal(agentId, expectedTurnId)
-        return actual.signalCancel(agentId, expectedTurnId)
+    override suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?, inputPolicy: StopInputPolicy): StopResult {
+        onStop(agentId, expectedLeaseId)
+        return actual.stop(agentId, expectedLeaseId, inputPolicy)
     }
-    override suspend fun startTurn(agentId: AgentId, turnId: String): TurnLease {
-        onStart(agentId)
-        return actual.startTurn(agentId, turnId)
+    override suspend fun submitControl(agentId: AgentId, control: TurnControl): ControlAdmission {
+        onEnqueue(agentId, control)
+        return actual.submitControl(agentId, control)
     }
     override suspend fun enqueueControl(agentId: AgentId, control: TurnControl): String {
         onEnqueue(agentId, control)
@@ -195,20 +201,16 @@ private class AgentHttpFixture(
     val dropReply: AtomicReference<String?>,
     val observations: ConcurrentLinkedQueue<BusinessObservationEvent>,
     val daemon: ClientAgentDaemon,
+    val providerId: String,
 ) {
     val repo get() = services.sessionRepository
     val operator get() = fixture.operator.plaintextToken
     suspend fun root(active: Boolean = true, askMode: RequestUserInputMode = RequestUserInputMode.AskUser): AgentId {
-        val id = repo.create(testEnvironment.value)
+        val settings = cloudResponsesSettings(testEnvironment.value, fixture.root.toString(), fixtureModel, providerId = providerId)
+            .copy(requestUserInputMode = askMode)
+        val id = repo.create(settings.cwd, settings.runner.providerConfig)
         repo.open(id).runtime.modify {
-            it.initialize(
-                KodexAgentSettings(
-                    environmentId = testEnvironment.value,
-                    cwd = fixture.root.toString(),
-                    runner = AgentRunnerSettings.Responses(model = fixtureModel),
-                    requestUserInputMode = askMode,
-                ),
-            )
+            it.initialize(settings)
         }
         if (!active) repo.closeSession(id)
         return id
@@ -267,7 +269,9 @@ private suspend fun withRealAgentHttp(
                 codexHome = Path(f.root.toString(), "codex"),
                 agentsHome = Path(f.root.toString(), "agents"),
                 defaults = defaultBackendSettings().copy(
-                    newSession = io.github.stream29.kodex.cli.settings.KodexNewSessionSettings(providerId = seededProviderId),
+                    newSession = io.github.stream29.kodex.cli.settings.KodexNewSessionSettings(
+                        providerConfig = AgentProviderConfig.Responses(seededProviderId, fixtureModel).toSelection(),
+                    ),
                     toolRouting = io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings(
                         webSearchProviderId = seededProviderId,
                         imageProviderId = seededProviderId,
@@ -284,10 +288,13 @@ private suspend fun withRealAgentHttp(
             ) { services ->
                 // The existing daemon listener remains unchanged; the new HTTP test routes live in
                 // a separate loopback Netty listener over the *same* service graph and real daemon.
+                RedisTurnWakeups(sharedClient = f.redis, streamKey = "$prefix:wakeups").use { wakeups ->
                 withCloudBackendServer(
                     cfg, f.database, f.tokens, services, oauth, { true },
                     environmentBridge = bridge, agentCliRegistry = registry,
-                    enableTurnWakeupWorker = false, enableTurnWatchdog = false,
+                    turnStore = turns,
+                    turnWakeupSource = wakeups.asTurnWakeupSource(),
+                    enableTurnWatchdog = false,
                 ) { cloud ->
                     val processExecutor = DefaultClientAgentExecutor(defaultWorkingDirectory = Path(f.root.toString()))
                     val executor = object : ClientAgentExecutor by processExecutor {
@@ -312,7 +319,7 @@ private suspend fun withRealAgentHttp(
                         val owner = services.sessionRepository.openSessions.value[host.agentId]
                         owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
                             hub.activeGeneration(host.environmentId) == host.connectionGeneration &&
-                            services.sessionRepository.getSessionEnvironmentId(host.agentId) == host.environmentId.value &&
+                            services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value &&
                             services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive
                     }
                     val http = embeddedServer(Jetty, configure = {
@@ -344,7 +351,7 @@ private suspend fun withRealAgentHttp(
                                     observations.add(it)
                                 },
                             ) {
-                                registerAgentDomains(CloudAgentWorkspaceService(services, bridge, f.database))
+                                registerAgentDomains(CloudAgentWorkspaceService(services, bridge))
                                 registerEnvironmentTerminalDomains(hub, checkNotNull(hub.terminalStore))
                             }
                         }
@@ -357,7 +364,7 @@ private suspend fun withRealAgentHttp(
                         }
                         http.startSuspend(wait = false)
                         val url = "http://127.0.0.1:${http.engine.resolvedConnectors().single().port}"
-                        run(AgentHttpFixture(url, services, turns, f, hub, registry, drop, observations, daemon))
+                        run(AgentHttpFixture(url, services, turns, f, hub, registry, drop, observations, daemon, seededProviderId))
                     } finally {
                         withContext(NonCancellable) {
                             subscriptions.stop()
@@ -366,6 +373,7 @@ private suspend fun withRealAgentHttp(
                             executor.close()
                         }
                     }
+                }
                 }
             }
         }
@@ -389,8 +397,13 @@ private fun finalResponse(text: String): Flow<ResponsesStreamEvent> = flow {
     emit(ResponsesStreamEvent.Completed(Response(id = "resp-$text", endTurn = true)))
 }
 
+// Seed history without enqueueing a Steer that would start a competing turn.
+private suspend fun KodexAgentState.appendUserMessage(content: List<ContentItem>) = modify {
+    it.commit(StableUserMessage(content))
+}
+
 val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("28 canonical registrations deny unauthenticated and EnvironmentAgent; A12-A14 absent") {
+    test("canonical registrations deny unauthenticated and EnvironmentAgent; A12-A14 absent") {
         withRealAgentHttp { f ->
             val peer = f.root()
             val shipped = AgentBusinessRoutes.all.filterNot { it.id in setOf("A12", "A13", "A14") }
@@ -399,6 +412,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 for (route in AgentBusinessRoutes.all) {
                     val path = route.pathTemplate.replace("{agentId}", peer.value.toString())
                         .replace("{askId}", "1").replace("{nonce}", "1").replace("{textKey}", "AAAAAAAAAAAAAAAAAAAAAA")
+                        .replace("{commandId}", "command-1")
                     suspend fun status(bearer: String?) = client.request(f.url + path) {
                         method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
                         bearer?.let { bearerAuth(it) }
@@ -412,13 +426,13 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                     }
                 }
             }
-            assertEquals(35, ops.size)
+            assertEquals(41, ops.size)
             assertEquals(ops, f.observations.map { it.operation }.toSet())
             assertTrue(f.observations.none { it.stage == BusinessStage.Handler || it.stage == BusinessStage.Admission })
         }
     }
 
-    test("A15 receipt lost after real Redis admission; stable nonce rejects resend, FIFO exact, A23 accepts and owner completes") {
+    test("A15 receipt lost after real Redis admission; stable nonce rejects resend and the owner drains FIFO") {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val calls = AtomicInteger()
@@ -436,6 +450,8 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
             }
         }) { f ->
             val id = f.root(active = false)
+            val remoteLease = "hold-fifo-until-observed"
+            f.turns.actual.startTurn(id, remoteLease)
             f.business { a ->
                 val target = "/api/agents/${id.value}/messages"
                 val sameNonce = "${System.currentTimeMillis()}.${UUID.randomUUID()}"
@@ -464,7 +480,8 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 val fifo = a.getPendingSteerFlow(id).first().filterIsInstance<StableUserMessage>()
                 assertEquals(listOf("first", "second"), fifo.flatMap { it.content }.filterIsInstance<ContentItem.InputText>().map { it.text })
                 assertEquals(fifo, a.getPendingSteer(id))
-                assertTrue(a.requestResume(id))
+                assertFalse(a.requestResume(id), "A23 must not enqueue another resume against a live owner")
+                f.turns.actual.finishTurnAndWake(id, remoteLease)
                 entered.await()
                 assertTrue(a.getRunningTurn(id))
                 assertFalse(a.requestResume(id), "busy is a Boolean result, not a transport failure")
@@ -478,6 +495,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 a.submit(id, emptyList(), expectedInvocationId = "old-but-empty")
                 assertEquals(1, calls.get())
                 assertTrue(a.getPendingSteer(id).isEmpty())
+
             }
         }
     }
@@ -488,7 +506,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
             val captured = CompletableDeferred<String?>()
             val release = CompletableDeferred<Unit>()
             f.turns.actual.startTurn(id, "old")
-            f.turns.onSignal = { _, turnId -> captured.complete(turnId); release.await() }
+            f.turns.onStop = { _, leaseId -> captured.complete(leaseId?.value); release.await() }
             f.business { a ->
                 assertTrue(a.getRunningTurnFlow(id).first())
                 f.dropReply.set("/api/agents/${id.value}/turn/stop")
@@ -525,10 +543,9 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 }
             }
         }) { f ->
-            val id = f.root(active = false)
+            val id = f.root()
+            f.repo.openSessions.value.getValue(id).runtime.appendUserMessage(listOf(ContentItem.InputText("wake on resume")))
             f.business { a ->
-                a.submit(id, listOf(ContentItem.InputText("wake on resume")))
-                a.keepAgentAlive(id)
                 val resume = async { a.resume(id) }
                 entered.await()
                 assertFalse(resume.isCompleted)
@@ -593,21 +610,19 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                     a.reconfigureAgentExecution(
                         id,
                         ReconfigureAgentExecutionRequest(
-                            targetEnvironmentId = testEnvironment.value,
-                            targetCwd = "subdir",
-                            targetRunner = settings.runner,
+                            targetCwd = AgentCwd(testEnvironment.value, "subdir"),
+                            targetProviderConfig = settings.runner.providerConfig,
                         ),
                     ),
                 )
                 val currentSettings = f.repo.openSessions.value.getValue(id).storage.getSettingsAt(updated.commitIndex)
-                assertEquals(subdir.toRealPath().toString(), currentSettings.cwd)
+                assertEquals(AgentCwd(testEnvironment.value, subdir.toRealPath().toString()), currentSettings.cwd)
                 val missingDir = assertIs<ReconfigureAgentExecutionResult.Rejected>(
                     a.reconfigureAgentExecution(
                         id,
                         ReconfigureAgentExecutionRequest(
-                            targetEnvironmentId = testEnvironment.value,
-                            targetCwd = "no-such-directory",
-                            targetRunner = currentSettings.runner,
+                            targetCwd = AgentCwd(testEnvironment.value, "no-such-directory"),
+                            targetProviderConfig = currentSettings.runner.providerConfig,
                         ),
                     ),
                 )
@@ -745,7 +760,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
             }
         }) { f ->
             val parent = f.root()
-            val request = SubagentSpawnRequest(SessionSpawnSource(parent, ""), "delegate", "child")
+            val request = SubagentSpawnRequest(SessionSpawnSource(parent, ""), "child", "delegate")
             val child = f.business(f.cli(parent)) { a ->
                 assertEquals(
                     SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource),
@@ -754,8 +769,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 assertIs<SubagentSpawnResult.Created>(a.spawnSubagent(request)).agentId
             }
             f.business { op ->
-                // Spawn accepts first input; whether a Turn is already running is a separate fact.
-                if (!op.getRunningTurn(child)) op.requestResume(child)
+                // Spawn accepts the first input; the distributed worker owns starting the turn.
                 entered.await()
                 // Leave the parent non-resident so its notice uses the exact distributed enqueue.
                 f.repo.closeSession(parent)
@@ -780,9 +794,11 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
         }
     }
 
-    test("A24 waits for committed checkpoint, keeps steer, and A25 reports the real storage index") {
+    test("A24 waits for committed checkpoint; A25 then settles at that index before later steer") {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
+        val steerEntered = CompletableDeferred<Unit>()
+        val releaseSteer = CompletableDeferred<Unit>()
         withRealAgentHttp(createClient = {
             mockOpenAiClient {
                 listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -791,27 +807,37 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                     release.await()
                     RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "test"), null)
                 }
+                createResponse {
+                    flow {
+                        steerEntered.complete(Unit)
+                        releaseSteer.await()
+                        finalResponse("after compaction").collect { emit(it) }
+                    }
+                }
             }
         }) { f ->
             val id = f.root()
-            f.repo.openSessions.value.getValue(id).runtime.apply {
-                steer(listOf(StableUserMessage(listOf(ContentItem.InputText("compact")))))
-                consumeSteer()
-            }
+            f.repo.openSessions.value.getValue(id).runtime.appendUserMessage(listOf(ContentItem.InputText("compact")))
             f.business { a ->
                 val before = a.getLatestIndex(id)
                 val result = async { a.forcedCompact(id) }
                 entered.await()
                 assertFalse(result.isCompleted)
-                rejected(TURN_BUSY, BusinessEffect.NotApplied) { a.clearPending(id) }
+                val clear = async { a.clearPending(id) }
+                f.turns.observeControls(id).first { snapshot -> snapshot.commands.any { it is TurnControl.ClearPending } }
+                assertFalse(clear.isCompleted)
                 a.submit(id, listOf(ContentItem.InputText("queued during compaction")))
+                assertEquals(listOf("queued during compaction"), a.getPendingSteer(id)
+                    .filterIsInstance<StableUserMessage>().flatMap { it.content }.filterIsInstance<ContentItem.InputText>().map { it.text })
                 release.complete(Unit)
                 val checkpoint = result.await()
                 assertTrue(checkpoint > before)
-                assertEquals(checkpoint, a.getLatestIndex(id))
-                assertTrue(a.getPendingSteer(id).isNotEmpty())
-                assertEquals(checkpoint, a.clearPending(id))
-                assertTrue(a.getPendingSteer(id).isNotEmpty())
+                assertEquals(checkpoint, clear.await())
+                steerEntered.await()
+                assertTrue(a.getLatestIndex(id) > checkpoint)
+                releaseSteer.complete(Unit)
+                a.getRunningTurnFlow(id).first { !it }
+                assertTrue(a.getPendingSteer(id).isEmpty())
             }
         }
     }
@@ -869,7 +895,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
         }
     }
 
-    test("A22 reports accepted only after the original owner publishes failure; opaque pre-turn failures are unknown") {
+    test("A22 reports accepted only after the original owner publishes failure; opaque admissions are unknown") {
         val calls = AtomicInteger()
         withRealAgentHttp(createClient = {
             mockOpenAiClient {
@@ -885,13 +911,14 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
             val id = f.root()
             val failed = f.root()
             val runtime = f.repo.openSessions.value.getValue(id).runtime
-            runtime.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("run")))))
-            runtime.consumeSteer()
+            runtime.appendUserMessage(listOf(ContentItem.InputText("run")))
             f.business { a ->
-                f.turns.onStart = { if (it == id) error("opaque fixture lease fault") }
+                f.turns.onEnqueue = { target, control ->
+                    if (target == id && control is TurnControl.Resume) error("opaque fixture admission fault")
+                }
                 unconfirmed { a.resume(id) }
                 assertEquals(0, calls.get())
-                f.turns.onStart = {}
+                f.turns.onEnqueue = { _, _ -> }
                 a.resume(id)
                 assertFalse(a.getRunningTurn(id))
                 assertEquals(1, calls.get())
@@ -899,10 +926,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 val notification = async(start = CoroutineStart.UNDISPATCHED) {
                     f.services.notifications.first { it is Notification.Stop.UnhandledError }
                 }
-                f.repo.openSessions.value.getValue(failed).runtime.apply {
-                    steer(listOf(StableUserMessage(listOf(ContentItem.InputText("fail")))))
-                    consumeSteer()
-                }
+                f.repo.openSessions.value.getValue(failed).runtime.appendUserMessage(listOf(ContentItem.InputText("fail")))
                 rejected(AGENT_RUN_FAILURE_REPORTED, BusinessEffect.Accepted) { a.resume(failed) }
                 assertEquals(failed, assertIs<Notification.Stop.UnhandledError>(notification.await()).agentId)
                 assertEquals(2, calls.get())
@@ -910,7 +934,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
         }
     }
 
-    test("A25 proves partial progress only after PG commits an interruption; preserves pending steer") {
+    test("A25 proves partial progress only after PG commits an interruption; retry clears only the remainder") {
         withRealAgentHttp(createClient = {
             mockOpenAiClient {
                 listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -925,14 +949,11 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
         }) { f ->
             val id = f.root()
             val runtime = f.repo.openSessions.value.getValue(id).runtime
-            runtime.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("run")))))
-            runtime.consumeSteer()
+            runtime.appendUserMessage(listOf(ContentItem.InputText("run")))
             runtime.requestResponseApi()
             assertEquals(2, assertIs<KodexAgentStateValue.ToolPending>(runtime.state.value).events.size)
             f.business { a ->
                 val before = a.getLatestIndex(id)
-                runtime.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("do not clear")))))
-                assertTrue(a.getPendingSteer(id).isNotEmpty())
                 // Reject only the second real commit. The first receipt must survive this PG rollback.
                 f.fixture.database.transaction {
                     exec("ALTER TABLE agent_commits ADD CONSTRAINT fhp05_second_clear " +
@@ -951,7 +972,6 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 assertEquals(before + 2, after)
                 assertEquals(KodexAgentStateValue.ToolCompleted, runtime.state.value)
                 assertEquals(after, a.getLatestIndex(id))
-                assertTrue(a.getPendingSteer(id).isNotEmpty())
                 assertEquals(2, a.countCommitsIn(id, a.getCacheNonce(id), before + 1, after, AgentCommitType.WorkTypes))
             }
         }
@@ -969,7 +989,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                     cli.compareAndSetWorkspace(
                         id,
                         before,
-                        AgentWorkspaceSnapshot(testEnvironment.value, missingDir),
+                        AgentCwd(testEnvironment.value, missingDir),
                     ),
                 )
             }
@@ -979,7 +999,7 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                 val badResult = a.compareAndSetWorkspace(
                     id,
                     initial,
-                    AgentWorkspaceSnapshot(testEnvironment.value, missingDir),
+                    AgentCwd(testEnvironment.value, missingDir),
                 )
                 assertEquals(AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.NotDirectory), badResult)
                 assertEquals(initial, a.getWorkspace(id))
@@ -990,11 +1010,11 @@ val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTim
                     a.compareAndSetWorkspace(
                         id,
                         initial,
-                        AgentWorkspaceSnapshot(testEnvironment.value, validDir),
+                        AgentCwd(testEnvironment.value, validDir),
                     )
                 }
                 assertNull(f.dropReply.get(), "dropped ACK fault must be consumed")
-                assertEquals(AgentWorkspaceSnapshot(testEnvironment.value, validDir), a.getWorkspace(id))
+                assertEquals(AgentCwd(testEnvironment.value, validDir), a.getWorkspace(id))
                 assertEquals(3, f.observations.count { it.operation == "A36" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
             }
         }

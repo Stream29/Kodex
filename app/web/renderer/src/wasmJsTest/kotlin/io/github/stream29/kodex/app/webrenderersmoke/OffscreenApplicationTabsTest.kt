@@ -214,7 +214,7 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
         returnTo: ApplicationPopupState.Settings,
         target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget,
     ): ApplicationPopupState.Login = unused()
-    override suspend fun openWorkingDirectoryPopup(target: AgentSettingsViewModel): ApplicationPopupState.WorkingDirectory = unused()
+    override suspend fun openWorkingDirectoryPopup(target: ExecutionSettingsEditor): ApplicationPopupState.WorkingDirectory = unused()
     override fun dismissPopup(expected: ApplicationPopupState.Open): Boolean = unused()
     override suspend fun shutdown(): Unit = unused()
     private fun unused(): Nothing = error("Unexpected Application API in navigation wiring fixture")

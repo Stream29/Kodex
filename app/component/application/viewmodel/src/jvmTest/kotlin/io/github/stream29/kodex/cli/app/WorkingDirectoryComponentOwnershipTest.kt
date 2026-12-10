@@ -21,7 +21,7 @@ val workingDirectoryComponentOwnershipTest by testSuite {
             Fs.createDirectories(chosenPath)
             val chosen = Fs.resolve(chosenPath).toString()
             popup.viewModel.select(chosen)
-            agent.settings.first { it.cwd == chosen }
+            agent.settings.first { it.cwd.path == chosen }
             assertEquals(otherCwd, other.settings.value.cwd)
             assertFalse(popup.viewModel.isActive)
             assertSame(popup, application.popup.value)

@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.test
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryUnifiedSessionCatalog
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -20,7 +23,6 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryScheduleRepository
-import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionGroupKey
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -143,9 +145,11 @@ public suspend fun <R> withInMemoryBackendServices(
     }
     val effectiveDefaults = if (seededProviderId != null) {
         defaults.copy(
-            newSession = if (defaults.newSession.providerId == null) {
-                defaults.newSession.copy(providerId = seededProviderId)
-            } else defaults.newSession,
+            newSession = defaults.newSession.let { settings ->
+                val provider = settings.providerConfig as? AgentProviderSelection.Responses
+                if (provider != null && provider.providerId == null) settings.copy(providerConfig = provider.copy(providerId = seededProviderId))
+                else settings
+            },
             sessionTitle = if (defaults.sessionTitle.providerId == null) {
                 defaults.sessionTitle.copy(providerId = seededProviderId)
             } else defaults.sessionTitle,
@@ -288,7 +292,7 @@ private class TestInMemoryBackendPersistence(
     override val scheduleRepository: ScheduleRepository = schedules
 
     private val groupsNonceFlow = MutableStateFlow(1L)
-    private val perGroupNonces = MutableStateFlow<Map<InMemorySessionGroupKey, Long>>(emptyMap())
+    private val perGroupNonces = MutableStateFlow<Map<AgentCwd, Long>>(emptyMap())
 
     private val sessions: InMemoryKodexSessionRepository = persistenceScope.InMemoryKodexSessionRepository(
         dependencies = dependencies,
@@ -323,10 +327,12 @@ private class TestInMemoryBackendPersistence(
 
     override suspend fun createChild(
         parentAgentId: AgentId,
+        cwd: AgentCwd,
+        providerConfig: AgentProviderConfig,
         expectedOwner: KodexAgentSession?,
     ): StoredAgent {
         ensureAdmission()
-        return sessions.createChild(parentAgentId, expectedOwner)
+        return sessions.createChild(parentAgentId, cwd, providerConfig, expectedOwner)
     }
 
     override suspend fun discardUninitializedChild(agentId: AgentId): Boolean =
@@ -342,12 +348,10 @@ private class TestInMemoryBackendPersistence(
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = unifiedCatalog.tasks(query)
 
-    override fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> = flow {
-        val normalizedEnv = environmentId.trim()
-        val key = InMemorySessionGroupKey(normalizedEnv, cwd)
+    override fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = flow {
         var last: Long? = null
         perGroupNonces.collect { map ->
-            val value = map[key] ?: 0L
+            val value = map[cwd] ?: 0L
             if (value != last) {
                 last = value
                 emit(value)
@@ -358,46 +362,28 @@ private class TestInMemoryBackendPersistence(
     override suspend fun listSessionGroups(): List<BackendSessionGroupSummary> {
         ensureAdmission()
         val entries = sessions.listEntries(includeArchived = true)
-        val grouped = linkedMapOf<InMemorySessionGroupKey, MutableList<KodexSessionEntry>>()
-        for (entry in entries) {
-            val storage = sessions.storageOrNull(entry.rootAgentId)
-            val latest = storage?.latestIndex() ?: -1
-            val cwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
-            val envId = checkNotNull(entry.environmentId)
-            grouped.getOrPut(InMemorySessionGroupKey(envId, cwd)) { mutableListOf() }.add(entry)
-        }
+        val grouped = entries.groupBy { it.cwd }
         return grouped.entries.map { (groupKey, groupEntries) ->
             BackendSessionGroupSummary(
-                cwd = groupKey.cwd,
+                cwd = groupKey,
                 latestUpdatedAt = groupEntries.mapNotNull { it.lastActivityAt }.maxOrNull(),
                 hasRunning = groupEntries.any { it.running },
                 hasUnarchived = groupEntries.any { !it.archived },
-                environmentId = groupKey.environmentId,
             )
         }.sortedWith(
-            compareBy<BackendSessionGroupSummary> { it.cwd == null }
-                .thenByDescending { it.latestUpdatedAt }
-                .thenBy { it.environmentId }
-                .thenBy { it.cwd ?: "" },
+            compareByDescending<BackendSessionGroupSummary> { it.latestUpdatedAt }
+                .thenBy { it.cwd.environmentId }
+                .thenBy { it.cwd.path },
         )
     }
 
     override suspend fun listSessionsInGroup(
-        cwd: String?,
+        cwd: AgentCwd,
         includeArchived: Boolean,
         limit: Int?,
-        environmentId: String,
     ): BackendSessionGroupPage {
         ensureAdmission()
-        val normalizedEnv = environmentId.trim()
-        val entries = sessions.listEntries(includeArchived = includeArchived).filter { entry ->
-            val entryEnv = entry.environmentId
-            if (entryEnv != normalizedEnv) return@filter false
-            val storage = sessions.storageOrNull(entry.rootAgentId)
-            val latest = storage?.latestIndex() ?: -1
-            val entryCwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
-            entryCwd == cwd
-        }.sortedWith(
+        val entries = sessions.listEntries(includeArchived = includeArchived).filter { it.cwd == cwd }.sortedWith(
             compareByDescending<KodexSessionEntry> { it.lastActivityAt }
                 .thenByDescending { it.rootAgentId },
         )
@@ -406,7 +392,6 @@ private class TestInMemoryBackendPersistence(
         return BackendSessionGroupPage(
             entries = shown,
             hiddenCount = hidden,
-            environmentId = normalizedEnv,
         )
     }
 

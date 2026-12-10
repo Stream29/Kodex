@@ -3,6 +3,8 @@
 
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
@@ -60,9 +62,9 @@ val historyViewportAndScrollEffectTest by testSuite {
     test("a published exact anchor becomes ineligible before its renderer consumes it") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create()).runtime
+            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
             runtime.modify { storage ->
-                storage.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(navigationMessage("anchor"))
             }
             val model = createAgentHistoryViewModel(
@@ -96,9 +98,9 @@ val historyViewportAndScrollEffectTest by testSuite {
         test("blocked original structural read plus 256 navigations retains newest ${if (latest) "latest" else "exact item"}") {
             coroutineScope {
                 val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-                val runtime = repository.open(repository.create()).runtime
+                val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
                 runtime.modify { storage ->
-                    storage.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                    storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                     for (index in 1..20) storage.commit(navigationMessage("$index"))
                 }
                 val entered = CompletableDeferred<Unit>()
@@ -157,9 +159,9 @@ val historyViewportAndScrollEffectTest by testSuite {
     test("saturated navigation followed by nonce withdrawal preserves new Latest after queued invalidation drains") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create()).runtime
+            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
             runtime.modify { storage ->
-                storage.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 // UpdateLatestTurn's duration is a FIFO barrier after Invalidate, not a transient effect probe.
                 storage.commit(navigationMessage("1"), Clock.System.now())
                 for (index in 2..20) storage.commit(navigationMessage("$index"))
@@ -259,9 +261,9 @@ val historyViewportAndScrollEffectTest by testSuite {
             test("delayed ${if (rewrite) "rewrite" else "revert"} completion retains new nonce Latest${if (appendAfterCompletion) " beyond captured end" else ""}") {
                 coroutineScope {
                     val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-                    val runtime = repository.open(repository.create()).runtime
+                    val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
                     runtime.modify { storage ->
-                        storage.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                        storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                         storage.commit(navigationMessage("1"), Clock.System.now())
                         for (index in 2..20) storage.commit(navigationMessage("$index"))
                     }
@@ -395,9 +397,9 @@ val historyViewportAndScrollEffectTest by testSuite {
     test("no nonce same cursor destructive rewrite releases old child and withdraws its exact effect") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create()).runtime
+            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
             runtime.modify {
-                it.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                it.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 it.commit(navigationMessage("1"), Clock.System.now())
                 for (index in 2..8) it.commit(navigationMessage("$index"))
             }
@@ -474,9 +476,9 @@ val historyViewportAndScrollEffectTest by testSuite {
     test("unmounted repeated exact targets persist and stale acknowledgments cannot consume them") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create()).runtime
+            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
             runtime.modify { storage ->
-                storage.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (index in 1..20) {
                     if (index in setOf(3, 9, 20)) storage.commit(navigationMessage("$index"))
                     else storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), Clock.System.now())
@@ -528,9 +530,9 @@ val historyViewportAndScrollEffectTest by testSuite {
     test("nonce invalidation and close withdraw pending destinations and reject old windows") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create()).runtime
+            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
             runtime.modify { storage ->
-                storage.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (index in 1..8) storage.commit(navigationMessage("$index"))
             }
             val nonce = MutableStateFlow(40L)
@@ -584,9 +586,9 @@ val historyViewportAndScrollEffectTest by testSuite {
     test("revert withdraws the exact pending target without retargeting its old child") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create()).runtime
+            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
             runtime.modify { storage ->
-                storage.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (index in 1..8) storage.commit(navigationMessage("$index"))
             }
             val model = createAgentHistoryViewModel(runtime, supervisorChildScope())
@@ -614,9 +616,9 @@ val historyViewportAndScrollEffectTest by testSuite {
     test("sparse paging protects the latest valid visible chunks and rejects stale or foreign reports") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create()).runtime
+            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
             runtime.modify { storage ->
-                storage.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 for (i in 1..1_200) {
                     if (i % 3 == 0) storage.commit(navigationMessage("${i / 3}"))
                     else storage.commit(LlmRequestMeta.Response(0L, elapsedNanoseconds = 1_000_000L, outputTokens = 0), Clock.System.now())
@@ -665,9 +667,9 @@ val historyViewportAndScrollEffectTest by testSuite {
     test("visible Work Group identity protects its structural chunk rather than its child count") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val runtime = repository.open(repository.create()).runtime
+            val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
             runtime.modify { storage ->
-                storage.initialize(KodexAgentSettings(environmentId = "env-test", runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model"))))
+                storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
                 storage.commit(navigationMessage("one"))
                 for (index in 2..20) storage.commit(StableFallbackJsonTool(
                     callId = "call-$index", name = "tool-$index",

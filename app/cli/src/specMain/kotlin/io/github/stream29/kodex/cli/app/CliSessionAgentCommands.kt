@@ -159,67 +159,28 @@ public class AgentStatusCommand : ExplicitAgentOperation(
     "status", "Read UTC time, Agent state, and remaining context-window budget.",
 )
 
-public class AgentSpawnCommand : SessionAgentOperation("spawn", "Delegate one task as a new child of the calling Agent.") {
-    public val name: String by option("--name", metavar = "NAME", help = "Child name shown in the parent's history.").required()
+public sealed class SpawnOperation(summary: String) : SessionAgentOperation("spawn", summary) {
     public val cwd: String? by option(
         "--cwd",
         metavar = "ENV:DIR",
-        help = "Initial workspace <env_name>:<path> on the calling Agent's bound environment. Relative paths resolve from the parent working directory on that daemon.",
-    )
-    public val providerId: String? by option("--provider", metavar = "ID", help = "Override the calling Agent's LLM provider ID.")
-        .convert { it.trim().also { v -> require(v.isNotEmpty()) { "Provider ID must not be blank." } } }
-    public val acpClientConfigId: String? by option("--acp-client", metavar = "ID", help = "Run the child as an ACP session using this ACP client profile ID.")
-        .convert { it.trim().also { v -> require(v.isNotEmpty()) { "ACP client profile ID must not be blank." } } }
-    public val acpConfigOverrides: List<Pair<String, String>> by option(
-        "--acp-config",
-        metavar = "KEY=VALUE",
-        help = "Override an initial ACP config option (repeatable; requires --acp-client).",
+        help = "Initial workspace <env_name>:<path>, or a path on the inherited/default environment. " +
+            "Examples: thinkpad:/repo or 'win11:C:\\repo'. Use an absolute path or ~ across environments. Omit to inherit the workspace.",
     ).convert {
-        val sep = it.indexOf('=')
-        if (sep < 1 || it.substring(0, sep).isBlank()) fail("Expected KEY=VALUE with a nonblank key.")
-        it.substring(0, sep) to it.substring(sep + 1)
-    }.multiple()
-    public val model: OpenAiModelId? by option("--model", metavar = "MODEL", help = "Override the calling Agent's model.")
-        .convert { require(it.isNotBlank()) { "Model must not be blank." }; OpenAiModelId(it) }
-    public val reasoningEffort: ReasoningEffort? by option("--reasoning-effort", metavar = "EFFORT", help = "Override the calling Agent's reasoning effort.")
-        .convert {
-            require(it.isNotBlank()) { "Reasoning effort must not be blank." }
-            CliToolJson.decodeFromJsonElement(ReasoningEffortSerializer, JsonPrimitive(it))
+        if (it.isBlank()) fail("Working directory must not be blank.")
+        if ('\u0000' in it) fail("Working directory must not contain NUL bytes.")
+        if (!canBeUnqualifiedCwd(it) && parseQualifiedCwd(it) == null) {
+            fail("Expected <env_name>:<path> or a nonblank path.")
         }
-    public val message: CliPayloadInput<String> by textOperationInput("--message", "Self-contained task text.").required()
-
-    override fun validate() {
-        if (name.isBlank() || name.any { it.isISOControl() }) {
-            throw UsageError("Name must not be blank single-line text.", paramName = "--name")
-        }
-        if (providerId != null && acpClientConfigId != null) {
-            throw UsageError("--provider and --acp-client cannot be used together.")
-        }
-        cwd?.let { validateQualifiedCwdOption(it) }
-        if ((message as? CliPayloadInput.Inline)?.value?.isBlank() == true) {
-            throw UsageError("Task text must not be blank.", paramName = "--message")
-        }
+        it
     }
-}
-
-public class SessionSpawnCommand : SessionAgentOperation("spawn", "Create an independent Session, optionally submitting its first message.") {
-    override fun help(context: Context): String =
-        super.help(context) + "\n\nFor a temporary task, keep the returned `root_agent_id`. " +
-            "After accepting the result, archive the Session with `kodex session archive --agent <root_agent_id>`."
-
-    public val cwd: String? by option(
-        "--cwd",
-        metavar = "ENV:DIR",
-        help = "Initial workspace <env_name>:<path> (for example, thinkpad:/repo or 'win11:C:\\repo'). See `kodex environment list`. Omit to inherit or use the only online daemon.",
-    )
     public val providerId: String? by option("--provider", metavar = "ID", help = "Select a specific LLM provider ID for a built-in Responses session.")
         .convert { it.trim().also { v -> require(v.isNotEmpty()) { "Provider ID must not be blank." } } }
-    public val acpClientConfigId: String? by option("--acp-client", metavar = "ID", help = "Create an ACP session using this ACP client profile ID.")
+    public val acpClientConfigId: String? by option("--acp-client", metavar = "ID", help = "Select an ACP client profile ID.")
         .convert { it.trim().also { v -> require(v.isNotEmpty()) { "ACP client profile ID must not be blank." } } }
     public val acpConfigOverrides: List<Pair<String, String>> by option(
         "--acp-config",
         metavar = "KEY=VALUE",
-        help = "Override an initial ACP config option (repeatable; requires --acp-client).",
+        help = "Override an ACP config option (repeatable). Uses the inherited ACP profile unless --acp-client is set.",
     ).convert {
         val sep = it.indexOf('=')
         if (sep < 1 || it.substring(0, sep).isBlank()) fail("Expected KEY=VALUE with a nonblank key.")
@@ -235,24 +196,54 @@ public class SessionSpawnCommand : SessionAgentOperation("spawn", "Create an ind
     public val serviceTier: ServiceTier? by option("--service-tier", metavar = "TIER", help = "Override the initial service tier.")
         .convert { ServiceTier.entries.firstOrNull { tier -> tier.requestValue == it } ?: error("Invalid service tier.") }
     public val requestUserInputMode: RequestUserInputMode? by option(
-        "--request-user-input-mode", metavar = "MODE", help = "Override the initial question mode: ask_user or no_question.",
+        "--request-user-input-mode", metavar = "MODE",
+        help = "Override the initial question mode: ask_user or no_question. Omit to inherit the caller's mode or use the backend default.",
     ).convert { CliToolJson.decodeFromJsonElement(RequestUserInputMode.serializer(), JsonPrimitive(it)) }
-    public val message: CliPayloadInput<String>? by textOperationInput("--message", "Initial message text.")
+    internal val hasResponsesOptions: Boolean
+        get() = providerId != null || model != null || reasoningEffort != null || serviceTier != null
+    internal val hasAcpOptions: Boolean
+        get() = acpClientConfigId != null || acpConfigOverrides.isNotEmpty()
 
     override fun validate() {
-        if (providerId != null && acpClientConfigId != null) {
-            throw UsageError("--provider and --acp-client cannot be used together.")
+        if (hasResponsesOptions && hasAcpOptions) {
+            throw UsageError("Responses options (--provider, --model, --reasoning-effort, --service-tier) " +
+                "cannot be used with ACP options (--acp-client, --acp-config).")
         }
-        cwd?.let { validateQualifiedCwdOption(it) }
     }
 }
 
-private fun validateQualifiedCwdOption(raw: String) {
-    if (raw.isBlank()) throw UsageError("Working directory must not be blank.", paramName = "--cwd")
-    if ('\u0000' in raw) throw UsageError("Working directory must not contain NUL bytes.", paramName = "--cwd")
-    if (parseQualifiedCwd(raw) == null) {
-        throw UsageError("Working directory must be in the form <env_name>:<path>.", paramName = "--cwd")
+public class AgentSpawnCommand : SpawnOperation("Delegate one task as a new child of the calling Agent.") {
+    public val name: String by option("--name", metavar = "NAME", help = "Child name shown in the parent's history.").required()
+    public val message: CliPayloadInput<String> by textOperationInput("--message", "Self-contained task text.").required()
+
+    override fun validate() {
+        super.validate()
+        if (name.isBlank() || name.any { it.isISOControl() }) {
+            throw UsageError("Name must not be blank single-line text.", paramName = "--name")
+        }
+        if ((message as? CliPayloadInput.Inline)?.value?.isBlank() == true) {
+            throw UsageError("Task text must not be blank.", paramName = "--message")
+        }
     }
+}
+
+public class SessionSpawnCommand : SpawnOperation("Create an independent Session, optionally submitting its first message.") {
+    override fun help(context: Context): String =
+        super.help(context) + "\n\nDelegate subtasks with `kodex agent spawn`. " +
+            "Do not use `kodex session spawn` as a fallback for subagent delegation. " +
+            "Create an independent Session only when the user explicitly requests one.\n\n" +
+            "For a temporary independent Session, keep the returned `root_agent_id`. " +
+            "After accepting the result, archive the Session with `kodex session archive --agent <root_agent_id>`."
+
+    public val message: CliPayloadInput<String>? by textOperationInput("--message", "Initial message text.")
+}
+
+internal fun canBeUnqualifiedCwd(raw: String): Boolean {
+    val colon = raw.indexOf(':')
+    if (colon < 0 || raw.take(colon).any { it == '/' || it == '\\' }) return true
+    // A drive-qualified path is also valid when no environment matches the prefix.
+    val firstPathChar = raw.getOrNull(2)
+    return colon == 1 && raw[0].isLetter() && (firstPathChar == '/' || firstPathChar == '\\')
 }
 
 public class AgentSubmitCommand : ExplicitAgentOperation("submit", "Submit one text message; return when the backend accepts it.") {

@@ -20,7 +20,6 @@ dependencies {
     implementation(libs.kotlin.logging)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.io.core)
-    testImplementation(project(":agent-state-core"))
     testImplementation(project(":agent-state-test"))
     testImplementation(project(":agent-turn-in-memory"))
     testImplementation(project(":agent-storage-core"))

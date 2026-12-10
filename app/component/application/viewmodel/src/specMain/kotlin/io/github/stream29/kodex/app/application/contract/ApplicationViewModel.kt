@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
+import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
@@ -213,7 +213,7 @@ public interface ApplicationViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
      */
     public suspend fun openWorkingDirectoryPopup(
-        target: AgentSettingsViewModel,
+        target: ExecutionSettingsEditor,
     ): ApplicationPopupState.WorkingDirectory
 
     /**

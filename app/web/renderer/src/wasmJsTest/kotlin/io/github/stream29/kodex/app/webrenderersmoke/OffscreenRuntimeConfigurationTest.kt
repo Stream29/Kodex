@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.material3.MaterialTheme
@@ -42,9 +44,8 @@ val offscreenRuntimeConfigurationTest by testSuite {
                 override val tokenCount = MutableStateFlow<Long?>(null)
                 override val settings = MutableStateFlow(
                     KodexAgentSettings(
-                        environmentId = "local",
-                        cwd = "/workspace",
-                        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                        cwd = AgentCwd("local", "/workspace"),
+                        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
                     ),
                 )
                 override val models = MutableStateFlow(emptyList<ModelInfo>())

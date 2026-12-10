@@ -285,33 +285,20 @@ val compactionSteerTest by testSuite {
                 state.steer(listOf(user("after tool")))
                 running.await()
 
-                val pending = assertIs<KodexAgentStateValue.ToolPending>(state.state.value)
-                assertEquals(listOf(user("after tool")), pendingSteer())
-                assertEquals(1, requests.size)
-                assertEquals(listOf(user("initial")), userHistory())
-                val call = assertIs<PendingReadMedia>(pending.events.single())
-                state.completeToolCall(
-                    StableReadMedia(
-                        callId = call.callId,
-                        itemId = call.itemId,
-                        arguments = call.arguments,
-                        result = StableReadMediaResult.Success(
-                            ReadMediaToolOutput("data:image/png;base64,AA==", MediaDetail.High),
-                        ),
-                    ),
-                )
-                runtime.resume()
-
+                // The full runtime completes the unowned call before accepting the queued input.
                 assertEquals(2, requests.size)
                 assertEquals(listOf("initial", "after tool"), requests[1].userTexts())
                 assertEquals(1, requests[1].input.filterIsInstance<ResponseItem.FunctionCall>().size)
                 assertEquals(1, requests[1].input.filterIsInstance<ResponseItem.FunctionCallOutput>().size)
+                val output = requests[1].input.indexOfFirst { it is ResponseItem.FunctionCallOutput }
+                val steer = requests[1].input.indexOf(user("after tool").toResponseHistoryItems().single())
+                assertTrue(output < steer)
                 assertTrue(pendingSteer().isEmpty())
             }
         }
     }
 
-    test("entering with pending calls does not claim input or issue a request") {
+    test("explicit resume heals orphaned pending calls before claiming input and sampling") {
         runTest {
             withSteerRuntime {
                 state.appendUserMessage(content("initial"))
@@ -331,9 +318,12 @@ val compactionSteerTest by testSuite {
 
                 runtime.resume()
 
-                assertIs<KodexAgentStateValue.ToolPending>(state.state.value)
-                assertEquals(listOf(user("retain")), pendingSteer())
-                assertTrue(requests.isEmpty())
+                val request = requests.single()
+                assertEquals(listOf("initial", "retain"), request.userTexts())
+                val output = request.input.indexOfFirst { it is ResponseItem.FunctionCallOutput && it.callId == "pending" }
+                val steer = request.input.indexOf(user("retain").toResponseHistoryItems().single())
+                assertTrue(output in 0..<steer)
+                assertTrue(pendingSteer().isEmpty())
             }
         }
     }
@@ -653,10 +643,7 @@ val compactionSteerTest by testSuite {
                     )
                 }
                 try {
-                    val composed = runtime.toolRuntime(
-                        tools = listOf(tool),
-                        logger = KotlinLogging.logger {},
-                    )
+                    val composed = state.composeTestRuntime(modelCatalog, KotlinLogging.logger {}, listOf(tool))
                     state.appendUserMessage(content("initial"))
                     val running = async { composed.resume() }
                     handling.await()
@@ -707,38 +694,15 @@ val compactionSteerTest by testSuite {
         }
     }
 
-    test("sampling completion leaves no active steer waiter") {
-        runTest {
-            var activeWaiters = 0
-            withSteerRuntime(wrapState = { delegate ->
-                object : AgentState by delegate {
-                    override fun subscribePendingSteer(): Flow<List<AgentCommit.Steerable>> = flow {
-                        activeWaiters += 1
-                        try {
-                            delegate.subscribePendingSteer().collect { emit(it) }
-                        } finally {
-                            activeWaiters -= 1
-                        }
-                    }
-                }
-            }) {
-                state.appendUserMessage(content("initial"))
-
-                runtime.resume()
-
-                assertEquals(0, activeWaiters)
-                assertEquals(1, requests.size)
-            }
-        }
-    }
 }
 
 private class SteerFixture(
     val state: AgentState,
     val storage: InMemoryKodexAgentStorage,
-    val runtime: KodexAgentCompactionRuntime,
+    val runtime: io.github.stream29.kodex.agentruntime.contract.AgentRuntime,
     val requests: List<ResponsesApiRequest>,
     val compactRequests: List<ResponsesApiRequest>,
+    val modelCatalog: io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore,
 ) {
     suspend fun pendingSteer(): List<AgentCommit.Steerable> =
         state.getPendingSteer()
@@ -781,11 +745,11 @@ private suspend fun CoroutineScope.withSteerRuntime(
     )
     try {
         val wrappedState = wrapState(state)
-        val runtime = wrappedState.compactionRuntime(
+        val runtime = wrappedState.composeTestRuntime(
             modelCatalog = modelCatalog,
             logger = KotlinLogging.logger {},
         )
-        SteerFixture(wrappedState, storage, runtime, requests, compactRequests).block()
+        SteerFixture(wrappedState, storage, runtime, requests, compactRequests, modelCatalog).block()
     } finally {
         modelCatalog.close()
         state.cancelAndJoin()

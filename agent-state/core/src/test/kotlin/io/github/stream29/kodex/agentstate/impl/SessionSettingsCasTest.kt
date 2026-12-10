@@ -270,13 +270,13 @@ val sessionSettingsCasTest by testSuite {
             val current = storage.getSettingsAt(0)
 
             assertFailsWith<IllegalArgumentException> {
-                agent.compareAndSetSettings(current, current.copy(environmentId = "other-env"))
+                agent.compareAndSetSettings(current, current.copy(cwd = current.cwd.copy(environmentId = "other-env")))
             }
             assertFailsWith<IllegalArgumentException> {
-                agent.compareAndSetSettings(current, current.copy(cwd = "/other"))
+                agent.compareAndSetSettings(current, current.copy(cwd = current.cwd.copy(path = "/other")))
             }
             assertFailsWith<IllegalArgumentException> {
-                agent.compareAndSetSettings(current, current.withResponses { copy(model = OpenAiModelId("other")) })
+                agent.compareAndSetSettings(current, current.withResponses { copy(providerConfig = providerConfig.copy(model = OpenAiModelId("other"))) })
             }
             assertEquals(0, storage.latestIndex())
         }
@@ -349,7 +349,7 @@ val sessionSettingsCasTest by testSuite {
                 val finalSettings = storage.getSettingsAt(storage.latestIndex())
                 assertEquals(updatedName, finalSettings.name)
                 assertEquals("received-turn-state", finalSettings.responsesRunner.turnState)
-                assertEquals(current.responsesRunner.model, requests.single().model)
+                assertEquals(current.responsesRunner.providerConfig.model, requests.single().model)
                 assertSame(requestState, agent.state.value)
                 assertEquals(current, storage.getSettingsExact(settingsIndex))
                 running.cancel()

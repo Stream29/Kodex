@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentState as KodexAgen
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -52,13 +54,11 @@ internal suspend fun CoroutineScope.KodexAgentState(
 
 internal fun testResponsesSettings(
     model: OpenAiModelId = OpenAiModelId("test-model"),
-    environmentId: String = "test-env",
-    cwd: String = ".",
+    cwd: AgentCwd = AgentCwd("test-env", "."),
     name: String = "",
     autoCompactionTokenLimit: Long? = null,
-    runner: AgentRunnerSettings.Responses = AgentRunnerSettings.Responses(model = model),
+    runner: AgentRunnerSettings.Responses = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = model)),
 ): KodexAgentSettings = KodexAgentSettings(
-    environmentId = environmentId,
     cwd = cwd,
     name = name,
     runner = runner,

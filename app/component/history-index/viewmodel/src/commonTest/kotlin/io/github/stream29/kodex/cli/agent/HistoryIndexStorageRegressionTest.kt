@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.cli.agent
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -391,6 +393,6 @@ private fun storageIndex(
 }, scope)
 
 private fun testIndexSettings(model: String): KodexAgentSettings = KodexAgentSettings(
-    environmentId = "env-test",
-    runner = AgentRunnerSettings.Responses(model = OpenAiModelId(model)),
+    cwd = AgentCwd("env-test", "."),
+    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId(model))),
 )

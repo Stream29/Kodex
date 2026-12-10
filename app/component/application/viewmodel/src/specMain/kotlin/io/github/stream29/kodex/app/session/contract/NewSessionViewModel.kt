@@ -1,7 +1,9 @@
 package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
@@ -10,7 +12,15 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTargetOption
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.flow.StateFlow
+
+/** Editable creation inputs, not a committed Agent settings snapshot. */
+public data class NewSessionDraftSettings(
+    public val cwd: AgentCwd,
+    public val providerConfig: AgentProviderSelection,
+    public val requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
+)
 
 /** Paired location from one committed New Session draft revision. */
 public data class NewSessionWorkspace(
@@ -43,7 +53,8 @@ public data class AcpNewSessionConfiguration(
  * renderer closes nothing. The Application closes this child at shutdown, without closing borrowed
  * global/session services.
  */
-public interface NewSessionViewModel : AgentSettingsViewModel, AutoCloseable {
+public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
+    public val settings: StateFlow<NewSessionDraftSettings>
     public val composer: ComposerViewModel
     /** Stable configuration child, owned by this singleton rather than its renderer. */
     public val runtimeConfiguration: RuntimeConfigurationViewModel

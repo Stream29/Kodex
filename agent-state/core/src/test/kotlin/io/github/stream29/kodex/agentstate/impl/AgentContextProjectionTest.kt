@@ -9,6 +9,8 @@ import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -107,7 +109,7 @@ val agentContextProjectionTest by testSuite {
                 )
                 agent.updateSettings(
                     initialSettings.copy(
-                        cwd = updatedProject.toString(),
+                        cwd = initialSettings.cwd.copy(path = updatedProject.toString()),
                         requestUserInputMode = RequestUserInputMode.NoQuestion,
                     ),
                 )
@@ -195,9 +197,8 @@ private fun settings(
     goal: ThreadGoal? = null,
 ): KodexAgentSettings =
     KodexAgentSettings(
-        environmentId = "test-env",
-        cwd = cwd.toString(),
-        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+        cwd = AgentCwd("test-env", cwd.toString()),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
         plan = plan,
         goal = goal,
     )

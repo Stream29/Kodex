@@ -30,6 +30,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -88,7 +89,7 @@ internal suspend fun <R> withBackendGlobalState(
     var manager: McpManagerImpl? = null
     var failure: Throwable? = null
     try {
-        val configurations = BackendMcpConfigurationStore(store, owner)
+        val configurations = BackendMcpConfigurationStore(store)
         val mcpSettings = store.settings.project(owner) { McpSnapshot(it.mcpServers) }
         val context = store.settings.project(owner) {
             ContextSnapshot(agentsHome, kodexHome, codexHome, it)
@@ -313,10 +314,19 @@ public class BackendGlobalState internal constructor(
 /** Token refresh and manager edits share the very same file update lock as CAS. */
 internal class BackendMcpConfigurationStore(
     private val store: BackendSettingsStore,
-    owner: CoroutineScope,
 ) : McpConfigurationStore {
+    // A retry after completing preparation must see its saved registration, even before
+    // collectors have processed the settings publication.
+    @OptIn(kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi::class)
     override val configurations: StateFlow<Map<String, McpServerConfiguration>> =
-        store.settings.project(owner) { it.mcpServers }
+        object : StateFlow<Map<String, McpServerConfiguration>> {
+            override val value get() = store.settings.value.mcpServers
+            override val replayCache get() = listOf(value)
+            override suspend fun collect(collector: FlowCollector<Map<String, McpServerConfiguration>>): Nothing {
+                store.settings.map { it.mcpServers }.distinctUntilChanged().collect(collector)
+                error("Backend settings flow cannot complete.")
+            }
+        }
 
     override suspend fun update(
         transform: (Map<String, McpServerConfiguration>) -> Map<String, McpServerConfiguration>,

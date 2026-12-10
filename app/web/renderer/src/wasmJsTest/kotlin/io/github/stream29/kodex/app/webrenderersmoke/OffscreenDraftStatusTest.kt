@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -21,10 +23,9 @@ import kotlin.test.*
 
 val offscreenDraftStatusTest by testSuite {
     test("draft status borrows the runtime child and preserves exact directory and settings intents") { runtimeScene { _, child, _ ->
-        val settings = KodexAgentSettings(
-            environmentId = "local",
-            cwd = "/exact/root-draft",
-            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("not-the-runtime-child")),
+        val settings = io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
+            cwd = AgentCwd("local", "/exact/root-draft"),
+            providerConfig = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection.Responses(model = OpenAiModelId("not-the-runtime-child")),
         )
         var directories = 0
         var openedSettings = 0
@@ -59,10 +60,9 @@ val offscreenDraftStatusTest by testSuite {
         var openedPicker = 0
         val scene = OffscreenScene.create(width = 960, height = 360) {
             ApplicationDraftStatusContent(
-                settings = KodexAgentSettings(
-                    environmentId = selectedEnvId,
-                    cwd = if (selectedEnvId.isEmpty()) "" else "/Users/stream/proj",
-                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                settings = io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
+                    cwd = AgentCwd(selectedEnvId.ifEmpty { "fixture" }, "/Users/stream/proj"),
+                    providerConfig = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection.Responses(model = OpenAiModelId("test-model")),
                 ),
                 runtimeConfiguration = child,
                 renderer = rememberComposeAgentStatusRenderer(),

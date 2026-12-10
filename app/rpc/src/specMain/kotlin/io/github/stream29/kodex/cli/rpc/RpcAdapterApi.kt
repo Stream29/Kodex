@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
@@ -23,6 +25,7 @@ import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
+import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
@@ -261,7 +264,7 @@ public expect class RpcSessionDraft(
     ownerScope: CoroutineScope,
     initialEnvironmentId: String = "",
 ) : NewSessionDraftPort {
-    override val settings: StateFlow<KodexAgentSettings>
+    override val settings: StateFlow<NewSessionDraftSettings>
     override val composer: ComposerViewModel
     override val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
     override val environmentId: StateFlow<String>
@@ -272,6 +275,11 @@ public expect class RpcSessionDraft(
     override suspend fun <F> editDefaults(
         select: (KodexNewSessionSettings) -> F,
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
+    ): Unit
+
+    override suspend fun <F> editResponses(
+        select: (AgentProviderSelection.Responses) -> F,
+        replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
     ): Unit
 
     override fun updateWorkingDirectory(path: String): Unit

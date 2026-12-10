@@ -1,0 +1,31 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  evaluation_interval: 15s
+
+storage:
+  exemplars:
+    max_exemplars: 10000
+
+rule_files:
+  - /etc/prometheus/alerts/kodex-alerts.yml
+
+scrape_configs:
+  - job_name: kodex-otel
+    # Only OpenMetrics carries exemplar IDs from the Collector's pull exporter.
+    scrape_protocols: [OpenMetricsText1.0.0, OpenMetricsText0.0.1]
+    static_configs:
+      - targets: [collector:9464]
+    sample_limit: 25000
+  - job_name: kodex-collector
+    static_configs:
+      - targets: [collector:8888]
+    sample_limit: 5000
+  - job_name: kodex-probe
+    static_configs:
+      - targets: [probe:9115]
+    sample_limit: 100
+  - job_name: prometheus
+    static_configs:
+      - targets: [prometheus:9090]
+    sample_limit: 5000

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
@@ -43,9 +45,8 @@ val offscreenAgentStatusTest by testSuite {
                 AgentRuntimeStatusContent(
                     agent, AgentStateValue.AssistantMessage, false,
                     KodexAgentSettings(
-                        environmentId = "local",
-                        cwd = "/cwd",
-                        runner = AgentRunnerSettings.Responses(model = checkNotNull(child.state.value.responsesConfiguration).model),
+                        cwd = AgentCwd("local", "/cwd"),
+                        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
                     ),
                     AgentStatusMetrics(123, null, null), rememberComposeAgentStatusRenderer(), {}, {},
                 )
@@ -79,9 +80,8 @@ val offscreenAgentStatusTest by testSuite {
             AgentRuntimeStatusContent(
                 agent, phase, running,
                 KodexAgentSettings(
-                    environmentId = "local",
-                    cwd = "/opaque/backend/cwd",
-                    runner = AgentRunnerSettings.Responses(model = checkNotNull(child.state.value.responsesConfiguration).model),
+                    cwd = AgentCwd("local", "/opaque/backend/cwd"),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
                 ),
                 tokens?.let { AgentStatusMetrics(it, null, null) },
                 rememberComposeAgentStatusRenderer(), { browse++ }, { settings++ },
@@ -141,9 +141,8 @@ val offscreenAgentStatusTest by testSuite {
             AgentRuntimeStatusContent(
                 selected, AgentStateValue.AssistantMessage, false,
                 KodexAgentSettings(
-                    environmentId = "local",
-                    cwd = "/opaque",
-                    runner = AgentRunnerSettings.Responses(model = checkNotNull(child.state.value.responsesConfiguration).model),
+                    cwd = AgentCwd("local", "/opaque"),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
                 ),
                 null,
                 renderer, {}, {},
@@ -260,9 +259,8 @@ val offscreenAgentStatusTest by testSuite {
                         state = AgentStateValue.AssistantMessage,
                         running = false,
                         settings = KodexAgentSettings(
-                            environmentId = "macbook",
-                            cwd = "/workspace/app",
-                            runner = AgentRunnerSettings.Responses(model = checkNotNull(child.state.value.responsesConfiguration).model),
+                            cwd = AgentCwd("macbook", "/workspace/app"),
+                            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
                         ),
                         metrics = AgentStatusMetrics(42L, null, null),
                         renderer = rememberComposeAgentStatusRenderer(),

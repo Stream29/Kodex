@@ -2,10 +2,14 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationDependencies
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
@@ -39,12 +43,13 @@ internal fun createBoundRuntimeConfigurationViewModel(
             target.executionUnavailable,
             acpClients,
         ) { settings, liveOptions, unavailable, clients ->
-            projectRunner(settings, liveOptions, unavailable, clients)
+            projectRunner(settings.runner.providerConfig.toSelection(), settings.requestUserInputMode, liveOptions, unavailable, clients)
         }.stateIn(
             ownerScope,
             SharingStarted.Eagerly,
             projectRunner(
-                target.settings.value,
+                target.settings.value.runner.providerConfig.toSelection(),
+                target.settings.value.requestUserInputMode,
                 target.acpConfigOptions.value,
                 target.executionUnavailable.value,
                 acpClients.value,
@@ -52,14 +57,33 @@ internal fun createBoundRuntimeConfigurationViewModel(
         )
     } else {
         target.settings.projectState { settings ->
-            projectRunner(settings, emptyList(), null, null)
+            projectRunner(settings.runner.providerConfig.toSelection(), settings.requestUserInputMode)
         }
     }
 
-    return createRuntimeConfigurationViewModel(
+    return createConfiguration(target, runnerFlow, ownerScope)
+}
+
+internal fun createDraftRuntimeConfigurationViewModel(
+    target: NewSessionViewModel,
+    ownerScope: CoroutineScope,
+): RuntimeConfigurationViewModel = createConfiguration(target, target.settings.projectState {
+    projectRunner(it.providerConfig, it.requestUserInputMode)
+}, ownerScope)
+
+private fun createConfiguration(
+    target: ExecutionSettingsEditor,
+    runnerFlow: StateFlow<RuntimeRunnerConfiguration>,
+    ownerScope: CoroutineScope,
+): RuntimeConfigurationViewModel =
+    createRuntimeConfigurationViewModel(
         object : RuntimeConfigurationDependencies {
             override val runner: StateFlow<RuntimeRunnerConfiguration> = runnerFlow
             override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = target.providerCatalog
+            override val executionConfigurationQueued: StateFlow<Boolean> =
+                (target as? RpcAgentViewModel)?.binding?.controls?.projectState { snapshot ->
+                    snapshot.commands.any { it is TurnControl.ReconfigureExecution }
+                } ?: MutableStateFlow(false)
 
             override suspend fun updateModelConfiguration(
                 providerId: String?,
@@ -86,23 +110,23 @@ internal fun createBoundRuntimeConfigurationViewModel(
         },
         ownerScope,
     )
-}
 
 private fun projectRunner(
-    settings: KodexAgentSettings,
-    liveAcpOptions: List<AcpConfigOption>,
-    unavailable: ExecutionUnavailableReason?,
-    acpClients: List<AcpClientConfig>?,
-): RuntimeRunnerConfiguration = when (val runner = settings.runner) {
-    is AgentRunnerSettings.Responses -> RuntimeRunnerConfiguration.Responses(
+    runner: AgentProviderSelection,
+    requestUserInputMode: RequestUserInputMode,
+    liveAcpOptions: List<AcpConfigOption> = emptyList(),
+    unavailable: ExecutionUnavailableReason? = null,
+    acpClients: List<AcpClientConfig>? = null,
+): RuntimeRunnerConfiguration = when (runner) {
+    is AgentProviderSelection.Responses -> RuntimeRunnerConfiguration.Responses(
         providerId = runner.providerId,
         model = runner.model,
-        reasoning = runner.reasoning.effort,
+        reasoning = runner.reasoningEffort,
         tier = runner.serviceTier,
-        requestUserInputMode = settings.requestUserInputMode,
+        requestUserInputMode = requestUserInputMode,
         unavailableReason = unavailable as? ExecutionUnavailableReason.ProviderUnavailable,
     )
-    is AgentRunnerSettings.Acp -> {
+    is AgentProviderConfig.Acp -> {
         val client = acpClients?.firstOrNull { it.id == runner.clientConfigId }
         RuntimeRunnerConfiguration.Acp(
             clientConfigId = runner.clientConfigId,
@@ -112,4 +136,9 @@ private fun projectRunner(
             unavailableReason = unavailable as? ExecutionUnavailableReason.AcpClientUnavailable,
         )
     }
+}
+
+private fun AgentProviderConfig.toSelection(): AgentProviderSelection = when (this) {
+    is AgentProviderConfig.Responses -> toSelection()
+    is AgentProviderConfig.Acp -> this
 }

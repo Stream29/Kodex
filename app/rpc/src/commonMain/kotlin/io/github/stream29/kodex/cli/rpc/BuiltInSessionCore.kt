@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -10,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -81,10 +81,10 @@ internal class BuiltInSessionCore(
     private val snapshot = MutableStateFlow<AgentStateSnapshot?>(null)
     val state = snapshot.projectState { checkNotNull(it).toLegacyAgentStateValue() }
     private val mutableRunning = MutableStateFlow<Boolean?>(null)
-    private val mutablePending = MutableStateFlow<List<AgentCommit.Steerable>?>(null)
+    private val mutableControls = MutableStateFlow<ControlQueueSnapshot?>(null)
     private val derived = MutableStateFlow<Derived?>(null)
     val running = mutableRunning.projectState { checkNotNull(it) }
-    val pendingSteer = mutablePending.projectState { checkNotNull(it) }
+    val controls = mutableControls.projectState { checkNotNull(it) }
     val settings = derived.projectState { checkNotNull(it).settings }
     val pendingAskUser = derived.projectState { checkNotNull(it).ask }
 
@@ -149,8 +149,8 @@ internal class BuiltInSessionCore(
             val running = round.observe(first, { runtime.getRunningTurn(agentId) }, { mutableRunning.value = it }) {
                 reads.getRunningTurnFlow(agentId)
             }
-            val pending = round.observe(first, { runtime.getPendingSteer(agentId) }, { mutablePending.value = it }) {
-                reads.getPendingSteerFlow(agentId)
+            val controlQueue = round.observe(first, initial = null, publish = { mutableControls.value = it }) {
+                reads.observeControls(agentId)
             }
 
             val output = CompletableDeferred<HttpOutput>()
@@ -193,14 +193,14 @@ internal class BuiltInSessionCore(
                 // frame of each stream counts, including a frame equal to the retained value.
                 state.filterNotNull().first()
                 running.filterNotNull().first()
-                pending.filterNotNull().first()
+                controlQueue.filterNotNull().first()
                 val preview = if (first) output.await() else null
                 round.apply {
                     if (nonce.value != key.nonce || tail.value != key.tail) return@apply
                     if (!round.published.value) {
                         snapshot.value = checkNotNull(state.value)
                         mutableRunning.value = checkNotNull(running.value)
-                        mutablePending.value = checkNotNull(pending.value)
+                        mutableControls.value = checkNotNull(controlQueue.value)
                         round.published.value = true
                         if (!first) notifications.onRecovered()
                         round.launch {
@@ -309,7 +309,7 @@ internal class BuiltInSessionCore(
         }
 
         fun <T : Any> observe(
-            first: Boolean, initial: suspend () -> T, publish: (T) -> Unit = {}, stream: () -> Flow<T>,
+            first: Boolean, initial: (suspend () -> T)?, publish: (T) -> Unit = {}, stream: () -> Flow<T>,
         ): StateFlow<T?> {
             val sample = MutableStateFlow<T?>(null)
             suspend fun receive(value: T) = apply {
@@ -317,7 +317,7 @@ internal class BuiltInSessionCore(
                 if (published.value || first) publish(value)
             }
             launch {
-                if (first) receive(initial())
+                if (first && initial != null) receive(initial())
                 stream().collect { receive(it) }
                 throw BusinessCallException(BusinessCallFailure.Transient, detail = "Agent #${agentId.value} observation ended unexpectedly (EOF)")
             }

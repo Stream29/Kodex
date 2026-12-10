@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.runtimeconfiguration
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -105,9 +107,8 @@ val executionTargetPickerViewModelTest by testSuite {
             assertEquals(
                 listOf(
                     ExecutionTargetSelection(
-                        environmentId = "mac",
-                        cwd = "/Users/dev/repo",
-                        runner = AgentRunnerSettings.Acp(clientConfigId = "claude-mac"),
+                        cwd = AgentCwd("mac", "/Users/dev/repo"),
+                        providerConfig = AgentProviderConfig.Acp(clientConfigId = "claude-mac"),
                     ),
                 ),
                 deps.committed,
@@ -162,12 +163,12 @@ private class FakeTargetDeps : ExecutionTargetPickerDependencies {
         else -> "/"
     }
 
-    override fun resolveRunnerFor(target: ExecutionTarget): AgentRunnerSettings = when (target) {
-        is ExecutionTarget.BuiltIn -> AgentRunnerSettings.Responses(
+    override fun resolveProviderFor(target: ExecutionTarget): AgentProviderConfig = when (target) {
+        is ExecutionTarget.BuiltIn -> AgentProviderConfig.Responses(
             providerId = "p-oauth",
             model = OpenAiModelId("gpt-5.4"),
         )
-        is ExecutionTarget.AcpClient -> AgentRunnerSettings.Acp(clientConfigId = target.clientConfigId)
+        is ExecutionTarget.AcpClient -> AgentProviderConfig.Acp(clientConfigId = target.clientConfigId)
     }
 
     override suspend fun commit(selection: ExecutionTargetSelection): Boolean {

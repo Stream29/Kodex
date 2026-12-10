@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -370,8 +372,8 @@ private class CountingHistoryStorage(
 private fun historyStorage(): InMemoryKodexAgentStorage =
     InMemoryKodexAgentStorage(
         KodexAgentSettings(
-            environmentId = "env-test",
-            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+            cwd = AgentCwd("env-test", "."),
+            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
         ),
     )
 

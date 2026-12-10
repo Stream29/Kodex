@@ -22,7 +22,7 @@ import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.CallToolResult
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.header
@@ -189,12 +189,12 @@ private fun arguments(label: String) = buildJsonObject { put("label", label) }
 
 private fun shellQuote(value: String) = "'" + value.replace("'", "'\\''") + "'"
 
-private suspend fun GlobalRpc.awaitMcpState(server: String, state: McpClientState) =
+private suspend fun GlobalBusiness.awaitMcpState(server: String, state: McpClientState) =
     withTimeout(10.seconds) {
         getMcpServersFlow().first { snapshot -> snapshot.any { it.serverName == server && it.connection == state } }
     }.single { it.serverName == server }
 
-private suspend fun assertHttpProbe(cli: GlobalRpc, label: String) {
+private suspend fun assertHttpProbe(cli: GlobalBusiness, label: String) {
     val result = cli.callMcpTool(HttpServerName, "probe", arguments(label))
     assertNotEquals(true, result.isError)
     assertEquals("cloud-http:$label", result.content.single().jsonObject.getValue("text").jsonPrimitive.content)
@@ -212,7 +212,7 @@ private suspend fun <T : Any> awaitMarker(read: () -> T?): T = withTimeout(10.se
 private class McpFixture(
     val handle: CloudBackendHandle,
     val gateway: RemoteEnvironmentExecutionGateway,
-    val cli: GlobalRpc,
+    val cli: GlobalBusiness,
     val aHome: File,
     val bHome: File,
     private val bToken: String,
@@ -312,7 +312,8 @@ private suspend fun withMcpFixture(
                 val connected = assertIs<ClientAgentSessionState.Connected>(
                     daemon.state.first { it is ClientAgentSessionState.Connected },
                 )
-                val callerAgentId = services.sessionRepository.create(environmentId = EnvironmentA.value)
+                val caller = cloudResponsesSettings(EnvironmentA.value, aHome.absolutePath)
+                val callerAgentId = services.sessionRepository.create(caller.cwd, caller.runner.providerConfig)
                 val callerOwner = checkNotNull(services.sessionRepository.openAgent(callerAgentId))
                 val registry = checkNotNull(handle.agentCliRegistry)
                 val key = AgentCliHostKey(callerAgentId, callerOwner.runtime.invocationId, EnvironmentA, connected.generation)
@@ -324,7 +325,7 @@ private suspend fun withMcpFixture(
                         agentId = callerAgentId,
                         invocationId = callerOwner.runtime.invocationId,
                     )
-                    block(McpFixture(handle, gateway, ports.globalRpc, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
+                    block(McpFixture(handle, gateway, ports.global, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
                 }
             } finally {
                 // Disconnecting A also revokes the bearer scoped to this generation.

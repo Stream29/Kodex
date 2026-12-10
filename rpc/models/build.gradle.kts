@@ -14,22 +14,10 @@ kotlin {
                 api(project(":acp-contract"))
                 api(project(":app-rpc-protocol"))
                 api(project(":agent-storage-clean-models"))
+                api(project(":agent-turn-contract"))
                 api(project(":agent-context-settings"))
                 api(project(":mcp-contract"))
                 api(project(":utils-shell-client"))
-                api(libs.kotlinx.serialization.core)
-            }
-        }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.serialization.json)
-        }
-    }
-}
-
-kotlin {
-    sourceSets {
-        named("specMain") {
-            dependencies {
                 api(libs.kotlinx.serialization.core)
             }
         }

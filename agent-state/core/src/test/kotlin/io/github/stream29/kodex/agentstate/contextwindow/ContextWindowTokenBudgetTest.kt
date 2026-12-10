@@ -4,6 +4,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.impl.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -46,8 +48,8 @@ val contextWindowTokenBudgetTest by testSuite {
         test("uses one storage snapshot to calculate remaining budget") {
             val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
-                    environmentId = "test-env",
-                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                    cwd = AgentCwd("test-env", "."),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
                     autoCompactionTokenLimit = 800L,
                 ),
             )
@@ -59,8 +61,8 @@ val contextWindowTokenBudgetTest by testSuite {
         test("treats a synthetic zero as the complete configured budget") {
             val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
-                    environmentId = "test-env",
-                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                    cwd = AgentCwd("test-env", "."),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
                     autoCompactionTokenLimit = 800L,
                 ),
             )
@@ -73,19 +75,19 @@ val contextWindowTokenBudgetTest by testSuite {
             val storage = InMemoryKodexAgentStorage.empty()
             storage.commit(
                 KodexAgentSettings(
-                    environmentId = "test-env",
-                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                    cwd = AgentCwd("test-env", "."),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
                 ),
             )
 
             assertNull(testState(storage).tokensUntilCompaction(testCatalog()))
         }
 
-        test("Acp runner disables auto-compaction budget unless autoCompactionTokenLimit is explicitly set") {
+        test("Acp runner always disables host auto-compaction budget") {
             val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
-                    environmentId = "test-env",
-                    runner = AgentRunnerSettings.Acp(clientConfigId = "codex-acp"),
+                    cwd = AgentCwd("test-env", "."),
+                    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("codex-acp")),
                     autoCompactionTokenLimit = null,
                 ),
             )
@@ -102,16 +104,16 @@ val contextWindowTokenBudgetTest by testSuite {
 
             val explicitLimitStorage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
-                    environmentId = "test-env",
-                    runner = AgentRunnerSettings.Acp(clientConfigId = "codex-acp"),
+                    cwd = AgentCwd("test-env", "."),
+                    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("codex-acp")),
                     autoCompactionTokenLimit = 1_000L,
                 ),
             )
             explicitLimitStorage.commit(LlmRequestMeta.Usage(totalTokens = 600L, contextWindowTokens = 2_000L))
             val explicitStatus = assertNotNull(testState(explicitLimitStorage).contextWindowTokenStatus(catalog))
-            assertEquals(1_000L, explicitStatus.autoCompactionTokenLimit)
-            assertEquals(400L, explicitStatus.tokensUntilCompaction)
-            assertEquals(400L, testState(explicitLimitStorage).tokensUntilCompaction(catalog))
+            assertNull(explicitStatus.autoCompactionTokenLimit)
+            assertNull(explicitStatus.tokensUntilCompaction)
+            assertNull(testState(explicitLimitStorage).tokensUntilCompaction(catalog))
         }
 
         test("Usage rejects non-positive contextWindowTokens and null window yields null effectiveContextWindow") {
@@ -124,8 +126,8 @@ val contextWindowTokenBudgetTest by testSuite {
 
             val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
-                    environmentId = "test-env",
-                    runner = AgentRunnerSettings.Acp(clientConfigId = "codex-acp"),
+                    cwd = AgentCwd("test-env", "."),
+                    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("codex-acp")),
                 ),
             )
             // Simulates ACP usage_update where size=0 was normalized to contextWindowTokens=null.

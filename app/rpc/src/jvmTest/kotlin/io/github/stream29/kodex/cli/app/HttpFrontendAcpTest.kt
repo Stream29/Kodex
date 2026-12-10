@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -8,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDialog
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
@@ -20,7 +22,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as Global
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
@@ -121,9 +123,8 @@ val httpFrontendAcpTest by testSuite {
         val ts = Instant.fromEpochMilliseconds(1_700_000_000_000L)
         val acpSettings = KodexAgentSettings(
             name = "ACP Session",
-            environmentId = "desktop",
-            cwd = "/workspace",
-            runner = AgentRunnerSettings.Acp(clientConfigId = "test-client"),
+            cwd = AgentCwd("desktop", "/workspace"),
+            runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp(clientConfigId = "test-client")),
         )
         val allCommits = listOf(
             IndexedAgentCommit(0, acpSettings, ts),
@@ -148,15 +149,13 @@ val httpFrontendAcpTest by testSuite {
                 Global.listSessionGroupHeads -> emptyList<Nothing>()
                 Global.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
                 Global.listAcpClientConfigs -> listOf(profile)
-                Global.getSessionEnvironmentId -> "desktop"
                 Global.unarchiveSession -> Unit
                 Agent.keepAgentAlive -> Unit
                 Agent.getCacheNonce -> 1L
                 Agent.getLatestIndex -> 1
                 Agent.getRunningTurn -> false
-                Agent.getPendingSteer -> emptyList<Nothing>()
                 Agent.getState -> AgentStateSnapshot.AssistantMessage
-                Agent.getWorkspace -> AgentWorkspaceSnapshot("desktop", "/workspace")
+                Agent.getWorkspace -> AgentCwd("desktop", "/workspace")
                 Agent.getAcpConfigOptions -> emptyList<Nothing>()
                 Agent.countCommitsIn -> {
                     val req = body as BusinessRequests.HistoryCount
@@ -191,7 +190,7 @@ val httpFrontendAcpTest by testSuite {
                     Agent.getStateFlow -> emit(AgentStateSnapshot.AssistantMessage as R)
                     Agent.getLatestIndexFlow -> emit(1 as R)
                     Agent.getCacheNonceFlow -> emit(1L as R)
-                    Agent.getPendingSteerFlow -> emit(emptyList<Nothing>() as R)
+                    Agent.observeControls -> emit(ControlQueueSnapshot(emptyList()) as R)
                     Agent.getAcpConfigOptionsFlow -> emit(emptyList<Nothing>() as R)
                     Global.listEnvironmentTerminalsFlow -> emit(emptyList<Nothing>() as R)
                     else -> {}

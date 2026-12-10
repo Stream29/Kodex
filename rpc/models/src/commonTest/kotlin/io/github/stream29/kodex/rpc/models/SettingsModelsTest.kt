@@ -3,6 +3,7 @@ package io.github.stream29.kodex.rpc.models
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -26,12 +27,14 @@ val settingsModelsTest by testSuite {
 
     test("backend settings round trip complete MCP credentials without frontend fields") {
         val settings = BackendSettings(
-            activeCredentialId = "cred-1",
             shell = Shell(ShellType.Bash, Path("/bin/bash")),
             contextSources = AgentContextSourceSettings(
                 customSources = listOf(AgentContextCustomSource("/test/context")),
             ),
-            newSession = KodexNewSessionSettings(),
+            newSession = KodexNewSessionSettings(
+                defaultEnvironmentId = "env-remote",
+                providerConfig = AgentProviderConfig.Acp("client-1"),
+            ),
             sessionTitle = SessionTitleSettings(),
             mcpServers = mapOf(
                 "test-http" to McpServerConfiguration.StreamableHttp(
@@ -57,7 +60,7 @@ val settingsModelsTest by testSuite {
         )
         val encoded = json.encodeToJsonElement(BackendSettings.serializer(), settings)
         assertEquals(
-            setOf("activeCredentialId", "shell", "contextSources", "newSession", "sessionTitle", "mcpServers", "hooks"),
+            setOf("toolRouting", "shell", "contextSources", "newSession", "sessionTitle", "mcpServers", "hooks"),
             encoded.jsonObject.keys,
         )
         for (secret in listOf(

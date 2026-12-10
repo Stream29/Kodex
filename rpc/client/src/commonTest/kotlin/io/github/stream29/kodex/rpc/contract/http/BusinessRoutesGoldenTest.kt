@@ -5,6 +5,8 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -18,6 +20,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
@@ -36,9 +39,9 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        val expectedIds = ((1..16) + (25..27) + (29..57) + (61..68) + (70..76) + listOf(79) + (82..105)).map {
+        val expectedIds = ((1..16) + (25..27) + (29..57) + (61..68) + (70..76) + listOf(79) + (82..105) - setOf(38, 44)).map {
             "G" + it.toString().padStart(2, '0')
-        } + ((1..26) + (32..43)).map {
+        } + ((1..26) + (32..49)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
@@ -61,7 +64,7 @@ class BusinessRoutesGoldenTest {
         assertTrue(GlobalBusinessRoutes.unifiedSessionCatalogNonce.isConflatableStream())
         for (row in routes) {
             assertTrue(row.pathTemplate.startsWith("/api/"), row.id)
-            assertEquals("0.13.0", row.businessProtocol, row.id)
+            assertEquals("0.14.0", row.businessProtocol, row.id)
             val holes = Regex("\\{([a-zA-Z]+)}").findAll(row.pathTemplate).map { it.groupValues[1] }.toList()
             assertEquals(holes, row.url.path.map { it.name }, row.id)
             if (row.method == BusinessHttpMethod.GET) assertNull(row.requestSerializer, row.id)
@@ -71,7 +74,7 @@ class BusinessRoutesGoldenTest {
         for (unregistered in listOf(
             "/api/invoke", "/api/events", "/rpc/v1", "/api/business/v1/models", "/agent/v1/connect",
             "/api/acp/configs", "/api/acp/sessions/{acpSessionId}/prompts",
-            "/api/auth/openai", "/api/models",
+            "/api/auth/openai", "/api/models", "/api/sessions", "/api/agents/{agentId}/environment",
         )) {
             assertFalse(routes.any { it.pathTemplate == unregistered })
         }
@@ -153,6 +156,15 @@ class BusinessRoutesGoldenTest {
         )
         assertEquals("A38", reconfigureAgentExecution.id)
         assertEquals("/agents/{agentId}/execution/reconfigure", reconfigureAgentExecution.relativePath)
+        val cwd = AgentCwd("env-remote", "/repo")
+        assertEquals("""{"environmentId":"env-remote","path":"/repo"}""", getWorkspace.encodeValue(cwd))
+        assertEquals(
+            ReconfigureAgentExecutionRequest(targetCwd = cwd, targetProviderConfig = AgentProviderConfig.Acp("client-1")),
+            BusinessJson.decode(
+                assertNotNull(reconfigureAgentExecution.requestSerializer),
+                """{"targetCwd":{"environmentId":"env-remote","path":"/repo"},"targetProviderConfig":{"type":"acp","clientConfigId":"client-1"}}""",
+            ),
+        )
         assertEquals("A43", renameSession.id)
         assertEquals("/agents/{agentId}/rename", renameSession.relativePath)
     }

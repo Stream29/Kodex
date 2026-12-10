@@ -10,13 +10,13 @@ import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 
 @Composable
 @Suppress("UNUSED_PARAMETER")
 public actual fun ApplicationDraftStatusContent(
-    settings: KodexAgentSettings, runtimeConfiguration: RuntimeConfigurationViewModel,
+    settings: NewSessionDraftSettings, runtimeConfiguration: RuntimeConfigurationViewModel,
     renderer: AgentStatusRenderer, onBrowseWorkingDirectory: () -> Unit, onOpenSettings: () -> Unit,
     selectedEnvironmentId: String,
     environments: List<EnvironmentDescriptor>,
@@ -26,7 +26,7 @@ public actual fun ApplicationDraftStatusContent(
         regular = {
             renderer.Configuration(runtimeConfiguration)
             val environment = environments.firstOrNull { it.environmentId.value == selectedEnvironmentId }
-            renderer.Workspace(environment?.displayName, settings.cwd, environment?.status, onBrowseWorkingDirectory)
+            renderer.Workspace(environment?.displayName, settings.cwd.path, environment?.status, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },
     )
@@ -50,7 +50,7 @@ public actual fun NewSessionStatusContent(
     val workspace = viewModel.workspace?.collectAsState()?.value
     val id = workspace?.environmentId ?: viewModel.environmentId.collectAsState().value
     val target = workspace?.selectedTarget ?: WorkspaceTarget.BuiltIn(id)
-    val cwd = workspace?.directory ?: viewModel.settings.collectAsState().value.cwd
+    val cwd = workspace?.directory ?: viewModel.settings.collectAsState().value.cwd.path
     val targets = viewModel.workspaceTargets.collectAsState().value
     val option = targets.firstOrNull { it.target == target }
     val config = viewModel.acpConfiguration.collectAsState().value

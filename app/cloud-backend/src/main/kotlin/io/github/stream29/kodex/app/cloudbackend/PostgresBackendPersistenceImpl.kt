@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
 import io.github.stream29.kodex.acp.backend.PostgresAcpClientConfigStore
@@ -20,6 +23,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -87,7 +92,7 @@ public suspend fun createPostgresBackendPersistence(
     )
     val persistenceScope = CoroutineScope(
         owner.coroutineContext.minusKey(Job) + SupervisorJob() +
-            AwaitLifecycleObserverContext(lifecycle),
+            AwaitLifecycleObserverContext(lifecycle) + (CloudTelemetry.active()?.turnObserver ?: kotlin.coroutines.EmptyCoroutineContext),
     )
     val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeBridge) { id ->
         sessions.openSessions.value[id]?.runtime?.invocationId
@@ -243,9 +248,14 @@ internal class PostgresBackendPersistence(
         checkAdmission()
     }
 
-    override suspend fun createChild(parentAgentId: AgentId, expectedOwner: KodexAgentSession?): StoredAgent {
+    override suspend fun createChild(
+        parentAgentId: AgentId,
+        cwd: AgentCwd,
+        providerConfig: AgentProviderConfig,
+        expectedOwner: KodexAgentSession?,
+    ): StoredAgent {
         ensureAdmission()
-        return sessions.createChild(parentAgentId, expectedOwner)
+        return sessions.createChild(parentAgentId, cwd, providerConfig, expectedOwner)
     }
 
     override suspend fun discardUninitializedChild(agentId: AgentId): Boolean {
@@ -260,8 +270,7 @@ internal class PostgresBackendPersistence(
 
     override val sessionGroupsNonce: Flow<Long> get() = sessions.sessionGroupsNonce
 
-    override fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> =
-        sessions.sessionGroupNonce(cwd, environmentId)
+    override fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = sessions.sessionGroupNonce(cwd)
 
     override suspend fun listSessionGroups(): List<BackendSessionGroupSummary> {
         ensureAdmission()
@@ -271,7 +280,6 @@ internal class PostgresBackendPersistence(
                 latestUpdatedAt = group.latestUpdatedAt,
                 hasRunning = group.hasRunning,
                 hasUnarchived = group.hasUnarchived,
-                environmentId = group.environmentId,
             )
         }
     }
@@ -289,17 +297,15 @@ internal class PostgresBackendPersistence(
     }
 
     override suspend fun listSessionsInGroup(
-        cwd: String?,
+        cwd: AgentCwd,
         includeArchived: Boolean,
         limit: Int?,
-        environmentId: String,
     ): BackendSessionGroupPage {
         ensureAdmission()
-        val page = sessions.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
+        val page = sessions.listSessionsInGroup(cwd, includeArchived, limit)
         return BackendSessionGroupPage(
             entries = page.entries,
             hiddenCount = page.hiddenCount,
-            environmentId = environmentId,
         )
     }
 
@@ -324,6 +330,15 @@ internal class PostgresBackendPersistence(
     override suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? {
         ensureAdmission()
         return readCloudAgentFrontier(database, dispatcher, agentId)
+    }
+
+    override suspend fun readAgentControlStorage(agentId: AgentId): KodexAgentStorage? {
+        ensureAdmission()
+        return try {
+            PostgresAgentStorage.open(database, agentId, dispatcher, requireAccess = ::ensureAdmission)
+        } catch (_: NoSuchElementException) {
+            null
+        }
     }
 
     override suspend fun validateEnvironmentDirectory(

@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.faketest.FakeDaemonId
 import io.github.stream29.kodex.app.faketest.withFakeBackendServices
@@ -40,12 +41,14 @@ val cliAgentTargetingTest by testSuite(compartment = { TestCompartment.RealTime 
             ) { backend ->
                 suspend fun newSession() = assertIs<SessionSpawnResult.Created>(
                     backend.global.spawnSession(
-                        SessionSpawnRequest("", workingDirectory = root.toString(), environmentId = FakeDaemonId),
+                        SessionSpawnRequest(cwd = AgentCwd(FakeDaemonId, root.toString())),
                     ),
                 )
                 val parent = newSession()
                 val child = assertIs<SubagentSpawnResult.Created>(backend.runtime.spawnSubagent(SubagentSpawnRequest(
-                    SessionSpawnSource(parent.rootAgentId, parent.invocationId), "initial child task", "Target fixture",
+                    source = SessionSpawnSource(parent.rootAgentId, parent.invocationId),
+                    name = "Target fixture",
+                    message = "initial child task",
                 )))
                 val unrelated = newSession()
                 assertNotEquals(unrelated.rootAgentId, child.agentId)

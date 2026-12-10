@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -243,7 +245,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     }
     test("Session editor uses real CAS and becomes unavailable after its binding closes") {
         frontend {
-            val view = views.open(services.global.createSession(home.toString()))
+            val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val source = RpcSessionSettingsSource(view, this)
             try {
                 val expected = assertIs<SessionSettingsDataState.Available>(source.state.value).snapshot
@@ -270,7 +272,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 }
             }
         }) {
-            val view = views.open(services.global.createSession(home.toString()))
+            val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val source = RpcSessionSettingsSource(view, this)
             val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList())), this)
             val initial = assertIs<SessionSettingsState.Available>(vm.state.value).snapshot
@@ -290,12 +292,12 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             try {
                 val initial = vm.state.value
                 vm.updateModel(initial.revision, OpenAiModelId("another-model"))
-                vm.state.first { it.settings.model == OpenAiModelId("another-model") }
+                vm.state.first { (it.settings.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("another-model") }
                 vm.updateModel(initial.revision, OpenAiModelId("stale"))
-                assertEquals(OpenAiModelId("another-model"), services.global.getSettings().newSession.model)
+                assertEquals(OpenAiModelId("another-model"), (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model)
                 vm.close()
                 vm.updateModel(vm.state.value.revision, OpenAiModelId("closed"))
-                assertEquals(OpenAiModelId("another-model"), services.global.getSettings().newSession.model)
+                assertEquals(OpenAiModelId("another-model"), (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model)
             } finally { vm.close(); global.close(); global.join() }
         }
     }
@@ -420,8 +422,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 entered.await()
                 page.close()
                 proceed.complete(Unit)
-                global.settings.first { it.newSession.model == OpenAiModelId("after-close") }
-                assertEquals(OpenAiModelId("after-close"), services.global.getSettings().newSession.model)
+                global.settings.first { (it.newSession.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("after-close") }
+                assertEquals(OpenAiModelId("after-close"), (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model)
             } finally { proceed.complete(Unit); page.close(); global.close(); global.join() }
         }
     }
@@ -617,10 +619,10 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val global = RpcGlobalSettings.open(services.global, this, 80)
             val page = RpcNewSessionSettings(global, this)
             try {
-                val originalModel = services.global.getSettings().newSession.model
+                val originalModel = (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model
                 page.updateModel(page.state.value.revision, OpenAiModelId("failed-default"))
                 global.operationFailure.first { it }
-                assertEquals(originalModel, services.global.getSettings().newSession.model)
+                assertEquals(originalModel, (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model)
                 global.dismissOperationFailure()
                 assertFalse(global.operationFailure.value)
             } finally { page.close(); global.close(); global.join() }
@@ -628,7 +630,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     }
     test("settings snapshot revisions ignore backend-only fields while CAS preserves them") {
         frontend {
-            val view = views.open(services.global.createSession(home.toString()))
+            val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val source = RpcSessionSettingsSource(view, this)
             try {
                 val before = assertIs<SessionSettingsDataState.Available>(source.state.value).snapshot
@@ -645,12 +647,12 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         frontend {
             val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
-                draft.editDefaults({ it.model }, { it.copy(model = OpenAiModelId("shared")) })
-                global.settings.first { it.newSession.model == OpenAiModelId("shared") }
+                draft.editResponses({ it.model }, { it.copy(model = OpenAiModelId("shared")) })
+                global.settings.first { (it.newSession.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("shared") }
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
                 val view = assertNotNull(draft.submit(draft.composer.update("first"), views::open))
                 assertEquals("Session ${view.rootAgentId}", view.current().settings.value.name)
-                assertEquals(OpenAiModelId("shared"), (view.current().settings.value.runner as AgentRunnerSettings.Responses).model)
+                assertEquals(OpenAiModelId("shared"), (view.current().settings.value.runner as AgentRunnerSettings.Responses).providerConfig.model)
                 val source = RpcSessionSettingsSource(view, this)
                 try {
                     val expected = assertIs<SessionSettingsDataState.Available>(source.state.value).snapshot

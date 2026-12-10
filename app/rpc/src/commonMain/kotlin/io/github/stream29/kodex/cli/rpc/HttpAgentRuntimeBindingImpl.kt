@@ -8,6 +8,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -18,7 +20,7 @@ import io.github.stream29.kodex.rpc.client.http.httpCachedAgentStorage
 import io.github.stream29.kodex.rpc.client.rpcStateIn
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
@@ -39,6 +41,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -57,7 +60,7 @@ public actual suspend fun CoroutineScope.bindHttpAgentRuntimeWithPreview(
 internal class HttpSessionBootstrap(
     val binding: HttpAgentRuntimeBinding,
     val core: BuiltInSessionCore,
-    val workspace: AgentWorkspaceSnapshot,
+    val workspace: AgentCwd,
     val pendingAskUser: StateFlow<AskUserEntry?>,
     val settings: StateFlow<KodexAgentSettings>,
     val tokenCount: StateFlow<LlmRequestMeta?>,
@@ -115,7 +118,7 @@ internal suspend fun CoroutineScope.bindHttpSessionBootstrap(
                 agentId = agentId,
                 storage = initial.storage,
                 running = core.running,
-                pendingSteer = core.pendingSteer,
+                controls = core.controls,
                 previewState = initial.output,
                 owner = job,
                 runtime = runtime,
@@ -172,8 +175,11 @@ private suspend fun CoroutineScope.bindHttpRuntimeInternal(
             val runningDeferred = async {
                 binding.rpcStateIn({ runtime.getRunningTurn(agentId) }, { runtime.getRunningTurnFlow(agentId).required() })
             }
-            val pendingDeferred = async {
-                binding.rpcStateIn({ runtime.getPendingSteer(agentId) }, { runtime.getPendingSteerFlow(agentId).required() })
+            val controlsDeferred = async {
+                binding.rpcStateIn(
+                    { runtime.observeControls(agentId).first() },
+                    { runtime.observeControls(agentId).required() },
+                )
             }
             val previewDeferred = if (withPreview) {
                 async {
@@ -187,7 +193,7 @@ private suspend fun CoroutineScope.bindHttpRuntimeInternal(
                 agentId,
                 historyDeferred.await(),
                 runningDeferred.await(),
-                pendingDeferred.await(),
+                controlsDeferred.await(),
                 previewDeferred?.await(),
                 job,
                 runtime,
@@ -206,6 +212,9 @@ private suspend fun CoroutineScope.bindHttpRuntimeInternal(
     }
 }
 
+private fun ControlQueueSnapshot.pendingSteerProjection() =
+    commands.filterIsInstance<TurnControl.Steer>().flatMap(TurnControl.Steer::events)
+
 private fun <T> Flow<T>.required(): Flow<T> = onCompletion { cause ->
     if (cause == null) error("Required Agent observation ended")
 }
@@ -214,12 +223,15 @@ private class HttpBoundAgent(
     override val agentId: AgentId,
     override val storage: ObservableKodexAgentStorage,
     override val running: StateFlow<Boolean>,
-    override val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
+    override val controls: StateFlow<ControlQueueSnapshot>,
     override val previewState: HttpOutput?,
     private val owner: Job,
     private val runtime: AgentBusiness,
     private val onOwnerInvalid: (Throwable) -> Unit,
 ) : HttpAgentRuntimeBinding {
+    override val pendingSteer: StateFlow<List<AgentCommit.Steerable>> =
+        controls.projectState(ControlQueueSnapshot::pendingSteerProjection)
+
     override fun close() {
         previewState?.close()
         owner.cancel()

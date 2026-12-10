@@ -1,10 +1,14 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
 package io.github.stream29.kodex.agenteventbus
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrar
-import io.github.stream29.kodex.agentruntime.contract.AcpAwaitRegistrarContext
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
@@ -15,7 +19,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -29,6 +32,8 @@ import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
@@ -54,12 +59,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -98,7 +105,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             )
             try {
                 val bus = AgentEventBus(repository)
-                val id = repository.create()
+                val id = repository.createTestAgent()
                 val session = repository.open(id).also { it.initialize() }
                 bus.submitUserMessage(session, listOf(ContentItem.InputText("Wait for either worker.")))
                 withTimeout(5.seconds) {
@@ -126,26 +133,27 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
-    test("An explicit ACP turn mismatch satisfies the wait without registering the newer turn") {
+    test("An Agent already stopped at a newer cache nonce satisfies the wait without subscribing") {
         coroutineScope {
-            val registrar = object : AcpAwaitRegistrar {
-                override suspend fun state(sessionId: Int): AcpAwaitRegistrar.State {
-                    assertEquals(5, sessionId)
-                    return AcpAwaitRegistrar.State.Running("replacement-turn")
+            val observer = object : AwaitLifecycleObserver {
+                override suspend fun agent(id: AgentId): AwaitLifecycleObserver.Agent {
+                    assertEquals(AgentId(5), id)
+                    return AwaitLifecycleObserver.Agent(running = false, cacheNonce = 8)
                 }
 
-                override suspend fun registerOrCheckReady(sessionId: Int, turnId: String, agentId: AgentId): Boolean =
-                    error("A wait for the previous turn must not register the replacement.")
+                override suspend fun terminal(id: EnvironmentTerminalRef) = error("No terminal was requested")
+                override fun observeAgent(id: AgentId) = error("Already satisfied")
+                override fun observeTerminal(id: EnvironmentTerminalRef) = error("No terminal was requested")
             }
-            val scope = CoroutineScope(coroutineContext + SupervisorJob() + AcpAwaitRegistrarContext(registrar))
+            val scope = CoroutineScope(coroutineContext + SupervisorJob() + AwaitLifecycleObserverContext(observer))
             val repository = scope.InMemoryKodexSessionRepository(
                 testKodexAgentDependencies(awaitOnce(
-                    """{"name":"Wait for the original turn","events":[{"type":"acp_session_stopped","acp_session_id":5,"expected_turn_id":"original-turn"}]}""",
+                    """{"name":"Wait for the Agent","events":[{"type":"agent_stopped","agent_id":5,"expected_cache_nonce":7}]}""",
                 )),
             )
             try {
                 val bus = AgentEventBus(repository)
-                val session = repository.open(repository.create()).also { it.initialize() }
+                val session = repository.open(repository.createTestAgent()).also { it.initialize() }
                 bus.submitUserMessage(session, listOf(ContentItem.InputText("Wait.")))
                 withTimeout(5.seconds) {
                     session.runtime.runningTurn.value?.join()
@@ -153,7 +161,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                     session.runtime.runningTurn.first { it == null }
                 }
                 assertEquals(
-                    listOf(AwaitEventTrigger.AcpSessionStopped(5, "original-turn")),
+                    listOf(AwaitEventTrigger.AgentStopped(5, 8)),
                     session.awaitResult().value.triggered,
                 )
             } finally {
@@ -170,7 +178,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             )
             try {
                 val bus = AgentEventBus(repository)
-                val agentId = repository.create()
+                val agentId = repository.createTestAgent()
                 val session = repository.open(agentId).also { it.initialize() }
                 val entry = session.runtime.createAskUser(
                     RequestUserInputArgs(
@@ -184,18 +192,23 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
 
                 bus.submitUserMessage(AgentId(9999), emptyList())
                 bus.submitUserMessage(session, directContent)
+                runCurrent()
                 session.runtime.runningTurn.value?.join()
                 bus.recordSubagentCreation(session, creation)
                 bus.submitUserMessage(agentId, content)
+                runCurrent()
                 session.runtime.runningTurn.value?.join()
                 assertFailsWith<AskUserEntryNotFound> { bus.submitAskUserAnswer(agentId, AskId(99), response) }
                 bus.submitAskUserAnswer(agentId, entry.askId, response)
+                runCurrent()
                 assertEquals(response, session.storage.getAskUsersAt(session.storage.latestIndex()).single().answer?.response)
                 session.runtime.runningTurn.value?.join()
                 assertFailsWith<AskUserAlreadyAnswered> { bus.submitAskUserAnswer(agentId, entry.askId, response) }
                 bus.submitScheduleTrigger(agentId, Long.MAX_VALUE, "nightly")
+                runCurrent()
                 session.runtime.runningTurn.value?.join()
                 bus.submitSubagentCompletion(agentId, creation.childAgentId)
+                runCurrent()
                 session.runtime.runningTurn.value?.join()
 
                 val history = session.storage.getCommitsIn(
@@ -213,7 +226,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
-    test("an ACP stop reopens a parked local Agent, completes its await and persists the steer") {
+    test("a schedule trigger reopens a parked local Agent, completes its await and persists the steer") {
         runTest {
             var requests = 0
             val client = mockOpenAiClient {
@@ -224,8 +237,8 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                                 0,
                                 ResponseItem.FunctionCall(
                                     name = AwaitEventTools.Name,
-                                    callId = "acp-await",
-                                    arguments = """{"name":"Wait for ACP","events":[{"type":"acp_session_stopped","acp_session_id":5}]}""",
+                                    callId = "schedule-await",
+                                    arguments = """{"name":"Wait for schedule","events":[{"type":"schedule_triggered"}]}""",
                                 ),
                             ),
                             ResponsesStreamEvent.Completed(Response(id = "parked", endTurn = false)),
@@ -241,25 +254,27 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             )
             try {
                 val bus = AgentEventBus(repository)
-                val agentId = repository.create()
+                val agentId = repository.createTestAgent()
                 val session = repository.open(agentId).also { it.initialize() }
-                bus.submitUserMessage(session, listOf(ContentItem.InputText("Watch ACP session.")))
+                bus.submitUserMessage(session, listOf(ContentItem.InputText("Watch for a schedule trigger.")))
+                runCurrent()
                 session.runtime.runningTurn.value?.join()
                 assertIs<KodexAgentStateValue.ToolPending>(session.runtime.state.value)
                 repository.closeSession(agentId)
 
-                val stop = StableAcpSessionStoppedEvent(5, "turn-1", "end_turn", timestamp = Instant.fromEpochSeconds(1234))
-                bus.submitAcpSessionStopped(agentId, stop)
+                val trigger = StableScheduleEvent(2L, "Wake the Agent")
+                bus.submitScheduleTrigger(agentId, 2L, "Wake the Agent")
+                runCurrent()
                 val reopened = assertNotNull(repository.openSessions.value[agentId])
                 reopened.runtime.runningTurn.value?.join()
                 assertEquals(KodexAgentStateValue.AssistantMessage, reopened.runtime.state.value)
                 val records = reopened.storage.getCommitsIn(
                     0..reopened.storage.latestIndex(),
-                    setOf(AgentCommitType.ToolAwaitEvent, AgentCommitType.EventAcpSessionStopped),
+                    setOf(AgentCommitType.ToolAwaitEvent, AgentCommitType.EventSchedule),
                 ).map { it.commit }
                 assertEquals(2, records.size)
                 assertIs<StableAwaitEventResult.Output>(assertIs<StableAwait>(records[0]).result)
-                assertEquals(stop, records[1])
+                assertEquals(trigger, records[1])
             } finally {
                 repository.cancelAndJoin()
             }
@@ -275,7 +290,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 timeSource = testScheduler.timeSource,
             )
             try {
-                val agentId = repository.create()
+                val agentId = repository.createTestAgent()
                 val session = repository.open(agentId).also { it.initialize() }
                 val askEntry = session.runtime.createAskUser(
                     RequestUserInputArgs(
@@ -294,11 +309,9 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
 
                 val userContent = listOf(ContentItem.InputText("distributed steer"))
                 val askResponse = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
-                val acpStop = StableAcpSessionStoppedEvent(5, "turn-1", "end_turn", timestamp = Instant.fromEpochSeconds(1234))
                 bus.submitUserMessage(agentId, userContent)
                 bus.submitScheduleTrigger(agentId, 7L, "cron-fire")
                 bus.submitSubagentCompletion(agentId, AgentId(55))
-                bus.submitAcpSessionStopped(agentId, acpStop)
 
                 assertFailsWith<IllegalArgumentException> {
                     bus.submitUserMessage(AgentId(9999), userContent)
@@ -308,18 +321,101 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
 
                 val pending = turnStore.listPendingSteers(agentId)
                 assertEquals(
-                    listOf(StableUserMessage(userContent), StableScheduleEvent(7L, "cron-fire"), StableSubagentCompletedEvent(AgentId(55)), acpStop),
+                    listOf(StableUserMessage(userContent), StableScheduleEvent(7L, "cron-fire"), StableSubagentCompletedEvent(AgentId(55))),
                     pending,
                 )
-                assertEquals(List(4) { agentId }, wakeups)
+                assertEquals(List(3) { agentId }, wakeups)
 
                 // submitAskUserAnswer routes through single-Agent admission, enqueues StableAskUserEvent, and commits AskUserSnapshot.
                 bus.submitAskUserAnswer(agentId, askEntry.askId, askResponse)
                 assertTrue(agentId in repository.openSessions.value)
-                assertTrue(wakeups.size >= 5)
+                assertTrue(wakeups.size >= 4)
             } finally {
                 repository.cancelAndJoin()
                 turnStore.close()
+            }
+        }
+    }
+
+    test("explicit Stop preserves queued user inputs for both Responses and ACP without reading settings") {
+        runTest {
+            InMemoryTurnStore().use { turnStore ->
+                val repository = InMemoryKodexSessionRepository(
+                    testKodexAgentDependencies(turnStore = turnStore),
+                    timeSource = testScheduler.timeSource,
+                )
+                try {
+                    val submission = AgentControlSubmission(repository, turnStore, readStorage = {
+                        error("Stop must not read runner settings or open storage")
+                    })
+                    val runners = listOf(
+                        EventBusTestSettings.runner,
+                        AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-acp"), externalSessionId = "external"),
+                    )
+                    for ((index, runner) in runners.withIndex()) {
+                        val id = AgentId(100 + index)
+                        repository.seedAgent(id, initialSettings = EventBusTestSettings.copy(runner = runner))
+                        val first = TurnControl.Steer(
+                            "first", 0L, listOf(StableUserMessage(listOf(ContentItem.InputText("queued")))),
+                        )
+                        val next = first.copy(commandId = "next")
+                        val lease = turnStore.startTurn(id, "running").leaseId
+                        turnStore.enqueueControl(id, first)
+
+                        assertEquals(StopResult.Requested, submission.stop(id, lease))
+                        assertNull(turnStore.peekStoppedInput(id, lease))
+                        turnStore.enqueueControl(id, next)
+                        assertEquals(StopResult.AlreadyRequested, submission.stop(id))
+                        assertEquals(listOf(first, next), turnStore.listControls(id).map { it.control })
+                    }
+                } finally {
+                    repository.cancelAndJoin()
+                }
+            }
+        }
+    }
+
+    test("completed children ignore background event steers, including completion during the frontier read") {
+        runTest {
+            var nowMs = 1_000L
+            val wakeups = mutableListOf<AgentId>()
+            InMemoryTurnStore(claimTtlMs = 500L, nowMs = { nowMs }, onWakeup = { wakeups += it }).use { store ->
+                val repository = InMemoryKodexSessionRepository(
+                    testKodexAgentDependencies(turnStore = store),
+                    timeSource = testScheduler.timeSource,
+                )
+                try {
+                    val parent = repository.createTestAgent()
+                    val child = AgentId(100)
+                    repository.seedAgent(child, rootAgentId = parent, parentAgentId = parent)
+                    assertEquals(parent, repository.markChildCompleted(child))
+                    for (distributedStore in listOf(null, store)) {
+                        val bus = AgentEventBus(
+                            repository,
+                            turnStore = distributedStore,
+                            readTargetEpoch = { error("Completed child has no event frontier to read") },
+                            readControlStorage = { error("Completed child has no event receipts to read") },
+                        )
+                        bus.submitSubagentCompletion(child, AgentId(101))
+                        bus.submitScheduleTrigger(child, 7L, "late trigger")
+                    }
+                    val racingChild = AgentId(102)
+                    repository.seedAgent(racingChild, rootAgentId = parent, parentAgentId = parent)
+                    val racingBus = AgentEventBus(repository, turnStore = store, readTargetEpoch = {
+                        assertEquals(parent, repository.markChildCompleted(it))
+                        0L
+                    })
+                    racingBus.submitScheduleTrigger(racingChild, 8L, "completed while reading frontier")
+                    runCurrent()
+                    assertTrue(repository.openSessions.value.isEmpty())
+                    assertTrue(store.listControls(child).isEmpty())
+                    assertTrue(store.listControls(racingChild).isEmpty())
+                    assertTrue(wakeups.isEmpty())
+                    nowMs += 1_000L
+                    assertTrue(store.claimExpiredWatchdog().isEmpty())
+                } finally {
+                    repository.cancelAndJoin()
+                }
             }
         }
     }
@@ -362,9 +458,10 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             )
             try {
                 val bus = AgentEventBus(repository)
-                val agentId = repository.create()
+                val agentId = repository.createTestAgent()
                 val session = repository.open(agentId).also { it.initialize() }
                 bus.submitUserMessage(session, listOf(ContentItem.InputText("park")))
+                runCurrent()
                 session.runtime.runningTurn.value?.join()
                 val expected = repository.pendingAwaitDeadlines.value.getValue(agentId)
                 repository.closeSession(agentId)
@@ -404,8 +501,16 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
 }
 
 private suspend fun KodexAgentSession.initialize() {
-    runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
+    runtime.modify { it.initialize(EventBusTestSettings) }
 }
+
+internal val EventBusTestSettings = KodexAgentSettings(
+    cwd = AgentCwd("test-env", "/test"),
+    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
+)
+
+internal suspend fun InMemoryKodexSessionRepository.createTestAgent() =
+    create(EventBusTestSettings.cwd, EventBusTestSettings.runner.providerConfig)
 
 private suspend fun KodexAgentSession.awaitResult(): StableAwaitEventResult.Output {
     val entry = storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.ToolAwaitEvent)).single()

@@ -11,6 +11,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
@@ -72,8 +74,8 @@ import kotlin.test.assertTrue
 
 private fun settings(name: String = ""): KodexAgentSettings =
     KodexAgentSettings(
-        environmentId = TestDaemonId,
-        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+        cwd = AgentCwd(TestDaemonId, "."),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
         name = name,
     )
 
@@ -85,7 +87,7 @@ private fun userMessage(): StableUserMessage =
 private suspend fun KodexSessionRepository.createInitialized(
     settings: KodexAgentSettings,
 ): AgentId {
-    val rootAgentId = create()
+    val rootAgentId = create(settings.cwd, settings.runner.providerConfig)
     open(rootAgentId).runtime.modify { storage ->
         storage.initialize(settings.copy(name = settings.name.ifEmpty { "Session $rootAgentId" }))
     }
@@ -168,7 +170,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             }
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
             try {
-                val index = repository.create()
+                val index = repository.createFixture()
                 val unopened = repository.listEntries().single()
                 assertFalse(unopened.isActive)
                 assertFalse(unopened.running)
@@ -219,7 +221,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
 
         test("creates an uninitialized root storage") {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-            val index = repository.create()
+            val index = repository.createFixture()
             val session = repository.open(index)
 
             assertEquals(index, session.storage.agentId)
@@ -299,7 +301,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             )
 
             repository.delete(sourceIndex)
-            val createdAfterDelete = repository.create()
+            val createdAfterDelete = repository.createFixture()
             assertEquals(AgentId(2), createdAfterDelete)
             assertEquals(
                 false,
@@ -501,3 +503,5 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
         }
     }
 }
+private suspend fun InMemoryKodexSessionRepository.createFixture() =
+    create(AgentCwd(TestDaemonId, "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))

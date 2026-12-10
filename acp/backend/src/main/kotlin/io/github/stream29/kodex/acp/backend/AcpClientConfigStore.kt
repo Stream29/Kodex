@@ -120,16 +120,20 @@ public class PostgresAcpClientConfigStore(
             val prevAutoCommit = conn.autoCommit
             conn.autoCommit = false
             try {
-                // Application-level active reference check: sessions.client_config_id intentionally
-                // omits a hard PG FK so historical Revert/Fork never fails with 23503.
+                // Check the live binding without enforcing a hard FK on historical Revert/Fork.
                 val hasActiveReference = conn.prepareStatement(
-                    "SELECT 1 FROM sessions WHERE client_config_id = ? AND NOT archived LIMIT 1",
+                    """
+                    SELECT 1 FROM agents a JOIN sessions s ON s.root_agent_id = a.root_agent_id
+                    WHERE a.provider_config->>'type' = 'acp' AND a.provider_config->>'clientConfigId' = ?
+                      AND NOT s.archived AND NOT a.completed
+                    LIMIT 1
+                    """.trimIndent(),
                 ).use { ps ->
                     ps.setString(1, id)
                     ps.executeQuery().use { it.next() }
                 }
                 if (hasActiveReference) {
-                    throw AcpClientConfigConflict("The ACP client configuration is still referenced by active sessions.")
+                    throw AcpClientConfigConflict("The ACP client configuration is still referenced by an active Agent.")
                 }
                 val deleted = conn.prepareStatement("DELETE FROM acp_client_configs WHERE config_id = ?").use { ps ->
                     ps.setString(1, id)

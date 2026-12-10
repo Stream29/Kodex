@@ -108,7 +108,7 @@ private val submitPath = "/api/agents/${FixtureAgent.value}/messages"
 private val validatePath = "/api/directories/validate"
 private val listPath = "/api/directories/list"
 private val sqlPath = "/api/agent-sql/query"
-private val modelsPath = "/api/providers/catalogs/changes"
+private val modelsPath = GlobalBusinessRoutes.getProviderCatalogsFlow.pathTemplate
 private val stateSerializer = AgentBusinessRoutes.getStateFlow.responseSerializer
 private fun textPath(offset: UInt = 0u, nonce: Long = FixtureNonce): String =
     "/api/agents/${FixtureAgent.value}/outputs/$nonce/parts/${FixtureTextKey.value}?offset=$offset"
@@ -180,7 +180,7 @@ val frontendHttpFoundationTest by testSuite(
                     commandNonce = newNonce()).status.value)
                 assertEquals("explicit", f.boundInvocation.get())
                 val source = SessionSpawnSource(AgentId(38), "cross-agent")
-                val spawn = SubagentSpawnRequest(source, "fixture message", "child")
+                val spawn = SubagentSpawnRequest(source, "child", "fixture message")
                 val spawnPath = "/api/subagents/spawn"
                 f.boundInvocation.set(null)
                 assertEquals(200, f.http(client, spawnPath, HttpMethod.Post, bearer = cli, json = body(SubagentSpawnRequest.serializer(), spawn),
@@ -498,10 +498,11 @@ val frontendHttpFoundationTest by testSuite(
                             createPostgresBackendPersistence(owner, f.database, deps, admission).also { persistence = it }
                         },
                     ) { services ->
-                        val rootId = services.sessionRepository.create("schedule-fixture")
-                        val recurringRootId = services.sessionRepository.create("schedule-fixture")
+                        val settings = cloudResponsesSettings("schedule-fixture", "/fixture/work")
+                        val rootId = services.sessionRepository.create(settings.cwd, settings.runner.providerConfig)
+                        val recurringRootId = services.sessionRepository.create(settings.cwd, settings.runner.providerConfig)
                         f.database.transaction {
-                            exec("UPDATE sessions SET name = 'Test session', cwd = '/fixture/work' WHERE root_agent_id = ${rootId.value}")
+                            exec("UPDATE sessions SET name = 'Test session' WHERE root_agent_id = ${rootId.value}")
                         }
                         withCloudBackendServer(
                             config = CloudBackendServerConfig(
@@ -1005,8 +1006,10 @@ private fun newNonce(millis: Long = System.currentTimeMillis()) = "$millis.${UUI
 
 private fun FrontendHttpFixture.seedScheduleSessions() {
     database.transaction {
-        exec("INSERT INTO agents (agent_id, root_agent_id) VALUES (37, 37), (38, 38)")
-        exec("INSERT INTO sessions (runner_kind, root_agent_id, environment_id) VALUES ('responses', 37, 'fixture'), ('responses', 38, 'fixture')")
+        val config = """'{"type":"responses","providerId":"test-provider","model":"test-model"}'::jsonb"""
+        exec("INSERT INTO agents (agent_id, root_agent_id, cwd_environment, cwd_path, provider_config) " +
+            "VALUES (37, 37, 'fixture', '/work', $config), (38, 38, 'fixture', '/work', $config)")
+        exec("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (37, 'fixture', '/work'), (38, 'fixture', '/work')")
     }
 }
 private const val nonEmptySubmit = """{"content":[{"type":"input_text","text":"isolated"}]}"""

@@ -130,7 +130,9 @@ val kodexAgentStateImplTest by testSuite {
                             }
                         },
                     )
-                    agent.updateSettings(settings().withResponses { copy(reasoning = Reasoning(effort), promptCacheKey = override) })
+                    agent.updateSettings(settings().withResponses {
+                        copy(providerConfig = providerConfig.copy(reasoningEffort = effort), promptCacheKey = override)
+                    })
                     agent.appendUserMessage(userMessage("Request controls.").content)
                     assertEquals(RequestFinish.Retryable, agent.requestResponseApi())
                     assertEquals(RequestFinish.Continue, agent.requestResponseApi())
@@ -1183,10 +1185,10 @@ val kodexAgentStateImplTest by testSuite {
             }
             requestStarted.await()
 
-            val settingsAt = agent.updateSettings(settings().withResponses { copy(model = updatedModel) })
+            val settingsAt = agent.updateSettings(settings().withResponses { copy(providerConfig = providerConfig.copy(model = updatedModel)) })
 
             assertEquals(2, settingsAt)
-            assertEquals(updatedModel, storage.getSettingsAt(settingsAt).responsesRunner.model)
+            assertEquals(updatedModel, storage.getSettingsAt(settingsAt).responsesRunner.providerConfig.model)
             assertIs<KodexAgentStateValue.RequestResponse>(agent.state.value)
             assertFalse(first.isCompleted)
 

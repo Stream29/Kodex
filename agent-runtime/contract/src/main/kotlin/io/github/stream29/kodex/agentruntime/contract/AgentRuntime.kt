@@ -1,10 +1,20 @@
 package io.github.stream29.kodex.agentruntime.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstate.contract.ReconfigureExecutionResult
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -71,6 +81,17 @@ public sealed interface AgentStopEvent {
  * by this runtime's terminal tools.
  */
 public interface AgentRuntime : KodexAgentState {
+    /** Provider selection and residency belong to this runtime, not to the control caller. */
+    public val llmProviders: AgentLlmProviderRegistry
+        get() = AgentLlmProviderRegistry.Empty
+
+    /** Resolves the target and switches at the safe point already owned by the caller. */
+    public suspend fun switchLlm(request: SwitchLlmRequest): SwitchLlmResult {
+        val target = llmProviders.resolve(request.cwd, request.providerConfig)
+            ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable)
+        return switchLlm(request, target.switchCodec)
+    }
+
     /**
      * Runs one outer turn through the composed runtime layers.
      *
@@ -99,6 +120,22 @@ public interface AgentRuntime : KodexAgentState {
      * any failed pending-tool cleanup remains available as a suppressed exception.
      */
     public suspend fun resume()
+
+    /** Claims the execution lease and handles queued control work without implying Resume. */
+    public suspend fun drainControls(): Unit = resume()
+
+    /** Installs the host's configuration validation and handoff executor. Called before queue execution. */
+    public fun configureControlExecutor(executor: suspend (TurnControl.ReconfigureExecution) -> ControlResult) {}
+
+    /** Commits a validated configuration while the control loop already owns the execution lease. */
+    public suspend fun applyExecutionConfiguration(
+        targetCwd: AgentCwd,
+        targetRunner: AgentRunnerSettings,
+        advanceWindow: Boolean,
+        checkpoint: CompactionCheckpoint?,
+    ): ReconfigureExecutionResult = reconfigureExecution(
+        storage.currentFrontier().epoch, targetCwd.environmentId, targetCwd.path, targetRunner, advanceWindow, checkpoint,
+    )
 
     /**
      * Same turn execution as [resume], signalling this invocation's admission before sampling.
@@ -180,11 +217,8 @@ public interface AgentRuntime : KodexAgentState {
 
     /** Updates an ACP session config option and persists the override into settings. */
     public suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption> {
-        error("ACP turn driver is not configured for this runtime.")
+        error("ACP provider is not configured for this runtime.")
     }
-
-    /** Requests a handoff summary from the active ACP driver, if any, without committing. */
-    public suspend fun produceAcpHandoffSummary(snapshotIndex: Int): String? = null
 
     /** Releases any resident ACP bridge attached to this runtime. */
     public suspend fun closeAcpBridge() {}

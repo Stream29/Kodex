@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
@@ -34,7 +35,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
@@ -86,10 +87,10 @@ internal interface SessionBindingActions {
     fun getAcpConfigOptionsFlow(): Flow<List<AcpConfigOption>>
     suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption>
     val supportsWorkspaceApi: Boolean get() = false
-    suspend fun getWorkspace(): AgentWorkspaceSnapshot = error("Workspace read is unavailable.")
+    suspend fun getWorkspace(): AgentCwd = error("Workspace read is unavailable.")
     suspend fun compareAndSetWorkspace(
-        expect: AgentWorkspaceSnapshot,
-        update: AgentWorkspaceSnapshot,
+        expect: AgentCwd,
+        update: AgentCwd,
     ): AgentWorkspaceUpdateResult = error("Workspace update is unavailable.")
 }
 
@@ -104,10 +105,11 @@ public actual class RpcSessionBinding private constructor(
     internal val environmentTerminalsLoadState: StateFlow<AgentShellSessionsLoadState>,
     public actual val settings: SuspendMutableStateFlow<KodexAgentSettings>,
     public actual val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
+    internal val controls: StateFlow<ControlQueueSnapshot>,
     internal val pendingAskUser: StateFlow<AskUserEntry?>,
     public actual val tokenCount: StateFlow<LlmRequestMeta?>,
     public actual val latestResponseTpsSample: StateFlow<ResponseTpsSample?>,
-    internal val initialWorkspace: AgentWorkspaceSnapshot?,
+    internal val initialWorkspace: AgentCwd?,
     bindingScope: CoroutineScope,
     private val owner: Job,
     private val actions: SessionBindingActions,
@@ -183,10 +185,10 @@ public actual class RpcSessionBinding private constructor(
     public actual suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId =
         command { actions.forkHistory(untilExclusive, selectedCacheNonce) }
     internal val hasWorkspaceApi: Boolean get() = actions.supportsWorkspaceApi
-    internal suspend fun getWorkspace(): AgentWorkspaceSnapshot = command(requiresCore = false) { actions.getWorkspace() }
+    internal suspend fun getWorkspace(): AgentCwd = command(requiresCore = false) { actions.getWorkspace() }
     internal suspend fun compareAndSetWorkspace(
-        expect: AgentWorkspaceSnapshot,
-        update: AgentWorkspaceSnapshot,
+        expect: AgentCwd,
+        update: AgentCwd,
     ): AgentWorkspaceUpdateResult = command(requiresCore = false) { actions.compareAndSetWorkspace(expect, update) }
     public actual suspend fun readCreatedAt(): Instant? =
         storage.getCommitAtOrBefore(0)?.createdAt?.takeIf { it != Instant.DISTANT_PAST }
@@ -244,10 +246,10 @@ public actual class RpcSessionBinding private constructor(
                 override suspend fun setAcpConfigOption(configId: String, value: String) =
                     httpBinding.setAcpConfigOption(configId, value)
                 override val supportsWorkspaceApi: Boolean get() = true
-                override suspend fun getWorkspace(): AgentWorkspaceSnapshot = runtime.getWorkspace(agentId)
+                override suspend fun getWorkspace(): AgentCwd = runtime.getWorkspace(agentId)
                 override suspend fun compareAndSetWorkspace(
-                    expect: AgentWorkspaceSnapshot,
-                    update: AgentWorkspaceSnapshot,
+                    expect: AgentCwd,
+                    update: AgentCwd,
                 ): AgentWorkspaceUpdateResult = runtime.compareAndSetWorkspace(agentId, expect, update)
             }
             return RpcSessionBinding(
@@ -263,6 +265,7 @@ public actual class RpcSessionBinding private constructor(
                     runSessionCommand(owner, invalidate, bootstrap.core) { httpBinding.compareAndSetSettings(expect, update) }
                 },
                 pendingSteer = httpBinding.pendingSteer,
+                controls = httpBinding.controls,
                 pendingAskUser = bootstrap.pendingAskUser,
                 tokenCount = bootstrap.tokenCount,
                 latestResponseTpsSample = bootstrap.latestResponseTpsSample,
@@ -379,6 +382,7 @@ public actual class RpcSessionBinding private constructor(
                     runSessionCommand(owner, invalidate) { runtime.compareAndSetSettings(agentId, expect, update) }
                 },
                 pendingSteer = pending,
+                controls = MutableStateFlow(ControlQueueSnapshot(emptyList())),
                 pendingAskUser = pendingAskUser,
                 tokenCount = tokenCount,
                 latestResponseTpsSample = scope.observeLatestResponseTpsSample(storage),

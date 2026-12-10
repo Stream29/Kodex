@@ -87,8 +87,9 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
             override val status: HttpStatusCode = HttpStatusCode.OK
 
             override suspend fun writeTo(channel: ByteWriteChannel) {
+                observation.sseHandshake()
                 var first = true
-                suspend fun write(bytes: ByteArray) {
+                suspend fun write(bytes: ByteArray, businessFrame: Boolean = true) {
                     try {
                         lease.whileValid { channel.writeFrame(bytes, timing.write, lease::ensureActive) }
                     } catch (failure: BusinessSubscriptionStopped) {
@@ -98,19 +99,19 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                     if (first) {
                         first = false
                         lease.firstFrameWritten()
-                        observation.firstFrame()
                     }
+                    if (businessFrame) observation.firstFrame()
                 }
                 try {
                     val initial = pendingFirst
                     pendingFirst = null
                     if (initial != null) initial.use { write(it.bytes) }
-                    else write(keepaliveBytes)
+                    else write(keepaliveBytes, businessFrame = false)
                     while (true) {
                         val next = next(lease, updates, minOf(timing.keepalive, idle))
                         if (next == null) {
                             if (timing.keepalive >= idle) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
-                            write(keepaliveBytes)
+                            write(keepaliveBytes, businessFrame = false)
                         } else if (next.isClosed) {
                             next.exceptionOrNull()?.let { throw it }
                             observation.finish(BusinessOutcome.Eof, 200)

@@ -33,7 +33,7 @@ val sessionTreeCliViewModelTest by testSuite {
             val vm = app.viewModel
             val session = vm.submitTestSession()
             vm.withMountedCatalog { catalog ->
-                val cwd = session.settings.value.cwd
+                val cwd = session.settings.value.cwd.path
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 catalog.setShowArchived(true)
@@ -82,7 +82,7 @@ val sessionTreeCliViewModelTest by testSuite {
             vm.openNewSession()
             val popup = vm.openDeleteSessionPopup(AgentId(92))
             vm.withMountedCatalog { catalog ->
-                val cwd = session.settings.value.cwd
+                val cwd = session.settings.value.cwd.path
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 catalog.open(row.rootAgentId)
@@ -120,9 +120,9 @@ val sessionTreeCliViewModelTest by testSuite {
             Fs.createDirectories(chosenPath)
             val chosen = Fs.resolve(chosenPath).toString()
             popup.viewModel.select(chosen)
-            first.settings.first { it.cwd == chosen }
-            assertEquals(chosen, first.settings.value.cwd)
-            assertEquals(Fs.resolve(home).toString(), second.settings.value.cwd)
+            first.settings.first { it.cwd.path == chosen }
+            assertEquals(chosen, first.settings.value.cwd.path)
+            assertEquals(Fs.resolve(home).toString(), second.settings.value.cwd.path)
             assertTrue(vm.closeTab(second))
             assertSame(popup, vm.popup.value)
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)

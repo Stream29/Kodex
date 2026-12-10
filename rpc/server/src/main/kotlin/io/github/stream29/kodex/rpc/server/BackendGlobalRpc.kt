@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
@@ -178,7 +180,11 @@ internal class BackendGlobalRpc(
 
     override fun getSettingsFlow(): Flow<BackendSettings> = observation { settings.settings }
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
-        inBackend { settings.compareAndSetSettings(expect, update) }
+        inBackend {
+            if (settings.settings.value != expect) return@inBackend false
+            account.providerStore.validateNewSessionProvider(update, persistence.acpClientConfigService)
+            settings.compareAndSetSettings(expect, update)
+        }
 
     override suspend fun getModels(): List<ModelInfo> = observation { settings.models.value }
     override fun getModelsFlow(): Flow<List<ModelInfo>> = observation { settings.models }
@@ -330,9 +336,6 @@ internal class BackendGlobalRpc(
             )
     }
 
-    override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
-        sessions.getSessionEnvironmentId(rootAgentId)
-
     override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
         sessions.getSessionCatalog(includeArchived)
 
@@ -365,15 +368,13 @@ internal class BackendGlobalRpc(
                 latestUpdatedAt = it.latestUpdatedAt,
                 hasRunning = it.hasRunning,
                 hasUnarchived = it.hasUnarchived,
-                environmentId = it.environmentId,
             )
         }
     }
 
     override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> = flow {
         ensureAdmission()
-        val normalizedEnv = environmentId.trim()
-        emitAll(persistence.sessionGroupNonce(cwd, normalizedEnv))
+        emitAll(persistence.sessionGroupNonce(sessionGroupCwd(cwd, environmentId)))
     }
 
     override suspend fun listSessionsInGroup(
@@ -383,29 +384,21 @@ internal class BackendGlobalRpc(
         environmentId: String,
     ): SessionGroupPage {
         ensureAdmission()
-        val normalizedEnv = environmentId.trim()
-        val page = persistence.listSessionsInGroup(cwd, includeArchived, limit, normalizedEnv)
+        val group = sessionGroupCwd(cwd, environmentId)
+        val page = persistence.listSessionsInGroup(group, includeArchived, limit)
         return SessionGroupPage(
-            cwd = cwd,
+            cwd = group,
             entries = page.entries.map { it.toCatalogEntry() },
             hiddenCount = page.hiddenCount,
-            environmentId = normalizedEnv,
         )
     }
 
-    override suspend fun createSession(
-        cwd: String,
-        environmentId: String,
-        providerId: String?,
-        acpClientConfigId: String?,
-        acpConfigOverrides: Map<String, String>,
-    ): AgentId = sessions.createSession(
-        cwd = cwd,
-        environmentId = environmentId,
-        providerId = providerId,
-        acpClientConfigId = acpClientConfigId,
-        acpConfigOverrides = acpConfigOverrides,
-    )
+    private fun sessionGroupCwd(cwd: String?, environmentId: String): AgentCwd {
+        if (cwd.isNullOrBlank() || environmentId.isBlank()) {
+            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Invalid session group query.")
+        }
+        return AgentCwd(environmentId.trim(), cwd)
+    }
 
     override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult =
         sessions.spawnSession(request) { providerId -> account.providerStore.modelsForProvider(providerId) }
@@ -558,7 +551,8 @@ internal fun KodexSessionEntry.toCatalogEntry(): SessionCatalogEntry = SessionCa
     archived = archived,
     running = running,
     isActive = isActive,
-    environmentId = environmentId,
+    cwd = cwd,
+    providerConfig = providerConfig,
 )
 
 /** Enforces the encoded per-image payload budget before exposing MCP tool results. */

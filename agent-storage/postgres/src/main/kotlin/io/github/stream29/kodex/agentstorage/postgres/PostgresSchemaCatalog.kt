@@ -105,7 +105,7 @@ public class PostgresSchemaCatalog(connection: Connection) {
 
     private inline fun requireLayout(ok: Boolean, detail: () -> String) {
         check(ok) {
-            "PostgreSQL schema '$schema' is not current. ${detail()} Apply the one-time unified Sessions migration before starting the backend."
+            "PostgreSQL schema '$schema' is not current. ${detail()} Apply the applicable maintenance migrations before starting the backend."
         }
     }
 }

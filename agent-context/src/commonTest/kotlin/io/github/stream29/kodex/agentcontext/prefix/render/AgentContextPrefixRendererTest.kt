@@ -60,7 +60,7 @@ val agentContextPrefixRendererTest by testSuite {
     test("NoQuestion mode omits kodex ask and instructs autonomous execution") {
         val noQuestionText = renderToolCliInstructions(RequestUserInputMode.NoQuestion)
         assertFalse(renderBuiltInSessionRuntimeInstructions(RequestUserInputMode.NoQuestion).contains("kodex ask"))
-        assertContains(noQuestionText, "For ACP sessions only: `kodex ask create")
+        assertFalse("kodex ask" in noQuestionText)
         assertFalse(noQuestionText.contains("ask_user_answered"))
         assertContains(noQuestionText, "NoQuestion")
         assertContains(noQuestionText, "kodex agent complete [--agent ID]")
@@ -90,23 +90,16 @@ val agentContextPrefixRendererTest by testSuite {
                 .filterIsInstance<ResponseItem.Message>()
                 .single { it.role == MessageRole.Developer }
                 .content.filterIsInstance<ContentItem.InputText>().single().text
-            assertContains(
-                instructions,
-                "`kodex agent spawn --name NAME (--message TEXT | --stdin)`: Delegate a task to a direct child " +
-                    "of the calling Agent in the current Session. Supply a self-contained task.",
-                message = mode.toString(),
-            )
-            assertContains(
-                instructions,
-                "`kodex session spawn [--message TEXT | --stdin]`: Create an independent Session only when " +
-                    "the user requests a separate line of work.",
-                message = mode.toString(),
-            )
-            assertContains(
-                instructions.lineSequence().single { it.startsWith("- `kodex session spawn ") },
-                "If you created a temporary Session, archive it after accepting its result.",
-                message = mode.toString(),
-            )
+            val spawn = instructions.lineSequence().single { it.startsWith("- `kodex agent spawn ") }
+            assertContains(spawn, "`kodex agent spawn --name NAME (--message TEXT | --stdin)`")
+            assertContains(spawn, "The only way to delegate a task to a direct child of the calling Agent in the current Session.")
+            assertContains(spawn, "`--cwd <env_name>:<path>` with an absolute path or `~`")
+            assertContains(spawn, "Omit `--request-user-input-mode` to inherit the parent's mode")
+            assertContains(instructions, "`kodex agent complete [--agent ID]`")
+            val sessionSpawn = instructions.lineSequence().single { it.startsWith("- `kodex session spawn ") }
+            assertContains(sessionSpawn, "Create an independent Session only when the user explicitly requests")
+            assertContains(sessionSpawn, "Never use this command to delegate a subtask.")
+            assertContains(sessionSpawn, "archive it after accepting its result.")
             assertContains(
                 instructions,
                 "`kodex session (rename | archive | unarchive | delete) --agent <root_agent_id>`",
@@ -118,23 +111,26 @@ val agentContextPrefixRendererTest by testSuite {
             )
             assertContains(
                 instructions,
-                "If child creation is unavailable or rejected, report the blocker; do not fall back to `kodex session spawn`.",
+                "If `agent spawn` is unavailable or rejected, report the error or blocker directly. Never fall back to `kodex session spawn`.",
                 message = mode.toString(),
+            )
+            assertContains(
+                instructions,
+                "Never unset or strip `KODEX_AGENT_ID` or `KODEX_INVOCATION_ID` (for example, with `env -u`) to bypass invocation context.",
             )
         }
     }
 
-    test("documents ACP client profiles, session IDs, and event-driven waits in both question modes") {
+    test("documents ACP profiles and waits on unified Agent IDs in both question modes") {
         for (mode in listOf(RequestUserInputMode.AskUser, RequestUserInputMode.NoQuestion)) {
             val instructions = renderToolCliInstructions(mode)
-            assertContains(instructions, "kodex acp (envs | list | spawn | status | read | submit | stop | config | rename | archive | delete | sql)")
-            assertContains(instructions, "kodex acp client list|add|probe|delete")
-            assertContains(instructions, "kodex acp spawn --client <id> --cwd PATH")
+            assertContains(instructions, "kodex acp (envs | client list|add|probe|delete)")
             assertContains(instructions, "client add --default KEY=VALUE")
-            assertFalse("kodex acp spawn --env" in instructions)
-            assertContains(instructions, "`--session ID`")
-            assertContains(instructions, "instead of polling, call `await_event`")
-            assertContains(instructions, """{"name":"Wait for the ACP turn to stop","events":[{"type":"acp_session_stopped","acp_session_id":123}]}""")
+            for (retired in listOf("kodex acp spawn", "kodex acp list", "kodex acp (envs | list", "acp config --set",
+                "--acp-session", "KODEX_ACP_SESSION_ID", "acp_session_stopped")) {
+                assertFalse(retired in instructions, retired)
+            }
+            assertContains(instructions, """{"name":"Wait for the Agent turn to stop","events":[{"type":"agent_stopped","agent_id":123}]}""")
         }
     }
 
@@ -160,7 +156,7 @@ val agentContextPrefixRendererTest by testSuite {
         assertContains(shared, "`list [--env <env>]`")
         assertContains(shared, "kodex terminal read --follow <terminal-id>")
         assertContains(shared, "kodex event await (--json JSON | --stdin)")
-        assertContains(shared, "For ACP sessions only: `kodex ask create")
+        assertFalse("kodex ask" in shared)
         assertFalse("kodex terminal await" in shared)
         for (mode in RequestUserInputMode.entries) {
             val instructions = renderToolCliInstructions(mode)

@@ -31,6 +31,24 @@ import kotlinx.rpc.withService
 import kotlin.test.*
 
 val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("late grandchild completion does not enqueue work on its completed parent") {
+        runtimeFixture { repository, rootId, _ ->
+            val repo = repository as InMemoryKodexSessionRepository
+            val (parent, _) = repo.initializedChild(rootId)
+            val (grandchild, _) = repo.initializedChild(parent)
+            assertEquals(rootId, repo.markChildCompleted(parent))
+            val bus = object : AgentEventBus by AgentEventBus(repo) {
+                override suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId) {
+                    fail("The RPC must not notify a completed parent")
+                }
+            }
+            val rpc = BackendAgentRuntimeRpc(repo, bus, markChildCompleted = repo::markChildCompleted)
+            rpc.completeAgent(grandchild)
+            assertTrue(assertNotNull(repo.getAgentRecord(grandchild)).completed)
+            assertTrue(repo.turnStore.listControls(parent).isEmpty())
+        }
+    }
+
     test("completion while both Agents run queues one notice but does not stop either turn") {
         val parentEntered = CompletableDeferred<Unit>()
         val releaseParent = CompletableDeferred<Unit>()
@@ -174,15 +192,11 @@ val backendSubagentCompletionTest by testSuite(compartment = { TestCompartment.R
 private val CompletionTypes = setOf(AgentCommitType.EventSubagentCompleted)
 
 private suspend fun InMemoryKodexSessionRepository.initializedChild(parentId: AgentId): Pair<AgentId, KodexAgentSession> {
-    val id = createChild(parentId).agentId
+    val childCwd = FixtureCwd.copy(environmentId = "remote-child", path = "/child")
+    val id = seedTestChild(parentId, childCwd).agentId
     val owner = checkNotNull(openAgent(id))
     owner.runtime.modify {
-        it.initialize(
-            KodexAgentSettings(
-                environmentId = FixtureDaemonId,
-                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
-            ),
-        )
+        it.initialize(FixtureAgentSettings.copy(cwd = childCwd))
     }
     return id to owner
 }

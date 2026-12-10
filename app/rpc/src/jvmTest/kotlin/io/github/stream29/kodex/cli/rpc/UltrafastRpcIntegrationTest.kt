@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -19,11 +21,18 @@ import kotlin.time.Duration.Companion.milliseconds
 val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("real JSON RPC preserves Ultrafast through defaults draft submission CAS reopen and fork") {
         val requests = mutableListOf<ResponsesApiRequest>()
-        frontend(onRequest = { requests.add(it) }) {
+        frontend(
+            onRequest = { requests.add(it) },
+            fixtureModels = listOf("test-model", "changed-model").map { name ->
+                ModelInfo(OpenAiModelId(name), name, serviceTiers = listOf(
+                    ModelServiceTier(ServiceTier.Ultrafast.requestValue, "Ultrafast", "Fixture support"),
+                ))
+            },
+        ) {
             val old = services.global.getSettings()
-            val defaults = old.copy(newSession = old.newSession.copy(serviceTier = ServiceTier.Ultrafast))
+            val defaults = old.copy(newSession = old.newSession.copy(providerConfig = (old.newSession.providerConfig as AgentProviderSelection.Responses).copy(serviceTier = ServiceTier.Ultrafast)))
             assertTrue(services.global.compareAndSetSettings(old, defaults))
-            assertEquals(ServiceTier.Ultrafast, services.global.getSettings().newSession.serviceTier)
+            assertEquals(ServiceTier.Ultrafast, (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).serviceTier)
             val draft = RpcSessionDraft(home.toString(), views, global, this)
             try {
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
@@ -33,27 +42,27 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 binding.state.first { it == AgentStateValue.AssistantMessage }
                 binding.running.first { !it }
                 assertEquals(ServiceTier.Ultrafast, requests.single().serviceTier)
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().providerConfig.serviceTier)
                 // Updating defaults changes the reusable draft, not this persisted Session.
                 assertTrue(services.global.compareAndSetSettings(defaults, old))
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().providerConfig.serviceTier)
                 val agent = requireNotNull(view.rootAgent.value)
                 agent.updateModel(OpenAiModelId("changed-model"))
-                binding.settings.first { it.responses().model == OpenAiModelId("changed-model") }
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
+                binding.settings.first { it.responses().providerConfig.model == OpenAiModelId("changed-model") }
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().providerConfig.serviceTier)
                 val current = binding.settings.value
                 assertFalse(
                     binding.settings.compareAndSet(
-                        current.copy(runner = current.responses().copy(serviceTier = ServiceTier.Default)),
+                        current.copy(runner = current.responses().let { it.copy(providerConfig = it.providerConfig.copy(serviceTier = ServiceTier.Default)) }),
                         current,
                     ),
                 )
                 val forked = services.global.forkAgent(view.agentId)
                 val fork = views.open(forked)
-                assertEquals(ServiceTier.Ultrafast, fork.current().settings.value.responses().serviceTier)
+                assertEquals(ServiceTier.Ultrafast, fork.current().settings.value.responses().providerConfig.serviceTier)
                 views.release(view)
                 val reopened = views.open(view.rootAgentId)
-                assertEquals(ServiceTier.Ultrafast, reopened.current().settings.value.responses().serviceTier)
+                assertEquals(ServiceTier.Ultrafast, reopened.current().settings.value.responses().providerConfig.serviceTier)
             } finally {
                 draft.close()
             }
@@ -69,9 +78,9 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
         }) {
             val old = services.global.getSettings()
             assertTrue(services.global.compareAndSetSettings(old, old.copy(
-                newSession = old.newSession.copy(model = OpenAiModelId("captured"), serviceTier = ServiceTier.Ultrafast),
+                newSession = old.newSession.copy(providerConfig = (old.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("captured"), serviceTier = ServiceTier.Ultrafast)),
             )))
-            val view = views.open(services.global.createSession(home.toString()))
+            val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             try {
@@ -81,7 +90,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 binding.state.first { it == AgentStateValue.AssistantMessage }
                 binding.running.first { !it }
                 agent.updateServiceTier(ServiceTier.Default)
-                binding.settings.first { it.responses().serviceTier == ServiceTier.Default }
+                binding.settings.first { it.responses().providerConfig.serviceTier == ServiceTier.Default }
                 val snapshot = binding.tokenCount.first { it is LlmRequestMeta.Response } as LlmRequestMeta.Response
                 assertEquals(5_000_000L, snapshot.elapsedNanoseconds)
                 assertEquals(3L, snapshot.outputTokens)
@@ -91,7 +100,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 assertEquals("default", snapshot.diagnostics?.serviceTier)
                 assertEquals("captured", snapshot.diagnostics?.requestedModel)
                 assertEquals("different", snapshot.diagnostics?.responseId)
-                assertEquals(ServiceTier.Default, binding.settings.value.responses().serviceTier)
+                assertEquals(ServiceTier.Default, binding.settings.value.responses().providerConfig.serviceTier)
                 assertTrue(failures.value.isEmpty())
                 views.release(view)
                 val reopened = views.open(view.rootAgentId)
@@ -121,9 +130,9 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
         ) {
             val old = services.global.getSettings()
             assertTrue(services.global.compareAndSetSettings(old, old.copy(
-                newSession = old.newSession.copy(model = OpenAiModelId("test"), serviceTier = ServiceTier.Ultrafast),
+                newSession = old.newSession.copy(providerConfig = (old.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("test"), serviceTier = ServiceTier.Ultrafast)),
             )))
-            val view = views.open(services.global.createSession(home.toString()))
+            val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             try {
@@ -137,7 +146,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 yield(); yield()
                 assertEquals(1, failures.value.size)
                 assertEquals("priority", (binding.tokenCount.value as? LlmRequestMeta.Response)?.diagnostics?.serviceTier)
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().providerConfig.serviceTier)
             } finally {
                 finish.complete(Unit)
             }
@@ -149,9 +158,9 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             frontend(onRequest = requests::add, responseReadElapsed = 5.milliseconds, response = { tierAnswer("successful", actual) }) {
                 val old = services.global.getSettings()
                 assertTrue(services.global.compareAndSetSettings(old, old.copy(
-                    newSession = old.newSession.copy(model = OpenAiModelId("captured"), serviceTier = ServiceTier.Ultrafast),
+                    newSession = old.newSession.copy(providerConfig = (old.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("captured"), serviceTier = ServiceTier.Ultrafast)),
                 )))
-                val view = views.open(services.global.createSession(home.toString()))
+                val view = views.open(services.global.spawnFixtureSession(home.toString()))
                 val binding = view.current()
                 val agent = requireNotNull(view.rootAgent.value)
                 agent.submit(listOf(ContentItem.InputText("test response")))
@@ -159,7 +168,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 binding.running.first { !it }
                 val snapshot = binding.tokenCount.first { it is LlmRequestMeta.Response } as LlmRequestMeta.Response
                 assertEquals(ServiceTier.Ultrafast, requests.single().serviceTier)
-                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().serviceTier)
+                assertEquals(ServiceTier.Ultrafast, binding.settings.value.responses().providerConfig.serviceTier)
                 assertEquals("ultrafast", snapshot.diagnostics?.requestedServiceTier)
                 assertEquals(actual, snapshot.diagnostics?.serviceTier)
                 assertTrue(failures.value.isEmpty())

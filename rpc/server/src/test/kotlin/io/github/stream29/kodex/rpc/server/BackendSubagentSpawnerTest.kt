@@ -14,11 +14,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCr
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
@@ -35,7 +32,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
     test("unavailable bound daemons reject child creation before allocation") {
         runtimeFixture { repository, rootId, _ ->
             val root = checkNotNull(repository.openAgent(rootId))
-            val request = SubagentSpawnRequest(SessionSpawnSource(rootId, root.runtime.invocationId), "task", "Worker")
+            val request = SubagentSpawnRequest(SessionSpawnSource(rootId, root.runtime.invocationId), "Worker", "task")
             for ((reason, expected) in listOf(
                 DirectoryQueryFailure.UnknownEnvironment to SubagentSpawnRejection.UnknownEnvironment,
                 DirectoryQueryFailure.EnvironmentOffline to SubagentSpawnRejection.EnvironmentOffline,
@@ -43,16 +40,16 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             )) {
                 val spawner = BackendSubagentSpawner(
                     repository = repository,
-                    models = { _ -> error("Availability must be checked first") },
-                    allocate = { _, _ -> error("Must not allocate a child") },
+                    models = { _ -> emptyList() },
+                    allocate = { _, _, _, _ -> error("Must not allocate a child") },
                     discardUninitialized = { error("No child was allocated") },
                     record = { _, _ -> error("No child was allocated") },
                     submit = { _, _ -> error("No child was allocated") },
-                    validateEnvironmentDirectory = { id, query ->
+                    creation = AgentCreationResolver(validateDirectory = { id, query ->
                         assertEquals(FixtureDaemonId, id)
                         assertEquals(FixtureDaemonId, query.environmentId)
                         DirectoryValidationResult.Failure(reason)
-                    },
+                    }),
                 )
                 assertEquals(SubagentSpawnResult.Rejected(expected), spawner.spawn(root, request))
             }
@@ -67,11 +64,15 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             val rpc = BackendAgentRuntimeRpc(repo, bus, subagentSpawner = BackendSubagentSpawner(
                 repo, { _ -> emptyList() }, repo::createChild, repo::discardUninitializedChild,
                 bus::recordSubagentCreation, bus::submitUserMessage,
-                validateEnvironmentDirectory = ::validateFixtureDirectory,
+                creation = AgentCreationResolver(validateDirectory = ::validateFixtureDirectory),
             ))
             val root = checkNotNull(repo.openAgent(rootId))
             root.runtime.appendUserMessage(listOf(ContentItem.InputText("root-private")))
-            val request = SubagentSpawnRequest(SessionSpawnSource(rootId, root.runtime.invocationId), "first-task", "Review")
+            val crossCwd = AgentCwd("worker-host", "/workers")
+            val request = SubagentSpawnRequest(
+                SessionSpawnSource(rootId, root.runtime.invocationId), "Review", "first-task",
+                cwd = crossCwd, requestUserInputMode = RequestUserInputMode.NoQuestion,
+            )
             assertEquals(
                 SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource),
                 rpc.spawnSubagent(request.copy(source = request.source.copy(invocationId = "stale"))),
@@ -85,6 +86,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
                 rpc.spawnSubagent(request.copy(name = " ")),
             )
             val settings = root.storage.getSettingsAt(Int.MAX_VALUE)
+            assertEquals(RequestUserInputMode.AskUser, settings.requestUserInputMode)
             assertTrue(rpc.compareAndSetSettings(rootId, settings, settings.copy(subagentCreationMode = SubagentCreationMode.Reject)))
             assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.CreationRejected), rpc.spawnSubagent(request))
             assertTrue(rpc.compareAndSetSettings(rootId, settings.copy(subagentCreationMode = SubagentCreationMode.Reject), settings))
@@ -99,14 +101,18 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             rpc.cancelRunningTurn(child.agentId)
             rpc.getRunningTurnFlow(child.agentId).first { !it }
             val grandchild = assertIs<SubagentSpawnResult.Created>(rpc.spawnSubagent(SubagentSpawnRequest(
-                SessionSpawnSource(child.agentId, childOwner.runtime.invocationId), "second-task", "Check",
+                SessionSpawnSource(child.agentId, childOwner.runtime.invocationId), "Check", "second-task",
             )))
             assertEquals(rootId, child.parentAgentId)
             assertEquals(child.agentId, grandchild.parentAgentId)
             assertEquals(child.rootAgentId, grandchild.rootAgentId)
+            assertEquals(crossCwd, repo.getAgentCwd(child.agentId))
+            assertEquals(crossCwd, repo.getAgentCwd(grandchild.agentId))
+            assertEquals(RequestUserInputMode.NoQuestion, childOwner.storage.getSettingsAt(0).requestUserInputMode)
             assertNotEquals(root.runtime.invocationId, childOwner.runtime.invocationId)
             rpc.getRunningTurnFlow(grandchild.agentId).first { it }
             val grandchildOwner = checkNotNull(repo.openAgent(grandchild.agentId))
+            assertEquals(RequestUserInputMode.NoQuestion, grandchildOwner.storage.getSettingsAt(0).requestUserInputMode)
             grandchildOwner.runtime.latestIndex.first { index -> grandchildOwner.storage.countCommitsIn(0..index, messages) != 0 }
             assertEquals(listOf(ContentItem.InputText("second-task")), assertIs<StableUserMessage>(
                 grandchildOwner.storage.getFirstCommitsIn(0..Int.MAX_VALUE, messages, 2).single().commit,
@@ -122,6 +128,13 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             assertEquals(StableSubagentCreatedEvent(grandchild.agentId, "Check", "second-task"), childEvent)
             val instructions = checkNotNull(repo.openAgent(grandchild.agentId)).storage.getSettingsAt(Int.MAX_VALUE).instructions
             assertContains(instructions, "$rootId → ${child.agentId} → ${grandchild.agentId}")
+
+            val askingChild = assertIs<SubagentSpawnResult.Created>(rpc.spawnSubagent(SubagentSpawnRequest(
+                SessionSpawnSource(child.agentId, childOwner.runtime.invocationId), "Ask", "third-task",
+                requestUserInputMode = RequestUserInputMode.AskUser,
+            )))
+            val askingChildOwner = checkNotNull(repo.openAgent(askingChild.agentId))
+            assertEquals(RequestUserInputMode.AskUser, askingChildOwner.storage.getSettingsAt(0).requestUserInputMode)
         }
     }
 
@@ -130,7 +143,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
             val repo = repository as InMemoryKodexSessionRepository
             val bus = AgentEventBus(repo)
             val root = checkNotNull(repo.openAgent(rootId))
-            val request = SubagentSpawnRequest(SessionSpawnSource(rootId, root.runtime.invocationId), "task", "Partial")
+            val request = SubagentSpawnRequest(SessionSpawnSource(rootId, root.runtime.invocationId), "Partial", "task")
             for (stage in SubagentSpawnStage.entries) {
                 var submitCalled = false
                 val rpc = BackendAgentRuntimeRpc(repo, bus, subagentSpawner = BackendSubagentSpawner(
@@ -143,7 +156,7 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
                         submitCalled = true
                         error("Fixture input failure")
                     },
-                    validateEnvironmentDirectory = ::validateFixtureDirectory,
+                    creation = AgentCreationResolver(validateDirectory = ::validateFixtureDirectory),
                 ))
                 val result = assertIs<SubagentSpawnResult.Partial>(rpc.spawnSubagent(request))
                 assertEquals(stage, result.stage)
@@ -156,82 +169,50 @@ val backendSubagentSpawnerTest by testSuite(compartment = { TestCompartment.Real
         }
     }
 
-    test("expectedEnvironmentName verifies exact bound public name, rejects tombstones, and fences concurrent moves") {
+    test("same-environment relative paths rebase and concurrent parent workspace changes fence allocation") {
         val client = mockOpenAiClient { createResponse { flow { awaitCancellation() } } }
         runtimeFixture(client) { repository, rootId, _ ->
             val repo = repository as InMemoryKodexSessionRepository
             val bus = AgentEventBus(repo)
-            var currentEnv = EnvironmentDescriptor(
-                environmentId = EnvironmentId(FixtureDaemonId),
-                displayName = "ThinkPad",
-                osPlatform = OsPlatform.Linux,
-                hostname = "thinkpad",
-                capabilities = EnvironmentCapabilities(),
-                status = EnvironmentStatus.Online,
-            )
             val root = checkNotNull(repo.openAgent(rootId))
             var moveDuringValidation = false
             val spawner = BackendSubagentSpawner(
                 repo, { _ -> emptyList() },
-                allocate = { parentId, expected -> repo.createChild(parentId, expected) },
+                allocate = repo::createChild,
                 discardUninitialized = repo::discardUninitializedChild,
                 record = bus::recordSubagentCreation,
                 submit = bus::submitUserMessage,
-                validateEnvironmentDirectory = { id, query ->
+                creation = AgentCreationResolver(validateDirectory = { id, query ->
                     if (moveDuringValidation) {
-                        // Simulate concurrent workspace move between validation and allocation.
-                        currentEnv = currentEnv.copy(displayName = "OtherBox")
+                        root.runtime.modify { storage ->
+                            val settings = storage.getSettingsAt(storage.latestIndex())
+                            storage.commit(settings.copy(cwd = settings.cwd.copy(path = "/moved")))
+                        }
                     }
                     validateFixtureDirectory(id, query)
-                },
-                getEnvironmentDescriptor = { envId -> currentEnv.takeIf { it.environmentId.value == envId } },
+                }),
             )
             val rpc = BackendAgentRuntimeRpc(repo, bus, subagentSpawner = spawner)
             val source = SessionSpawnSource(rootId, root.runtime.invocationId)
 
-            // 1. Name mismatch is rejected before directory validation or child allocation.
-            assertEquals(
-                SubagentSpawnResult.Rejected(SubagentSpawnRejection.EnvironmentNameMismatch),
-                rpc.spawnSubagent(
-                    SubagentSpawnRequest(source, "task", "BadEnv", workingDirectory = "sub", expectedEnvironmentName = "WrongName"),
-                ),
-            )
-
-            // 2. Concurrent workspace move between validation and allocate is caught atomically before child commit.
+            val request = SubagentSpawnRequest(source, "Worker", "task", cwd = AgentCwd(FixtureDaemonId, "sub"))
             moveDuringValidation = true
             assertEquals(
-                SubagentSpawnResult.Rejected(SubagentSpawnRejection.EnvironmentNameMismatch),
-                rpc.spawnSubagent(
-                    SubagentSpawnRequest(source, "task", "Raced", workingDirectory = "sub", expectedEnvironmentName = "ThinkPad"),
-                ),
+                SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidDirectory),
+                rpc.spawnSubagent(request),
             )
             moveDuringValidation = false
-            currentEnv = currentEnv.copy(displayName = "ThinkPad")
-
-            // 3. Exact matching name succeeds and resolves relative directory against parent cwd.
-            val created = assertIs<SubagentSpawnResult.Created>(
-                rpc.spawnSubagent(
-                    SubagentSpawnRequest(source, "task", "Matched", workingDirectory = "sub", expectedEnvironmentName = "ThinkPad"),
-                ),
-            )
-            val childOwner = checkNotNull(repo.openAgent(created.agentId))
-            rpc.cancelRunningTurn(created.agentId)
-            rpc.getRunningTurnFlow(created.agentId).first { !it }
-            assertEquals("sub", childOwner.storage.getSettingsAt(Int.MAX_VALUE).cwd)
-
-            // 4. Tombstone descriptor (revoked with displayName == environmentId) is rejected.
-            currentEnv = currentEnv.copy(displayName = FixtureDaemonId, status = EnvironmentStatus.Revoked)
-            assertEquals(
-                SubagentSpawnResult.Rejected(SubagentSpawnRejection.EnvironmentNameMismatch),
-                rpc.spawnSubagent(
-                    SubagentSpawnRequest(source, "task", "Tombstone", workingDirectory = "sub", expectedEnvironmentName = FixtureDaemonId),
-                ),
-            )
+            val created = assertIs<SubagentSpawnResult.Created>(rpc.spawnSubagent(request))
+            assertEquals(AgentCwd(FixtureDaemonId, "/moved/sub"), repo.getAgentCwd(created.agentId))
         }
     }
 }
 
 private fun validateFixtureDirectory(id: String, query: DirectoryQuery): DirectoryValidationResult {
-    assertEquals(FixtureDaemonId, id)
-    return DirectoryValidationResult.Directory(if (query.path == ".") "/fixture/work" else query.path)
+    assertEquals(id, query.environmentId)
+    return DirectoryValidationResult.Directory(when {
+        query.path == "~" -> "/home/$id"
+        query.path.startsWith('/') -> query.path
+        else -> "${query.launchBaseDirectory}/${query.path}"
+    })
 }

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import androidx.compose.runtime.Composable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.createNewSessionDefaultsViewModel
@@ -51,7 +53,7 @@ val offscreenDefaultsTest by testSuite {
                 Triple("questions", "AskUser", "NoQuestion"),
             ), ports.admissions)
             assertEquals(0L, child.state.value.revision)
-            assertEquals("orphan", ports.defaults.value.model.value)
+            assertEquals("orphan", (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).model.value)
             assertTrue(scene.hasDescription("Model: orphan"))
             assertFalse(scene.hasText("Working directory"))
             scene.frame()
@@ -77,7 +79,7 @@ val offscreenDefaultsTest by testSuite {
         try {
             scene.settle { scene.hasDescription("Model: orphan") }
             val stale = assertNotNull(selections[DefaultsChoiceField.Model.name])
-            ports.defaults.value = ports.defaults.value.copy(model = OpenAiModelId("updated"))
+            ports.defaults.value = ports.defaults.value.copy(providerConfig = (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("updated")))
             scene.settle { scene.hasDescription("Model: updated") }
             assertEquals(1L, child.state.value.revision)
             stale("catalog-b")
@@ -111,7 +113,10 @@ private suspend fun defaultsScene(block: suspend (DefaultsPorts, NewSessionSetti
 
 internal class DefaultsPorts : NewSessionDefaultsDependencies {
     override val defaults = MutableStateFlow(KodexNewSessionSettings(
-        model = OpenAiModelId("orphan"), reasoningEffort = ReasoningEffort.Custom("provider-effort"),
+        providerConfig = AgentProviderSelection.Responses(
+            model = OpenAiModelId("orphan"),
+            reasoningEffort = ReasoningEffort.Custom("provider-effort"),
+        ),
     ))
     override val providerCatalogs = MutableStateFlow(listOf(
         ProviderCatalogEntry(

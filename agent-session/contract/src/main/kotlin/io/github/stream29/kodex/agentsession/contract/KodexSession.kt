@@ -4,6 +4,8 @@ import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -64,17 +66,8 @@ public interface KodexSessionEntry {
     /** Root runtime runningTurn presence sampled from that owner, not a live subscription. */
     public val running: Boolean
 
-    /** Bound execution environment identifier for this root Session, or `null` when unspecified. */
-    public val environmentId: String?
-        get() = null
-
-    /** Wire runner kind (`responses` or `acp`) for this root Session. */
-    public val runnerKind: String
-        get() = "responses"
-
-    /** Bound ACP client config ID when [runnerKind] is `acp`, otherwise `null`. */
-    public val clientConfigId: String?
-        get() = null
+    public val cwd: AgentCwd
+    public val providerConfig: AgentProviderConfig
 
     /** Creates the idempotent archive marker for this root Session. */
     public suspend fun archive()
@@ -145,23 +138,11 @@ public interface KodexSessionRepository : CoroutineScope {
      */
     public suspend fun listEntries(includeArchived: Boolean = true): List<KodexSessionEntry>
 
-    /** Creates one uninitialized root Agent, then returns its root [AgentId]. */
-    public suspend fun create(): AgentId
+    /** Creates a root Agent with an execution binding but an empty history. */
+    public suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId
 
-    /**
-     * Creates one uninitialized root Agent bound to [environmentId] (and optional ACP [clientConfigId]),
-     * returning its root [AgentId].
-     */
-    public suspend fun create(
-        environmentId: String?,
-        clientConfigId: String? = null,
-    ): AgentId = create()
-
-    /**
-     * Returns the persisted Session `environment_id` governing [agentId] (for both root and
-     * descendant subagent records), or `null` when unknown or unsupported.
-     */
-    public suspend fun getSessionEnvironmentId(agentId: AgentId): String? = null
+    /** Returns the execution binding of this exact Agent without opening it. */
+    public suspend fun getAgentCwd(agentId: AgentId): AgentCwd?
 
     /** Returns whether this root Session has been explicitly renamed by the user. */
     public suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean = false

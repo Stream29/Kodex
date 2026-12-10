@@ -2,10 +2,14 @@ package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlResult
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.openai.SearchResponse
@@ -14,6 +18,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.builtins.serializer
 import kotlin.reflect.KFunction
 
@@ -104,19 +109,19 @@ public object AgentBusinessRoutes {
         .post(agentUrl, BusinessRequests.GenerateImage.serializer(), GeneratedImagePayload.serializer(), WP)
     public val resume: BusinessHttpRoute<BusinessParameters.Agent, Unit, Unit> =
         a("A22", AgentBusiness::resume, "/agents/{agentId}/turn/resume", CurrentTurn,
-        errors = arrayOf(*active, TURN_BUSY, AGENT_COMPLETED, AGENT_RUN_FAILURE_REPORTED)).command(agentUrl, WL)
+        errors = arrayOf(*active, AGENT_COMPLETED, AGENT_RUN_FAILURE_REPORTED, TURN_BUSY)).command(agentUrl, WL)
     public val requestResume: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
         a("A23", AgentBusiness::requestResume, "/agents/{agentId}/turn/request-resume", CurrentTurn,
         errors = arrayOf(AGENT_NOT_FOUND, AGENT_COMPLETED)).post(agentUrl, Boolean.serializer(), W)
     public val forcedCompact: BusinessHttpRoute<BusinessParameters.Agent, Unit, Int> =
         a("A24", AgentBusiness::forcedCompact, "/agents/{agentId}/turn/compact", CurrentTurn,
-        errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY)).post(agentUrl, Int.serializer(), WL)
+        errors = arrayOf(AGENT_NOT_FOUND)).post(agentUrl, Int.serializer(), WL)
     public val clearPending: BusinessHttpRoute<BusinessParameters.Agent, Unit, Int> =
         a("A25", AgentBusiness::clearPending, "/agents/{agentId}/pending-tools/clear", PersistentAgent,
-        errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY)).post(agentUrl, Int.serializer(), WL)
+        errors = arrayOf(AGENT_NOT_FOUND)).post(agentUrl, Int.serializer(), WL)
     public val revertHistory: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.HistoryBoundary, Unit> =
         a("A26", AgentBusiness::revertHistory, "/agents/{agentId}/history/revert", HistoryWindow,
-        errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY))
+        errors = arrayOf(AGENT_NOT_FOUND, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY))
         .command(agentUrl, BusinessRequests.HistoryBoundary.serializer(), W)
     public val getRunningTurn: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
         a("A32", AgentBusiness::getRunningTurn, "/agents/{agentId}/turn/running", CurrentTurn,
@@ -127,17 +132,17 @@ public object AgentBusinessRoutes {
     public val cancelRunningTurn: BusinessHttpRoute<BusinessParameters.Agent, Unit, Unit> =
         a("A34", AgentBusiness::cancelRunningTurn, "/agents/{agentId}/turn/stop", CurrentTurn,
         errors = arrayOf(AGENT_NOT_FOUND)).command(agentUrl, W)
-    public val getWorkspace: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentWorkspaceSnapshot> =
+    public val getWorkspace: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentCwd> =
         a("A35", AgentBusiness::getWorkspace, "/agents/{agentId}/workspace", PersistentAgent,
         legacy = null, errors = arrayOf(AGENT_NOT_FOUND))
-        .get(agentUrl, AgentWorkspaceSnapshot.serializer(), Q)
-    public val compareAndSetWorkspace: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompareAndSet<AgentWorkspaceSnapshot>, AgentWorkspaceUpdateResult> =
+        .get(agentUrl, AgentCwd.serializer(), Q)
+    public val compareAndSetWorkspace: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompareAndSet<AgentCwd>, AgentWorkspaceUpdateResult> =
         a("A36", AgentBusiness::compareAndSetWorkspace, "/agents/{agentId}/workspace/compare-and-set", ActiveAgent,
         legacy = null, errors = active)
-        .post(agentUrl, BusinessRequests.CompareAndSet.serializer(AgentWorkspaceSnapshot.serializer()), AgentWorkspaceUpdateResult.serializer(), W)
+        .post(agentUrl, BusinessRequests.CompareAndSet.serializer(AgentCwd.serializer()), AgentWorkspaceUpdateResult.serializer(), W)
     public val reconfigureAgentExecution: BusinessHttpRoute<BusinessParameters.Agent, ReconfigureAgentExecutionRequest, ReconfigureAgentExecutionResult> =
         a("A38", AgentBusiness::reconfigureAgentExecution, "/agents/{agentId}/execution/reconfigure", ActiveAgent,
-        legacy = null, errors = arrayOf(*active, TURN_BUSY, INVALID_SETTINGS))
+        legacy = null, errors = arrayOf(*active, INVALID_SETTINGS))
         .post(agentUrl, ReconfigureAgentExecutionRequest.serializer(), ReconfigureAgentExecutionResult.serializer(), WL)
     public val getAcpConfigOptions: BusinessHttpRoute<BusinessParameters.Agent, Unit, List<AcpConfigOption>> =
         a("A40", AgentBusiness::getAcpConfigOptions, "/agents/{agentId}/acp-config", ActiveAgent,
@@ -155,6 +160,24 @@ public object AgentBusinessRoutes {
         a("A43", AgentBusiness::renameSession, "/agents/{agentId}/rename", PersistentAgent,
         legacy = null, errors = arrayOf(AGENT_NOT_FOUND, INVALID_REQUEST))
         .command(agentUrl, BusinessRequests.RenameSession.serializer(), W)
+    public val submitControl: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.ControlSubmission, ControlAdmission> =
+        a("A44", AgentBusiness::submitControl, "/agents/{agentId}/controls", CurrentTurn, errors = active)
+        .post(agentUrl, BusinessRequests.ControlSubmission.serializer(), ControlAdmission.serializer(), W)
+    public val observeControls: BusinessHttpRoute<BusinessParameters.Agent, Unit, ControlQueueSnapshot> =
+        a("A45", AgentBusiness::observeControls, "/agents/{agentId}/controls/changes", CurrentTurn, errors = active)
+        .watch(agentUrl, ControlQueueSnapshot.serializer())
+    public val getControlResult: BusinessHttpRoute<BusinessParameters.ControlResult, Unit, ControlResult?> =
+        a("A46", AgentBusiness::getControlResult, "/agents/{agentId}/controls/{commandId}/result", CurrentTurn, errors = active)
+        .get(controlResultUrl, ControlResult.serializer().nullable, Q)
+    public val stopTurn: BusinessHttpRoute<BusinessParameters.Agent, AgentControlStopRequest, AgentControlStopResult> =
+        a("A47", AgentBusiness::stopTurn, "/agents/{agentId}/controls/stop", CurrentTurn, errors = arrayOf(AGENT_NOT_FOUND))
+        .post(agentUrl, AgentControlStopRequest.serializer(), AgentControlStopResult.serializer(), W)
+    public val getControlLease: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentControlLease?> =
+        a("A48", AgentBusiness::getControlLease, "/agents/{agentId}/turn/lease", CurrentTurn, errors = arrayOf(AGENT_NOT_FOUND))
+        .get(agentUrl, AgentControlLease.serializer().nullable, Q)
+    public val observeControlLease: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentControlLease?> =
+        a("A49", AgentBusiness::observeControlLease, "/agents/{agentId}/turn/lease/changes", CurrentTurn, errors = active)
+        .watch(agentUrl, AgentControlLease.serializer().nullable)
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         spawnSubagent, completeAgent, keepAgentAlive, getCacheNonce, getCacheNonceFlow, getLatestIndex, getLatestIndexFlow,
@@ -165,6 +188,7 @@ public object AgentBusinessRoutes {
         resume, requestResume, forcedCompact, clearPending, revertHistory, getRunningTurn, getRunningTurnFlow, cancelRunningTurn,
         getWorkspace, compareAndSetWorkspace, reconfigureAgentExecution,
         getAcpConfigOptions, getAcpConfigOptionsFlow, setAcpConfigOption, renameSession,
+        submitControl, observeControls, getControlResult, stopTurn, getControlLease, observeControlLease,
     )
 }
 

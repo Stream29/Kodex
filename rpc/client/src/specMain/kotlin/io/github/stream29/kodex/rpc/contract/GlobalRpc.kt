@@ -396,7 +396,6 @@ public interface GlobalRpc {
      * Returns the bound daemon ID for [rootAgentId], including when passed a child Agent ID.
      * Throws `SessionNotFound` if no session binding exists.
      */
-    public suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String
 
     /** Emits the current invalidation token, then conflates changes to the group headers. */
     public fun getSessionGroupsNonceFlow(): Flow<Long>
@@ -442,14 +441,6 @@ public interface GlobalRpc {
      * Session was created, so the frontend must not blindly replay creation.
      * Does not select tabs, consume the frontend composer or establish a keepalive lease.
      */
-    public suspend fun createSession(
-        cwd: String,
-        environmentId: String,
-        providerId: String? = null,
-        acpClientConfigId: String? = null,
-        acpConfigOverrides: Map<String, String> = emptyMap(),
-    ): AgentId
-
     /** Creates an independent root with verified source settings and/or explicit overrides. Never submits work. */
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
 

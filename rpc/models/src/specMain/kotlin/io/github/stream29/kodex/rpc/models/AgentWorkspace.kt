@@ -1,20 +1,15 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** Atomic environment and directory snapshot committed for a persisted Agent. */
-@Serializable
-public data class AgentWorkspaceSnapshot(
-    public val environmentId: String,
-    public val workingDirectory: String,
-)
-
 @Serializable
 public sealed interface AgentWorkspaceUpdateResult {
     @Serializable
-    public data class Updated(public val workspace: AgentWorkspaceSnapshot) : AgentWorkspaceUpdateResult
+    public data class Updated(public val workspace: AgentCwd) : AgentWorkspaceUpdateResult
 
     @Serializable
     public data class Rejected(public val reason: AgentWorkspaceRejection) : AgentWorkspaceUpdateResult
@@ -23,7 +18,6 @@ public sealed interface AgentWorkspaceUpdateResult {
 @Serializable
 public enum class AgentWorkspaceRejection {
     BaselineMismatch,
-    ChildEnvironmentChangeForbidden,
     InvalidCrossEnvironmentPath,
     InvalidRelativeBase,
     InvalidPath,
@@ -36,22 +30,12 @@ public enum class AgentWorkspaceRejection {
     Unsupported,
 }
 
-/**
- * Single atomic reconfiguration request unifying workspace `(environmentId, cwd)` and execution
- * runner (`Responses` / `Acp`) changes.
- */
 @Serializable
 public data class ReconfigureAgentExecutionRequest(
     public val expectNonce: String? = null,
-    public val targetEnvironmentId: String,
-    public val targetCwd: String,
-    public val targetRunner: AgentRunnerSettings,
-) {
-    init {
-        require(targetEnvironmentId.isNotBlank()) { "targetEnvironmentId must not be blank." }
-        require(targetCwd.isNotBlank()) { "targetCwd must not be blank." }
-    }
-}
+    public val targetCwd: AgentCwd,
+    public val targetProviderConfig: AgentProviderConfig,
+)
 
 @Serializable
 public sealed interface ReconfigureAgentExecutionResult {
@@ -59,7 +43,7 @@ public sealed interface ReconfigureAgentExecutionResult {
     @SerialName("updated")
     public data class Updated(
         public val commitIndex: Int,
-        public val workspace: AgentWorkspaceSnapshot,
+        public val workspace: AgentCwd,
         public val runner: AgentRunnerSettings,
         public val compacted: Boolean = false,
     ) : ReconfigureAgentExecutionResult
@@ -77,7 +61,6 @@ public enum class ReconfigureAgentExecutionRejection {
     BaselineMismatch,
     AgentBusy,
     PendingAskUnanswered,
-    ChildEnvironmentChangeForbidden,
     InvalidPath,
     NotDirectory,
     DirectoryUnavailable,

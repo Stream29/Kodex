@@ -1,8 +1,9 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
@@ -25,7 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
  * Source-observable identity/settings/editability changes invalidate it; catalog-only changes do not.
  *
  * @throws IllegalArgumentException if [revision] is negative, [sessionName] is blank,
- * [KodexAgentSettings.environmentId] is blank, or [KodexAgentSettings.autoCompactionTokenLimit] is non-positive.
+ * [KodexAgentSettings.autoCompactionTokenLimit] is non-positive.
  */
 public data class SessionSettingsSnapshot(
     public val revision: Long,
@@ -38,11 +39,12 @@ public data class SessionSettingsSnapshot(
     public val unavailableReason: ExecutionUnavailableReason? = null,
     /** Live config options observed from an active ACP bridge, if any; overrides cached client options. */
     public val liveAcpConfigOptions: List<AcpConfigOption> = emptyList(),
+    /** True while an execution-configuration command is still present in the turn-control queue. */
+    public val executionConfigurationQueued: Boolean = false,
 ) {
     init {
         require(revision >= 0) { "A Session Settings revision must not be negative." }
         require(sessionName.isNotBlank()) { "A Session Settings name must not be blank." }
-        require(settings.environmentId.isNotBlank()) { "A Session Settings environmentId must not be blank." }
         val limit = settings.autoCompactionTokenLimit
         require(limit == null || limit > 0L) {
             "A Session Settings autoCompactionTokenLimit must be null or positive."
@@ -134,8 +136,8 @@ public sealed interface SessionSettingsState {
             require(modelOptions.distinct().size == modelOptions.size) {
                 "Session Settings model options must be unique."
             }
-            val runner = snapshot.settings.runner
-            if (runner is AgentRunnerSettings.Responses) {
+            val runner = snapshot.settings.runner.providerConfig
+            if (runner is AgentProviderConfig.Responses) {
                 require(runner.model in modelOptions) {
                     "The current Session model must be selectable."
                 }
@@ -236,12 +238,11 @@ public interface SessionSettingsViewModel : AutoCloseable {
     /** Switches the session runner to `Acp` targeting [clientConfigId] via `reconfigureAgentExecution`. */
     public fun switchRunnerToAcp(expectedRevision: Long, clientConfigId: String): Unit
 
-    /** Explicit atomic execution reconfiguration for `(targetEnvironmentId, targetCwd, targetRunner)`. */
+    /** Explicit atomic execution reconfiguration for the target working location and provider. */
     public fun reconfigureExecution(
         expectedRevision: Long,
-        targetEnvironmentId: String,
-        targetCwd: String,
-        targetRunner: AgentRunnerSettings,
+        targetCwd: AgentCwd,
+        targetProviderConfig: AgentProviderConfig,
     ): Unit
 
     /** Opens directory/target picker for the current editable revision. */

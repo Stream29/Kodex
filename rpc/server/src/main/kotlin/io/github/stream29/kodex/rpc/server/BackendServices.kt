@@ -5,11 +5,13 @@ package io.github.stream29.kodex.rpc.server
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.IndexedAgentStopEvent
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
@@ -323,20 +325,24 @@ internal suspend fun <R> withBackendServicesCore(
                     repository = activePersistence.sessionRepository,
                     turnStore = turnStore,
                     readTargetEpoch = { agentId -> activePersistence.readAgentFrontier(agentId)?.epoch },
+                    readControlStorage = activePersistence::readAgentControlStorage,
+                    checkAdmission = activePersistence::ensureAdmission,
                 )
-                activePersistence.startScheduleRunner(eventBus)
-                activePersistence.startAwaitDeadlineRunner(eventBus)
                 val titleGenerator = createTitleGenerator?.invoke(api, providerStore)
                     ?: OpenAiSessionTitleGenerator(api) { providerStore.resolveSessionTitleTarget() }
+                val creation = AgentCreationResolver(
+                    defaults = { store.settings.value.newSession },
+                    resolveResponsesProvider = providerStore::resolveCreationLlmProviderId,
+                    acpService = activePersistence.acpClientConfigService,
+                    environments = activePersistence::getEnvironments,
+                    validateDirectory = activePersistence::validateEnvironmentDirectory,
+                )
                 val management = BackendSessionManagement(
                     repository = activePersistence.sessionRepository,
-                    newSessionDefaults = { store.settings.value.newSession },
                     titleSettings = { store.settings.value.sessionTitle },
                     titleGenerator = titleGenerator,
-                    providerStore = providerStore,
-                    acpClientConfigService = activePersistence.acpClientConfigService,
                     checkAdmission = activePersistence::ensureAdmission,
-                    validateEnvironmentDirectory = activePersistence::validateEnvironmentDirectory,
+                    creation = creation,
                 )
                 val runtime = BackendAgentRuntimeRpc(
                     repository = activePersistence.sessionRepository,
@@ -352,12 +358,7 @@ internal suspend fun <R> withBackendServicesCore(
                         discardUninitialized = activePersistence::discardUninitializedChild,
                         record = eventBus::recordSubagentCreation,
                         submit = eventBus::submitUserMessage,
-                        providerStore = providerStore,
-                        acpClientConfigService = activePersistence.acpClientConfigService,
-                        validateEnvironmentDirectory = activePersistence::validateEnvironmentDirectory,
-                        getEnvironmentDescriptor = { envId ->
-                            activePersistence.getEnvironments().firstOrNull { it.environmentId.value == envId }
-                        },
+                        creation = creation,
                     ),
                     archiveSession = management::archiveSession,
                     markChildCompleted = activePersistence::markChildCompleted,
@@ -365,6 +366,8 @@ internal suspend fun <R> withBackendServicesCore(
                     persistence = activePersistence,
                     onNotification = { notificationBus.tryEmit(it) },
                 )
+                activePersistence.startScheduleRunner(eventBus)
+                activePersistence.startAwaitDeadlineRunner(eventBus)
                 val service = BackendGlobalRpc(
                     scope = owner,
                     settings = global,
@@ -459,6 +462,13 @@ public class BackendServices internal constructor(
 
     public val sessionRepository: KodexSessionRepository
         get() = persistence.sessionRepository
+
+    public val controlSubmission: AgentControlSubmission get() = eventBus.controlSubmission
+
+    /** Bind host validation and handoff before a queue worker invokes the runtime. */
+    public fun configureControlExecutor(session: KodexAgentSession) {
+        (runtime as BackendAgentRuntimeRpc).configureControlExecutor(session)
+    }
 
     /** Closes all open Sessions (draining accepted operations) before network teardown. */
     public suspend fun shutdownSessions(): Unit = persistence.shutdownSessions()

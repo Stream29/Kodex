@@ -2,6 +2,8 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
 import io.github.stream29.kodex.app.faketest.fakeDeleteTestDirectory
 import io.github.stream29.kodex.app.faketest.withFakeBackendServices
@@ -75,8 +77,12 @@ val cliSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("settings set rejects a CAS conflict without retrying or overwriting the concurrent update") {
         withSettingsBackend { backend, services ->
             val initial = backend.current
-            val competing = initial.copy(newSession = initial.newSession.copy(model = OpenAiModelId("competing-model")))
-            val proposed = initial.copy(newSession = initial.newSession.copy(model = OpenAiModelId("proposed-model")))
+            val provider = assertIs<AgentProviderSelection.Responses>(initial.newSession.providerConfig)
+            fun withModel(model: String) = initial.copy(
+                newSession = initial.newSession.copy(providerConfig = provider.copy(model = OpenAiModelId(model))),
+            )
+            val competing = withModel("competing-model")
+            val proposed = withModel("proposed-model")
             backend.beforeCas = { backend.current = competing }
 
             val result = services.runSettings("set", "--json", cliSettingsPayloadJson.encodeToString(proposed))

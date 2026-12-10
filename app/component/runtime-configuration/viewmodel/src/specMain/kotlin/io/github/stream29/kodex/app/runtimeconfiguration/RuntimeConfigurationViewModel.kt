@@ -79,6 +79,9 @@ public sealed interface RuntimeConfigurationResult {
 public interface RuntimeConfigurationDependencies {
     public val runner: StateFlow<RuntimeRunnerConfiguration>
     public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
+    /** Queue projection is independent of the applied runner/settings timeline. */
+    public val executionConfigurationQueued: StateFlow<Boolean>
+        get() = kotlinx.coroutines.flow.MutableStateFlow(false)
 
     /**
      * Updates the explicit Responses tuple once, without capability correction or a new running-state lock.
@@ -154,6 +157,7 @@ public data class RuntimeConfigurationState(
     public val providerOptions: List<RuntimeConfigurationProviderOption> = emptyList(),
     public val modelOptions: List<RuntimeConfigurationModelOption> = emptyList(),
     public val closed: Boolean = false,
+    public val executionConfigurationQueued: Boolean = false,
 ) {
     /** Active Responses tuple when [runner] is [RuntimeRunnerConfiguration.Responses], otherwise null. */
     public val responsesConfiguration: RuntimeConfiguration?

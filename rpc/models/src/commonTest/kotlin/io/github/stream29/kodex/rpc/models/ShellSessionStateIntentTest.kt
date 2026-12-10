@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.rpc.models
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -35,16 +38,17 @@ val shellSessionStateIntentTest by testSuite {
         }
     }
 
-    test("SessionSpawnRequest and DirectoryQuery preserve optional environmentId on the wire") {
+    test("SessionSpawnRequest preserves cwd and provider overrides; DirectoryQuery retains its environment") {
         val spawn = SessionSpawnRequest(
-            launchDirectory = "/work/root",
-            workingDirectory = "/work/root/sub",
-            environmentId = "env-macbook-pro",
+            cwd = AgentCwd("env-macbook-pro", "/work/root/sub"),
+            providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture")),
         )
+        val encoded = Json.encodeToString(SessionSpawnRequest.serializer(), spawn)
         assertEquals(
-            spawn,
-            Json.decodeFromString<SessionSpawnRequest>(Json.encodeToString(SessionSpawnRequest.serializer(), spawn)),
+            """{"cwd":{"environmentId":"env-macbook-pro","path":"/work/root/sub"},"providerConfig":{"type":"responses","providerId":"test-provider","model":"fixture"}}""",
+            encoded,
         )
+        assertEquals(spawn, Json.decodeFromString<SessionSpawnRequest>(encoded))
 
         val query = DirectoryQuery(
             path = "sub",

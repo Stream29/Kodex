@@ -1,0 +1,121 @@
+extensions:
+  bearertokenauth:
+    filename: /run/secrets/otlp_token
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        auth: {authenticator: bearertokenauth}
+        tls: &otlp_tls
+          cert_file: /run/secrets/otlp_cert
+          key_file: /run/secrets/otlp_key
+          min_version: "1.2"
+        max_recv_msg_size_mib: 4
+      http:
+        endpoint: 0.0.0.0:4318
+        auth: {authenticator: bearertokenauth}
+        tls: *otlp_tls
+        max_request_body_size: 4194304
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 180
+    spike_limit_mib: 48
+  filter/kodex:
+    error_mode: propagate
+    traces:
+      span:
+        - 'resource.attributes["service.name"] != "kodex-cloud-backend"'
+    metrics:
+      metric:
+        - 'resource.attributes["service.name"] != "kodex-cloud-backend"'
+        - >-
+          not IsMatch(name, "^(kodex[.](provider[.]attempt[.]duration|provider[.]attempts|model[.]calls|turns|telemetry[.]dropped|http[.]server[.]requests|sse[.]handshake_to_first_business_frame|sse[.]connection[.]duration|turn[.]enqueue[.]wait|turn[.]execution[.]duration))$")
+  # Fail closed on transformation errors; never forward raw data via a debug/log exporter.
+  transform/allowlist:
+    error_mode: propagate
+    trace_statements:
+      - context: resource
+        statements: &resource_scrub
+          - keep_keys(attributes, ["service.name", "service.instance.id", "service.version", "deployment.environment.name"])
+      - context: scope
+        statements: &scope_scrub
+          - keep_keys(attributes, [])
+      - context: span
+        statements:
+          - >-
+            keep_keys(attributes, ["http.request.method", "http.response.status_code", "http.status_code", "http.route", "rpc.method",
+            "provider", "model", "operation", "outcome", "stage", "status_code", "route", "method", "termination_reason",
+            "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.operation.name", "gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens",
+            "error.code", "error.type", "error.param", "attempt", "upstream.request_id", "upstream.cf_ray",
+            "kodex.operation", "kodex.attempt", "kodex.provider", "kodex.model", "kodex.stage", "kodex.outcome",
+            "kodex.upstream.request_id", "kodex.upstream.cf_ray", "kodex.error.code", "kodex.error.param",
+            "kodex.request.input_count", "kodex.request.tool_count", "kodex.request.has_conversation_state", "kodex.request.body_bytes"])
+          - set(status.message, "")
+          - set(trace_state, "")
+      - context: spanevent
+        statements:
+          - keep_keys(attributes, ["stage", "outcome", "error.code", "error.type", "error.param", "http.response.status_code"])
+          - set(name, "event") where not IsMatch(name, "^(exception|[a-z][a-z0-9_.]{0,63})$")
+    metric_statements:
+      - context: resource
+        statements: *resource_scrub
+      - context: scope
+        statements: *scope_scrub
+      - context: datapoint
+        statements:
+          - keep_keys(attributes, ["provider", "model", "operation", "outcome", "stage", "http.status_code", "error.code", "route", "method", "status_code", "termination_reason", "signal"])
+  batch:
+    timeout: 1s
+    send_batch_size: 256
+    send_batch_max_size: 512
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls: {insecure: true} # Private, isolated Compose network only; no published Tempo OTLP.
+    timeout: 3s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 16
+      block_on_overflow: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 3s
+      max_elapsed_time: 10s
+  prometheus:
+    endpoint: 0.0.0.0:9464
+    translation_strategy: UnderscoreEscapingWithSuffixes
+    enable_open_metrics: true
+    resource_to_telemetry_conversion:
+      enabled: true
+    metric_expiration: 3m
+
+service:
+  extensions: [bearertokenauth]
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+                without_type_suffix: false
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/kodex, transform/allowlist, batch]
+      exporters: [otlp/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, filter/kodex, transform/allowlist, batch]
+      exporters: [prometheus]

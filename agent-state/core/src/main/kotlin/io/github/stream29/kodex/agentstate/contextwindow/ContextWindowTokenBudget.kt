@@ -15,14 +15,14 @@ import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 /**
  * Calculates the current model-context status from one storage snapshot.
  *
- * - For `Responses` runners: resolves `runner.model` against [modelResolver] (defaulting to [modelCatalog]).
+ * - For `Responses` runners: resolves the configured model against [modelResolver] (defaulting to [modelCatalog]).
  * - For `Acp` runners: uses [LlmRequestMeta.contextWindowTokens] when present; auto-compaction
  *   limit is populated ONLY when `settings.autoCompactionTokenLimit != null` so Kodex never hijacks
  *   an external ACP agent's native context management.
  */
 public suspend fun KodexAgentState.contextWindowTokenStatus(
     modelCatalog: OpenAiModelCatalogStore,
-    modelResolver: ((providerId: String?, model: OpenAiModelId) -> ModelInfo)? = null,
+    modelResolver: ((providerId: String, model: OpenAiModelId) -> ModelInfo)? = null,
 ): ModelContextWindowTokenStatus? {
     val snapshotIndex = storage.latestIndex()
     if (snapshotIndex < 0) {
@@ -33,8 +33,9 @@ public suspend fun KodexAgentState.contextWindowTokenStatus(
     val activeContextTokens = meta.totalTokens
     return when (val runner = settings.runner) {
         is AgentRunnerSettings.Responses -> {
-            val info = modelResolver?.invoke(runner.providerId, runner.model)
-                ?: modelCatalog.resolve(runner.model)
+            val config = runner.providerConfig
+            val info = modelResolver?.invoke(config.providerId, config.model)
+                ?: modelCatalog.resolve(config.model)
             info.contextWindowTokenStatus(
                 activeContextTokens = activeContextTokens,
                 configuredAutoCompactionTokenLimit = settings.autoCompactionTokenLimit,
@@ -44,15 +45,11 @@ public suspend fun KodexAgentState.contextWindowTokenStatus(
         is AgentRunnerSettings.Acp -> {
             val reportedWindow = meta.contextWindowTokens
             val effectiveWindow = reportedWindow?.let { it * DefaultEffectiveContextWindowPercent / 100L }
-            val explicitLimit = settings.autoCompactionTokenLimit
-            val tokensUntilCompaction = explicitLimit?.let { limit ->
-                (limit - activeContextTokens).coerceAtLeast(0L)
-            }
             ModelContextWindowTokenStatus(
                 activeContextTokens = activeContextTokens,
-                autoCompactionTokenLimit = explicitLimit,
+                autoCompactionTokenLimit = null,
                 effectiveContextWindow = effectiveWindow,
-                tokensUntilCompaction = tokensUntilCompaction,
+                tokensUntilCompaction = null,
             )
         }
     }
@@ -64,6 +61,6 @@ public suspend fun KodexAgentState.contextWindowTokenStatus(
  */
 public suspend fun KodexAgentState.tokensUntilCompaction(
     modelCatalog: OpenAiModelCatalogStore,
-    modelResolver: ((providerId: String?, model: OpenAiModelId) -> ModelInfo)? = null,
+    modelResolver: ((providerId: String, model: OpenAiModelId) -> ModelInfo)? = null,
 ): Long? =
     contextWindowTokenStatus(modelCatalog, modelResolver)?.tokensUntilCompaction

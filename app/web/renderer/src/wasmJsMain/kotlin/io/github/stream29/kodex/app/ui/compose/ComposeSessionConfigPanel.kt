@@ -68,7 +68,7 @@ internal fun ComposeBuiltInSessionConfigBody(
 
     val environmentId = (workspaceSnapshot?.environmentId ?: rawEnvironmentId).trim()
     val descriptor = environment?.takeIf { it.environmentId.value == environmentId }
-    val effectiveCwd = workspaceSnapshot?.workingDirectory ?: settings.cwd
+    val effectiveCwd = workspaceSnapshot?.path ?: settings.cwd.path
     val metrics = remember(tokenCount, llmRequestMeta, settings.runner, models, latestResponseTpsSample) {
         agentPageStatusMetrics(tokenCount, settings.runner, models, latestResponseTpsSample, llmRequestMeta)
     }
@@ -320,10 +320,10 @@ internal fun ComposeBuiltInSessionHeader(
     val mono = browserMonospaceFontFamily()
     val envDescriptor = inputs.environment?.takeIf { it.environmentId.value == inputs.environmentId }
     val envName = envDescriptor?.displayName?.takeIf(String::isNotBlank)
-    val folder = sidebarDirectoryName(inputs.settings.cwd)
+    val folder = sidebarDirectoryName(inputs.settings.cwd.path)
     val locationLabel = when {
         envName != null -> "$envName / $folder"
-        inputs.settings.cwd.isNotBlank() -> folder
+        inputs.settings.cwd.path.isNotBlank() -> folder
         !sessionTitle.isNullOrBlank() -> sessionTitle
         else -> "Session"
     }
@@ -635,17 +635,17 @@ private fun sessionHeaderModelSummary(
     acpConfigOptions: List<AcpConfigOption>,
 ): String = when (runner) {
     is AgentRunnerSettings.Responses -> runtimeConfigurationLabel(
-        runner.model, runner.reasoning.effort, runner.serviceTier,
+        runner.providerConfig.model, runner.reasoning.effort, runner.providerConfig.serviceTier,
     )
     is AgentRunnerSettings.Acp -> {
         val primary = acpConfigOptions.firstOrNull {
             it.id.contains("model", ignoreCase = true) || it.name.contains("model", ignoreCase = true)
         } ?: acpConfigOptions.firstOrNull()
         primary?.let { opt ->
-            val effectiveValue = runner.configOverrides[opt.id] ?: opt.currentValue
+            val effectiveValue = runner.providerConfig.configOverrides[opt.id] ?: opt.currentValue
             opt.options.firstOrNull { it.value == effectiveValue }?.name?.takeIf(String::isNotBlank)
                 ?: effectiveValue.ifBlank { opt.name }
-        } ?: runner.clientConfigId.ifBlank { "ACP" }
+        } ?: runner.providerConfig.clientConfigId.ifBlank { "ACP" }
     }
 }
 

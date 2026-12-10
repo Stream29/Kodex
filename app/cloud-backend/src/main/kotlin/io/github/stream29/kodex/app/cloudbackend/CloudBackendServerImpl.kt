@@ -80,6 +80,7 @@ public suspend fun <R> withCloudBackendServer(
     drainSessionsOnShutdown: suspend () -> Unit = {},
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
+    services.controlSubmission.observeEnqueue = CloudTelemetry.active()?.controlObserver
     val trustedProxies = validateTransportConfig(config)
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
     val oauthAttemptStore = RedisOAuthAttemptStore(sharedRedis, namespace = config.commandAdmissionNamespace)
@@ -136,6 +137,7 @@ public suspend fun <R> withCloudBackendServer(
     }
 
     val backgroundScope = supervisorChildScope()
+    // Only a lost environment connection is generation-wide. One ACP process exit is handled by its transport.
     activeHub.onAcpEnvironmentDisconnected = { envId, generation ->
         for (session in services.sessionRepository.openSessions.value.values) {
             runCatching { session.runtime.onEnvironmentDisconnected(envId, generation) }
@@ -157,7 +159,7 @@ public suspend fun <R> withCloudBackendServer(
         val owner = services.sessionRepository.openSessions.value[host.agentId]
         owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
             activeHub.activeGeneration(host.environmentId) == host.connectionGeneration &&
-            services.sessionRepository.getSessionEnvironmentId(host.agentId) == host.environmentId.value &&
+            services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value &&
             services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive &&
             activeHub.activeGeneration(host.environmentId) == host.connectionGeneration
     }
@@ -253,7 +255,7 @@ public suspend fun <R> withCloudBackendServer(
                 BusinessLegacyServices(services.globalWithAccess(cloudAccess(call)), services.runtime)
             }) {
                 registerGlobalDomains(services)
-                registerAgentDomains(CloudAgentWorkspaceService(services, environmentBridge, database))
+                registerAgentDomains(CloudAgentWorkspaceService(services, environmentBridge))
                 registerOAuthDomains(services, oauthAttemptStore)
                 registerAwaitEventDomain(awaitEvents)
                 environmentTerminalStore?.let { registerEnvironmentTerminalDomains(activeHub, it) }
@@ -429,6 +431,7 @@ private fun startCloudTurnWorkers(
                 agentId = agentId,
                 turnStore = turnStore,
                 sessionRepository = services.sessionRepository,
+                configureControlExecutor = services::configureControlExecutor,
             )
         }
         activeWakeupWorkerRef.set(wakeupWorker)

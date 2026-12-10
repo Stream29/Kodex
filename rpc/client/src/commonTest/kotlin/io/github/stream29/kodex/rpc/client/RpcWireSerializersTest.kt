@@ -2,6 +2,8 @@ package io.github.stream29.kodex.rpc.client
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -111,8 +113,8 @@ val rpcWireSerializersTest by testSuite {
         val json = Json { serializersModule = RpcWireSerializers }
         val runtime = RpcWireSerializers.serializer(typeOf<KodexAgentSettings>())
         val settings = KodexAgentSettings(
-            environmentId = "env-test",
-            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("fixture")),
+            cwd = AgentCwd("env-test", "."),
+            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
             name = "Explicit name",
         )
         val encoded = json.encodeToJsonElement(runtime, settings).jsonObject

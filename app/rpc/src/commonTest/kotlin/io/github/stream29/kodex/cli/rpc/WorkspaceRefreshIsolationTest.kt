@@ -1,9 +1,13 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -21,7 +25,10 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationRes
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -50,7 +57,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -63,6 +70,8 @@ import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.CancellationException
@@ -90,11 +99,70 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("draft honors the configured ACP environment and creates through G45 before submitting") {
+        val defaults = KodexNewSessionSettings(
+            defaultEnvironmentId = "remote",
+            providerConfig = AgentProviderConfig.Acp("remote-acp", mapOf("mode" to "review")),
+        )
+        val http = WorkspaceFaultHttpClient(AgentCwd("local", "/local"), defaults)
+        withFrontendApplication(httpFrontendServices(http)) { app ->
+            val draft = app.viewModel.newSession
+            val target = WorkspaceTarget.AcpClient("remote-acp", "remote")
+            withTimeout(5.seconds) {
+                draft.acpConfiguration.first { it?.target == target && it.online }
+            }
+            assertEquals("remote", draft.environmentId.value)
+            assertEquals(defaults.providerConfig, draft.settings.first { it.providerConfig == defaults.providerConfig }.providerConfig)
+            draft.updateWorkingDirectory("/remote/project")
+            draft.setAcpConfigOverride(target, "mode", "code")
+            assertNotNull(app.viewModel.submitNewSession(draft.composer.update("first ACP message")))
+            assertEquals(
+                SessionSpawnRequest(AgentCwd("remote", "/remote/project"), AgentProviderConfig.Acp("remote-acp", mapOf("mode" to "code"))),
+                http.spawnRequest,
+            )
+            assertEquals(1, http.count("G45"))
+            assertEquals(listOf(ContentItem.InputText("first ACP message")), http.submittedContent)
+        }
+    }
+
+    test("a child refreshes its workspace and settings from its own index without root catalog changes") {
+        val initial = AgentCwd("local", "/workspace")
+        val updated = AgentCwd("remote", "/workspace")
+        val http = WorkspaceFaultHttpClient(initial)
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = initial.path) { app ->
+            val tab = app.viewModel.openAgent(WorkspaceTestChildId)
+            val agent = assertIs<RpcAgentViewModel>(tab.agent.value)
+            val settingsSource = RpcSessionSettingsSource(agent, this, { tab.agent.value === agent }, canRenameSession = false)
+            try {
+                assertEquals(initial, agent.workspace.value)
+                assertEquals("local", tab.environmentId.value)
+                val previousRevision = assertIs<SessionSettingsDataState.Available>(settingsSource.state.value).snapshot.revision
+                val model = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("child-after-move"))
+                http.commitWorkspace(updated, AgentRunnerSettings.fresh(model))
+                withTimeout(5.seconds) {
+                    agent.workspace.first { it == updated }
+                    tab.environmentId.first { it == "remote" }
+                    agent.environment.first { it?.environmentId?.value == "remote" }
+                    val snapshot = settingsSource.state.first {
+                        it is SessionSettingsDataState.Available && it.snapshot.settings.cwd == updated
+                    } as SessionSettingsDataState.Available
+                    assertEquals(model, snapshot.snapshot.settings.runner.providerConfig)
+                    assertTrue(snapshot.snapshot.revision > previousRevision)
+                }
+                assertEquals(0, http.g39Opens)
+                val root = app.viewModel.openSession(WorkspaceTestSessionId)
+                assertEquals(initial, root.settings.value.cwd)
+                assertEquals(initial, http.unary(G.listSessionGroups, Unit, Unit) { true }.single().cwd)
+            } finally {
+                settingsSource.close()
+            }
+        }
+    }
     test("A38 model reconfiguration distinguishes rejection, unconfirmed receipt, cancellation and success") {
-        val originalWorkspace = AgentWorkspaceSnapshot("local", "/workspace")
+        val originalWorkspace = AgentCwd("local", "/workspace")
         val http = WorkspaceFaultHttpClient(originalWorkspace)
         http.enqueueG39Stream(initialNonce = 1L)
-        withFrontendApplication(httpFrontendServices(http), workingDirectory = originalWorkspace.workingDirectory) { app ->
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = originalWorkspace.path) { app ->
             val tab = app.viewModel.openSession(WorkspaceTestSessionId)
             val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
             withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
@@ -112,7 +180,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(1, http.count("A38"))
 
             http.a38Handler = { throw BusinessCallException(BusinessCallFailure.Unconfirmed) }
-            val refreshed = AgentWorkspaceSnapshot("local", "/confirmed-by-read")
+            val refreshed = AgentCwd("local", "/confirmed-by-read")
             http.backendWorkspace = refreshed
             val unknown = assertFailsWith<IllegalStateException> { vm.select(selection) }
             assertTrue(unknown.message.orEmpty().contains("Could not confirm"))
@@ -126,11 +194,11 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(3, http.count("A38"))
 
             http.a38Handler = { request ->
-                assertEquals(refreshed.workingDirectory, request.targetCwd)
-                val runner = assertIs<AgentRunnerSettings.Responses>(request.targetRunner)
+                assertEquals(refreshed, request.targetCwd)
+                val runner = assertIs<AgentProviderConfig.Responses>(request.targetProviderConfig)
                 assertEquals(selection.model, runner.model)
                 assertEquals(selection.tier, runner.serviceTier)
-                ReconfigureAgentExecutionResult.Updated(http.latestIndexFlow.value, refreshed, runner)
+                ReconfigureAgentExecutionResult.Updated(http.latestIndexFlow.value, refreshed, AgentRunnerSettings.fresh(runner))
             }
             assertEquals(RuntimeConfigurationResult.Applied, vm.select(selection))
             assertEquals(4, http.count("A38"))
@@ -138,10 +206,10 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
     }
 
     test("workspace picker retains its original A38 target across failed, cancelled and successful attempts") {
-        val original = AgentWorkspaceSnapshot("local", "/workspace")
+        val original = AgentCwd("local", "/workspace")
         val http = WorkspaceFaultHttpClient(original)
         http.enqueueG39Stream(initialNonce = 1L)
-        withFrontendApplication(httpFrontendServices(http), workingDirectory = original.workingDirectory) { app ->
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = original.path) { app ->
             val root = app.viewModel
             val tab = root.openSession(WorkspaceTestSessionId)
             val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
@@ -171,14 +239,14 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
             http.a38Handler = null
             assertTrue(picker.select(picker.draft.value, "/confirmed"))
-            assertEquals(AgentWorkspaceSnapshot("local", "/confirmed"), agent.workspace.value)
+            assertEquals(AgentCwd("local", "/confirmed"), agent.workspace.value)
             assertEquals(4, http.count("A38"))
         }
     }
 
     test("A35 retry exhaustion isolates workspace sync, preserves tab/history/draft/subscriptions, blocks writes, and recovers on change or manual retry") {
         val http = WorkspaceFaultHttpClient(
-            initialWorkspace = AgentWorkspaceSnapshot("local", "/workspace-1"),
+            initialWorkspace = AgentCwd("local", "/workspace-1"),
         )
         val firstG39 = http.enqueueG39Stream(initialNonce = 1L)
 
@@ -197,7 +265,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             val initialDraft = "unsent draft text"
             agent.composer.update(initialDraft)
 
-            assertEquals(AgentWorkspaceSnapshot("local", "/workspace-1"), agent.workspace.value)
+            assertEquals(AgentCwd("local", "/workspace-1"), agent.workspace.value)
             assertEquals(AgentWorkspaceSyncState.Synced, agent.workspaceSyncState.value)
             assertEquals(1, http.count("A35"))
             assertEquals(1, http.g39Opens)
@@ -208,7 +276,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 requestId = "req-a35-exhausted",
                 effect = BusinessEffect.Unknown,
             )
-            http.backendWorkspace = AgentWorkspaceSnapshot("remote", "/workspace-2")
+            http.backendWorkspace = AgentCwd("remote", "/workspace-2")
             http.a35Handler = {
                 http.recordA35RetryExhaustionAttempt()
                 throw exhaustedError
@@ -238,7 +306,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(initialHistory.size, agent.history.historyItems.value.size)
             assertSame(initialFirstItem, agent.history.historyItems.value.peek(0))
             assertEquals(initialDraft, agent.composer.state.value.text)
-            assertEquals(AgentWorkspaceSnapshot("local", "/workspace-1"), agent.workspace.value)
+            assertEquals(AgentCwd("local", "/workspace-1"), agent.workspace.value)
             assertEquals("local", agent.environmentId.value)
             assertEquals("local", tab.environmentId.value)
 
@@ -276,7 +344,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) {
                 agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
-            assertEquals(AgentWorkspaceSnapshot("remote", "/workspace-2"), agent.workspace.value)
+            assertEquals(AgentCwd("remote", "/workspace-2"), agent.workspace.value)
             assertEquals("remote", agent.environmentId.value)
             assertEquals("remote", tab.environmentId.value)
             assertSame(agent, tab.rootAgent.value)
@@ -285,7 +353,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(0, http.count("A38"))
 
             // Recovery Path 2: Fail A35 with Unconfirmed, verify no background retry loop, then recover via retryWorkspaceSync().
-            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/workspace-3")
+            http.backendWorkspace = AgentCwd("local", "/workspace-3")
             http.a35Handler = { throw BusinessCallException(BusinessCallFailure.Unconfirmed) }
             firstG39.emit(4L)
             val unconfirmedState = withTimeout(5.seconds) {
@@ -313,7 +381,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) {
                 agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
-            assertEquals(AgentWorkspaceSnapshot("local", "/workspace-3"), agent.workspace.value)
+            assertEquals(AgentCwd("local", "/workspace-3"), agent.workspace.value)
             assertEquals("local", agent.environmentId.value)
             assertSame(agent, tab.rootAgent.value)
             assertEquals(initialDraft, agent.composer.state.value.text)
@@ -325,7 +393,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
     test("G39 stream exhaustion and 429 BUSY stay isolated, keep latestIndex A35 working, coalesce manual retry with same-nonce first frame, and require both G39 and A35 to recover") {
         val http = WorkspaceFaultHttpClient(
-            initialWorkspace = AgentWorkspaceSnapshot("local", "/w1"),
+            initialWorkspace = AgentCwd("local", "/w1"),
         )
         val stream1 = http.enqueueG39Stream(initialNonce = 10L)
 
@@ -354,11 +422,11 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(0, http.activeG39Streams)
 
             // 2. While G39 is stopped, latestIndex changes STILL trigger A35 workspace refresh!
-            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w2-via-latest-index")
+            http.backendWorkspace = AgentCwd("local", "/w2-via-latest-index")
             val a35BeforeLatestIndex = http.count("A35")
             http.latestIndexFlow.value = 3
             withTimeout(5.seconds) {
-                agent.workspace.first { it == AgentWorkspaceSnapshot("local", "/w2-via-latest-index") }
+                agent.workspace.first { it == AgentCwd("local", "/w2-via-latest-index") }
             }
             assertEquals(a35BeforeLatestIndex + 1, http.count("A35"))
             // G39 is still stopped, so workspaceSyncState MUST remain Unsynced!
@@ -372,7 +440,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 effect = BusinessEffect.NotApplied,
             )
             http.enqueueG39Failure(busyError)
-            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w2-busy")
+            http.backendWorkspace = AgentCwd("local", "/w2-busy")
             agent.retryWorkspaceSync()
             val busyUnsynced = withTimeout(5.seconds) {
                 agent.workspaceSyncState.first {
@@ -383,7 +451,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals("req-g39-busy-1", busyUnsynced.requestId)
             assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
             assertSame(agent, tab.rootAgent.value)
-            assertEquals(AgentWorkspaceSnapshot("local", "/w2-busy"), agent.workspace.value)
+            assertEquals(AgentCwd("local", "/w2-busy"), agent.workspace.value)
             delay(80)
             assertEquals(2, http.g39Opens)
             assertEquals(0, http.activeG39Streams)
@@ -410,14 +478,14 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
             // Now clear A35 failure and retry: G39 is already healthy (not reopened), A35 succeeds -> Synced!
             http.a35Handler = null
-            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w3-recovered")
+            http.backendWorkspace = AgentCwd("local", "/w3-recovered")
             val g39OpensBeforeA35Only = http.g39Opens
             agent.retryWorkspaceSync()
             withTimeout(5.seconds) {
                 agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
             assertEquals(g39OpensBeforeA35Only, http.g39Opens)
-            assertEquals(AgentWorkspaceSnapshot("local", "/w3-recovered"), agent.workspace.value)
+            assertEquals(AgentCwd("local", "/w3-recovered"), agent.workspace.value)
 
             // 5. Coalescing test (Ordering A: G39 emits SAME nonce 10L BEFORE A35 finishes) + repeated clicks while in flight.
             stream3.fail(
@@ -433,7 +501,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             val g39GateA = SimpleGate()
             val a35GateA = SimpleGate()
             val stream4 = http.enqueueG39Stream(initialNonce = 10L, beforeFirstFrame = g39GateA)
-            http.backendWorkspace = AgentWorkspaceSnapshot("remote", "/w4-coalesced-a")
+            http.backendWorkspace = AgentCwd("remote", "/w4-coalesced-a")
             http.a35Handler = {
                 a35GateA.entered.complete(Unit)
                 a35GateA.release.await()
@@ -463,7 +531,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
             delay(50)
-            assertEquals(AgentWorkspaceSnapshot("remote", "/w4-coalesced-a"), agent.workspace.value)
+            assertEquals(AgentCwd("remote", "/w4-coalesced-a"), agent.workspace.value)
             assertEquals(g39BeforeA + 1, http.g39Opens)
             assertEquals(a35BeforeA + 1, http.count("A35"))
             assertEquals(0, http.count("A38"))
@@ -482,7 +550,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             val g39GateB = SimpleGate()
             val a35GateB = SimpleGate()
             http.enqueueG39Stream(initialNonce = 10L, beforeFirstFrame = g39GateB)
-            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w5-coalesced-b")
+            http.backendWorkspace = AgentCwd("local", "/w5-coalesced-b")
             http.a35Handler = {
                 a35GateB.entered.complete(Unit)
                 a35GateB.release.await()
@@ -507,7 +575,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 agent.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
             delay(50)
-            assertEquals(AgentWorkspaceSnapshot("local", "/w5-coalesced-b"), agent.workspace.value)
+            assertEquals(AgentCwd("local", "/w5-coalesced-b"), agent.workspace.value)
             assertEquals(g39BeforeB + 1, http.g39Opens)
             assertEquals(a35BeforeB + 1, http.count("A35"))
             assertEquals(0, http.count("A38"))
@@ -519,7 +587,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
     test("terminal A35 errors follow session missing/failed path while single G39 FORBIDDEN or BUSY rejection does NOT terminate the session") {
         // Case 1: Single G39 FORBIDDEN rejection keeps tab Open, same Agent, isolated as Unsynced.
         run {
-            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            val http = WorkspaceFaultHttpClient(AgentCwd("local", "/w1"))
             http.enqueueG39Failure(
                 reportedError(
                     code = BusinessErrorCode.FORBIDDEN,
@@ -545,7 +613,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
         // Case 2: Single G39 BUSY rejection keeps tab Open, same Agent, isolated as Unsynced.
         run {
-            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            val http = WorkspaceFaultHttpClient(AgentCwd("local", "/w1"))
             http.enqueueG39Failure(
                 reportedError(
                     code = BusinessErrorCode.BUSY,
@@ -571,7 +639,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
         // Case 3: Terminal A35 SESSION_NOT_FOUND transitions open tab to Missing/Failed and closes streams.
         run {
-            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            val http = WorkspaceFaultHttpClient(AgentCwd("local", "/w1"))
             val stream = http.enqueueG39Stream(initialNonce = 1L)
             withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
                 val tab = app.viewModel.openSession(WorkspaceTestSessionId)
@@ -600,7 +668,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
         // Case 4: Terminal A35 AGENT_NOT_FOUND transitions open root tab to Missing/Failed and closes streams.
         run {
-            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            val http = WorkspaceFaultHttpClient(AgentCwd("local", "/w1"))
             val stream = http.enqueueG39Stream(initialNonce = 1L)
             withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
                 val tab = app.viewModel.openSession(WorkspaceTestSessionId)
@@ -629,7 +697,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
         // Case 5: Terminal A35 UNAUTHENTICATED transitions open tab to Failed and closes streams.
         run {
-            val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+            val http = WorkspaceFaultHttpClient(AgentCwd("local", "/w1"))
             val stream = http.enqueueG39Stream(initialNonce = 1L)
             withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
                 val tab = app.viewModel.openSession(WorkspaceTestSessionId)
@@ -660,7 +728,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
     }
 
     test("stale A35 responses never overwrite newer confirmed A36 updates or newer bindings, tab close cancels G39/A35 cleanly, popup confirm while unsynced is blocked, and retry emits zero A36 replays") {
-        val http = WorkspaceFaultHttpClient(AgentWorkspaceSnapshot("local", "/w1"))
+        val http = WorkspaceFaultHttpClient(AgentCwd("local", "/w1"))
         val stream1 = http.enqueueG39Stream(initialNonce = 1L)
 
         withFrontendApplication(httpFrontendServices(http), workingDirectory = "/w1") { app ->
@@ -675,22 +743,22 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             http.a35Handler = {
                 staleSuccessGate.entered.complete(Unit)
                 staleSuccessGate.release.await()
-                AgentWorkspaceSnapshot("local", "/w1-stale-late-response")
+                AgentCwd("local", "/w1-stale-late-response")
             }
             stream1.emit(2L)
             withTimeout(5.seconds) { staleSuccessGate.entered.await() }
 
             // While stale A35 is in flight, perform a confirmed A36 updateWorkspace.
             val confirmed2 = agent1.updateWorkspace("local", "/w1", "remote", "/w2-confirmed")
-            assertEquals(AgentWorkspaceSnapshot("remote", "/w2-confirmed"), confirmed2)
-            assertEquals(AgentWorkspaceSnapshot("remote", "/w2-confirmed"), agent1.workspace.value)
+            assertEquals(AgentCwd("remote", "/w2-confirmed"), confirmed2)
+            assertEquals(AgentCwd("remote", "/w2-confirmed"), agent1.workspace.value)
             assertEquals("remote", tab1.environmentId.value)
             assertEquals(1, http.count("A38"))
 
             // Release the stale A35 response -> MUST NOT overwrite /w2-confirmed!
             staleSuccessGate.release.complete(Unit)
             delay(60)
-            assertEquals(AgentWorkspaceSnapshot("remote", "/w2-confirmed"), agent1.workspace.value)
+            assertEquals(AgentCwd("remote", "/w2-confirmed"), agent1.workspace.value)
             assertEquals("remote", agent1.environmentId.value)
             assertEquals("remote", tab1.environmentId.value)
             assertEquals(AgentWorkspaceSyncState.Synced, agent1.workspaceSyncState.value)
@@ -710,12 +778,12 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) { staleFailGate.entered.await() }
 
             val confirmed3 = agent1.updateWorkspace("remote", "/w2-confirmed", "local", "/w3-confirmed")
-            assertEquals(AgentWorkspaceSnapshot("local", "/w3-confirmed"), confirmed3)
+            assertEquals(AgentCwd("local", "/w3-confirmed"), confirmed3)
             assertEquals(2, http.count("A38"))
 
             staleFailGate.release.complete(Unit)
             delay(60)
-            assertEquals(AgentWorkspaceSnapshot("local", "/w3-confirmed"), agent1.workspace.value)
+            assertEquals(AgentCwd("local", "/w3-confirmed"), agent1.workspace.value)
             assertEquals(AgentWorkspaceSyncState.Synced, agent1.workspaceSyncState.value)
 
             // 3. Open directory popup while Synced, then become Unsynced BEFORE confirming -> confirm is rejected cleanly & ZERO A36!
@@ -783,7 +851,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
             // 5. Reopen tab -> fresh binding with newer workspace, clean G39, and manual retry emits zero A36 replays.
             http.a35Handler = null
-            http.backendWorkspace = AgentWorkspaceSnapshot("remote", "/w4-reopened")
+            http.backendWorkspace = AgentCwd("remote", "/w4-reopened")
             val stream2 = http.enqueueG39Stream(initialNonce = 20L)
             val tab2 = root.openSession(WorkspaceTestSessionId)
             val agent2 = withTimeout(5.seconds) { tab2.rootAgent.first { it != null }!! }
@@ -792,7 +860,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
             assertNotSame(tab1, tab2)
             assertNotSame(agent1, agent2)
-            assertEquals(AgentWorkspaceSnapshot("remote", "/w4-reopened"), agent2.workspace.value)
+            assertEquals(AgentCwd("remote", "/w4-reopened"), agent2.workspace.value)
             assertEquals("remote", tab2.environmentId.value)
             assertEquals(AgentWorkspaceSyncState.Synced, agent2.workspaceSyncState.value)
             assertEquals(1, http.activeG39Streams)
@@ -800,7 +868,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             // 6. Binding replacement via AGENT_NOT_ACTIVE on A35 tears down old binding's G39 and binds newer workspace cleanly.
             val stream3 = http.enqueueG39Stream(initialNonce = 30L)
             var injectedNotActive = false
-            http.backendWorkspace = AgentWorkspaceSnapshot("local", "/w5-rebound")
+            http.backendWorkspace = AgentCwd("local", "/w5-rebound")
             http.a35Handler = {
                 if (!injectedNotActive) {
                     injectedNotActive = true
@@ -819,7 +887,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) { tab2.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
             withTimeout(5.seconds) { stream3.subscribed.await() }
             assertEquals(AgentLifecycleState.Closed, agent2.lifecycle.value)
-            assertEquals(AgentWorkspaceSnapshot("local", "/w5-rebound"), agent3.workspace.value)
+            assertEquals(AgentCwd("local", "/w5-rebound"), agent3.workspace.value)
             assertEquals("local", tab2.environmentId.value)
             assertEquals(AgentWorkspaceSyncState.Synced, agent3.workspaceSyncState.value)
             assertEquals(1, http.activeG39Streams)
@@ -845,6 +913,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 }
 
 private val WorkspaceTestSessionId = AgentId(91)
+private val WorkspaceTestChildId = AgentId(92)
 
 private class SimpleGate {
     val entered = CompletableDeferred<Unit>()
@@ -896,7 +965,8 @@ private sealed interface G39Behavior {
 }
 
 private class WorkspaceFaultHttpClient(
-    initialWorkspace: AgentWorkspaceSnapshot,
+    private val initialWorkspace: AgentCwd,
+    private val defaults: KodexNewSessionSettings = KodexNewSessionSettings(),
 ) : BusinessHttpClient {
     private val localEnv = EnvironmentDescriptor(
         EnvironmentId("local"), "local", OsPlatform.Linux, "local",
@@ -907,13 +977,16 @@ private class WorkspaceFaultHttpClient(
         EnvironmentCapabilities(), EnvironmentStatus.Online,
     )
     private val ts = Instant.fromEpochMilliseconds(1_700_000_000_000L)
+    var spawnRequest: SessionSpawnRequest? = null
+        private set
+    var submittedContent: List<ContentItem>? = null
+        private set
     private val settingsCommit = IndexedAgentCommit(
         0,
         KodexAgentSettings(
-            environmentId = initialWorkspace.environmentId,
-            cwd = initialWorkspace.workingDirectory,
+            cwd = AgentCwd(initialWorkspace.environmentId, initialWorkspace.path),
             name = "Workspace Session",
-            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("gpt-6.2-sol")),
+            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("gpt-6.2-sol"))),
         ),
         ts,
     )
@@ -933,9 +1006,20 @@ private class WorkspaceFaultHttpClient(
         ts,
     )
     private val allCommits = listOf(settingsCommit, userCommit, assistantCommit, tokenCommit)
+    private val childCommits = MutableStateFlow(allCommits)
+    private val childWorkspace = MutableStateFlow(initialWorkspace)
+    private val childTail = MutableStateFlow(2)
 
-    var backendWorkspace: AgentWorkspaceSnapshot = initialWorkspace
-    var a35Handler: (suspend () -> AgentWorkspaceSnapshot)? = null
+    fun commitWorkspace(cwd: AgentCwd, runner: AgentRunnerSettings) {
+        val index = 4
+        val settings = (settingsCommit.commit as KodexAgentSettings).copy(cwd = cwd, runner = runner)
+        childWorkspace.value = cwd
+        childCommits.value = allCommits + IndexedAgentCommit(index, settings, ts)
+        childTail.value = index
+    }
+
+    var backendWorkspace: AgentCwd = initialWorkspace
+    var a35Handler: (suspend () -> AgentCwd)? = null
     var a38Handler: (suspend (ReconfigureAgentExecutionRequest) -> ReconfigureAgentExecutionResult)? = null
     val cacheNonceFlow = MutableStateFlow(100L)
     val latestIndexFlow = MutableStateFlow(2)
@@ -978,18 +1062,37 @@ private class WorkspaceFaultHttpClient(
         mayRetry: () -> Boolean,
     ): R {
         routeCounts.update { it + route.id }
+        val isChild = (parameters as? BusinessParameters.Agent)?.agentId == WorkspaceTestChildId
+        val commits = if (isChild) childCommits.value else allCommits
         val result: Any = when (route) {
             G.getFrontendSettings -> CliFrontendSettings()
             G.getSettings -> BackendSettings(
                 shell = Shell(ShellType.Bash, Path("/bin/bash")),
                 contextSources = AgentContextSourceSettings(),
-                newSession = KodexNewSessionSettings(),
+                newSession = defaults,
                 sessionTitle = SessionTitleSettings(enabled = false),
                 mcpServers = emptyMap(),
             )
-            G.listProviders, G.getProviderCatalogs, G.listAcpClientConfigs, G.getMcpServers -> emptyList<Nothing>()
+            G.listProviders, G.getProviderCatalogs, G.getMcpServers -> emptyList<Nothing>()
+            G.listAcpClientConfigs -> (defaults.providerConfig as? AgentProviderConfig.Acp)?.let {
+                listOf(AcpClientConfig(
+                    id = it.clientConfigId,
+                    name = "Remote ACP",
+                    environmentId = requireNotNull(defaults.defaultEnvironmentId),
+                    command = "fixture",
+                    cachedConfigOptions = listOf(AcpConfigOption("mode", "Mode", currentValue = "review")),
+                    online = true,
+                    updatedAt = ts,
+                ))
+            }.orEmpty()
             G.getEnvironments -> listOf(localEnv, remoteEnv)
             G.unarchiveSession -> Unit
+            G.isRootAgent -> !isChild
+            G.listSessionGroups -> listOf(SessionGroupSummary(initialWorkspace, ts, false, true))
+            G.spawnSession -> {
+                spawnRequest = body as SessionSpawnRequest
+                SessionSpawnResult.Created(WorkspaceTestSessionId, "fixture-invocation")
+            }
             G.listEnvironmentTerminals -> emptyList<EnvironmentTerminalSummary>()
             G.listDirectories -> {
                 val query = body as DirectoryQuery
@@ -1004,30 +1107,33 @@ private class WorkspaceFaultHttpClient(
                 DirectoryValidationResult.Directory(query.path)
             }
             A.keepAgentAlive -> Unit
+            A.submit -> {
+                check(spawnRequest != null)
+                submittedContent = (body as BusinessRequests.Submit).content
+            }
             A.getCacheNonce -> cacheNonceFlow.value
-            A.getLatestIndex -> latestIndexFlow.value
+            A.getLatestIndex -> if (isChild) childTail.value else latestIndexFlow.value
             A.getRunningTurn -> runningFlow.value
-            A.getPendingSteer -> emptyList<Nothing>()
             A.getState -> stateFlow.value
             A.getWorkspace -> {
                 val handler = a35Handler
-                if (handler != null) handler() else backendWorkspace
+                if (isChild) childWorkspace.value else if (handler != null) handler() else backendWorkspace
             }
             A.reconfigureAgentExecution -> {
                 val req = body as ReconfigureAgentExecutionRequest
                 val handler = a38Handler
                 if (handler != null) handler(req) else {
-                    backendWorkspace = AgentWorkspaceSnapshot(req.targetEnvironmentId, req.targetCwd)
+                    backendWorkspace = req.targetCwd
                     ReconfigureAgentExecutionResult.Updated(
                         commitIndex = latestIndexFlow.value,
                         workspace = backendWorkspace,
-                        runner = req.targetRunner,
+                        runner = AgentRunnerSettings.fresh(req.targetProviderConfig),
                         compacted = false,
                     )
                 }
             }
             A.compareAndSetWorkspace -> {
-                val req = body as BusinessRequests.CompareAndSet<AgentWorkspaceSnapshot>
+                val req = body as BusinessRequests.CompareAndSet<AgentCwd>
                 if (req.expect == backendWorkspace) {
                     backendWorkspace = req.update
                     AgentWorkspaceUpdateResult.Updated(backendWorkspace)
@@ -1040,17 +1146,17 @@ private class WorkspaceFaultHttpClient(
             A.summarizeWorkIntervals -> emptyList<WorkIntervalSummary>()
             A.countCommitsIn -> {
                 val req = body as BusinessRequests.HistoryCount
-                allCommits.count { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
+                commits.count { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
             }
             A.getFirstCommitsIn -> {
                 val req = body as BusinessRequests.HistoryPage
-                allCommits
+                commits
                     .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
                     .take(req.limit)
             }
             A.getLastCommitsIn -> {
                 val req = body as BusinessRequests.HistoryPage
-                allCommits
+                commits
                     .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
                     .takeLast(req.limit)
             }
@@ -1081,17 +1187,20 @@ private class WorkspaceFaultHttpClient(
         }
 
         val isAgentStream = route in setOf<BusinessHttpRoute<*, *, *>>(
-            A.getCacheNonceFlow, A.getLatestIndexFlow, A.getRunningTurnFlow, A.getPendingSteerFlow,
+            A.getCacheNonceFlow, A.getLatestIndexFlow, A.getRunningTurnFlow, A.observeControls,
             A.getStateFlow, G.listEnvironmentTerminalsFlow,
         )
         if (isAgentStream) activeAgentStreamsState.update { it + 1 }
         try {
             when (route) {
                 A.getCacheNonceFlow -> cacheNonceFlow.collect { emit(it as R) }
-                A.getLatestIndexFlow -> latestIndexFlow.collect { emit(it as R) }
+                A.getLatestIndexFlow -> {
+                    val isChild = (parameters as? BusinessParameters.Agent)?.agentId == WorkspaceTestChildId
+                    (if (isChild) childTail else latestIndexFlow).collect { emit(it as R) }
+                }
                 A.getRunningTurnFlow -> runningFlow.collect { emit(it as R) }
-                A.getPendingSteerFlow -> {
-                    emit(emptyList<Nothing>() as R)
+                A.observeControls -> {
+                    emit(ControlQueueSnapshot(emptyList()) as R)
                     awaitCancellation()
                 }
                 A.getStateFlow -> stateFlow.collect { emit(it as R) }

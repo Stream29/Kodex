@@ -1,9 +1,13 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.core.Column
+import org.jetbrains.exposed.v1.core.ColumnType
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.datetime.OffsetDateTimeColumnType
+import org.postgresql.util.PGobject
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import kotlin.time.Instant
@@ -38,6 +42,18 @@ public class PostgresInstantColumnType : OffsetDateTimeColumnType<Instant>() {
 public fun Table.instantWithTimeZone(name: String): Column<Instant> =
     registerColumn(name, PostgresInstantColumnType())
 
+private class AgentProviderConfigColumnType : ColumnType<AgentProviderConfig>() {
+    override fun sqlType(): String = "JSONB"
+
+    override fun valueFromDB(value: Any): AgentProviderConfig =
+        OpenAiJsonCodec.decodeFromString(AgentProviderConfig.serializer(), value.toString())
+
+    override fun notNullValueToDB(value: AgentProviderConfig): Any = PGobject().apply {
+        type = "jsonb"
+        this.value = OpenAiJsonCodec.encodeToString(AgentProviderConfig.serializer(), value)
+    }
+}
+
 /** Canonical Exposed table mapping for `agents`. */
 public object AgentsTable : Table("agents") {
     public val agentId: Column<Int> = integer("agent_id").autoIncrement()
@@ -46,8 +62,23 @@ public object AgentsTable : Table("agents") {
         integer("parent_agent_id").references(agentId, onDelete = ReferenceOption.CASCADE).nullable()
     public val completed: Column<Boolean> = bool("completed").default(false)
     public val cacheNonce: Column<Long> = long("cache_nonce").default(1L)
+    internal val ownerRevision: Column<Long> = long("owner_revision").default(0L)
+    internal val ownerLeaseId: Column<String?> = text("owner_lease_id").nullable()
+    public val cwdEnvironment: Column<String> = text("cwd_environment")
+    public val cwdPath: Column<String> = text("cwd_path")
+    public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
 
     override val primaryKey: PrimaryKey = PrimaryKey(agentId)
+}
+
+internal object AgentControlSettlementsTable : Table("agent_control_settlements") {
+    val agentId = integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
+    val commandId = text("command_id")
+    val payloadFingerprint = text("payload_fingerprint")
+    val resultJson = text("result_json")
+    val createdAt = instantWithTimeZone("created_at")
+
+    override val primaryKey: PrimaryKey = PrimaryKey(agentId, commandId)
 }
 
 /** Canonical Exposed table mapping for `agent_commits`. */
@@ -65,11 +96,10 @@ public object AgentCommitsTable : Table("agent_commits") {
 /** Read-only catalog projection for all top-level sessions (Responses and ACP). */
 public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val rootAgentId: Column<Int> = integer("root_agent_id")
-    public val environmentId: Column<String> = text("environment_id")
-    public val runnerKind: Column<String> = text("runner_kind")
-    public val clientConfigId: Column<String?> = text("client_config_id").nullable()
+    public val cwdEnvironment: Column<String> = text("cwd_environment")
+    public val cwdPath: Column<String> = text("cwd_path")
+    public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
     public val name: Column<String?> = text("name").nullable()
-    public val cwd: Column<String?> = text("cwd").nullable()
     public val archived: Column<Boolean> = bool("archived")
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
@@ -77,15 +107,10 @@ public object SessionCatalogViewTable : Table("session_catalog_view") {
 
 /** Pure derived catalog table for all top-level root sessions (`responses` and `acp`). */
 public object SessionsTable : Table("sessions") {
-    public const val ResponsesKind: String = "responses"
-    public const val AcpKind: String = "acp"
-
     public val rootAgentId: Column<Int> = integer("root_agent_id")
-    public val environmentId: Column<String> = text("environment_id")
-    public val runnerKind: Column<String> = text("runner_kind")
-    public val clientConfigId: Column<String?> = text("client_config_id").nullable()
+    public val cwdEnvironment: Column<String> = text("cwd_environment")
+    public val cwdPath: Column<String> = text("cwd_path")
     public val name: Column<String?> = text("name").nullable()
-    public val cwd: Column<String?> = text("cwd").nullable()
     public val archived: Column<Boolean> = bool("archived").default(false)
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()

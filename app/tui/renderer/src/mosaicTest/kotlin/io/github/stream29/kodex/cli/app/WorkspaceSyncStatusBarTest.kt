@@ -24,7 +24,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,7 +59,7 @@ val WorkspaceSyncStatusBarTest by testSuite {
             }
             val descriptor = testEnvironmentDescriptor()
             val confirmedDirectory = "/workspace/confirmed"
-            val settings = real.settings.value.copy(cwd = confirmedDirectory)
+            val settings = real.settings.value.let { it.copy(cwd = it.cwd.copy(path = confirmedDirectory)) }
             val columns = 90
             val workspaceLabel = "[${workspaceButtonLabel("MacBook Pro", confirmedDirectory, columns)}]"
 
@@ -171,7 +171,7 @@ val WorkspaceSyncStatusBarTest by testSuite {
         try {
             val agent = requireNotNull(fixture.create().rootAgent.value)
             val descriptor = testEnvironmentDescriptor()
-            val settings = agent.settings.value.copy(cwd = "/workspace/project")
+            val settings = agent.settings.value.let { it.copy(cwd = it.cwd.copy(path = "/workspace/project")) }
             val syncStates = listOf(
                 AgentWorkspaceSyncState.Synced,
                 AgentWorkspaceSyncState.Refreshing,
@@ -238,8 +238,8 @@ val WorkspaceSyncStatusBarTest by testSuite {
         try {
             val real = requireNotNull(fixture.create().rootAgent.value)
             val descriptor = testEnvironmentDescriptor()
-            val workspaceState = MutableStateFlow<AgentWorkspaceSnapshot?>(
-                AgentWorkspaceSnapshot("macbook", "/workspace/confirmed"),
+            val workspaceState = MutableStateFlow<AgentCwd?>(
+                AgentCwd("macbook", "/workspace/confirmed"),
             )
             val environmentIdState = MutableStateFlow("macbook")
             val environmentState = MutableStateFlow<EnvironmentDescriptor?>(descriptor)
@@ -248,7 +248,7 @@ val WorkspaceSyncStatusBarTest by testSuite {
             var browseCalls = 0
             var settingsCalls = 0
             val agent = object : AgentViewModel by real {
-                override val workspace: StateFlow<AgentWorkspaceSnapshot?> = workspaceState
+                override val workspace: StateFlow<AgentCwd?> = workspaceState
                 override val environmentId: StateFlow<String> = environmentIdState
                 override val environment: StateFlow<EnvironmentDescriptor?> = environmentState
                 override val workspaceSyncState: StateFlow<AgentWorkspaceSyncState> = syncState
@@ -312,7 +312,7 @@ val WorkspaceSyncStatusBarTest by testSuite {
                 assertTrue(confirmedLabel in refreshing, refreshing)
 
                 // Recovery succeeds with updated confirmed workspace and clears warning.
-                workspaceState.value = AgentWorkspaceSnapshot("macbook", "/workspace/recovered")
+                workspaceState.value = AgentCwd("macbook", "/workspace/recovered")
                 syncState.value = AgentWorkspaceSyncState.Synced
                 val recoveredLabel = "[MacBook Pro:/workspace/recovered]"
                 val recovered = snapshotMatching {

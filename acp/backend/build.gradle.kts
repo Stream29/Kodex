@@ -23,7 +23,7 @@ dependencies {
     implementation(project(":openai-models"))
     implementation(project(":tool-plan"))
     implementation(project(":tool-request-user-input"))
-    testImplementation(project(":agent-state-core"))
+    implementation(project(":agent-state-core"))
     testImplementation(project(":agent-state-test"))
     testImplementation(project(":agent-storage-in-memory"))
     testImplementation(project(":agent-turn-in-memory"))

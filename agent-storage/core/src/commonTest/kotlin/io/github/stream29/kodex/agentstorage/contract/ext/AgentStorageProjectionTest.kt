@@ -4,6 +4,9 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -21,7 +24,10 @@ val agentStorageProjectionTest by testSuite {
         val prior = StableUserMessage(listOf(ContentItem.InputText("before checkpoint")))
         val after = StableUserMessage(listOf(ContentItem.InputText("after checkpoint")))
         val point = StableContextCompaction(encryptedContent = "fixture", retainedItems = listOf(prior))
-        val settings = KodexAgentSettings(OpenAiModelId("fixture"))
+        val settings = KodexAgentSettings(
+            cwd = AgentCwd("test-env", "."),
+            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
+        )
         storage.commit(listOf(prior, settings), stamp)
         storage.commit(listOf(point, settings, LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0)), stamp)
         val end = storage.commit(

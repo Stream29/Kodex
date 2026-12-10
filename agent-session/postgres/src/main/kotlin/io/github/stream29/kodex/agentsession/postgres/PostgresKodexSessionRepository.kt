@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionTtl
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -21,11 +22,10 @@ import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 public data class StoredSessionGroup(
-    public val cwd: String?,
+    public val cwd: AgentCwd,
     public val latestUpdatedAt: Instant?,
     public val hasRunning: Boolean,
     public val hasUnarchived: Boolean,
-    public val environmentId: String,
 )
 
 public data class StoredSessionGroupPage(

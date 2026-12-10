@@ -3,11 +3,20 @@ package io.github.stream29.kodex.agentstate.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
+import io.github.stream29.kodex.agentstate.contract.installControlOwner
+import io.github.stream29.kodex.agentstate.contract.submitControl
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.ControlSettlementWrite
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -66,6 +75,30 @@ val agentStateHardCutoverTest by testSuite {
             } finally {
                 owner.cancelAndJoin()
             }
+        }
+
+        test("control admission, lease installation and state projection honor durable settlement") {
+            val agentId = AgentId(19)
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("test")), agentId)
+            val agent = KodexAgentState(mockOpenAiClient(), storage)
+            val initial = storage.currentFrontier()
+            val event = StableUserMessage(listOf(ContentItem.InputText("queued")))
+            val command = TurnControl.Steer("steer", initial.epoch, listOf(event))
+            val store = agent.turnStore
+            assertEquals(ControlAdmission.Accepted, agent.submitControl(command))
+            val leaseId = store.startTurn(agentId, "owner").leaseId
+            val fence = agent.installControlOwner(leaseId)
+            assertEquals(fence, agent.installControlOwner(leaseId))
+            val result = ControlResult.Applied(initial.epoch, initial.latestIndex + 1)
+            assertEquals(ControlSettlementWrite.Recorded(result), agent.modifyControl {
+                it.commitIfAt(initial, fence, command, listOf(listOf(event)))
+            })
+            assertTrue(store.ackHead(agentId, leaseId, command.commandId))
+            assertEquals(ControlAdmission.AlreadySettled(result), agent.submitControl(command))
+            assertEquals(result.commitIndex, agent.latestIndex.value)
+            assertEquals(KodexAgentStateValue.UserMessage, agent.state.value)
+            store.releaseIfIdle(agentId, leaseId)
+            assertFailsWith<TurnInvalidException> { agent.installControlOwner(leaseId) }
         }
 
         test("appended user messages use final versus commentary turn boundaries") {

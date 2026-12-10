@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.openai.ContentItem
@@ -100,7 +101,6 @@ private class TrackingHttp : BusinessHttpClient {
             A.getCacheNonce -> 9_007_199_254_740_997L
             A.getLatestIndex -> 1
             A.getRunningTurn -> false
-            A.getPendingSteer -> emptyList<Nothing>()
             A.submit -> {
                 submitWait.complete(Unit)
                 awaitCancellation()
@@ -118,7 +118,7 @@ private class TrackingHttp : BusinessHttpClient {
                 A.getCacheNonceFlow -> 9_007_199_254_740_997L
                 A.getLatestIndexFlow -> 1
                 A.getRunningTurnFlow -> false
-                A.getPendingSteerFlow -> emptyList<Nothing>()
+                A.observeControls -> ControlQueueSnapshot(emptyList())
                 else -> error("Unexpected Agent stream ${route.id}")
             } as R)
             awaitCancellation()

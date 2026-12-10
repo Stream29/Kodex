@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -16,7 +16,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import kotlinx.coroutines.flow.StateFlow
@@ -43,8 +43,7 @@ import kotlinx.io.files.Path
  * Render settings from this observation or the stable Runtime Configuration child;
  * never keep another editable configuration authority in the parent renderer.
  */
-public interface AgentSettingsViewModel {
-    public val settings: StateFlow<KodexAgentSettings>
+public interface ExecutionSettingsEditor {
     public val models: StateFlow<List<ModelInfo>>
     public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
         get() = defaultAgentProviderCatalogState()
@@ -107,6 +106,11 @@ public interface AgentSettingsViewModel {
         reasoningEffort: ReasoningEffort,
         serviceTier: ServiceTier,
     ): Unit = updateModelConfiguration(model, reasoningEffort, serviceTier)
+}
+
+/** A persisted Agent's editor, backed by committed settings. */
+public interface AgentSettingsViewModel : ExecutionSettingsEditor {
+    public val settings: StateFlow<KodexAgentSettings>
 }
 
 /**
@@ -182,7 +186,7 @@ public interface AgentViewModel :
     public val environment: StateFlow<EnvironmentDescriptor?>
         get() = defaultAgentEnvironmentDescriptorState()
     /** Atomic `(environmentId, workingDirectory)` snapshot when backed by a workspace-aware store. */
-    public val workspace: StateFlow<AgentWorkspaceSnapshot?>
+    public val workspace: StateFlow<AgentCwd?>
         get() = defaultAgentWorkspaceState()
     /** Synchronization state of background workspace reads and change notifications. */
     public val workspaceSyncState: StateFlow<AgentWorkspaceSyncState>
@@ -210,7 +214,7 @@ public interface AgentViewModel :
         expectedWorkingDirectory: String,
         targetEnvironmentId: String,
         targetWorkingDirectory: String,
-    ): AgentWorkspaceSnapshot {
+    ): AgentCwd {
         check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
             "Workspace is unsynced. Retry workspace sync before changing the working directory."
         }
@@ -218,16 +222,15 @@ public interface AgentViewModel :
             "Cross-environment workspace updates are not supported by this Agent view."
         }
         updateWorkingDirectory(targetWorkingDirectory)
-        return AgentWorkspaceSnapshot(targetEnvironmentId, targetWorkingDirectory)
+        return AgentCwd(targetEnvironmentId, targetWorkingDirectory)
     }
 
     /**
-     * Atomically reconfigures `(environmentId, cwd, runner)` in place via `reconfigureAgentExecution`.
+     * Atomically reconfigures the working location and provider in place.
      */
     public suspend fun reconfigureExecution(
-        targetEnvironmentId: String,
-        targetCwd: String,
-        targetRunner: AgentRunnerSettings,
+        targetCwd: AgentCwd,
+        targetProviderConfig: AgentProviderConfig,
     ): KodexAgentSettings = throw UnsupportedOperationException(
         "Execution reconfiguration is not supported by this Agent view.",
     )

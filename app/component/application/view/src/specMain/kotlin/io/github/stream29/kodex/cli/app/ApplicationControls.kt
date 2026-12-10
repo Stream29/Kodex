@@ -3,7 +3,7 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.app.session.contract.AcpNewSessionConfiguration
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
@@ -11,7 +11,7 @@ import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 /** Shared draft status order, borrowing the exact configuration child; geometry stays in the renderer. */
 @Composable
 public expect fun ApplicationDraftStatusContent(
-    settings: KodexAgentSettings, runtimeConfiguration: RuntimeConfigurationViewModel,
+    settings: NewSessionDraftSettings, runtimeConfiguration: RuntimeConfigurationViewModel,
     renderer: AgentStatusRenderer, onBrowseWorkingDirectory: () -> Unit, onOpenSettings: () -> Unit,
     selectedEnvironmentId: String = "",
     environments: List<EnvironmentDescriptor> = emptyList(),

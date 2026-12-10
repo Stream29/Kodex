@@ -2,6 +2,11 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -51,7 +56,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             assertEquals(ComposerLifecycle.Closed, draft.composer.state.value.lifecycle)
             assertTrue(parent.children.none())
             assertFailsWith<IllegalStateException> { draft.composer.update("late") }
-            assertFailsWith<IllegalStateException> { draft.editDefaults({ it.model }, { it.copy(model = OpenAiModelId("late")) }) }
+            assertFailsWith<IllegalStateException> { draft.editResponses({ it.model }, { it.copy(model = OpenAiModelId("late")) }) }
             assertTrue(services.global.getSessionCatalog(true).isEmpty())
             global.ensureActive()
         }
@@ -69,7 +74,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             val first = RpcSessionDraft(home.toString(), views, global, scope)
             val sibling = RpcSessionDraft(home.toString(), views, global, scope)
             try {
-                val index = services.global.createSession(home.toString())
+                val index = services.global.spawnFixtureSession(home.toString())
                 val persisted = views.open(index)
                 persisted.current().submit(listOf(ContentItem.InputText("backend turn")))
                 try {
@@ -79,7 +84,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals(ComposerLifecycle.Closed, first.composer.state.value.lifecycle)
                     sibling.composer.update("still editable")
                     sibling.updateWorkingDirectory(SystemTemporaryDirectory.toString())
-                    sibling.editDefaults({ it.serviceTier }, { it.copy(serviceTier = ServiceTier.Fast) })
+                    sibling.editResponses({ it.serviceTier }, { it.copy(serviceTier = ServiceTier.Fast) })
                     assertTrue(services.runtime.getRunningTurn(persisted.agentId))
                     global.ensureActive()
                     finish.complete(Unit)
@@ -101,9 +106,8 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     source.tryUpdateSettings(
                         0,
                         KodexAgentSettings(
-                            environmentId = "test-daemon",
-                            cwd = home.toString(),
-                            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("unused")),
+                            cwd = AgentCwd("test-daemon", home.toString()),
+                            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("unused"))),
                         ),
                     ),
                 )
@@ -123,7 +127,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                         if (attempts == 1) {
                             val competing = expect.copy(
                                 newSession = expect.newSession.copy(
-                                    model = if (sameField) OpenAiModelId("competing") else expect.newSession.model,
+                                    providerConfig = if (sameField) (expect.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("competing")) else expect.newSession.providerConfig,
                                     requestUserInputMode = RequestUserInputMode.NoQuestion,
                                 ),
                                 sessionTitle = expect.sessionTitle.copy(model = OpenAiModelId("unrelated-title")),
@@ -137,14 +141,14 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 val draft = RpcSessionDraft(home.toString(), views, observed, this)
                 try {
                     suspend fun edit() = draft.editDefaults(
-                        { Triple(it.model, it.reasoningEffort, it.serviceTier) },
-                        { it.copy(model = OpenAiModelId("requested"), reasoningEffort = ReasoningEffort.Max, serviceTier = ServiceTier.Fast) },
+                        { (it.providerConfig as AgentProviderSelection.Responses).let { provider -> Triple(provider.model, provider.reasoningEffort, provider.serviceTier) } },
+                        { it.copy(providerConfig = (it.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("requested"), reasoningEffort = ReasoningEffort.Max, serviceTier = ServiceTier.Fast)) },
                     )
                     if (sameField) assertFailsWith<IllegalStateException> { edit() } else edit()
                     val result = services.global.getSettings()
-                    assertEquals(OpenAiModelId(if (sameField) "competing" else "requested"), result.newSession.model)
-                    assertEquals(if (sameField) ReasoningEffort.Medium else ReasoningEffort.Max, result.newSession.reasoningEffort)
-                    assertEquals(if (sameField) ServiceTier.Default else ServiceTier.Fast, result.newSession.serviceTier)
+                    assertEquals(OpenAiModelId(if (sameField) "competing" else "requested"), (result.newSession.providerConfig as AgentProviderSelection.Responses).model)
+                    assertEquals(if (sameField) ReasoningEffort.Medium else ReasoningEffort.Max, (result.newSession.providerConfig as AgentProviderSelection.Responses).reasoningEffort)
+                    assertEquals(if (sameField) ServiceTier.Default else ServiceTier.Fast, (result.newSession.providerConfig as AgentProviderSelection.Responses).serviceTier)
                     assertEquals(RequestUserInputMode.NoQuestion, result.newSession.requestUserInputMode)
                     assertEquals(OpenAiModelId("unrelated-title"), result.sessionTitle.model)
                     assertEquals(if (sameField) 1 else 2, attempts)
@@ -182,7 +186,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     else page!!.sessionTitleSettings.setEnabled(true)
                     observed.operationFailure.first { it }
                     assertEquals(1, writes, "Dead consumer must reject, not falsely admit a later write.")
-                    assertNotEquals(OpenAiModelId("must-reject"), services.global.getSettings().newSession.model)
+                    assertNotEquals(OpenAiModelId("must-reject"), (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model)
                 } finally {
                     cancelCommand.complete(Unit)
                     page?.close(); defaultPage?.close(); observed.close(); observed.join()
@@ -219,14 +223,16 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             try {
                 val old = services.global.getSettings()
                 val actual = old.copy(newSession = old.newSession.copy(
-                    model = OpenAiModelId("backend-current"),
-                    reasoningEffort = ReasoningEffort.Max,
-                    serviceTier = ServiceTier.Fast,
+                    providerConfig = (old.newSession.providerConfig as AgentProviderSelection.Responses).copy(
+                        model = OpenAiModelId("backend-current"),
+                        reasoningEffort = ReasoningEffort.Max,
+                        serviceTier = ServiceTier.Fast,
+                    ),
                     requestUserInputMode = RequestUserInputMode.NoQuestion,
                 ))
                 assertTrue(services.global.compareAndSetSettings(old, actual))
-                assertEquals(OpenAiModelId("test-model"), observed.settings.value.newSession.model)
-                assertEquals(OpenAiModelId("test-model"), (draft.settings.value.runner as AgentRunnerSettings.Responses).model)
+                assertEquals(OpenAiModelId("test-model"), (observed.settings.value.newSession.providerConfig as AgentProviderSelection.Responses).model)
+                assertEquals(OpenAiModelId("test-model"), (draft.settings.value.providerConfig as AgentProviderSelection.Responses).model)
                 val cwd = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateWorkingDirectory(cwd)
                 val view = assertNotNull(withTimeout(5.seconds) {
@@ -234,16 +240,16 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 })
                 val created = view.current().settings.value
                 val createdRunner = assertIs<AgentRunnerSettings.Responses>(created.runner)
-                assertEquals(OpenAiModelId("backend-current"), createdRunner.model)
+                assertEquals(OpenAiModelId("backend-current"), createdRunner.providerConfig.model)
                 assertEquals(ReasoningEffort.Max, createdRunner.reasoning.effort)
-                assertEquals(ServiceTier.Fast, createdRunner.serviceTier)
+                assertEquals(ServiceTier.Fast, createdRunner.providerConfig.serviceTier)
                 assertEquals(RequestUserInputMode.NoQuestion, created.requestUserInputMode)
-                assertEquals(cwd, created.cwd)
+                assertEquals(cwd, created.cwd.path)
                 assertFalse(release.isCompleted)
                 release.complete(Unit)
                 draft.settings.first {
-                    (it.runner as AgentRunnerSettings.Responses).model == OpenAiModelId("backend-current") &&
-                        it.cwd == home.toString()
+                    (it.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("backend-current") &&
+                        it.cwd.path == home.toString()
                 }
             } finally { release.complete(Unit); draft.close(); observed.close(); observed.join() }
         }
@@ -262,7 +268,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             }
         }
     }
-    for (boundary in listOf("createSession", "submit")) {
+    for (boundary in listOf("spawnSession", "submit")) {
         test("in-flight $boundary duplicates do not queue and late completion preserves newer text and ABA directory edit") {
             val entered = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
@@ -271,7 +277,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             frontend(decorate = { original ->
                 object : RpcClient by original {
                     override suspend fun <T> call(call: RpcCall): T {
-                        if (call.callableName == "createSession") creations++
+                        if (call.callableName == "spawnSession") creations++
                         if (call.callableName == "submit") assertTrue(opened)
                         if (call.callableName == boundary && creations == 1) {
                             entered.complete(Unit)
@@ -291,7 +297,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 try {
                     entered.await()
                     assertEquals("captured", draft.composer.state.value.text)
-                    draft.settings.first { it.cwd == capturedCwd }
+                    draft.settings.first { it.cwd.path == capturedCwd }
                     assertNull(withTimeout(2.seconds) { draft.submit(revision, views::open) })
                     val later = draft.composer.update("later")
                     draft.updateWorkingDirectory(home.toString())
@@ -300,17 +306,17 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals(1, creations)
                     release.complete(Unit)
                     val first = assertNotNull(submitting.await())
-                    assertEquals(capturedCwd, first.current().settings.value.cwd)
+                    assertEquals(capturedCwd, first.current().settings.value.cwd.path)
                     assertEquals("later", draft.composer.state.value.text)
                     assertEquals(later, draft.composer.state.value.revision)
                     yield()
-                    assertEquals(capturedCwd, draft.settings.value.cwd)
+                    assertEquals(capturedCwd, draft.settings.value.cwd.path)
                     assertNull(draft.submit(revision, views::open))
                     val next = assertNotNull(draft.submit(later, views::open))
                     assertNotEquals(first.rootAgentId, next.rootAgentId)
                     assertEquals(2, creations)
                     assertEquals("", draft.composer.state.value.text)
-                    draft.settings.first { it.cwd == home.toString() }
+                    draft.settings.first { it.cwd.path == home.toString() }
                 } finally { release.complete(Unit); submitting.cancelAndJoin(); draft.close() }
             }
         }
@@ -332,7 +338,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 assertTrue(services.runtime.getRunningTurn(view.agentId))
                 assertFalse(finish.isCompleted)
                 assertEquals("", draft.composer.state.value.text)
-                draft.settings.first { it.cwd == home.toString() }
+                draft.settings.first { it.cwd.path == home.toString() }
             } finally { finish.complete(Unit); draft.close() }
         }
     }
@@ -374,7 +380,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             }
         }
     }
-    for (phase in listOf("createSession", "open", "submit")) {
+    for (phase in listOf("spawnSession", "open", "submit")) {
         test("$phase failure propagates without reset replay deletion or extra submit") {
             var creates = 0
             var submits = 0
@@ -382,7 +388,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 object : RpcClient by original {
                     override suspend fun <T> call(call: RpcCall): T {
                         when (call.callableName) {
-                            "createSession" -> creates++
+                            "spawnSession" -> creates++
                             "submit" -> submits++
                         }
                         val result = original.call<T>(call)
@@ -404,7 +410,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     }
                     assertEquals("keep exact input", draft.composer.state.value.text)
                     assertEquals(revision, draft.composer.state.value.revision)
-                    draft.settings.first { it.cwd == cwd }
+                    draft.settings.first { it.cwd.path == cwd }
                     assertEquals(1, creates)
                     assertEquals(if (phase == "submit") 1 else 0, submits)
                     assertEquals(1, services.global.getSessionCatalog(true).size)
@@ -458,13 +464,11 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 status = EnvironmentStatus.Offline,
             )
             val envsFlow = MutableStateFlow(listOf(remoteOffline))
-            val groupsNonce = MutableStateFlow(0L)
-            val validateQueries = mutableListOf<DirectoryQuery>()
-            val createdEnvs = mutableMapOf<AgentId, Pair<String, String>>()
+                        val validateQueries = mutableListOf<DirectoryQuery>()
+            val createdEnvs = mutableMapOf<AgentId, SessionSpawnRequest>()
             val customGlobal = object : GlobalRpc by services.global {
                 override suspend fun getEnvironments(): List<EnvironmentDescriptor> = envsFlow.value
                 override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = envsFlow.asStateFlow()
-                override fun getSessionGroupsNonceFlow(): Flow<Long> = groupsNonce.asStateFlow()
                 override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
                     envsFlow.update { list ->
                         list.map { if (it.environmentId == environmentId) it.copy(status = EnvironmentStatus.Revoked) else it }
@@ -479,18 +483,10 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                         else -> services.global.validateDirectory(query)
                     }
                 }
-                override suspend fun createSession(
-                    cwd: String,
-                    environmentId: String,
-                    providerId: String?,
-                    acpClientConfigId: String?,
-                    acpConfigOverrides: Map<String, String>,
-                ): AgentId =
-                    services.global.createSession(home.toString(), "test-daemon", providerId, acpClientConfigId, acpConfigOverrides).also { id ->
-                        createdEnvs[id] = cwd to environmentId
+                override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult =
+                    services.global.spawnSession(request.copy(cwd = AgentCwd("test-daemon", home.toString()))).also { result ->
+                        if (result is SessionSpawnResult.Created) createdEnvs[result.rootAgentId] = request
                     }
-                override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
-                    createdEnvs[rootAgentId]?.second ?: services.global.getSessionEnvironmentId(rootAgentId)
             }
             withInMemoryRpc(registerServices = {
                 registerService<GlobalRpc> { customGlobal }
@@ -516,7 +512,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     // Connecting the first daemon selects it and queries its own home.
                     envsFlow.value = listOf(remoteOffline, remoteMac)
                     vm.environmentId.first { it == "remote-mac" }
-                    vm.settings.first { it.cwd == "/Users/alice" }
+                    vm.settings.first { it.cwd.path == "/Users/alice" }
                     assertEquals(DirectoryQuery("~", "", "remote-mac"), validateQueries.last())
 
                     // Selecting an offline daemon cannot change the current target.
@@ -537,27 +533,17 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals(listOf(DirectoryQuery("~", "", "remote-mac")), validateQueries)
 
                     val session = assertNotNull(vm.submit(rev))
-                    assertEquals("/Users/alice" to "remote-mac", createdEnvs[session.rootAgentId])
-                    assertEquals("remote-mac", session.environmentId.value)
-                    val agent = assertNotNull(session.rootAgent.value)
-                    assertEquals("remote-mac", agent.environmentId.value)
-                    agent.environment.first { it?.status == EnvironmentStatus.Online }
+                    val request = assertNotNull(createdEnvs[session.rootAgentId])
+                    assertEquals(AgentCwd("remote-mac", "/Users/alice"), request.cwd)
+                    assertNull(request.providerConfig)
+                    assertNull(request.requestUserInputMode)
+                    assertNull(request.source)
 
                     editor.environmentSettings.revokeEnvironment(EnvironmentId("remote-mac"))
-                    agent.environment.first { it?.status == EnvironmentStatus.Revoked }
                     vm.environmentId.first { it == "other-mac" }
                     editor.environmentSettings.revokeEnvironment(other.environmentId)
                     vm.environmentId.first { it.isEmpty() }
 
-                    // A tool can move the session to the same path on a different daemon.
-                    val cwdBefore = session.settings.value.cwd
-                    createdEnvs[session.rootAgentId] = "/Users/alice" to "remote-offline"
-                    groupsNonce.value++
-                    withTimeout(5.seconds) {
-                        session.environmentId.first { it == "remote-offline" }
-                        agent.environment.first { it?.environmentId == remoteOffline.environmentId }
-                    }
-                    assertEquals(cwdBefore, session.settings.value.cwd)
                 } finally {
                     editor.close()
                     vm.close()

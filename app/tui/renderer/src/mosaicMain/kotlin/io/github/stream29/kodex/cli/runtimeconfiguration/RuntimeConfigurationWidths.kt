@@ -1,10 +1,12 @@
 package io.github.stream29.kodex.cli.runtimeconfiguration
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
+import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.cli.components.buttonWidth
 
 internal fun runtimeConfigurationButtonWidths(
@@ -31,12 +33,24 @@ internal fun runtimeConfigurationButtonWidths(
 ): List<Int> = when (val runner = settings.runner) {
     is AgentRunnerSettings.Responses -> runtimeConfigurationButtonWidths(
         RuntimeConfiguration(
-            model = runner.model,
+            model = runner.providerConfig.model,
             reasoning = runner.reasoning.effort,
-            tier = runner.serviceTier,
+            tier = runner.providerConfig.serviceTier,
             requestUserInputMode = settings.requestUserInputMode,
-            providerId = runner.providerId,
+            providerId = runner.providerConfig.providerId,
         ),
     )
     is AgentRunnerSettings.Acp -> emptyList()
 }
+
+internal fun runtimeConfigurationButtonWidths(settings: NewSessionDraftSettings): List<Int> =
+    when (val runner = settings.providerConfig) {
+        is AgentProviderSelection.Responses -> runtimeConfigurationButtonWidths(RuntimeConfiguration(
+            model = runner.model,
+            reasoning = runner.reasoningEffort,
+            tier = runner.serviceTier,
+            requestUserInputMode = settings.requestUserInputMode,
+            providerId = runner.providerId,
+        ))
+        else -> emptyList()
+    }

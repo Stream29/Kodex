@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnHasPendingControlsExcepti
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
+import io.github.stream29.kodex.agentturn.contract.TurnReleaseResult
 
 internal class RedisTurnKeys(
     rawKeyPrefix: String,
@@ -21,11 +22,13 @@ internal class RedisTurnKeys(
 
     fun turnKey(agentId: AgentId): String = "${agentPrefix(agentId)}:turn"
     fun controlsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:controls"
+    fun stoppedInputsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:stopped_inputs"
     fun scheduleReceiptsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:schedule_receipts"
     fun controlsPubSubChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:controls_events"
     fun turnPubSubChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:turn_events"
     fun activeLeasesPubSubChannel(): String = "$prefix:active_leases_events"
     fun watchdogZSetKey(): String = "$prefix:watchdog:active_turns"
+    fun watchdogClaimsKey(): String = "$prefix:watchdog:claims"
     fun watchdogMember(agentId: AgentId): String = agentId.value.toString()
 }
 
@@ -73,13 +76,14 @@ internal fun decodeStartTurnResult(result: String?, agentId: AgentId, turnId: St
         else -> throw IllegalStateException("Unexpected startTurn result: $result")
     }
 
-internal fun decodeFinishTurnResult(result: String?, agentId: AgentId, turnId: String) {
+internal fun decodeFinishTurnResult(result: String?, agentId: AgentId, turnId: String): TurnReleaseResult =
     when (result) {
-        "OK" -> Unit
+        "OK" -> TurnReleaseResult.Released
+        "WOKEN" -> TurnReleaseResult.ReleasedAndWoken
+        "PENDING_WORK" -> TurnReleaseResult.PendingWork
         "CANCELLING" -> throw TurnCancellingException("Turn $turnId is cancelling for agent ${agentId.value}")
         "HAS_CONTROLS" -> throw TurnHasPendingControlsException(
             "Pending control commands remain for agent ${agentId.value}",
         )
         else -> throw TurnInvalidException("Turn $turnId is not active for agent ${agentId.value}")
     }
-}

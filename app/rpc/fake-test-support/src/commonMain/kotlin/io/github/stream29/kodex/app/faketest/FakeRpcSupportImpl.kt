@@ -3,6 +3,8 @@
 
 package io.github.stream29.kodex.app.faketest
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
@@ -32,6 +34,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlRejection
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -110,12 +118,14 @@ import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.github.stream29.kodex.rpc.models.AccessPasskey
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.AgentControlLease
+import io.github.stream29.kodex.rpc.models.AgentControlStopResult
 import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
 import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -197,17 +207,16 @@ import kotlin.time.Instant
 public actual fun fakeDefaultBackendSettings(model: OpenAiModelId): BackendSettings = BackendSettings(
     shell = Shell(ShellType.Bash, Path("/bin/bash")),
     contextSources = AgentContextSourceSettings(),
-    newSession = KodexNewSessionSettings(model = model),
+    newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = model)),
     sessionTitle = SessionTitleSettings(enabled = false),
     mcpServers = emptyMap(),
 )
 
 public actual fun fakeTestSettings(name: String, cwd: String): KodexAgentSettings =
     KodexAgentSettings(
-        environmentId = FakeDaemonId,
-        cwd = cwd,
+        cwd = AgentCwd(FakeDaemonId, cwd),
         name = name,
-        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "fixture-provider", model = OpenAiModelId("test-model"))),
     )
 
 public actual suspend fun FlowCollector<ResponsesStreamEvent>.fakeTestAnswer() {
@@ -253,8 +262,10 @@ private class FakeAgent(
     val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
     var turnJob: Job? = null
     var responseJob: Job? = null
+    var turnGeneration: Long = 0
+    var turnLeaseId: TurnLeaseId? = null
+    val controlResults = mutableMapOf<String, ControlResult>()
     var nextAskId: Int = 1
-    var currentEnvironmentId: String = environmentId
     val acpConfigOptions = MutableStateFlow<List<AcpConfigOption>>(emptyList())
 }
 
@@ -389,7 +400,7 @@ public actual class FakeBackendServices internal constructor(
         val storage = InMemoryKodexAgentStorage(settings.copy(name = resolvedName), id)
         val agent = FakeAgent(id, id, null, "inv-${id.value}", storage, Clock.System.now(), normEnv)
         agents[id] = agent
-        bumpGroupLocked(normEnv, settings.cwd)
+        bumpGroupLocked(normEnv, settings.cwd.path)
         return agent
     }
 
@@ -397,12 +408,15 @@ public actual class FakeBackendServices internal constructor(
         agent.turnMutex.withLock {
             if (agent.running.value) return
             agent.running.value = true
+            agent.turnGeneration++
+            agent.turnLeaseId = TurnLeaseId("fake-${agent.agentId.value}-${agent.turnGeneration}")
             if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
             agent.turnJob = scope.launch {
                 try {
                     runTurnLoop(agent)
                 } finally {
                     agent.running.value = false
+                    agent.turnLeaseId = null
                     if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
                 }
             }
@@ -457,9 +471,29 @@ public actual class FakeBackendServices internal constructor(
             archived = agent.archived,
             running = agent.running.value,
             isActive = true,
-            environmentId = agent.environmentId,
+            cwd = settings?.cwd ?: AgentCwd(agent.environmentId, "."),
+            providerConfig = checkNotNull(settings).runner.providerConfig,
         )
     }
+
+    private fun creationProvider(requested: AgentProviderSelection?, inherited: AgentProviderConfig?): AgentProviderConfig? {
+        if (requested == null && inherited != null) return inherited
+        val defaults = backendSettings.value.newSession.providerConfig
+        return when (val selected = requested ?: defaults) {
+            is AgentProviderConfig.Acp -> selected
+            is AgentProviderSelection.Responses -> {
+                val id = selected.providerId ?: (inherited as? AgentProviderConfig.Responses)?.providerId
+                    ?: (defaults as? AgentProviderSelection.Responses)?.providerId
+                    ?: providersFlow.value.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
+                id?.takeIf(String::isNotBlank)?.let(selected::bind)
+            }
+        }
+    }
+
+    private fun providerMatchesEnvironment(provider: AgentProviderConfig, cwd: AgentCwd): Boolean =
+        provider !is AgentProviderConfig.Acp || acpClientsFlow.value.any {
+            it.id == provider.clientConfigId && it.environmentId == cwd.environmentId
+        }
 
     private inner class FakeGlobalRpc : GlobalRpc {
         override suspend fun listDeviceTokens(): List<AccessDeviceToken> = emptyList()
@@ -708,9 +742,6 @@ public actual class FakeBackendServices internal constructor(
             return updated ?: error("Environment '${environmentId.value}' does not exist or has been revoked.")
         }
 
-        override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String =
-            requireAgent(rootAgentId).environmentId
-
         override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> {
             val roots = mutex.withLock {
                 agents.values.filter { it.agentId == it.rootAgentId && (includeArchived || !it.archived) }
@@ -731,13 +762,13 @@ public actual class FakeBackendServices internal constructor(
                 val entry = catalogEntry(root)
                 val latest = root.storage.latestIndex()
                 val settings = if (latest >= 0) root.storage.getSettingsAtOrNull(latest) else null
-                val cwd = settings?.cwd
-                val runner = settings?.runner
+                val cwd = entry.cwd.path
+                val runner = entry.providerConfig
                 val runnerKind = when (runner) {
-                    is AgentRunnerSettings.Acp -> SessionRunnerKind.Acp
+                    is AgentProviderConfig.Acp -> SessionRunnerKind.Acp
                     else -> SessionRunnerKind.Responses
                 }
-                val clientConfigId = (runner as? AgentRunnerSettings.Acp)?.clientConfigId
+                val clientConfigId = (runner as? AgentProviderConfig.Acp)?.clientConfigId
                 val ask = (root.storage.getLastCommitsIn(0..latest, AgentCommitType.AskUserTypes, 1)
                     .lastOrNull()?.commit as? AskUserSnapshot)?.entries?.any { it.answer == null } == true
                 val wait = (root.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.UnstableSnapshot), 1)
@@ -747,7 +778,7 @@ public actual class FakeBackendServices internal constructor(
                     runnerKind = runnerKind,
                     name = entry.name,
                     cwd = cwd,
-                    environmentId = root.currentEnvironmentId,
+                    environmentId = entry.cwd.environmentId,
                     archived = entry.archived,
                     hasSchedule = root.agentId in scheduled,
                     running = entry.running,
@@ -760,7 +791,7 @@ public actual class FakeBackendServices internal constructor(
                         else -> TaskSessionStatus.Idle
                     },
                     environmentOnline = environmentsFlow.value.any {
-                        it.environmentId.value == root.currentEnvironmentId && it.status == EnvironmentStatus.Online
+                        it.environmentId.value == entry.cwd.environmentId && it.status == EnvironmentStatus.Online
                     },
                     createdAt = entry.createdAt,
                     updatedAt = entry.updatedAt,
@@ -796,87 +827,34 @@ public actual class FakeBackendServices internal constructor(
             val roots = mutex.withLock {
                 agents.values.filter { it.agentId == it.rootAgentId }
             }
-            val byGroup = linkedMapOf<FakeSessionGroupKey, MutableList<FakeAgent>>()
+            val byGroup = linkedMapOf<AgentCwd, MutableList<FakeAgent>>()
             for (agent in roots) {
-                val latest = agent.storage.latestIndex()
-                val cwd = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest)?.cwd else null
-                byGroup.getOrPut(FakeSessionGroupKey(agent.environmentId, cwd)) { mutableListOf() }.add(agent)
+                byGroup.getOrPut(catalogEntry(agent).cwd) { mutableListOf() }.add(agent)
             }
             return byGroup.entries.map { (key, group) ->
                 SessionGroupSummary(
-                    cwd = key.cwd,
+                    cwd = key,
                     latestUpdatedAt = group.maxOfOrNull { it.updatedAt },
                     hasRunning = group.any { it.running.value },
                     hasUnarchived = group.any { !it.archived },
-                    environmentId = key.environmentId,
                 )
             }
         }
 
         override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> = flow {
-            val normEnv = environmentId.trim()
-            val state = mutex.withLock { groupNonceStateLocked(FakeSessionGroupKey(normEnv, cwd)) }
+            val state = mutex.withLock { groupNonceStateLocked(FakeSessionGroupKey(environmentId.trim(), cwd)) }
             state.collect { emit(it) }
         }
 
-        override suspend fun listSessionsInGroup(
-            cwd: String?,
-            includeArchived: Boolean,
-            limit: Int?,
-            environmentId: String,
-        ): SessionGroupPage {
-            val normEnv = environmentId.trim()
-            val roots = mutex.withLock {
-                agents.values.filter {
-                    it.agentId == it.rootAgentId &&
-                        it.environmentId == normEnv &&
-                        (includeArchived || !it.archived)
-                }
-            }
-            val filtered = roots.filter { agent ->
-                val latest = agent.storage.latestIndex()
-                val entryCwd = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest)?.cwd else null
-                entryCwd == cwd
-            }
-            val entries = filtered.map { catalogEntry(it) }
-                .sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
+        override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String): SessionGroupPage {
+            val groupCwd = AgentCwd(environmentId.trim(), requireNotNull(cwd))
+            val entries = getSessionCatalog(includeArchived).filter { it.cwd == groupCwd }
             val shown = if (limit != null && limit >= 0) entries.take(limit) else entries
-            return SessionGroupPage(cwd, shown, (entries.size - shown.size).coerceAtLeast(0), normEnv)
+            return SessionGroupPage(groupCwd, shown, entries.size - shown.size)
         }
 
         override suspend fun isRootAgent(agentId: AgentId): Boolean =
             mutex.withLock { agents[agentId]?.let { it.agentId == it.rootAgentId } == true }
-
-        override suspend fun createSession(
-            cwd: String,
-            environmentId: String,
-            providerId: String?,
-            acpClientConfigId: String?,
-            acpConfigOverrides: Map<String, String>,
-        ): AgentId = mutex.withLock {
-            require(directoryFailure(environmentId) == null) { "Fixture environment '$environmentId' is unavailable." }
-            val defaults = backendSettings.value.newSession
-            val runner = if (acpClientConfigId != null) {
-                AgentRunnerSettings.Acp(
-                    clientConfigId = acpClientConfigId,
-                    configOverrides = acpConfigOverrides,
-                )
-            } else {
-                AgentRunnerSettings.Responses(
-                    providerId = providerId ?: defaults.providerId,
-                    model = defaults.model,
-                    reasoning = Reasoning(effort = defaults.reasoningEffort),
-                    serviceTier = defaults.serviceTier,
-                )
-            }
-            val settings = KodexAgentSettings(
-                environmentId = environmentId.trim(),
-                cwd = cwd,
-                runner = runner,
-                requestUserInputMode = defaults.requestUserInputMode,
-            )
-            createRootLocked(settings, environmentId).rootAgentId
-        }
 
         override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = mutex.withLock {
             val source = request.source
@@ -887,30 +865,30 @@ public actual class FakeBackendServices internal constructor(
                 }
                 owner
             }
-            val targetEnv = request.environmentId ?: owner?.currentEnvironmentId
-                ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired)
-            when (directoryFailure(targetEnv)) {
+            val defaults = backendSettings.value.newSession
+            val sourceSettings = owner?.storage?.getSettingsAtOrNull(Int.MAX_VALUE)
+            val cwd = request.cwd ?: sourceSettings?.cwd ?: AgentCwd(
+                defaults.defaultEnvironmentId ?: environmentsFlow.value.singleOrNull { it.status == EnvironmentStatus.Online }?.environmentId?.value
+                    ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired),
+                home?.toString() ?: "~",
+            )
+            when (directoryFailure(cwd.environmentId)) {
                 DirectoryQueryFailure.UnknownEnvironment -> return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.UnknownEnvironment)
                 DirectoryQueryFailure.EnvironmentOffline -> return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentOffline)
                 DirectoryQueryFailure.EnvironmentRevoked -> return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRevoked)
                 else -> Unit
             }
-            val dir = request.workingDirectory
-                ?: owner?.takeIf { it.currentEnvironmentId == targetEnv }?.storage?.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd
-                ?: home?.toString() ?: "~"
-            val defaults = backendSettings.value.newSession
+            val provider = creationProvider(request.providerConfig, sourceSettings?.runner?.providerConfig)
+                ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.ProviderUnavailable)
+            if (!providerMatchesEnvironment(provider, cwd)) {
+                return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
+            }
             val settings = KodexAgentSettings(
-                environmentId = targetEnv.trim(),
-                cwd = dir,
-                runner = AgentRunnerSettings.Responses(
-                    providerId = request.providerId ?: defaults.providerId,
-                    model = request.model ?: defaults.model,
-                    reasoning = Reasoning(effort = request.reasoningEffort ?: defaults.reasoningEffort),
-                    serviceTier = request.serviceTier ?: defaults.serviceTier,
-                ),
-                requestUserInputMode = request.requestUserInputMode ?: defaults.requestUserInputMode,
+                cwd = cwd,
+                runner = AgentRunnerSettings.fresh(provider),
+                requestUserInputMode = request.requestUserInputMode ?: sourceSettings?.requestUserInputMode ?: defaults.requestUserInputMode,
             )
-            val created = createRootLocked(settings, targetEnv)
+            val created = createRootLocked(settings, cwd.environmentId)
             SessionSpawnResult.Created(created.rootAgentId, created.invocationId)
         }
 
@@ -1026,7 +1004,7 @@ public actual class FakeBackendServices internal constructor(
             val cwd = if (latest >= 0) root.storage.getSettingsAtOrNull(latest)?.cwd else null
             mutex.withLock {
                 root.archived = true
-                bumpGroupLocked(root.environmentId, cwd)
+                bumpGroupLocked(cwd?.environmentId ?: root.environmentId, cwd?.path)
             }
         }
 
@@ -1036,13 +1014,13 @@ public actual class FakeBackendServices internal constructor(
             val cwd = if (latest >= 0) root.storage.getSettingsAtOrNull(latest)?.cwd else null
             mutex.withLock {
                 root.archived = false
-                bumpGroupLocked(root.environmentId, cwd)
+                bumpGroupLocked(cwd?.environmentId ?: root.environmentId, cwd?.path)
             }
         }
 
         override suspend fun forkAgent(agentId: AgentId): AgentId {
             val source = requireAgent(agentId)
-            val rootEnv = requireRootAgent(source.rootAgentId).environmentId
+            val sourceEnv = source.environmentId
             val latest = source.storage.latestIndex()
             val commits = if (latest >= 0) {
                 source.storage.getFirstCommitsIn(0..latest, AgentCommitType.All, Int.MAX_VALUE)
@@ -1052,10 +1030,10 @@ public actual class FakeBackendServices internal constructor(
                 val forkedStorage = InMemoryKodexAgentStorage.importCommits(id, commits)
                 val forkedLatest = forkedStorage.latestIndex()
                 val cwd = if (forkedLatest >= 0) forkedStorage.getSettingsAtOrNull(forkedLatest)?.cwd else null
-                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now(), rootEnv)
+                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now(), cwd?.environmentId ?: sourceEnv)
                 forked.state.value = deriveState(forkedStorage)
                 agents[id] = forked
-                bumpGroupLocked(rootEnv, cwd)
+                bumpGroupLocked(cwd?.environmentId ?: sourceEnv, cwd?.path)
                 id
             }
         }
@@ -1066,7 +1044,7 @@ public actual class FakeBackendServices internal constructor(
             expectedCacheNonce: Long,
         ): AgentId {
             val source = requireAgent(agentId)
-            val rootEnv = requireRootAgent(source.rootAgentId).environmentId
+            val sourceEnv = source.environmentId
             if (source.storage.cacheNonce() != expectedCacheNonce) throw CacheNonceMismatch()
             val upper = (untilExclusive - 1).coerceAtLeast(0)
             val commits = source.storage.getFirstCommitsIn(0..upper, AgentCommitType.All, Int.MAX_VALUE)
@@ -1075,10 +1053,10 @@ public actual class FakeBackendServices internal constructor(
                 val forkedStorage = InMemoryKodexAgentStorage.importCommits(id, commits)
                 val forkedLatest = forkedStorage.latestIndex()
                 val cwd = if (forkedLatest >= 0) forkedStorage.getSettingsAtOrNull(forkedLatest)?.cwd else null
-                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now(), rootEnv)
+                val forked = FakeAgent(id, id, null, "inv-${id.value}", forkedStorage, Clock.System.now(), cwd?.environmentId ?: sourceEnv)
                 forked.state.value = deriveState(forkedStorage)
                 agents[id] = forked
-                bumpGroupLocked(rootEnv, cwd)
+                bumpGroupLocked(cwd?.environmentId ?: sourceEnv, cwd?.path)
                 id
             }
         }
@@ -1094,7 +1072,7 @@ public actual class FakeBackendServices internal constructor(
             existing.turnJob?.cancelAndJoin()
             val latest = existing.storage.latestIndex()
             val cwd = if (latest >= 0) existing.storage.getSettingsAtOrNull(latest)?.cwd else null
-            mutex.withLock { bumpGroupLocked(existing.environmentId, cwd) }
+            mutex.withLock { bumpGroupLocked(cwd?.environmentId ?: existing.environmentId, cwd?.path) }
             return true
         }
     }
@@ -1109,26 +1087,20 @@ public actual class FakeBackendServices internal constructor(
                 }
                 val parentLatest = parent.storage.latestIndex()
                 val parentSettings = if (parentLatest >= 0) parent.storage.getSettingsAtOrNull(parentLatest) else null
-                val parentResponses = parentSettings?.runner as? AgentRunnerSettings.Responses
-                val childId = AgentId(nextAgentId++)
                 val base = parentSettings ?: fakeTestSettings(request.name)
+                val cwd = request.cwd ?: base.cwd
+                val provider = creationProvider(request.providerConfig, base.runner.providerConfig)
+                    ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.ProviderUnavailable)
+                val childId = AgentId(nextAgentId++)
                 val settings = base.copy(
-                    environmentId = parent.currentEnvironmentId,
                     name = request.name,
-                    cwd = request.workingDirectory ?: parentSettings?.cwd ?: ".",
-                    runner = AgentRunnerSettings.Responses(
-                        providerId = parentResponses?.providerId ?: backendSettings.value.newSession.providerId,
-                        model = request.model ?: parentResponses?.model ?: backendSettings.value.newSession.model,
-                        reasoning = Reasoning(
-                            effort = request.reasoningEffort ?: parentResponses?.reasoning?.effort
-                                ?: backendSettings.value.newSession.reasoningEffort,
-                        ),
-                        serviceTier = parentResponses?.serviceTier ?: backendSettings.value.newSession.serviceTier,
-                    ),
+                    cwd = cwd,
+                    runner = AgentRunnerSettings.fresh(provider),
+                    requestUserInputMode = request.requestUserInputMode ?: base.requestUserInputMode,
                 )
                 val storage = InMemoryKodexAgentStorage(settings, childId)
                 storage.commit(listOf(StableUserMessage(listOf(ContentItem.InputText(request.message)))))
-                val created = FakeAgent(childId, parent.rootAgentId, parent.agentId, "inv-${childId.value}", storage, Clock.System.now(), parent.environmentId)
+                val created = FakeAgent(childId, parent.rootAgentId, parent.agentId, "inv-${childId.value}", storage, Clock.System.now(), cwd.environmentId)
                 created.state.value = AgentStateValue.UserMessage
                 agents[childId] = created
                 created
@@ -1231,20 +1203,25 @@ public actual class FakeBackendServices internal constructor(
             if (current == null) {
                 return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.Unsupported)
             }
-            val targetEnv = request.targetEnvironmentId.trim()
+            if (!providerMatchesEnvironment(request.targetProviderConfig, request.targetCwd)) {
+                return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AcpEnvironmentMismatch)
+            }
+            val nextRunner = current.runner.takeIf { it.providerConfig == request.targetProviderConfig }
+                ?: AgentRunnerSettings.fresh(request.targetProviderConfig)
             val updated = current.copy(
-                environmentId = targetEnv,
                 cwd = request.targetCwd,
-                runner = request.targetRunner,
+                runner = nextRunner,
             )
             val commitIndex = if (updated == current) latest else agent.storage.commit(listOf(updated))
-            agent.currentEnvironmentId = targetEnv
             agent.updatedAt = Clock.System.now()
-            groupsNonce.update { it + 1L }
+            if (agent.agentId == agent.rootAgentId && updated != current) mutex.withLock {
+                bumpGroupLocked(current.cwd.environmentId, current.cwd.path)
+                if (current.cwd != updated.cwd) bumpGroupLocked(updated.cwd.environmentId, updated.cwd.path)
+            }
             return ReconfigureAgentExecutionResult.Updated(
                 commitIndex = commitIndex,
-                workspace = AgentWorkspaceSnapshot(targetEnv, request.targetCwd),
-                runner = request.targetRunner,
+                workspace = request.targetCwd,
+                runner = nextRunner,
                 compacted = false,
             )
         }
@@ -1281,7 +1258,7 @@ public actual class FakeBackendServices internal constructor(
             val current = if (latest >= 0) agent.storage.getSettingsAtOrNull(latest) else null
             val runner = current?.runner as? AgentRunnerSettings.Acp
                 ?: error("ACP config options are only available for ACP sessions.")
-            agent.storage.commit(listOf(current.copy(runner = runner.copy(configOverrides = runner.configOverrides + (configId to value)))))
+            agent.storage.commit(listOf(current.copy(runner = runner.copy(providerConfig = runner.providerConfig.copy(configOverrides = runner.providerConfig.configOverrides + (configId to value))))))
             agent.acpConfigOptions.update { options ->
                 options.map { if (it.id == configId) it.copy(currentValue = value) else it }
             }
@@ -1453,6 +1430,106 @@ public actual class FakeBackendServices internal constructor(
             val job = agent.turnMutex.withLock { agent.turnJob }
             job?.cancelAndJoin()
         }
+
+        override suspend fun submitControl(
+            agentId: AgentId,
+            command: TurnControl,
+            expectedInvocationId: String?,
+        ): ControlAdmission {
+            val agent = requireAgent(agentId)
+            if (agent.completed) throw AgentCompleted()
+            if (expectedInvocationId != null &&
+                (command !is TurnControl.Steer || agent.invocationId != expectedInvocationId)
+            ) throw AgentNotActive()
+            agent.controlResults[command.commandId]?.let { return ControlAdmission.AlreadySettled(it) }
+            val epoch = agent.storage.cacheNonce()
+            if (command.expectedEpoch != null && command.expectedEpoch != epoch) {
+                val rejected = ControlResult.Rejected(ControlRejection.StaleEpoch)
+                agent.controlResults[command.commandId] = rejected
+                return ControlAdmission.AlreadySettled(rejected)
+            }
+            when (command) {
+                is TurnControl.Steer -> {
+                    val shouldStart = agent.turnMutex.withLock {
+                        if (agent.running.value) {
+                            agent.pendingSteer.update { it + command.events }
+                            agent.responseJob?.cancel()
+                            false
+                        } else {
+                            agent.storage.commit(command.events)
+                            agent.updatedAt = Clock.System.now()
+                            agent.state.value = deriveState(agent.storage)
+                            true
+                        }
+                    }
+                    if (shouldStart) startTurnIfIdle(agent)
+                }
+                is TurnControl.Resume -> requestResume(agentId)
+                is TurnControl.Compact -> {
+                    val latest = forcedCompact(agentId)
+                    agent.controlResults[command.commandId] = ControlResult.Applied(epoch, latest)
+                    return ControlAdmission.AlreadySettled(agent.controlResults.getValue(command.commandId))
+                }
+                is TurnControl.ClearPending -> {
+                    val latest = clearPending(agentId)
+                    agent.controlResults[command.commandId] = ControlResult.Applied(epoch, latest)
+                    return ControlAdmission.AlreadySettled(agent.controlResults.getValue(command.commandId))
+                }
+                is TurnControl.Revert -> {
+                    revertHistory(agentId, command.untilExclusive, command.targetEpoch)
+                    val latest = agent.storage.latestIndex()
+                    agent.controlResults[command.commandId] = ControlResult.Applied(
+                        agent.storage.cacheNonce(), latest,
+                    )
+                    return ControlAdmission.AlreadySettled(agent.controlResults.getValue(command.commandId))
+                }
+                is TurnControl.ReconfigureExecution -> {
+                    val rejected = ControlResult.Rejected(ControlRejection.Unsupported, "Fake execution reconfiguration is unavailable.")
+                    agent.controlResults[command.commandId] = rejected
+                    return ControlAdmission.AlreadySettled(rejected)
+                }
+            }
+            val applied = ControlResult.Applied(epoch, agent.storage.latestIndex())
+            agent.controlResults[command.commandId] = applied
+            return ControlAdmission.AlreadySettled(applied)
+        }
+
+        override fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot> = flow {
+            val agent = requireAgent(agentId)
+            agent.pendingSteer.collect { events ->
+                emit(
+                    ControlQueueSnapshot(
+                        if (events.isEmpty()) emptyList() else listOf(
+                            TurnControl.Steer(
+                                commandId = "fake-pending-${agent.agentId.value}",
+                                targetEpoch = agent.storage.cacheNonce(),
+                                events = events,
+                            ),
+                        ),
+                    ),
+                )
+            }
+        }
+
+        override suspend fun getControlResult(agentId: AgentId, commandId: String): ControlResult? =
+            requireAgent(agentId).controlResults[commandId]
+
+        override suspend fun getControlLease(agentId: AgentId): AgentControlLease? =
+            requireAgent(agentId).turnLeaseId?.let(::AgentControlLease)
+
+        override fun observeControlLease(agentId: AgentId): Flow<AgentControlLease?> = flow {
+            val agent = requireAgent(agentId)
+            agent.running.collect { emit(agent.turnLeaseId?.let(::AgentControlLease)) }
+        }
+
+        override suspend fun stopTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): AgentControlStopResult {
+            val agent = requireAgent(agentId)
+            val current = agent.turnLeaseId
+            if (current == null) return AgentControlStopResult.NoActiveLease
+            if (expectedLeaseId == null || expectedLeaseId != current) return AgentControlStopResult.LeaseChanged
+            cancelRunningTurn(agentId)
+            return AgentControlStopResult.Requested
+        }
     }
 
     private fun directoryFailure(environmentId: String): DirectoryQueryFailure? = when (
@@ -1514,7 +1591,7 @@ public actual class FakeRpcFrontendFixture internal constructor(
     internal lateinit var completion: Deferred<Unit>
 
     public actual suspend fun create(name: String): PersistedSessionViewModel {
-        val session = sessions.open(services.global.createSession(root.toString(), FakeDaemonId))
+        val session = sessions.open((services.global.spawnSession(SessionSpawnRequest(cwd = AgentCwd(FakeDaemonId, root.toString()))) as SessionSpawnResult.Created).rootAgentId)
         session.rename(name)
         session.settings.first { it.name == name }
         return session

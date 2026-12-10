@@ -1,8 +1,9 @@
 package io.github.stream29.kodex.rpc.models
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCustomToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingFunctionToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
@@ -19,12 +20,12 @@ val agentStateModelsTest by testSuite {
             AgentStateValue.AssistantMessage,
             AgentStateValue.ToolPending(
                 listOf(
-                    PendingFunctionToolCall(
+                    PendingInvalidToolCall(
                         callId = "call-1",
-                        name = "function",
-                        arguments = Json.parseToJsonElement("""{"query":"你好"}"""),
+                        invocation = PendingInvalidToolInvocation.Function("fixture", arguments = """{"query":"你好"}"""),
+                        message = "Invalid argument",
                     ),
-                    PendingCustomToolCall(callId = "call-2", name = "custom", input = "Input"),
+                    PendingSetCwd(callId = "call-2", rawCwd = "remote:/work"),
                 ),
             ),
             AgentStateValue.ToolCompleted,

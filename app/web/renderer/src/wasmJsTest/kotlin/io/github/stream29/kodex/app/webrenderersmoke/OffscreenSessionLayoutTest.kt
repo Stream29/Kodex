@@ -222,7 +222,10 @@ val offscreenSessionLayoutTest by testSuite {
         )
         val inventory = MutableStateFlow(listOf(daemon))
         val selection = MutableStateFlow(daemon.environmentId.value)
-        val draft = object : NewSessionViewModel, AgentSettingsViewModel by agent {
+        val draft = object : NewSessionViewModel, io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor by agent {
+            override val settings = MutableStateFlow(io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
+                agent.settings.value.cwd, io.github.stream29.kodex.cli.settings.KodexNewSessionSettings().providerConfig,
+            ))
             override val composer = agent.composer
             override val runtimeConfiguration = runtime
             override val environments = inventory

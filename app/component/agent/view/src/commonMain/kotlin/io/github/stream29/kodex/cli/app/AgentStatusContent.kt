@@ -51,7 +51,7 @@ public actual fun AgentRuntimeStatusContent(
                 }
             }
             renderer.Configuration(viewModel.runtimeConfiguration)
-            renderer.Workspace(descriptor?.displayName, settings.cwd, descriptor?.status, onBrowseWorkingDirectory)
+            renderer.Workspace(descriptor?.displayName, settings.cwd.path, descriptor?.status, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },
     )

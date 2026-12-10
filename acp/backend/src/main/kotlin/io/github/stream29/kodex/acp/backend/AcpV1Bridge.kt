@@ -114,8 +114,13 @@ public class AcpV1Bridge(
 
     private val nextId = AtomicInteger(1)
     private val pending = ConcurrentHashMap<Int, PendingRpcCall>()
+    private val availableCommandsBySession = ConcurrentHashMap<String, Set<String>>()
+    private val latestUsageBySession = ConcurrentHashMap<String, AcpContextUsage>()
     private val initMutex = Mutex()
     private var systemPromptCapability: AcpSystemPromptCapability? = null
+
+    @Volatile
+    private var activeExternalSessionId: String? = null
 
     private val mutableUpdates = MutableSharedFlow<AcpV1SessionUpdate>(extraBufferCapacity = 512)
     public val updates: SharedFlow<AcpV1SessionUpdate> = mutableUpdates.asSharedFlow()
@@ -140,6 +145,16 @@ public class AcpV1Bridge(
 
     public val isOpen: Boolean
         get() = transport.isOpen && readerJob.isActive
+
+    /** The commands advertised for the currently attached ACP session. */
+    public val availableCommands: Set<String>
+        get() = activeExternalSessionId?.let { availableCommandsBySession[it] }.orEmpty()
+
+    /** Whether the currently attached ACP session advertised the given slash command. */
+    public fun supportsSlashCommand(name: String): Boolean {
+        val normalized = name.removePrefix("/")
+        return normalized in availableCommands
+    }
 
     public suspend fun ensureInitialized() {
         initialize()
@@ -185,7 +200,9 @@ public class AcpV1Bridge(
         return AcpV1SessionOpenResult(
             externalSessionId = sid,
             configOptions = parseConfigOptions(result["configOptions"] as? JsonArray),
-        )
+        ).also {
+            activeExternalSessionId = sid
+        }
     }
 
     /**
@@ -222,7 +239,9 @@ public class AcpV1Bridge(
         return AcpV1SessionOpenResult(
             externalSessionId = externalSessionId,
             configOptions = parseConfigOptions(result["configOptions"] as? JsonArray),
-        )
+        ).also {
+            activeExternalSessionId = externalSessionId
+        }
     }
 
     private suspend fun withSystemPromptAppend(params: JsonObject, append: String?): JsonObject {
@@ -282,6 +301,19 @@ public class AcpV1Bridge(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
     ): AcpV1PromptResult = promptFenced(externalSessionId, parts) { send, _ -> send(); true }
+
+    /**
+     * Runs ACP's native in-place compaction command. ACP implementations may intentionally
+     * produce no message or thought chunks for this prompt; the terminal `end_turn` result is
+     * still a successful prompt result and the session remains attached.
+     */
+    public suspend fun compactNative(externalSessionId: String): AcpV1PromptResult {
+        val result = promptFenced(
+            externalSessionId = externalSessionId,
+            parts = listOf(AcpPromptPart.Text("/compact")),
+        ) { send, _ -> send(); true }
+        return result.copy(usage = result.usage ?: latestUsageBySession[externalSessionId])
+    }
 
     /**
      * The session owner controls just the transport write, not the lifetime of the RPC.
@@ -454,12 +486,43 @@ public class AcpV1Bridge(
             val update = params["update"] as? JsonObject ?: return
             val updateType = (update["sessionUpdate"] as? JsonPrimitive)?.content ?: return
             val event = AcpV1SessionUpdate(sid, updateType, update)
+            if (updateType == "available_commands_update") {
+                parseAvailableCommandNames(update)?.let { commands ->
+                    availableCommandsBySession[sid] = commands
+                    activeExternalSessionId = sid
+                }
+            }
+            if (updateType == "usage_update") {
+                parseUsage(update)?.let { latestUsageBySession[sid] = it }
+            }
             onSessionUpdate?.invoke(event)
             mutableUpdates.tryEmit(event)
         }
     }
 
     public companion object {
+        private fun parseAvailableCommandNames(update: JsonObject): Set<String>? {
+            val commands = (update["availableCommands"] as? JsonArray)
+                ?: (update["available_commands"] as? JsonArray)
+                ?: (update["commands"] as? JsonArray)
+                ?: return null
+            return commands.mapNotNull { command ->
+                when (command) {
+                    is JsonPrimitive -> command.content
+                    is JsonObject -> (command["name"] as? JsonPrimitive)?.content
+                    else -> null
+                }?.takeIf { it.isNotBlank() }
+            }.toSet()
+        }
+
+        private fun parseUsage(update: JsonObject): AcpContextUsage? {
+            val used = (update["used"] as? JsonPrimitive)?.longOrNull
+                ?: (update["totalTokens"] as? JsonPrimitive)?.longOrNull
+                ?: return null
+            val size = (update["size"] as? JsonPrimitive)?.longOrNull ?: 0L
+            return AcpContextUsage(used = used, size = size)
+        }
+
         public fun parseConfigOptions(array: JsonArray?): List<AcpConfigOption> {
             if (array == null) return emptyList()
             return array.mapNotNull { elem ->

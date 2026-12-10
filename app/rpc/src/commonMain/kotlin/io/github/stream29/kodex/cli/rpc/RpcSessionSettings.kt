@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
@@ -67,7 +68,10 @@ public actual class RpcSessionSettingsSource private constructor(
     private val local = CoroutineScope(scope.coroutineContext + owner)
     private val lock = Mutex()
     private val mutable = MutableStateFlow<SessionSettingsDataState>(
-        available(0, binding.settings.value, binding.acpConfigOptions.value, currentUnavailableReason()),
+        available(
+            0, binding.settings.value, binding.acpConfigOptions.value, currentUnavailableReason(),
+            binding.controls.value.commands.any { it is TurnControl.ReconfigureExecution },
+        ),
     )
     actual override val state: StateFlow<SessionSettingsDataState> = mutable.asStateFlow()
 
@@ -78,16 +82,20 @@ public actual class RpcSessionSettingsSource private constructor(
                     binding.settings,
                     currentChanges,
                     binding.acpConfigOptions,
+                    binding.controls,
                     unavailableReasonFlow,
-                ) { settings, current, liveOptions, unavailable ->
-                    Quad(settings, current, liveOptions, unavailable)
-                }.collect { (settings, current, liveOptions, unavailable) ->
+                ) { settings, current, liveOptions, controls, unavailable ->
+                    Quint(
+                        settings, current, liveOptions, unavailable,
+                        controls.commands.any { it is TurnControl.ReconfigureExecution },
+                    )
+                }.collect { (settings, current, liveOptions, unavailable, executionQueued) ->
                     if (!current || !isCurrent()) {
                         mutable.value = SessionSettingsDataState.Unavailable
                         owner.cancel()
                     } else {
                         val previous = mutable.value as? SessionSettingsDataState.Available ?: return@collect
-                        val candidate = available(previous.snapshot.revision, settings, liveOptions, unavailable)
+                        val candidate = available(previous.snapshot.revision, settings, liveOptions, unavailable, executionQueued)
                         if (candidate.snapshot.revisionKey() != previous.snapshot.revisionKey()) {
                             mutable.value = candidate.copy(
                                 snapshot = candidate.snapshot.copy(
@@ -110,20 +118,18 @@ public actual class RpcSessionSettingsSource private constructor(
         value: KodexAgentSettings,
         liveAcpOptions: List<AcpConfigOption>,
         unavailableReason: ExecutionUnavailableReason?,
+        executionQueued: Boolean,
     ): SessionSettingsDataState.Available {
-        val resolvedEnvId = value.environmentId.ifBlank {
-            binding.initialWorkspace?.environmentId?.ifBlank { "default" } ?: "default"
-        }
-        val normalizedSettings = if (value.environmentId.isBlank()) value.copy(environmentId = resolvedEnvId) else value
         return SessionSettingsDataState.Available(
             SessionSettingsSnapshot(
                 revision = revision,
                 sessionName = value.name.ifBlank { "Agent #${binding.agentId}" },
-                settings = normalizedSettings,
+                settings = value,
                 editable = true,
                 canRenameSession = canRenameSession,
                 unavailableReason = unavailableReason,
                 liveAcpConfigOptions = liveAcpOptions,
+                executionConfigurationQueued = executionQueued,
             ),
         )
     }
@@ -218,7 +224,7 @@ public actual class RpcSessionSettingsSource private constructor(
     }
 }
 
-private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+private data class Quint<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
 
 private fun SessionSettingsSnapshot.revisionKey(): List<Any?> = listOf(
     sessionName,
@@ -226,9 +232,8 @@ private fun SessionSettingsSnapshot.revisionKey(): List<Any?> = listOf(
     canRenameSession,
     unavailableReason,
     liveAcpConfigOptions,
-    settings.environmentId,
     settings.cwd,
-    settings.runner,
+    settings.runner.providerConfig,
     settings.autoCompactionTokenLimit,
     settings.requestUserInputMode,
 )

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
@@ -32,7 +34,7 @@ internal suspend fun applicationFixture(
         UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore.update {
             it.copy(
                 sessionTitle = it.sessionTitle.copy(enabled = false),
-                newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
+                newSession = it.newSession.copy(providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("test-model"))),
             )
         }
         withKodexApplication(
@@ -76,6 +78,7 @@ internal fun applicationClient(
 ): OpenAiClient = mockOpenAiClient {
     listModels { OpenAiResult.Success(ModelsResponse(listOf(ModelInfo(
         OpenAiModelId("test-model"), "Test", contextWindow = 100_000, maxContextWindow = 100_000,
+        serviceTiers = listOf(ModelServiceTier(ServiceTier.Ultrafast.requestValue, "Ultrafast", "Fixture support")),
     )))) }
     createResponse { flow { response() } }
 }

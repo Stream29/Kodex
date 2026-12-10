@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
@@ -45,15 +48,16 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
             val backend = InMemoryBackendPersistence(this, dependencies)
             try {
                 val sessions = backend.sessions
-                val agentId = sessions.create(FixtureDaemonId)
+                val cwd = AgentCwd(FixtureDaemonId, "/acp/work")
+                val provider = AgentProviderConfig.Acp("acp-1")
+                val agentId = sessions.create(cwd, provider)
                 val session = sessions.open(agentId)
                 session.runtime.modify {
                     it.initialize(
                         KodexAgentSettings(
-                            environmentId = FixtureDaemonId,
-                            cwd = "/acp/work",
+                            cwd = cwd,
                             name = "ACP workspace",
-                            runner = AgentRunnerSettings.Acp(clientConfigId = "acp-1"),
+                            runner = AgentRunnerSettings.Acp(provider),
                         ),
                     )
                 }
@@ -88,7 +92,7 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
         lateinit var persistence: InMemoryBackendPersistence
         withServices(onPersistenceCreated = { persistence = it }) { services, _ ->
             val global = services.global
-            val root = global.createSession(".", FixtureDaemonId)
+            val root = global.spawnTestSession()
             val storage = services.sessionRepository.open(root).storage
             val initialSettings = storage.getSettingsAt(storage.latestIndex())
             val updates = Channel<List<ManagedScheduleEntry>>(Channel.UNLIMITED)
@@ -98,12 +102,12 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                 val saved = global.createSchedule(root, ScheduleTriggerSpec.DelaySeconds(3_600), "fixture")
                 assertEquals(
                     ManagedScheduleEntry(
-                        saved, sessionName = initialSettings.name, cwd = initialSettings.cwd,
+                        saved, sessionName = initialSettings.name, cwd = initialSettings.cwd.path,
                         environmentId = FixtureDaemonId, environmentOnline = true,
                     ),
                     updates.receive().single(),
                 )
-                global.createSession(".", FixtureDaemonId)
+                global.spawnTestSession()
                 assertNull(withTimeoutOrNull(200.milliseconds) { updates.receive() })
                 assertTrue(services.runtime.compareAndSetSettings(root, initialSettings, initialSettings.copy(name = "renamed")))
                 val renamed = updates.receive().single()
@@ -154,15 +158,10 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                 )
                 try {
                     val sessions = backend.sessions
-                    val agentId = sessions.create()
+                    val agentId = sessions.seedTestAgent()
                     val session = sessions.open(agentId)
                     session.runtime.modify {
-                        it.initialize(
-                            KodexAgentSettings(
-                                environmentId = FixtureDaemonId,
-                                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
-                            ),
-                        )
+                        it.initialize(FixtureAgentSettings)
                     }
                     schedules.create(agentId, due, null, "retry fixture", due)
                     observeAttempts.value = true

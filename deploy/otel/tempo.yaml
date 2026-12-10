@@ -1,0 +1,41 @@
+target: all
+
+server:
+  http_listen_port: 3200
+
+usage_report:
+  reporting_enabled: false
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+# TraceQL is available on this monolithic instance via /api/search.
+ingester:
+  max_block_duration: 10m
+  max_block_bytes: 67108864
+
+compactor:
+  compaction:
+    block_retention: 168h
+    compacted_block_retention: 1h
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+overrides:
+  defaults:
+    ingestion:
+      rate_limit_bytes: 2097152
+      burst_size_bytes: 4194304
+      max_traces_per_user: 1000
+    global:
+      max_bytes_per_trace: 1048576

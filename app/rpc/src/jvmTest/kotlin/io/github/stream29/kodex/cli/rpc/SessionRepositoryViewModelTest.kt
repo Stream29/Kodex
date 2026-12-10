@@ -6,7 +6,7 @@ import kotlin.test.*
 val sessionRepositoryViewModelTest by testSuite {
     test("catalog snapshots archive flags dates and active state without creating tabs") {
         frontend {
-            val index = services.global.createSession(home.toString())
+            val index = services.global.spawnFixtureSession(home.toString())
             val before = services.global.getSessionCatalog(false).single()
             assertEquals("Session $index", before.name)
             assertNotNull(before.createdAt)
@@ -17,7 +17,7 @@ val sessionRepositoryViewModelTest by testSuite {
             assertFalse(before.archived)
             services.global.unarchiveSession(index)
             assertFalse(services.global.getSessionCatalog(false).single().archived)
-            val otherIndex = services.global.createSession(home.toString())
+            val otherIndex = services.global.spawnFixtureSession(home.toString())
             assertEquals(2, services.global.getSessionCatalog(false).size)
             assertTrue(services.global.deleteSession(otherIndex))
             assertEquals(listOf(index), services.global.getSessionCatalog(true).map { it.rootAgentId })

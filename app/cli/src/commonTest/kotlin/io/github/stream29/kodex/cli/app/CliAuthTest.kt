@@ -4,6 +4,8 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
 import io.github.stream29.kodex.app.faketest.fakeDeleteTestDirectory
 import io.github.stream29.kodex.app.faketest.withFakeBackendServices
@@ -46,6 +48,7 @@ import kotlinx.rpc.registerService
 import kotlin.random.Random
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
@@ -135,8 +138,9 @@ val cliAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
         val home = Path(SystemTemporaryDirectory, "kodex-cli-provider-${Random.nextLong()}")
         val now = Instant.fromEpochSeconds(1_700_000_000)
         val initialSettings = fakeDefaultBackendSettings().let {
+            val provider = assertIs<AgentProviderSelection.Responses>(it.newSession.providerConfig)
             it.copy(
-                newSession = it.newSession.copy(providerId = "prov-oauth"),
+                newSession = it.newSession.copy(providerConfig = provider.copy(providerId = "prov-oauth")),
                 toolRouting = ToolRoutingSettings(webSearchProviderId = "prov-oauth", imageProviderId = null),
             )
         }

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.newsession
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.test.*
 import io.github.stream29.kodex.openai.*
@@ -88,30 +90,30 @@ val newSessionViewModelTest by testSuite {
                 child.updateModelConfiguration(null, OpenAiModelId("selected"), ReasoningEffort.Max, ServiceTier.Fast)
                 child.updateRequestUserInputMode(RequestUserInputMode.NoQuestion)
                 val changed = page.state.first {
-                    it.settings.model == OpenAiModelId("selected") &&
+                    (it.settings.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("selected") &&
                         it.settings.requestUserInputMode == RequestUserInputMode.NoQuestion
                 }
-                assertEquals(ReasoningEffort.Max, changed.settings.reasoningEffort)
-                assertEquals(ServiceTier.Fast, changed.settings.serviceTier)
+                assertEquals(ReasoningEffort.Max, (changed.settings.providerConfig as AgentProviderSelection.Responses).reasoningEffort)
+                assertEquals(ServiceTier.Fast, (changed.settings.providerConfig as AgentProviderSelection.Responses).serviceTier)
                 draft.settings.first {
-                    (it.runner as? AgentRunnerSettings.Responses)?.model == OpenAiModelId("selected") &&
-                        it.requestUserInputMode == RequestUserInputMode.NoQuestion && it.cwd == cwd
+                    (it.providerConfig as? AgentProviderSelection.Responses)?.model == OpenAiModelId("selected") &&
+                        it.requestUserInputMode == RequestUserInputMode.NoQuestion && it.cwd.path == cwd
                 }
                 assertEquals("retained", draft.composer.state.value.text)
                 page.updateModel(changed.revision, OpenAiModelId("from-settings"))
-                val afterModel = page.state.first { it.settings.model == OpenAiModelId("from-settings") }
+                val afterModel = page.state.first { (it.settings.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("from-settings") }
                 page.updateReasoningEffort(afterModel.revision, ReasoningEffort.High)
-                val afterEffort = page.state.first { it.settings.reasoningEffort == ReasoningEffort.High }
+                val afterEffort = page.state.first { (it.settings.providerConfig as AgentProviderSelection.Responses).reasoningEffort == ReasoningEffort.High }
                 page.updateServiceTier(afterEffort.revision, ServiceTier.Ultrafast)
-                val afterTier = page.state.first { it.settings.serviceTier == ServiceTier.Ultrafast }
+                val afterTier = page.state.first { (it.settings.providerConfig as AgentProviderSelection.Responses).serviceTier == ServiceTier.Ultrafast }
                 page.updateRequestUserInputMode(afterTier.revision, RequestUserInputMode.AskUser)
                 page.state.first { it.settings.requestUserInputMode == RequestUserInputMode.AskUser }
                 draft.settings.first {
-                    val runner = it.runner as? AgentRunnerSettings.Responses
-                    runner?.model == OpenAiModelId("from-settings") && runner.reasoning.effort == ReasoningEffort.High &&
+                    val runner = it.providerConfig as? AgentProviderSelection.Responses
+                    runner?.model == OpenAiModelId("from-settings") && runner.reasoningEffort == ReasoningEffort.High &&
                         runner.serviceTier == ServiceTier.Ultrafast && it.requestUserInputMode == RequestUserInputMode.AskUser
                 }
-                assertEquals(cwd, draft.settings.value.cwd)
+                assertEquals(cwd, draft.settings.value.cwd.path)
                 assertEquals(original, persisted.settings.value)
                 assertEquals(1, services.global.getSessionCatalog(true).size)
                 draft.close()
@@ -129,18 +131,18 @@ val newSessionViewModelTest by testSuite {
                 val tmpDir = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateWorkingDirectory(tmpDir)
                 draft.updateModel(OpenAiModelId("shared-model"))
-                global.settings.first { it.newSession.model == OpenAiModelId("shared-model") }
+                global.settings.first { (it.newSession.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("shared-model") }
                 val revision = draft.composer.update("first message")
                 val first = assertNotNull(draft.submit(revision))
                 assertSame(first, sessions.open(first.rootAgentId))
                 assertEquals("Session ${first.rootAgentId}", first.settings.value.name)
                 assertEquals(
                     OpenAiModelId("shared-model"),
-                    assertIs<AgentRunnerSettings.Responses>(first.settings.value.runner).model,
+                    assertIs<AgentRunnerSettings.Responses>(first.settings.value.runner).providerConfig.model,
                 )
-                assertEquals(tmpDir, first.settings.value.cwd)
+                assertEquals(tmpDir, first.settings.value.cwd.path)
                 assertEquals("", draft.composer.state.value.text)
-                draft.settings.first { it.cwd == root.toString() }
+                draft.settings.first { it.cwd.path == root.toString() }
                 assertEquals(ComposerLifecycle.Open, draft.composer.state.value.lifecycle)
                 assertNull(draft.submit(revision))
                 val next = draft.composer.update("second message")
@@ -148,7 +150,7 @@ val newSessionViewModelTest by testSuite {
                 assertEquals("second message", draft.composer.state.value.text)
                 val second = assertNotNull(draft.submit(next))
                 assertNotEquals(first.rootAgentId, second.rootAgentId)
-                assertEquals(root.toString(), second.settings.value.cwd)
+                assertEquals(root.toString(), second.settings.value.cwd.path)
                 assertEquals(2, services.global.getSessionCatalog(true).size)
             } finally { draft.close() }
         }
@@ -165,17 +167,17 @@ val newSessionViewModelTest by testSuite {
                 val tmpDir = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateEnvironmentAndDirectory(fixtureDaemon, tmpDir)
                 assertEquals(fixtureDaemon, draft.environmentId.value)
-                draft.settings.first { it.cwd == tmpDir }
+                draft.settings.first { it.cwd.path == tmpDir }
 
                 val rev = draft.composer.update("run on remote mac")
                 val created = assertNotNull(draft.submit(rev))
-                assertEquals(fixtureDaemon, services.global.getSessionEnvironmentId(created.rootAgentId))
+                assertEquals(fixtureDaemon, created.environmentId.value)
                 assertEquals(fixtureDaemon, created.environmentId.value)
                 assertEquals(fixtureDaemon, assertNotNull(created.rootAgent.value).environmentId.value)
-                assertEquals(tmpDir, created.settings.value.cwd)
+                assertEquals(tmpDir, created.settings.value.cwd.path)
 
                 assertEquals(fixtureDaemon, draft.environmentId.value)
-                draft.settings.first { it.cwd == root.toString() }
+                draft.settings.first { it.cwd.path == root.toString() }
             } finally {
                 draft.close()
             }

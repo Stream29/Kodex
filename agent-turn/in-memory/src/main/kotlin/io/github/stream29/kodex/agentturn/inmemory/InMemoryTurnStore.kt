@@ -1,8 +1,11 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class)
+@file:OptIn(kotlin.time.ExperimentalTime::class, kotlin.uuid.ExperimentalUuidApi::class)
 
 package io.github.stream29.kodex.agentturn.inmemory
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentturn.contract.StopInputPolicy
+import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -11,7 +14,9 @@ import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnHasPendingControlsException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLease
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
+import io.github.stream29.kodex.agentturn.contract.TurnReleaseResult
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import kotlinx.coroutines.channels.BufferOverflow
@@ -22,10 +27,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.concurrent.Volatile
 import kotlin.time.Clock
+import kotlin.uuid.Uuid
 
 private class AgentSlot {
     var activeTurn: TurnLeaseState? = null
+    var watchdogClaim: WatchdogEntry? = null
     val controls: MutableList<TurnControlEnvelope> = mutableListOf()
+    val stoppedInputs: MutableList<TurnControlEnvelope> = mutableListOf()
+    val hasWork: Boolean get() = controls.isNotEmpty() || stoppedInputs.isNotEmpty()
     val scheduleReceipts: MutableSet<String> = mutableSetOf()
     val turnStateSubscribers: MutableList<Channel<TurnLeaseState?>> = mutableListOf()
     val controlSubscribers: MutableList<Channel<List<TurnControlEnvelope>>> = mutableListOf()
@@ -134,6 +143,7 @@ public class InMemoryTurnStore(
             }
             val state = TurnLeaseState(turnId = turnId, cancelling = false)
             slot.activeTurn = state
+            slot.watchdogClaim = null
             val deadlineMs = nowMs() + leaseTtlMs
             watchdog[agentId] = deadlineMs
             slot.notifyTurnState(state)
@@ -216,14 +226,14 @@ public class InMemoryTurnStore(
         val resultRaw = mutex.withLock {
             checkNotClosed()
             val slot = slotFor(agentId)
-            val existing = slot.controls.firstOrNull { it.control.commandId == control.commandId }
+            val existing = slot.findCommand(control.commandId)
             if (existing != null) {
                 if (slot.activeTurn == null && agentId !in watchdog) {
                     watchdog[agentId] = nowMs() + claimTtlMs
                 }
                 existing.raw
             } else {
-                slot.controls.add(TurnControlEnvelope(raw = raw, control = control))
+                slot.controls.add(decodeControl(raw))
                 if (slot.activeTurn == null && agentId !in watchdog) {
                     watchdog[agentId] = nowMs() + claimTtlMs
                 }
@@ -247,9 +257,9 @@ public class InMemoryTurnStore(
             if (slot.activeTurn != null) {
                 return@withLock false
             }
-            val existing = slot.controls.firstOrNull { it.control.commandId == control.commandId }
+            val existing = slot.findCommand(control.commandId)
             if (existing == null) {
-                slot.controls.add(TurnControlEnvelope(raw = raw, control = control))
+                slot.controls.add(decodeControl(raw))
                 slot.notifyControls()
             }
             if (agentId !in watchdog) {
@@ -282,20 +292,54 @@ public class InMemoryTurnStore(
         true
     }
 
-    public override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean): Unit =
+    public override suspend fun stop(
+        agentId: AgentId,
+        expectedLeaseId: TurnLeaseId?,
+        inputPolicy: StopInputPolicy,
+    ): StopResult = mutex.withLock {
+        checkNotClosed()
+        val slot = agents[agentId] ?: return@withLock StopResult.NoActiveLease
+        val active = slot.activeTurn ?: return@withLock StopResult.NoActiveLease
+        if (active.leaseId != expectedLeaseId) return@withLock StopResult.LeaseChanged
+        if (active.cancelling) return@withLock StopResult.AlreadyRequested
+        if (inputPolicy == StopInputPolicy.CancelQueuedUserInputs) {
+            val scoped = slot.controls.filter {
+                val steer = it.control as? TurnControl.Steer
+                steer != null && steer.events.isNotEmpty() && steer.events.all { event -> event is StableUserMessage }
+            }
+            if (scoped.isNotEmpty()) {
+                slot.stoppedInputs.addAll(scoped)
+                slot.controls.removeAll(scoped.toSet())
+                slot.notifyControls()
+            }
+        }
+        slot.activeTurn = active.copy(cancelling = true)
+        slot.notifyTurnState(slot.activeTurn)
+        StopResult.Requested
+    }
+
+    public override suspend fun finishTurn(agentId: AgentId, turnId: String, force: Boolean) {
         releaseTurn(agentId, turnId, if (force) ReleaseMode.Force else ReleaseMode.Idle)
+    }
 
-    public override suspend fun finishTurnAndWake(agentId: AgentId, turnId: String): Unit =
+    public override suspend fun finishTurnAndWake(agentId: AgentId, turnId: String) {
         releaseTurn(agentId, turnId, ReleaseMode.Wake)
+    }
 
-    public override suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String): Unit =
+    public override suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String) {
         releaseTurn(agentId, turnId, ReleaseMode.Recover)
+    }
 
-    private enum class ReleaseMode { Idle, Wake, Force, Recover }
+    public override suspend fun releaseIfIdle(agentId: AgentId, leaseId: TurnLeaseId): TurnReleaseResult =
+        releaseTurn(agentId, leaseId.value, ReleaseMode.TryIdle)
 
-    private suspend fun releaseTurn(agentId: AgentId, turnId: String, mode: ReleaseMode) {
-        var shouldWakeup = false
-        mutex.withLock {
+    public override suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId): TurnReleaseResult =
+        releaseTurn(agentId, leaseId.value, ReleaseMode.Force)
+
+    private enum class ReleaseMode { Idle, TryIdle, Wake, Force, Recover }
+
+    private suspend fun releaseTurn(agentId: AgentId, turnId: String, mode: ReleaseMode): TurnReleaseResult {
+        val result = mutex.withLock {
             checkNotClosed()
             val slot = agents[agentId]
             val active = slot?.activeTurn
@@ -305,24 +349,86 @@ public class InMemoryTurnStore(
             if (mode != ReleaseMode.Force && active.cancelling) {
                 throw TurnCancellingException("Turn $turnId is cancelling for agent ${agentId.value}")
             }
-            if (mode == ReleaseMode.Idle && slot.controls.isNotEmpty()) {
+            val hasWork = slot.hasWork
+            if (mode == ReleaseMode.TryIdle && hasWork) return@withLock TurnReleaseResult.PendingWork
+            if (mode == ReleaseMode.Idle && hasWork) {
                 throw TurnHasPendingControlsException("Pending control commands remain for agent ${agentId.value}")
             }
             slot.activeTurn = null
             if (mode == ReleaseMode.Recover) {
                 watchdog[agentId] = nowMs()
-            } else if (slot.controls.isNotEmpty()) {
+            } else if (hasWork) {
                 watchdog[agentId] = nowMs() + claimTtlMs
-                shouldWakeup = true
             } else {
                 watchdog.remove(agentId)
             }
             slot.notifyTurnState(null)
             notifyActiveAgentsLocked()
+            if (hasWork && mode != ReleaseMode.Recover) {
+                TurnReleaseResult.ReleasedAndWoken
+            } else {
+                TurnReleaseResult.Released
+            }
         }
-        if (shouldWakeup) {
+        if (result == TurnReleaseResult.ReleasedAndWoken) {
             onWakeup?.invoke(agentId)
         }
+        return result
+    }
+
+    private fun decodeControl(raw: String): TurnControlEnvelope =
+        TurnControlEnvelope(raw, TurnControlJson.decodeFromString(TurnControl.serializer(), raw))
+
+    private fun AgentSlot.findCommand(commandId: String): TurnControlEnvelope? =
+        controls.firstOrNull { it.control.commandId == commandId }
+            ?: stoppedInputs.firstOrNull { it.control.commandId == commandId }
+
+    private fun requireLease(agentId: AgentId, leaseId: TurnLeaseId, allowCancelling: Boolean): AgentSlot {
+        val slot = agents[agentId]
+        val active = slot?.activeTurn
+        if (active == null || active.leaseId != leaseId) throw TurnInvalidException()
+        if (!allowCancelling && active.cancelling) throw TurnCancellingException()
+        return slot
+    }
+
+    public override suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId): TurnControlEnvelope? =
+        mutex.withLock {
+            checkNotClosed()
+            requireLease(agentId, leaseId, allowCancelling = false).controls.firstOrNull()
+        }
+
+    public override suspend fun claimLeadingSteers(agentId: AgentId, leaseId: TurnLeaseId): List<TurnControlEnvelope> =
+        mutex.withLock {
+            checkNotClosed()
+            requireLease(agentId, leaseId, allowCancelling = false).controls.takeWhile { it.control is TurnControl.Steer }
+        }
+
+    public override suspend fun peekStoppedInput(agentId: AgentId, leaseId: TurnLeaseId): TurnControlEnvelope? =
+        mutex.withLock {
+            checkNotClosed()
+            requireLease(agentId, leaseId, allowCancelling = true).stoppedInputs.firstOrNull()
+        }
+
+    public override suspend fun ackHead(agentId: AgentId, leaseId: TurnLeaseId, commandId: String): Boolean =
+        ackOwnedHead(agentId, leaseId, commandId, stopped = false)
+
+    public override suspend fun ackStoppedInput(agentId: AgentId, leaseId: TurnLeaseId, commandId: String): Boolean =
+        ackOwnedHead(agentId, leaseId, commandId, stopped = true)
+
+    private suspend fun ackOwnedHead(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        commandId: String,
+        stopped: Boolean,
+    ): Boolean = mutex.withLock {
+        checkNotClosed()
+        val slot = agents[agentId] ?: return@withLock false
+        if (slot.activeTurn?.leaseId != leaseId) return@withLock false
+        val queue = if (stopped) slot.stoppedInputs else slot.controls
+        if (queue.firstOrNull()?.control?.commandId != commandId) return@withLock false
+        queue.removeAt(0)
+        if (!stopped) slot.notifyControls()
+        true
     }
 
     public override suspend fun peekControl(agentId: AgentId): TurnControlEnvelope? =
@@ -433,7 +539,7 @@ public class InMemoryTurnStore(
     public override suspend fun hasPendingControls(agentId: AgentId): Boolean =
         mutex.withLock {
             checkNotClosed()
-            agents[agentId]?.controls?.isNotEmpty() == true
+            agents[agentId]?.hasWork == true
         }
 
     public override suspend fun claimExpiredWatchdog(limit: Int): List<WatchdogEntry> =
@@ -451,19 +557,24 @@ public class InMemoryTurnStore(
                 .toList()
             var anyEvicted = false
             val claimed = ArrayList<WatchdogEntry>(expiredIds.size)
+            val claimId = Uuid.random().toString()
             for (agentId in expiredIds) {
-                val slot = agents[agentId]
-                val active = slot?.activeTurn
+                val slot = slotFor(agentId)
+                val active = slot.activeTurn
                 if (active != null) {
                     slot.activeTurn = null
                     slot.notifyTurnState(null)
                     anyEvicted = true
                 }
-                if (active?.cancelling == true && slot.controls.isEmpty()) {
+                val wasCancelling = active?.cancelling ?: (slot.watchdogClaim?.wasCancelling == true)
+                if (wasCancelling && !slot.hasWork) {
                     watchdog.remove(agentId)
+                    slot.watchdogClaim = null
                 } else {
                     watchdog[agentId] = claimUntil
-                    claimed.add(WatchdogEntry(agentId = agentId, expectedDeadlineMs = claimUntil))
+                    val entry = WatchdogEntry(agentId, claimUntil, wasCancelling, claimId)
+                    slot.watchdogClaim = entry
+                    claimed.add(entry)
                 }
             }
             if (anyEvicted) {
@@ -472,15 +583,61 @@ public class InMemoryTurnStore(
             claimed
         }
 
+    public override suspend fun wakeWatchdogWorkIfClaimed(
+        entry: WatchdogEntry,
+        recovery: TurnControl.Resume?,
+    ): Boolean {
+        val wake = mutex.withLock {
+            checkNotClosed()
+            val agentId = entry.agentId
+            if (watchdog[agentId] != entry.expectedDeadlineMs) return@withLock false
+            val slot = agents[agentId] ?: return@withLock false
+            if (slot.activeTurn != null) return@withLock false
+            if (slot.watchdogClaim != entry) return@withLock false
+            if (recovery != null && !entry.wasCancelling && slot.stoppedInputs.isEmpty() &&
+                slot.controls.none {
+                    val resume = it.control as? TurnControl.Resume
+                    resume != null && (resume.targetEpoch == null || resume.targetEpoch == recovery.targetEpoch)
+                }
+            ) {
+                validateControl(recovery)
+                slot.controls.add(decodeControl(encodeControl(recovery)))
+                slot.notifyControls()
+            }
+            slot.hasWork
+        }
+        if (wake) onWakeup?.invoke(entry.agentId)
+        return wake
+    }
+
     public override suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean =
+        resolveWatchdogWork(entry.agentId, entry, discardWork = false)
+
+    public override suspend fun discardWatchdogWorkIfClaimed(entry: WatchdogEntry): Boolean =
+        resolveWatchdogWork(entry.agentId, entry, discardWork = true)
+
+    public override suspend fun discardTerminalWorkIfIdle(agentId: AgentId) {
+        resolveWatchdogWork(agentId, entry = null, discardWork = true)
+    }
+
+    private suspend fun resolveWatchdogWork(agentId: AgentId, entry: WatchdogEntry?, discardWork: Boolean): Boolean =
         mutex.withLock {
             checkNotClosed()
-            val slot = agents[entry.agentId]
-            if (slot?.activeTurn != null) return@withLock false
-            if (slot?.controls?.isNotEmpty() == true) return@withLock false
-            val currentScore = watchdog[entry.agentId] ?: return@withLock false
-            if (currentScore != entry.expectedDeadlineMs) return@withLock false
-            watchdog.remove(entry.agentId)
+            val slot = agents[agentId] ?: return@withLock false
+            if (slot.activeTurn != null) return@withLock false
+            if (!discardWork && slot.hasWork) return@withLock false
+            if (entry != null && (watchdog[agentId] != entry.expectedDeadlineMs || slot.watchdogClaim != entry)) {
+                return@withLock false
+            }
+            if (discardWork) {
+                if (slot.controls.isNotEmpty()) {
+                    slot.controls.clear()
+                    slot.notifyControls()
+                }
+                slot.stoppedInputs.clear()
+            }
+            watchdog.remove(agentId)
+            slot.watchdogClaim = null
             true
         }
 
@@ -496,8 +653,8 @@ public class InMemoryTurnStore(
             checkNotClosed()
             val slot = slotFor(agentId)
             if (!slot.scheduleReceipts.add(receiptKey)) return@withLock false
-            if (slot.controls.none { it.control.commandId == control.commandId }) {
-                slot.controls.add(TurnControlEnvelope(raw = raw, control = control))
+            if (slot.findCommand(control.commandId) == null) {
+                slot.controls.add(decodeControl(raw))
                 slot.notifyControls()
             }
             if (slot.activeTurn == null && agentId !in watchdog) {
@@ -530,6 +687,7 @@ public class InMemoryTurnStore(
             val hadControls = slot.controls.isNotEmpty()
             slot.activeTurn = null
             slot.controls.clear()
+            slot.stoppedInputs.clear()
             slot.scheduleReceipts.clear()
             if (hadActive) {
                 slot.notifyTurnState(null)

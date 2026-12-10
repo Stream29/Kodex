@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpSessionStoppedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
@@ -11,11 +10,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEv
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import kotlin.test.assertEquals
-import kotlin.time.Instant
 
 val scheduleCompactionRetentionTest by testSuite {
     test("creation and not completion survives across the first and successive checkpoints") {
@@ -59,7 +59,7 @@ val scheduleCompactionRetentionTest by testSuite {
             ),
         )
         storage.commit(StableTerminalExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0))
-        val acpStop = StableAcpSessionStoppedEvent(7, "turn", "end_turn", "Done", Instant.DISTANT_PAST)
+        val acpStop = StableTurnAborted(TurnAbortReason.NonMessageStop, "Done", "fixture_stop")
         val acpIndex = storage.commit(acpStop)
         val retained = storage.buildCompactionRetainedItems(acpIndex)
         assertEquals(listOf<CompactionRetainedItem>(first), retained)

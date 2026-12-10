@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.settings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -20,7 +22,7 @@ val newSessionDefaultsViewModelTest by testSuite {
                 catalog("p-a", listOf(info("z"), info("a"), info("z"))),
                 catalog("p-b", listOf(info("b-1"), info("b-2"))),
             )
-            ports.defaults.value = KodexNewSessionSettings(providerId = "p-a", model = OpenAiModelId("current"))
+            ports.defaults.value = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(providerId = "p-a", model = OpenAiModelId("current")))
             val vm = createNewSessionDefaultsViewModel(ports, this)
             try {
                 assertEquals(ports.defaults.value, vm.state.value.settings)
@@ -37,13 +39,13 @@ val newSessionDefaultsViewModelTest by testSuite {
                 assertEquals(listOf("a", "current"), vm.state.value.modelOptions.map { it.value })
 
                 // Switching provider to p-b dynamically projects p-b's models
-                ports.defaults.value = ports.defaults.value.copy(providerId = "p-b")
+                ports.defaults.value = ports.defaults.value.copy(providerConfig = (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).copy(providerId = "p-b"))
                 runCurrent()
                 assertEquals(1L, vm.state.value.revision)
                 assertEquals(listOf("b-1", "b-2", "current"), vm.state.value.modelOptions.map { it.value })
 
                 // Unavailable provider is explicitly flagged while retaining current model
-                ports.defaults.value = ports.defaults.value.copy(providerId = "deleted-provider")
+                ports.defaults.value = ports.defaults.value.copy(providerConfig = (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).copy(providerId = "deleted-provider"))
                 runCurrent()
                 assertTrue(vm.state.value.selectedProviderUnavailable)
                 assertEquals(listOf(OpenAiModelId("current")), vm.state.value.modelOptions)
@@ -60,7 +62,7 @@ val newSessionDefaultsViewModelTest by testSuite {
                 catalog("p-a", listOf(info("current"), info("a-2"))),
                 catalog("p-b", listOf(info("b-1"), info("b-2"))),
             )
-            ports.defaults.value = KodexNewSessionSettings(providerId = "p-a", model = OpenAiModelId("current"))
+            ports.defaults.value = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(providerId = "p-a", model = OpenAiModelId("current")))
             val vm = createNewSessionDefaultsViewModel(ports, this)
             try {
                 vm.updateProvider(0, "p-b")
@@ -83,6 +85,7 @@ val newSessionDefaultsViewModelTest by testSuite {
             val vm = createNewSessionDefaultsViewModel(ports, this)
             try {
                 val original = ports.defaults.value
+                val provider = original.providerConfig as AgentProviderSelection.Responses
                 vm.updateProvider(0, "p-new")
                 vm.updateModel(0, OpenAiModelId("next"))
                 vm.updateReasoningEffort(0, ReasoningEffort.Max)
@@ -90,10 +93,10 @@ val newSessionDefaultsViewModelTest by testSuite {
                 vm.updateRequestUserInputMode(0, RequestUserInputMode.NoQuestion)
                 assertEquals(
                     listOf<Pair<String, Pair<Any?, Any?>>>(
-                        "provider" to (original.providerId to "p-new"),
-                        "model" to (original.model to OpenAiModelId("next")),
-                        "effort" to (original.reasoningEffort to ReasoningEffort.Max),
-                        "tier" to (original.serviceTier to ServiceTier.Flex),
+                        "provider" to (provider.providerId to "p-new"),
+                        "model" to (provider.model to OpenAiModelId("next")),
+                        "effort" to (provider.reasoningEffort to ReasoningEffort.Max),
+                        "tier" to (provider.serviceTier to ServiceTier.Flex),
                         "questions" to (original.requestUserInputMode to RequestUserInputMode.NoQuestion),
                     ),
                     ports.admissions,
@@ -114,7 +117,7 @@ val newSessionDefaultsViewModelTest by testSuite {
                 vm.updateModel(1, OpenAiModelId("stale"))
                 ports.providerCatalogs.value = listOf(catalog("p-1", listOf(info("catalog"))))
                 vm.updateModel(0, OpenAiModelId("admitted"))
-                ports.defaults.value = ports.defaults.value.copy(serviceTier = ServiceTier.Fast)
+                ports.defaults.value = ports.defaults.value.copy(providerConfig = (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).copy(serviceTier = ServiceTier.Fast))
                 vm.updateModel(0, OpenAiModelId("old"))
                 assertEquals(1L, vm.state.value.revision)
                 assertEquals(1, ports.admissions.size)
@@ -161,8 +164,8 @@ val newSessionDefaultsViewModelTest by testSuite {
             ports.drain()
             ports.providerCatalogs.value = listOf(catalog("p-1", listOf(info("after-close"))))
             runCurrent()
-            assertEquals(OpenAiModelId("queued"), ports.defaults.value.model)
-            assertEquals(ServiceTier.Fast, ports.defaults.value.serviceTier)
+            assertEquals(OpenAiModelId("queued"), (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).model)
+            assertEquals(ServiceTier.Fast, (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).serviceTier)
             assertEquals(original.copy(active = false), vm.state.value)
             assertEquals(2, ports.admissions.size)
         }
@@ -186,7 +189,7 @@ private fun catalog(id: String, models: List<ModelInfo>) = ProviderCatalogEntry(
 )
 
 private class DefaultsPorts : NewSessionDefaultsDependencies {
-    override val defaults = MutableStateFlow(KodexNewSessionSettings(model = OpenAiModelId("current")))
+    override val defaults = MutableStateFlow(KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("current"))))
     override val providerCatalogs = MutableStateFlow<List<ProviderCatalogEntry>>(emptyList())
     override val operationFailure = MutableStateFlow(false)
     val admissions = mutableListOf<Pair<String, Pair<Any?, Any?>>>()
@@ -213,18 +216,18 @@ private class DefaultsPorts : NewSessionDefaultsDependencies {
     }
 
     override fun admitProvider(expected: String?, requested: String?) =
-        admit("provider", expected, requested) { if (it.providerId == expected) it.copy(providerId = requested) else it }
+        admit("provider", expected, requested) { if ((it.providerConfig as AgentProviderSelection.Responses).providerId == expected) it.copy(providerConfig = (it.providerConfig as AgentProviderSelection.Responses).copy(providerId = requested)) else it }
 
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) =
-        admit("model", expected, requested) { if (it.model == expected) it.copy(model = requested) else it }
+        admit("model", expected, requested) { if ((it.providerConfig as AgentProviderSelection.Responses).model == expected) it.copy(providerConfig = (it.providerConfig as AgentProviderSelection.Responses).copy(model = requested)) else it }
 
     override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) =
         admit("effort", expected, requested) {
-            if (it.reasoningEffort == expected) it.copy(reasoningEffort = requested) else it
+            if ((it.providerConfig as AgentProviderSelection.Responses).reasoningEffort == expected) it.copy(providerConfig = (it.providerConfig as AgentProviderSelection.Responses).copy(reasoningEffort = requested)) else it
         }
 
     override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) =
-        admit("tier", expected, requested) { if (it.serviceTier == expected) it.copy(serviceTier = requested) else it }
+        admit("tier", expected, requested) { if ((it.providerConfig as AgentProviderSelection.Responses).serviceTier == expected) it.copy(providerConfig = (it.providerConfig as AgentProviderSelection.Responses).copy(serviceTier = requested)) else it }
 
     override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) =
         admit("questions", expected, requested) {

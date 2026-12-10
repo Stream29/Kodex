@@ -2,12 +2,12 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.wireKind
-import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -15,74 +15,80 @@ import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.time.Instant
 
-/** A catalog row exists in this `(environmentId, cwd)` group; a null wrapper means the root has no catalog row. */
-public data class SessionCatalogGroup(
-    public val cwd: String?,
-    public val environmentId: String,
+/** One persisted root catalog row; runtime residency is sampled by the session repository. */
+public data class PostgresSessionCatalogRow(
+    public val rootAgentId: AgentId,
+    public val cwd: AgentCwd,
+    public val providerConfig: AgentProviderConfig,
+    public val name: String?,
+    public val archived: Boolean,
+    public val createdAt: Instant?,
+    public val updatedAt: Instant?,
 )
 
+public fun ResultRow.toPostgresSessionCatalogRow(): PostgresSessionCatalogRow = with(SessionCatalogViewTable) {
+    PostgresSessionCatalogRow(
+        rootAgentId = AgentId(this@toPostgresSessionCatalogRow[rootAgentId]),
+        cwd = AgentCwd(this@toPostgresSessionCatalogRow[cwdEnvironment], this@toPostgresSessionCatalogRow[cwdPath]),
+        providerConfig = this@toPostgresSessionCatalogRow[providerConfig],
+        name = this@toPostgresSessionCatalogRow[name],
+        archived = this@toPostgresSessionCatalogRow[archived],
+        createdAt = this@toPostgresSessionCatalogRow[createdAt],
+        updatedAt = this@toPostgresSessionCatalogRow[updatedAt],
+    )
+}
+
 /** Captures one root's `(environmentId, cwd)` group within the Exposed transaction that will change the catalog or archive flag. */
-public fun JdbcTransaction.sessionCatalogGroup(rootAgentId: AgentId): SessionCatalogGroup? =
+public fun JdbcTransaction.sessionCatalogGroup(rootAgentId: AgentId): AgentCwd? =
     SessionsTable
-        .select(SessionsTable.cwd, SessionsTable.environmentId)
+        .select(SessionsTable.cwdEnvironment, SessionsTable.cwdPath)
         .where { SessionsTable.rootAgentId eq rootAgentId.value }
         .singleOrNull()
         ?.let { row ->
-            SessionCatalogGroup(
-                cwd = row[SessionsTable.cwd],
-                environmentId = row[SessionsTable.environmentId],
-            )
+            AgentCwd(row[SessionsTable.cwdEnvironment], row[SessionsTable.cwdPath])
         }
+
+public fun JdbcTransaction.queryAgentCwd(agentId: AgentId): AgentCwd? =
+    AgentsTable.select(AgentsTable.cwdEnvironment, AgentsTable.cwdPath)
+        .where { AgentsTable.agentId eq agentId.value }
+        .singleOrNull()
+        ?.let { AgentCwd(it[AgentsTable.cwdEnvironment], it[AgentsTable.cwdPath]) }
+
+internal fun syncAgentExecution(id: Int, settings: KodexAgentSettings) {
+    AgentsTable.update({ AgentsTable.agentId eq id }) {
+        it[cwdEnvironment] = settings.cwd.environmentId
+        it[cwdPath] = settings.cwd.path
+        it[providerConfig] = settings.runner.providerConfig
+    }
+}
 
 internal fun JdbcTransaction.appendSessionCatalog(
     rootAgentId: Int,
     commitIndex: Int,
     timestamp: Instant,
     settings: KodexAgentSettings?,
-    environmentId: String? = null,
 ) {
     val updated = SessionsTable.update({ SessionsTable.rootAgentId eq rootAgentId }) {
-        val resolvedEnv = environmentId ?: settings?.environmentId?.takeIf(String::isNotBlank)
-        if (resolvedEnv != null) it[SessionsTable.environmentId] = resolvedEnv
         if (commitIndex == 0) it[SessionsTable.createdAt] = timestamp
         it[SessionsTable.updatedAt] = timestamp
         if (settings != null) {
-            it[SessionsTable.runnerKind] = settings.runner.wireKind
-            it[SessionsTable.clientConfigId] = (settings.runner as? AgentRunnerSettings.Acp)?.clientConfigId
             it[SessionsTable.name] = settings.name
-            it[SessionsTable.cwd] = settings.cwd
+            it[cwdEnvironment] = settings.cwd.environmentId
+            it[cwdPath] = settings.cwd.path
         }
     }
     check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
 }
 
 /**
- * Rebuilds one existing root's derived session catalog columns from `agent_commits`
- * inside an active Exposed transaction, without altering `archived` or `manually_renamed`.
+ * Rebuilds the Agent projection and, for a root, its session catalog after a revert or fork.
+ * If history is empty, retain the last non-null execution binding, as for an uninitialized Agent.
  */
-public fun JdbcTransaction.recomputeSessionCatalog(rootAgentId: AgentId) {
-    val id = rootAgentId.value
-    val exists = !SessionsTable
-        .select(SessionsTable.rootAgentId)
-        .where { SessionsTable.rootAgentId eq id }
-        .limit(1)
-        .empty()
-    if (!exists) return
-
-    val settingsPayload = AgentCommitsTable
-        .select(AgentCommitsTable.payloadJson)
-        .where {
-            (AgentCommitsTable.agentId eq id) and
-                (AgentCommitsTable.type eq AgentCommitType.SettingsSnapshot.wireName)
-        }
-        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
-        .limit(1)
-        .singleOrNull()
-        ?.get(AgentCommitsTable.payloadJson)
-
-    val decodedSettings = settingsPayload?.let {
-        AgentCommitType.SettingsSnapshot.decodePayloadJson(it, OpenAiJsonCodec) as KodexAgentSettings
-    }
+public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boolean) {
+    val id = agentId.value
+    val decodedSettings = latestAgentSettings(id)
+    decodedSettings?.let { syncAgentExecution(id, it) }
+    if (!isRoot) return
 
     val createdAt = AgentCommitsTable
         .select(AgentCommitsTable.createdAt)
@@ -105,18 +111,23 @@ public fun JdbcTransaction.recomputeSessionCatalog(rootAgentId: AgentId) {
 
     SessionsTable.update({ SessionsTable.rootAgentId eq id }) {
         if (decodedSettings != null) {
-            if (decodedSettings.environmentId.isNotBlank()) {
-                it[SessionsTable.environmentId] = decodedSettings.environmentId
-            }
-            it[SessionsTable.runnerKind] = decodedSettings.runner.wireKind
-            it[SessionsTable.clientConfigId] = (decodedSettings.runner as? AgentRunnerSettings.Acp)?.clientConfigId
-            it[SessionsTable.name] = decodedSettings.name
-            it[SessionsTable.cwd] = decodedSettings.cwd
-        } else {
-            it[SessionsTable.name] = null
-            it[SessionsTable.cwd] = null
+            it[cwdEnvironment] = decodedSettings.cwd.environmentId
+            it[cwdPath] = decodedSettings.cwd.path
         }
+        it[name] = decodedSettings?.name
         it[SessionsTable.createdAt] = createdAt
         it[SessionsTable.updatedAt] = updatedAt
     }
 }
+
+internal fun latestAgentSettings(id: Int): KodexAgentSettings? =
+    AgentCommitsTable
+        .select(AgentCommitsTable.payloadJson)
+        .where {
+            (AgentCommitsTable.agentId eq id) and
+                (AgentCommitsTable.type eq AgentCommitType.SettingsSnapshot.wireName)
+        }
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+        .limit(1)
+        .singleOrNull()
+        ?.let { AgentCommitType.SettingsSnapshot.decodePayloadJson(it[AgentCommitsTable.payloadJson]) as KodexAgentSettings }

@@ -112,6 +112,13 @@ public class AcpBridgeHandle(
     public val isAttached: Boolean
         get() = attachment?.let { isAttachmentCurrent(it) } == true
 
+    /** Whether the attached ACP session advertised the standard native `/compact` command. */
+    public val supportsNativeCompact: Boolean
+        get() = attachment
+            ?.takeIf { isAttachmentCurrent(it) }
+            ?.bridge
+            ?.supportsSlashCommand("compact") == true
+
     public fun ensureEnvironmentOnline(clientConfig: AcpClientConfig) {
         val env = envProvider.resolveEnvironmentById(clientConfig.environmentId)
         if (env?.online != true) {
@@ -264,10 +271,38 @@ public class AcpBridgeHandle(
         parts: List<AcpPromptPart>,
     ): AcpV1PromptResult = prompt(externalSessionId, parts, emptyFlow()) { false }
 
+    /**
+     * Runs native ACP compaction in place. This deliberately does not close or recreate the
+     * attachment: ACP returns an ordinary `end_turn` prompt result even when it emits no text.
+     */
+    public suspend fun compactNative(externalSessionId: String): AcpV1PromptResult {
+        val active = mutex.withLock {
+            attachment?.takeIf {
+                it.externalSessionId == externalSessionId && isAttachmentCurrent(it)
+            }
+        } ?: throw RecoverableTurnInterruptionException(
+            "ACP bridge is not attached to session '$externalSessionId'.",
+        )
+        return try {
+            active.bridge.compactNative(externalSessionId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            if (attachment !== active || !isAttachmentCurrent(active)) {
+                throw RecoverableTurnInterruptionException(
+                    "ACP bridge disconnected from session '$externalSessionId'.",
+                    failure,
+                )
+            }
+            throw failure
+        }
+    }
+
     internal suspend fun prompt(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
         steerChanges: Flow<Unit>,
+        beforePrompt: suspend () -> Unit = {},
         canCancelForSteer: suspend () -> Boolean,
     ): AcpV1PromptResult = coroutineScope {
         val active = mutex.withLock {
@@ -313,6 +348,7 @@ public class AcpBridgeHandle(
             active.bridge.promptFenced(externalSessionId, parts) { send, waiting ->
                 mutex.withLock {
                     requireCurrentAttachment()
+                    beforePrompt()
                     try {
                         send()
                     } catch (failure: Throwable) {
@@ -359,6 +395,18 @@ public class AcpBridgeHandle(
         configOverrides: Map<String, String>,
         configId: String,
         value: String,
+    ): Pair<String, List<AcpConfigOption>> =
+        setConfigOption(clientConfig, cwd, externalSessionId, configOverrides, configId, value, {}, {})
+
+    internal suspend fun setConfigOption(
+        clientConfig: AcpClientConfig,
+        cwd: String,
+        externalSessionId: String?,
+        configOverrides: Map<String, String>,
+        configId: String,
+        value: String,
+        beforeWrite: suspend () -> Unit,
+        commitEffect: suspend (String) -> Unit,
     ): Pair<String, List<AcpConfigOption>> {
         val isAgy = isAgyCommand(clientConfig.command)
         require(!(isAgy && configId == "mode")) { "Mode is fixed to accept-edits for agy sessions." }
@@ -374,10 +422,12 @@ public class AcpBridgeHandle(
         val active = mutex.withLock {
             attachment?.takeIf { it.externalSessionId == resolvedExternalId && it.bridge.isOpen }
         } ?: error("ACP bridge disconnected while updating config option.")
+        beforeWrite()
         val updated = filterVisibleAcpConfigOptions(
             active.bridge.setConfigOption(resolvedExternalId, configId, value),
             isAgy,
         )
+        commitEffect(resolvedExternalId)
         if (updated.isNotEmpty()) {
             mutableLiveConfigOptions.value = updated
             runCatching { configService.cacheClientConfigOptions(clientConfig, updated) }

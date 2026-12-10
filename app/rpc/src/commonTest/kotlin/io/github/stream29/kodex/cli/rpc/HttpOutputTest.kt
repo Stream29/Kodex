@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -275,7 +276,6 @@ class HttpOutputTest {
             A.getCacheNonce -> 1L
             A.getLatestIndex -> 1
             A.getRunningTurn -> false
-            A.getPendingSteer -> emptyList<Nothing>()
             A.getState -> stateFlow.value
             else -> error("Unexpected unary ${route.id}")
         } as R
@@ -288,7 +288,7 @@ class HttpOutputTest {
                 A.getCacheNonceFlow -> 1L
                 A.getLatestIndexFlow -> 1
                 A.getRunningTurnFlow -> false
-                A.getPendingSteerFlow -> emptyList<Nothing>()
+                A.observeControls -> ControlQueueSnapshot(emptyList())
                 else -> error("Unexpected snapshots ${route.id}")
             } as R)
             awaitCancellation()

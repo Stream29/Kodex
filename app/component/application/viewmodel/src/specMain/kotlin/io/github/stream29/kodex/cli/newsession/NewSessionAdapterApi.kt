@@ -4,13 +4,13 @@ package io.github.stream29.kodex.cli.newsession
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
@@ -34,7 +34,7 @@ public expect class DefaultNewSessionViewModelFactory(
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     models: StateFlow<List<ModelInfo>>,
     sessions: PersistedSessionViewModelRegistry,
-    createRuntimeConfiguration: (AgentSettingsViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
+    createRuntimeConfiguration: (NewSessionViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
     scope: CoroutineScope,
     acpClients: NewSessionAcpClientsPort? = null,
 ) : NewSessionViewModelFactory {
@@ -46,7 +46,7 @@ public expect class DefaultNewSessionViewModelFactory(
  * it must not replay accepted writes or consume a later cwd/edit after cancellation or recovery.
  */
 public interface NewSessionDraftPort : AutoCloseable {
-    public val settings: StateFlow<KodexAgentSettings>
+    public val settings: StateFlow<NewSessionDraftSettings>
     public val composer: ComposerViewModel
     public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
         get() = defaultAgentProviderCatalogState()
@@ -59,6 +59,17 @@ public interface NewSessionDraftPort : AutoCloseable {
     public suspend fun <F> editDefaults(
         select: (KodexNewSessionSettings) -> F,
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
+    )
+    public suspend fun <F> editResponses(
+        select: (AgentProviderSelection.Responses) -> F,
+        replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
+    ): Unit = editDefaults(
+        { value -> (value.providerConfig as? AgentProviderSelection.Responses)?.let { true to select(it) } },
+        { value ->
+            val provider = value.providerConfig as? AgentProviderSelection.Responses
+            checkNotNull(provider) { "The default runner is no longer Responses." }
+            value.copy(providerConfig = replace(provider))
+        },
     )
     public fun updateWorkingDirectory(path: String)
     public fun updateEnvironmentAndDirectory(environmentId: String, path: String) {

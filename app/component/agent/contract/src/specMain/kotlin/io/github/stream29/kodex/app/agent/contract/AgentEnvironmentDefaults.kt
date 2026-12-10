@@ -3,7 +3,7 @@ package io.github.stream29.kodex.app.agent.contract
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import kotlinx.coroutines.flow.StateFlow
@@ -15,7 +15,7 @@ public expect fun defaultAgentEnvironmentIdState(): StateFlow<String>
 public expect fun defaultAgentEnvironmentDescriptorState(): StateFlow<EnvironmentDescriptor?>
 
 /** Shared constant state flow carrying `null` when no combined workspace snapshot is exposed. */
-public expect fun defaultAgentWorkspaceState(): StateFlow<AgentWorkspaceSnapshot?>
+public expect fun defaultAgentWorkspaceState(): StateFlow<AgentCwd?>
 
 /** Shared constant state flow carrying [AgentWorkspaceSyncState.Synced] for non-workspace-synced views. */
 public expect fun defaultAgentWorkspaceSyncState(): StateFlow<AgentWorkspaceSyncState>

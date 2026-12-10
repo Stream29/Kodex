@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
+import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
@@ -38,7 +38,7 @@ public expect fun ApplicationPersistedSurfaceContent(
 /** Captured root targets; callers never replace them with the selected tab after suspension. */
 public interface ApplicationRootActions {
     public fun openNewSession()
-    public fun browseWorkingDirectory(owner: AgentSettingsViewModel): Unit
+    public fun browseWorkingDirectory(owner: ExecutionSettingsEditor): Unit
     /** Opens Current Session for a captured target, or New Session for the singleton draft. */
     public fun openSettings(target: PersistedSessionViewModel?): Unit
     public fun browseAgentWorkingDirectory(target: AgentPageActionTarget): Unit

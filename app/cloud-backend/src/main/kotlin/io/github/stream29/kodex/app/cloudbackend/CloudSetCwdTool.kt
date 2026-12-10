@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdFailure
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentWorkspace
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
 import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
@@ -27,7 +27,7 @@ internal val SetCwdSpec = ResponsesApiTool(
             string {
                 description = "User-requested or user-approved persistent working directory, in the form " +
                     "<env_name>:<path> (for example, win11:C:\\repo). Use the exact registered environment name. " +
-                    "Only a root Agent can change environments; use an absolute path or ~ on the target daemon."
+                    "Use an absolute path or ~ on the target daemon when changing environments."
             }
         }
     },
@@ -78,5 +78,5 @@ internal fun CloudEnvironmentRuntimeBridge.createSetCwdTool(
     }
 }
 
-private fun PostgresAgentWorkspace.toSetCwdWorkspace(): SetCwdWorkspace =
-    SetCwdWorkspace(environmentId, cwd)
+private fun AgentCwd.toSetCwdWorkspace(): SetCwdWorkspace =
+    SetCwdWorkspace(environmentId, path)

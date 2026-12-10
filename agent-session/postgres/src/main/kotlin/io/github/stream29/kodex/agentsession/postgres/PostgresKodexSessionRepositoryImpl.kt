@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDel
 import io.github.stream29.kodex.agentsession.contract.SessionResidencyTable
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createChild
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.discardUninitializedChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.idsInSession
@@ -31,12 +32,13 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requi
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentAwaitDeadline
+import io.github.stream29.kodex.agentstorage.postgres.queryAgentCwd
 import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.agentstorage.postgres.sessionCatalogGroup
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -162,12 +164,17 @@ public class PostgresKodexSessionRepository internal constructor(
         getAgentRecord(agentId)?.let { it.parentAgentId == null } == true
 
     /** Allocates an empty child in the persisted parent's Session without opening it. */
-    public suspend fun createChild(parentAgentId: AgentId, expectedOwner: KodexAgentSession? = null): StoredAgent =
+    public suspend fun createChild(
+        parentAgentId: AgentId,
+        cwd: AgentCwd,
+        providerConfig: AgentProviderConfig,
+        expectedOwner: KodexAgentSession? = null,
+    ): StoredAgent =
         lifecycleMutex.withLock {
             if (expectedOwner != null && residency.activeSessionOrNullLocked(parentAgentId) !== expectedOwner) {
                 throw AgentResumeNotAdmittedException()
             }
-            dbTransaction { createChild(parentAgentId) }
+            dbTransaction { createChild(parentAgentId, cwd, providerConfig) }
         }
 
     /** Deletes only an uninitialized child with no commits or children, after failed creation. */
@@ -189,21 +196,17 @@ public class PostgresKodexSessionRepository internal constructor(
     public override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry =
         projections.getEntry(rootAgentId)
 
-    public fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> =
-        projections.sessionGroupNonce(cwd, environmentId)
+    public fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = projections.sessionGroupNonce(cwd)
 
     public suspend fun listSessionGroups(): List<StoredSessionGroup> = projections.listSessionGroups()
 
     public suspend fun listSessionsInGroup(
-        cwd: String?,
+        cwd: AgentCwd,
         includeArchived: Boolean,
         limit: Int?,
-        environmentId: String,
-    ): StoredSessionGroupPage = projections.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
+    ): StoredSessionGroupPage = projections.listSessionsInGroup(cwd, includeArchived, limit)
 
-    public override suspend fun getSessionEnvironmentId(agentId: AgentId): String? = dbTransaction {
-        queryAgentEnvironmentId(agentId)
-    }
+    public override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? = dbTransaction { queryAgentCwd(agentId) }
 
     public override suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean = dbTransaction {
         isRootManuallyRenamed(rootAgentId)
@@ -213,14 +216,14 @@ public class PostgresKodexSessionRepository internal constructor(
         dbTransaction { markRootManuallyRenamed(rootAgentId) }
     }
 
-    public override suspend fun create(): AgentId = create(environmentId = null, clientConfigId = null)
-
     public override suspend fun create(
-        environmentId: String?,
-        clientConfigId: String?,
+        cwd: AgentCwd,
+        providerConfig: AgentProviderConfig,
     ): AgentId = projections.withLockOnDispatcher {
         requireOpen()
-        createRootLocked(environmentIdOverride = environmentId, clientConfigIdOverride = clientConfigId)
+        val id = database.transaction { createRoot(cwd, providerConfig) }
+        projections.publishGroupsCommitted(setOf(cwd))
+        id
     }
 
     public override suspend fun createAgentFork(
@@ -246,31 +249,14 @@ public class PostgresKodexSessionRepository internal constructor(
                     )
                 } ?: return@withContext null
 
-                val settings = AgentCommitType.SettingsSnapshot.decodePayloadJson(outcome.settingsPayload) as KodexAgentSettings
                 // Keep committed target allocation receipt independent of post-commit projection refreshes.
                 runCatching { projections.publishGroupsCommitted(outcome.groupChanges) }
                     .onFailure { RepositoryLogger.warn(it) { "Post-fork group invalidation failed for target ${outcome.targetAgent}." } }
                 runCatching { projections.refreshDeadline(outcome.targetAgent) }
                     .onFailure { RepositoryLogger.warn(it) { "Post-fork deadline refresh failed for target ${outcome.targetAgent}." } }
-                AgentForkCopy(outcome.targetAgent, settings)
+                AgentForkCopy(outcome.targetAgent, outcome.settings)
             }
         }
-    }
-
-    private fun createRootLocked(
-        environmentIdOverride: String? = null,
-        clientConfigIdOverride: String? = null,
-    ): AgentId {
-        val (targetAgent, groups) = database.transaction {
-            createCopyInTransaction(
-                sourceAgent = null,
-                window = null,
-                environmentIdOverride = environmentIdOverride,
-                clientConfigIdOverride = clientConfigIdOverride,
-            )
-        }
-        projections.publishGroupsCommitted(groups)
-        return targetAgent
     }
 
     public override suspend fun open(rootAgentId: AgentId): KodexAgentSession = lifecycleMutex.withLock {
@@ -314,10 +300,6 @@ public class PostgresKodexSessionRepository internal constructor(
         val agentId = record.agentId
         residency.reuseOrCleanupLocked(agentId)?.let { return it }
 
-        val boundEnvironmentId = dbTransaction { queryAgentEnvironmentId(agentId) }
-            ?.trim()
-            ?.takeIf(String::isNotEmpty)
-            ?: throw IllegalStateException("Missing environment binding for agent $agentId (root ${record.rootAgentId}).")
 
         val storageScope = CoroutineScope(coroutineContext.minusKey(Job) + SupervisorJob())
         val sessionScope = supervisorChildScope()
@@ -348,10 +330,10 @@ public class PostgresKodexSessionRepository internal constructor(
                 additionalToolSpecs = dependencies.additionalToolSpecs,
                 registeredEnvironmentNames = dependencies.registeredEnvironmentNames,
                 providerResolver = dependencies.providerResolver,
+                modelResolver = dependencies.modelResolver,
                 remoteContextProvider = dependencies.remoteContextProvider?.let { provider ->
                     { id, _, sources ->
-                        val workspace = storage.getWorkspace()
-                        provider(id, workspace.environmentId, workspace.cwd, sources)
+                        provider(id, storage.getWorkspace(), sources)
                     }
                 },
             )
@@ -369,7 +351,6 @@ public class PostgresKodexSessionRepository internal constructor(
                         }
                     },
                     turnStore = turnStore,
-                    environmentId = boundEnvironmentId,
                     recoverInterruptedTurns = true,
                 )
             }

@@ -243,7 +243,7 @@ internal fun agentRuntimeStatusBarRows(
             addAll(actionWidths)
         }
         addAll(configurationWidths)
-        add(buttonWidth(workspaceButtonLabel(descriptor?.displayName, settings.cwd, columns)))
+        add(buttonWidth(workspaceButtonLabel(descriptor?.displayName, settings.cwd.path, columns)))
         workspaceSyncStatusLabel(workspaceSyncState, columns)?.let { label ->
             add(label.terminalCellWidth())
         }

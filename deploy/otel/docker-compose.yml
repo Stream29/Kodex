@@ -1,0 +1,117 @@
+name: kodex-otel
+
+x-service: &service
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  collector:
+    <<: *service
+    image: otel/opentelemetry-collector-contrib:0.132.0
+    user: "10001:10001"
+    command: [--config=/etc/otelcol-contrib/config.yaml]
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:${KODEX_OTEL_GRPC_PORT:-4317}:4317"
+      - "127.0.0.1:${KODEX_OTEL_HTTP_PORT:-4318}:4318"
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    secrets: [otlp_token, otlp_cert, otlp_key]
+    networks: [telemetry]
+
+  prometheus:
+    <<: *service
+    image: prom/prometheus:v3.5.3
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --storage.tsdb.retention.size=2GB
+      - --enable-feature=exemplar-storage
+    mem_limit: 768m
+    ports:
+      - "127.0.0.1:${KODEX_PROMETHEUS_PORT:-19090}:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts:/etc/prometheus/alerts:ro
+      - prometheus-data:/prometheus
+    networks: [telemetry]
+
+  tempo:
+    <<: *service
+    image: grafana/tempo:2.9.2
+    user: "10001:10001"
+    command: [-config.file=/etc/tempo.yaml]
+    mem_limit: 768m
+    ports:
+      - "127.0.0.1:${KODEX_TEMPO_PORT:-13200}:3200"
+    volumes:
+      - ./tempo.yaml:/etc/tempo.yaml:ro
+      # Must be a dedicated quota-backed filesystem; WAL and blocks share its hard limit.
+      - type: bind
+        source: ${KODEX_TEMPO_DATA_DIR:?Set KODEX_TEMPO_DATA_DIR to the quota-backed directory}
+        target: /var/tempo
+        bind:
+          create_host_path: false
+    networks: [telemetry]
+
+  grafana:
+    <<: *service
+    image: grafana/grafana:12.3.6
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:${KODEX_GRAFANA_PORT:-13000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    secrets: [grafana_password]
+    volumes:
+      - ./grafana/provisioning/alerting:/etc/grafana/provisioning/alerting:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    networks: [telemetry]
+
+  probe:
+    <<: *service
+    image: python:3.13.12-alpine3.23
+    user: "65534:65534"
+    command: [python3, -B, /opt/probe-kodex.py, --listen, "0.0.0.0", --port, "9115"]
+    mem_limit: 64m
+    environment:
+      KODEX_PROBE_BASE_URL: ${KODEX_PROBE_BASE_URL:?Set KODEX_PROBE_BASE_URL to the isolated backend origin}
+    volumes:
+      - ./scripts/probe-kodex.py:/opt/probe-kodex.py:ro
+    networks: [telemetry]
+
+secrets:
+  otlp_token:
+    file: ${KODEX_OTEL_SECRET_DIR:-./.secrets}/otlp-token
+  otlp_cert:
+    file: ${KODEX_OTEL_SECRET_DIR:-./.secrets}/otlp.crt
+  otlp_key:
+    file: ${KODEX_OTEL_SECRET_DIR:-./.secrets}/otlp.key
+  grafana_password:
+    file: ${KODEX_OTEL_SECRET_DIR:-./.secrets}/grafana-password
+
+networks:
+  # A dedicated NAT bridge. An "internal" Docker network would disable host publishing,
+  # including loopback, on Engine 29. Do not attach unrelated workloads.
+  telemetry:
+    driver: bridge
+
+volumes:
+  prometheus-data: {}
+  grafana-data: {}

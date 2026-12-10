@@ -67,6 +67,14 @@ val openAiFailureTransportTest by testSuite {
         assertEquals(1, attempts)
     }
 
+    test("provider error.param is strictly allowlisted") {
+        val known = """{"error":{"param":"model","code":"invalid_request_error"}}""".httpFailureDiagnostic()
+        assertEquals("model", known?.errorParam)
+        val unknown = """{"error":{"param":"Authorization: Bearer secret","code":"invalid_request_error"}}""".httpFailureDiagnostic()
+        assertEquals(null, unknown?.errorParam)
+        assertFalse(unknown.toString().contains("Bearer secret"))
+    }
+
     test("simulated SSE moderation block retains structured provider text") {
         val body = """data: {"type":"response.failed","response":{"id":"resp_synthetic","error":{"code":"content_policy_violation","message":"Bearer access-token private prompt"}}}
 

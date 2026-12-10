@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
@@ -30,12 +32,12 @@ val historyPagingReadinessTest by testSuite {
             coroutineScope {
                 val itemCount = 400
                 val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
-                val runtime = repository.open(repository.create()).runtime
+                val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
                 runtime.modify { storage ->
                     storage.initialize(
                         KodexAgentSettings(
-                            environmentId = "env-test",
-                            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                            cwd = AgentCwd("env-test", "."),
+                            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
                         ),
                     )
                     repeat(itemCount) { position ->

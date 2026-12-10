@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -14,7 +15,7 @@ val kodexRequestProjectionTest by testSuite {
         for (override in listOf(null, "", " ", "explicit")) {
             val settings = testResponsesSettings(
                 runner = AgentRunnerSettings.Responses(
-                    model = OpenAiModelId("test"),
+                    providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test")),
                     promptCacheKey = override,
                 ),
             )

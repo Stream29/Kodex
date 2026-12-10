@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.CancellationException
@@ -123,10 +124,10 @@ private class DefaultExecutionTargetPickerViewModel(
             return false
         }
         val target = snapshot.selectedTarget
-        val runner = dependencies.resolveRunnerFor(target)
+        val runner = dependencies.resolveProviderFor(target)
         val runnerMatchesTarget = when (target) {
-            is ExecutionTarget.BuiltIn -> runner is AgentRunnerSettings.Responses
-            is ExecutionTarget.AcpClient -> runner is AgentRunnerSettings.Acp && runner.clientConfigId == target.clientConfigId
+            is ExecutionTarget.BuiltIn -> runner is AgentProviderConfig.Responses
+            is ExecutionTarget.AcpClient -> runner is AgentProviderConfig.Acp && runner.clientConfigId == target.clientConfigId
         }
         if (!runnerMatchesTarget) {
             mutableState.update { it.copy(error = "Selected runner does not match target.") }
@@ -141,9 +142,8 @@ private class DefaultExecutionTargetPickerViewModel(
                 if (!active) return@coroutineScope false
                 val committed = dependencies.commit(
                     ExecutionTargetSelection(
-                        environmentId = target.environmentId,
-                        cwd = trimmedCwd,
-                        runner = runner,
+                        cwd = AgentCwd(target.environmentId, trimmedCwd),
+                        providerConfig = runner,
                     ),
                 )
                 if (active) {

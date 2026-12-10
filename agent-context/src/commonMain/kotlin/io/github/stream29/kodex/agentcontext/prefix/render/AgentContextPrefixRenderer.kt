@@ -115,10 +115,8 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
             appendLine("- User questions are disabled (`NoQuestion` mode): do NOT ask the user questions or invoke external question prompts; proceed autonomously within existing authorization.")
         }
     }
-    appendLine("- `kodex agent spawn --name NAME (--message TEXT | --stdin)`: Delegate a task to a direct child of the calling Agent in the current Session. Supply a self-contained task. If child creation is unavailable or rejected, report the blocker; do not fall back to `kodex session spawn`.")
     appendLine("- `kodex agent status --agent \"\$KODEX_AGENT_ID\"`: Read UTC time, Agent configuration, and context-window token budget.")
-    appendLine("- `kodex agent complete [--agent ID]`: Explicitly mark this Agent (or `--agent ID`) completed; for a subagent, notifies its direct parent, and for a root Agent, archives its Session.")
-    appendLine("- After ACP `spawn` or `submit`, instead of polling, call `await_event` with `{\"name\":\"Wait for the ACP turn to stop\",\"events\":[{\"type\":\"acp_session_stopped\",\"acp_session_id\":123}]}`, replacing 123 with the Kodex ACP session ID.")
+    appendLine("- To wait for another Agent's turn to stop (including an ACP Agent), use `await_event` with `{\"name\":\"Wait for the Agent turn to stop\",\"events\":[{\"type\":\"agent_stopped\",\"agent_id\":123}]}`, replacing 123 with its Agent ID.")
     append("</built_in_session_runtime_instructions>")
 }
 

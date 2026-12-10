@@ -27,7 +27,8 @@ import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -37,6 +38,12 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.ControlCommandStorage
+import io.github.stream29.kodex.agentstorage.contract.ControlSettlementWrite
+import io.github.stream29.kodex.agentstorage.contract.StorageOwnerFence
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.ControlResult
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -46,6 +53,7 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
@@ -72,11 +80,8 @@ import kotlin.time.Instant
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
-/** Composite `(environmentId, cwd)` key identifying a session group in [InMemoryKodexSessionRepository]. */
-public data class InMemorySessionGroupKey(
-    public val environmentId: String = TestDaemonId,
-    public val cwd: String?,
-)
+private val FixtureCwd = AgentCwd(TestDaemonId, ".")
+private val FixtureProvider = AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model"))
 
 /** Shareable in-memory backing store for [InMemoryKodexSessionRepository] across restarts or peer graphs. */
 public class InMemorySessionStore() {
@@ -99,7 +104,7 @@ public class InMemoryKodexSessionRepository internal constructor(
     private val store: InMemorySessionStore,
     private val onDelete: suspend (Set<AgentId>) -> Unit,
     private val onStopEvent: suspend (StoredAgent, AgentStopEvent) -> Unit,
-    private val onSessionGroupsChanged: suspend (Set<InMemorySessionGroupKey>) -> Unit,
+    private val onSessionGroupsChanged: suspend (Set<AgentCwd>) -> Unit,
 ) :
     KodexSessionRepository,
     CoroutineScope by scope {
@@ -189,10 +194,10 @@ public class InMemoryKodexSessionRepository internal constructor(
                 val storage = root.storage
                 val latest = storage.latestIndex()
                 val settings = if (latest >= 0) storage.getSettingsAtOrNull(latest) else null
-                val runner = settings?.runner
-                val runnerKind = if (runner is AgentRunnerSettings.Acp) SessionRunnerKind.Acp else SessionRunnerKind.Responses
-                val clientConfigId = (runner as? AgentRunnerSettings.Acp)?.clientConfigId ?: root.clientConfigId
-                val effectiveEnvId = settings?.environmentId?.takeIf(String::isNotBlank) ?: root.environmentId
+                val (cwd, provider) = storage.getExecutionBinding()
+                val runnerKind = if (provider is AgentProviderConfig.Acp) SessionRunnerKind.Acp else SessionRunnerKind.Responses
+                val clientConfigId = (provider as? AgentProviderConfig.Acp)?.clientConfigId
+                val effectiveEnvId = cwd.environmentId
                 val active = id in running || openSessions.value[id]?.runtime?.runningTurn?.value != null
                 val ask = (storage.getCommitAtOrBefore(latest, AgentCommitType.AskUserTypes)?.commit as? AskUserSnapshot)
                     ?.entries?.any { it.answer == null } == true
@@ -202,7 +207,7 @@ public class InMemoryKodexSessionRepository internal constructor(
                     rootAgentId = id,
                     runnerKind = runnerKind,
                     name = settings?.name,
-                    cwd = settings?.cwd,
+                    cwd = cwd.path,
                     environmentId = effectiveEnvId,
                     archived = root.archived,
                     hasSchedule = id in targets,
@@ -244,37 +249,29 @@ public class InMemoryKodexSessionRepository internal constructor(
             val node = requireRootSession(rootAgentId)
             if (node.archived == archived) return@withLock null
             node.archived = archived
-            node.completed = archived
-            InMemorySessionGroupKey(node.environmentId, node.currentCwdOrNull())
+            node.storage.getWorkspace()
         }
         if (changedGroup != null) {
             onSessionGroupsChanged(setOf(changedGroup))
         }
     }
 
-    override suspend fun create(): AgentId = create(environmentId = null, clientConfigId = null)
-
-    override suspend fun create(environmentId: String?, clientConfigId: String?): AgentId {
-        val resolvedEnvId = environmentId?.trim()?.takeIf(String::isNotEmpty) ?: TestDaemonId
+    override suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId {
         val rootAgentId = entriesMutex.withLock {
             requireOpen()
             val id = nextAgentId()
-            val node = SessionNode(id, id, null, InMemoryKodexAgentStorage.empty(id)).also {
-                it.environmentId = resolvedEnvId
-                it.clientConfigId = clientConfigId
-            }
+            val node = SessionNode(id, id, null, InMemoryKodexAgentStorage.empty(id, cwd, providerConfig))
             check(sessions.put(id, node) == null)
             store.entries.value = (store.entries.value + id).sorted()
             id
         }
-        onSessionGroupsChanged(setOf(InMemorySessionGroupKey(resolvedEnvId, null)))
+        onSessionGroupsChanged(setOf(cwd))
         return rootAgentId
     }
 
-    override suspend fun getSessionEnvironmentId(agentId: AgentId): String? = entriesMutex.withLock {
+    override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? = entriesMutex.withLock {
         requireOpen()
-        val node = sessions[agentId] ?: return@withLock null
-        sessions[node.rootAgentId]?.environmentId
+        sessions[agentId]?.storage?.getWorkspace()
     }
 
     override suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean = entriesMutex.withLock {
@@ -293,7 +290,7 @@ public class InMemoryKodexSessionRepository internal constructor(
         untilExclusive: Int?,
         expectedCacheNonce: Long?,
     ): AgentForkCopy? {
-        var forkedGroupKey: InMemorySessionGroupKey? = null
+        var forkedGroupKey: AgentCwd? = null
         val result = entriesMutex.withLock {
             requireOpen()
             val source = sessions[sourceAgentId]?.storage ?: return@withLock null
@@ -324,12 +321,9 @@ public class InMemoryKodexSessionRepository internal constructor(
                 }
             }
             val rootAgentId = nextAgentId()
-            val sourceRootEnv = checkNotNull(sessions[sourceAgentId]?.let { sessions[it.rootAgentId]?.environmentId })
-            sessions[rootAgentId] = SessionNode(rootAgentId, rootAgentId, null, forkStorage(rootAgentId, commits)).also {
-                it.environmentId = sourceRootEnv
-            }
+            sessions[rootAgentId] = SessionNode(rootAgentId, rootAgentId, null, forkStorage(rootAgentId, commits))
             store.entries.value = (store.entries.value + rootAgentId).sorted()
-            forkedGroupKey = InMemorySessionGroupKey(sourceRootEnv, settings.cwd)
+            forkedGroupKey = settings.cwd
             AgentForkCopy(rootAgentId, settings)
         }
         forkedGroupKey?.let { onSessionGroupsChanged(setOf(it)) }
@@ -380,14 +374,10 @@ public class InMemoryKodexSessionRepository internal constructor(
             },
         )
         val storage: MutableObservableKodexAgentStorage = if (node.parentAgentId == null) {
-            RootObservingStorage(guarded, { node.environmentId }, onSessionGroupsChanged)
+            RootObservingStorage(guarded, onSessionGroupsChanged)
         } else {
             guarded
         }
-        val boundEnvironmentId = sessions[node.rootAgentId]?.environmentId
-            ?.trim()
-            ?.takeIf(String::isNotEmpty)
-            ?: throw IllegalStateException("Missing environment binding for agent $agentId (root ${node.rootAgentId}).")
         return try {
             val effectiveTurnStore: TurnStore = dependencies.turnStore ?: store.turnStore
             val runtime = sessionScope.KodexAgentState(
@@ -397,15 +387,17 @@ public class InMemoryKodexSessionRepository internal constructor(
                 clock = dependencies.clock,
                 turnStore = effectiveTurnStore,
                 remoteContextProvider = dependencies.remoteContextProvider?.let { provider ->
-                    { id, cwd, sources -> provider(id, boundEnvironmentId, cwd, sources) }
+                    { id, _, sources ->
+                        provider(id, guarded.getWorkspace(), sources)
+                    }
                 },
                 additionalToolSpecs = dependencies.additionalToolSpecs,
                 registeredEnvironmentNames = dependencies.registeredEnvironmentNames,
                 providerResolver = dependencies.providerResolver,
+                modelResolver = dependencies.modelResolver,
             ).buildMasterAgentRuntime(
                 dependencies = dependencies.withTestToolSet(),
                 turnStore = effectiveTurnStore,
-                environmentId = boundEnvironmentId,
             )
             sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
                 runtime.stopEvents.collect { event ->
@@ -462,7 +454,7 @@ public class InMemoryKodexSessionRepository internal constructor(
             if (rootAgentId in activeTurnIds) {
                 runCatching { effectiveTurnStore.signalCancel(rootAgentId) }
             }
-            val group = InMemorySessionGroupKey(root.environmentId, root.currentCwdOrNull())
+            val group = root.storage.getWorkspace()
             for (member in family) {
                 member.deleted.value = true
                 // Wait for writes that already passed the access guard before removing the deadline.
@@ -487,6 +479,8 @@ public class InMemoryKodexSessionRepository internal constructor(
 
     public suspend fun createChild(
         parentAgentId: AgentId,
+        cwd: AgentCwd,
+        providerConfig: AgentProviderConfig,
         expectedOwner: KodexAgentSession? = null,
     ): StoredAgent = entriesMutex.withLock {
         requireOpen()
@@ -500,7 +494,7 @@ public class InMemoryKodexSessionRepository internal constructor(
             agentId = childId,
             rootAgentId = parent.rootAgentId,
             parentAgentId = parentAgentId,
-            storage = InMemoryKodexAgentStorage.empty(childId),
+            storage = InMemoryKodexAgentStorage.empty(childId, cwd, providerConfig),
         )
         check(sessions.put(childId, child) == null)
         child.toStoredAgent()
@@ -548,7 +542,7 @@ public class InMemoryKodexSessionRepository internal constructor(
             if (store.nextIdValue <= agentId.value) {
                 store.nextIdValue = agentId.value + 1
             }
-            val storage = InMemoryKodexAgentStorage.empty(agentId)
+            val storage = InMemoryKodexAgentStorage.empty(agentId, FixtureCwd, FixtureProvider)
             if (initialSettings != null) {
                 storage.initialize(initialSettings)
             }
@@ -557,10 +551,10 @@ public class InMemoryKodexSessionRepository internal constructor(
             if (parentAgentId == null) {
                 store.entries.value = (store.entries.value + agentId).sorted()
             }
-            node.toStoredAgent() to initialSettings?.cwd
+            node.toStoredAgent() to storage.getWorkspace()
         }
         if (parentAgentId == null) {
-            onSessionGroupsChanged(setOf(InMemorySessionGroupKey(TestDaemonId, cwd)))
+            onSessionGroupsChanged(setOf(cwd))
         }
         return stored
     }
@@ -599,25 +593,53 @@ public class InMemoryKodexSessionRepository internal constructor(
 }
 
 private class RootObservingStorage(
-    private val delegate: MutableObservableKodexAgentStorage,
-    private val environmentIdProvider: () -> String,
-    private val onSessionGroupsChanged: suspend (Set<InMemorySessionGroupKey>) -> Unit,
-) : MutableObservableKodexAgentStorage by delegate {
-    private suspend fun currentCwd(): String? {
-        val latest = delegate.latestIndex()
-        return if (latest >= 0) delegate.getSettingsAtOrNull(latest)?.cwd else null
+    private val delegate: InMemoryKodexAgentStorage,
+    private val onSessionGroupsChanged: suspend (Set<AgentCwd>) -> Unit,
+) : MutableObservableKodexAgentStorage by delegate, ControlCommandStorage {
+    override suspend fun currentOwnerFence() = delegate.currentOwnerFence()
+    override suspend fun compareAndSetOwnerFence(expected: StorageOwnerFence, leaseId: TurnLeaseId?) =
+        delegate.compareAndSetOwnerFence(expected, leaseId)
+    override suspend fun getControlResult(commandId: String) = delegate.getControlResult(commandId)
+    override suspend fun getControlAdmission(command: TurnControl) = delegate.getControlAdmission(command)
+    override suspend fun settleControl(
+        expected: StorageFrontier,
+        owner: StorageOwnerFence,
+        command: TurnControl,
+        result: ControlResult,
+    ) = delegate.settleControl(expected, owner, command, result)
+
+    override suspend fun commitIfAt(
+        expected: StorageFrontier,
+        owner: StorageOwnerFence,
+        command: TurnControl,
+        batches: List<List<AgentCommit>>,
+        timestamp: Instant,
+    ): ControlSettlementWrite {
+        val before = currentCwd()
+        return delegate.commitIfAt(expected, owner, command, batches, timestamp).also {
+            if (it is ControlSettlementWrite.Recorded) notifyIfGroupChanged(batches.flatten(), before)
+        }
     }
 
-    private fun groupKey(cwd: String?): InMemorySessionGroupKey =
-        InMemorySessionGroupKey(environmentId = environmentIdProvider(), cwd = cwd)
+    override suspend fun revertIfAt(
+        expected: StorageFrontier,
+        owner: StorageOwnerFence,
+        command: TurnControl.Revert,
+    ): ControlSettlementWrite {
+        val before = currentCwd()
+        return delegate.revertIfAt(expected, owner, command).also {
+            if (it is ControlSettlementWrite.Recorded) onSessionGroupsChanged(setOf(before, currentCwd()))
+        }
+    }
+    private suspend fun currentCwd(): AgentCwd = delegate.getWorkspace()
 
     private suspend fun notifyIfGroupChanged(
         commits: List<AgentCommit>,
-        beforeCwd: String?,
+        beforeCwd: AgentCwd,
     ) {
         val afterCwd = currentCwd()
         if (commits.isNotEmpty() || beforeCwd != afterCwd) {
-            onSessionGroupsChanged(setOf(groupKey(beforeCwd), groupKey(afterCwd)))
+            onSessionGroupsChanged(setOf(beforeCwd, afterCwd))
         }
     }
 
@@ -653,14 +675,14 @@ private class RootObservingStorage(
         val beforeCwd = currentCwd()
         delegate.revert(untilExclusive)
         val afterCwd = currentCwd()
-        onSessionGroupsChanged(setOf(groupKey(beforeCwd), groupKey(afterCwd)))
+        onSessionGroupsChanged(setOf(beforeCwd, afterCwd))
     }
 
     override suspend fun revertIfAt(expectedEpoch: Long, untilExclusive: Int): Long {
         val beforeCwd = currentCwd()
         val nextEpoch = delegate.revertIfAt(expectedEpoch, untilExclusive)
         val afterCwd = currentCwd()
-        onSessionGroupsChanged(setOf(groupKey(beforeCwd), groupKey(afterCwd)))
+        onSessionGroupsChanged(setOf(beforeCwd, afterCwd))
         return nextEpoch
     }
 }
@@ -682,7 +704,7 @@ public fun CoroutineScope.InMemoryKodexSessionRepository(
     store: InMemorySessionStore = InMemorySessionStore(),
     onDelete: suspend (Set<AgentId>) -> Unit = {},
     onStopEvent: suspend (StoredAgent, AgentStopEvent) -> Unit = { _, _ -> },
-    onSessionGroupsChanged: suspend (Set<InMemorySessionGroupKey>) -> Unit = {},
+    onSessionGroupsChanged: suspend (Set<AgentCwd>) -> Unit = {},
 ): InMemoryKodexSessionRepository {
     require(sessionTtl.isPositive()) { "sessionTtl must be positive: $sessionTtl" }
     return InMemoryKodexSessionRepository(
@@ -709,15 +731,9 @@ internal class SessionNode(
     var archived: Boolean = false
     var manuallyRenamed: Boolean = false
     var completed: Boolean = false
-    var environmentId: String = TestDaemonId
-    var clientConfigId: String? = null
 
     fun toStoredAgent(): StoredAgent = StoredAgent(agentId, rootAgentId, parentAgentId, completed)
 
-    suspend fun currentCwdOrNull(): String? {
-        val latest = storage.latestIndex()
-        return if (latest >= 0) storage.getSettingsAtOrNull(latest)?.cwd else null
-    }
 }
 
 private suspend fun SessionNode.toEntry(
@@ -726,6 +742,7 @@ private suspend fun SessionNode.toEntry(
     updateArchived: suspend (Boolean) -> Unit,
 ): KodexSessionEntry {
     val latest = storage.latestIndex()
+    val (entryCwd, entryProvider) = storage.getExecutionBinding()
     val sessionName = if (latest >= 0) storage.getSettingsAtOrNull(latest)?.name else null
     val createdAt = if (latest >= 0) storage.getCommitExact(0)?.createdAt?.takeIf { it != Instant.DISTANT_PAST } else null
     val lastActivityAt = if (latest >= 0) storage.getCommitAtOrBefore(latest)?.createdAt?.takeIf { it != Instant.DISTANT_PAST } else null
@@ -737,9 +754,8 @@ private suspend fun SessionNode.toEntry(
         override val archived: Boolean = this@toEntry.archived
         override val isActive: Boolean = owner != null
         override val running: Boolean = (owner?.runtime?.runningTurn?.value != null) || remoteRunning
-        override val environmentId: String? = this@toEntry.environmentId
-        override val runnerKind: String = if (this@toEntry.clientConfigId != null) "acp" else "responses"
-        override val clientConfigId: String? = this@toEntry.clientConfigId
+        override val cwd: AgentCwd = entryCwd
+        override val providerConfig: AgentProviderConfig = entryProvider
         override suspend fun archive(): Unit = updateArchived(true)
         override suspend fun unarchive(): Unit = updateArchived(false)
     }

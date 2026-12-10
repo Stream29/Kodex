@@ -6,12 +6,14 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleRow
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
@@ -32,7 +34,6 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.count
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.exists
-import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.not
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
@@ -46,6 +47,9 @@ private val HasSchedule
             SchedulesTable.rootAgentId eq SessionsTable.rootAgentId
         },
     )
+
+private val CatalogAgents
+    get() = SessionsTable.join(AgentsTable, JoinType.INNER, SessionsTable.rootAgentId, AgentsTable.agentId)
 
 private data class CatalogRow(
     val rootAgentId: AgentId,
@@ -86,8 +90,8 @@ internal class PostgresUnifiedSessionCatalog(
 
     suspend fun groupPage(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
         val cwd = query.cwd
-        val filter = (SessionsTable.environmentId eq query.environmentId) and
-            (if (cwd == null) SessionsTable.cwd.isNull() else SessionsTable.cwd eq cwd) and
+        val filter = (SessionsTable.cwdEnvironment eq query.environmentId) and
+            (if (cwd == null) Op.FALSE else SessionsTable.cwdPath eq cwd) and
             visibility(query.includeArchived, query.includeScheduled)
         val (rows, hidden) = database.suspendTransaction(dispatcher) { readRows(filter, query.limit) }
         return UnifiedSessionGroupPage(query.environmentId, project(rows), hidden)
@@ -103,7 +107,7 @@ internal class PostgresUnifiedSessionCatalog(
 
     suspend fun managedSchedules(): List<ManagedScheduleEntry> {
         val rows = database.suspendTransaction(dispatcher) {
-            SessionsTable.join(SchedulesTable, JoinType.INNER, SessionsTable.rootAgentId, SchedulesTable.rootAgentId)
+            CatalogAgents.join(SchedulesTable, JoinType.INNER, SessionsTable.rootAgentId, SchedulesTable.rootAgentId)
                 .selectAll()
                 .orderBy(SchedulesTable.triggerAt to SortOrder.ASC_NULLS_LAST, SchedulesTable.scheduleId to SortOrder.ASC)
                 .map { decodeScheduleRow(it) to it.catalogRow(hasSchedule = true) }
@@ -188,8 +192,8 @@ private fun visibility(includeArchived: Boolean, includeScheduled: Boolean): Op<
 private fun JdbcTransaction.readRows(filter: Op<Boolean>, limit: Int?): Pair<List<CatalogRow>, Int> {
     val scheduled = HasSchedule
     val count = SessionsTable.rootAgentId.count().over()
-    val columns = SessionsTable.columns + scheduled
-    val query = SessionsTable.select(if (limit == null) columns else columns + count)
+    val columns = SessionsTable.columns + AgentsTable.providerConfig + scheduled
+    val query = CatalogAgents.select(if (limit == null) columns else columns + count)
         .where { filter }
         .orderBy(SessionsTable.updatedAt to SortOrder.DESC_NULLS_LAST, SessionsTable.rootAgentId to SortOrder.DESC)
     if (limit != null) query.limit(limit.coerceAtLeast(1))
@@ -201,18 +205,18 @@ private fun JdbcTransaction.readRows(filter: Op<Boolean>, limit: Int?): Pair<Lis
 
 private fun ResultRow.catalogRow(hasSchedule: Boolean): CatalogRow = CatalogRow(
     rootAgentId = AgentId(this[SessionsTable.rootAgentId]),
-    runnerKind = when (this[SessionsTable.runnerKind]) {
-        "acp" -> SessionRunnerKind.Acp
-        else -> SessionRunnerKind.Responses
+    runnerKind = when (this[AgentsTable.providerConfig]) {
+        is AgentProviderConfig.Acp -> SessionRunnerKind.Acp
+        is AgentProviderConfig.Responses -> SessionRunnerKind.Responses
     },
-    environmentId = this[SessionsTable.environmentId],
-    cwd = this[SessionsTable.cwd],
+    environmentId = this[SessionsTable.cwdEnvironment],
+    cwd = this[SessionsTable.cwdPath],
     name = this[SessionsTable.name],
     archived = this[SessionsTable.archived],
     hasSchedule = hasSchedule,
     createdAt = this[SessionsTable.createdAt],
     updatedAt = this[SessionsTable.updatedAt],
-    clientConfigId = this[SessionsTable.clientConfigId],
+    clientConfigId = (this[AgentsTable.providerConfig] as? AgentProviderConfig.Acp)?.clientConfigId,
 )
 
 private fun JdbcTransaction.readRootFacts(

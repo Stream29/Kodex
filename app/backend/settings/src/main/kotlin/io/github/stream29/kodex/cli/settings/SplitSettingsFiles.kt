@@ -8,6 +8,7 @@ import com.charleskorn.kaml.YamlMap
 import com.charleskorn.kaml.YamlNode
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -52,10 +53,8 @@ internal fun decodeBackendSettingsFile(root: YamlMap, defaults: BackendSettings)
         newSession = root.get<YamlMap>("new_session")?.let { session ->
             val base = defaults.newSession
             KodexNewSessionSettings(
-                providerId = session.value("provider_id", base.providerId),
-                model = OpenAiModelId(session.value("model", base.model.value)),
-                reasoningEffort = session.reasoningEffort(base.reasoningEffort),
-                serviceTier = decodeServiceTier(session.value("service_tier", base.serviceTier.requestValue)),
+                defaultEnvironmentId = session.value("default_environment_id", base.defaultEnvironmentId),
+                providerConfig = session.newSessionProvider(base.providerConfig),
                 requestUserInputMode = session.value("request_user_input_mode", base.requestUserInputMode),
             )
         } ?: defaults.newSession,
@@ -104,10 +103,8 @@ internal fun encodeBackendSettingsFile(value: BackendSettings): String =
                 customSources = value.contextSources.customSources,
             ),
             newSession = NewSessionDefaultsFile(
-                providerId = value.newSession.providerId,
-                model = value.newSession.model.value,
-                reasoningEffort = value.newSession.reasoningEffort,
-                serviceTier = value.newSession.serviceTier.requestValue,
+                defaultEnvironmentId = value.newSession.defaultEnvironmentId,
+                providerConfig = value.newSession.providerConfig,
                 requestUserInputMode = value.newSession.requestUserInputMode,
             ),
             sessionTitle = TitleDefaultsFile(
@@ -131,6 +128,20 @@ private fun YamlMap.reasoningEffort(default: ReasoningEffort): ReasoningEffort {
     val node = get<YamlNode>("reasoning_effort") ?: return default
     // The recent Home format accepted the provider's `ultra` alias.
     return SplitSettingsYaml.decodeFromYamlNode<ReasoningEffort>(node)
+}
+
+private fun YamlMap.newSessionProvider(default: AgentProviderSelection): AgentProviderSelection {
+    if (get<YamlNode>("provider_config") != null) return value("provider_config", default)
+    // Read pre-Stage-3 Home files without rewriting them. New writes use the discriminated config.
+    if (listOf("provider_id", "model", "reasoning_effort", "service_tier").none { get<YamlNode>(it) != null }) return default
+    val base = default as? AgentProviderSelection.Responses
+        ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
+    return base.copy(
+        providerId = value("provider_id", base.providerId),
+        model = OpenAiModelId(value("model", base.model.value)),
+        reasoningEffort = reasoningEffort(base.reasoningEffort),
+        serviceTier = decodeServiceTier(value("service_tier", base.serviceTier.requestValue)),
+    )
 }
 
 private fun YamlMap.recentHomeRightTool(default: ToolWindowId?): ToolWindowId? {
@@ -196,10 +207,8 @@ private data class ContextSourcesFile(
 
 @Serializable
 private data class NewSessionDefaultsFile(
-    @SerialName("provider_id") val providerId: String? = null,
-    val model: String,
-    @SerialName("reasoning_effort") val reasoningEffort: ReasoningEffort,
-    @SerialName("service_tier") val serviceTier: String,
+    @SerialName("default_environment_id") val defaultEnvironmentId: String?,
+    @SerialName("provider_config") val providerConfig: AgentProviderSelection,
     @SerialName("request_user_input_mode") val requestUserInputMode: RequestUserInputMode,
 )
 

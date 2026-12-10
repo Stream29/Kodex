@@ -16,8 +16,11 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
@@ -35,18 +38,16 @@ import kotlin.time.Instant
 
 /** Summary of one session group keyed by `(environmentId, cwd)`. */
 public data class BackendSessionGroupSummary(
-    public val cwd: String?,
+    public val cwd: AgentCwd,
     public val latestUpdatedAt: Instant?,
     public val hasRunning: Boolean,
     public val hasUnarchived: Boolean,
-    public val environmentId: String,
 )
 
 /** One page of session entries in an `(environmentId, cwd)` group. */
 public data class BackendSessionGroupPage(
     public val entries: List<KodexSessionEntry>,
     public val hiddenCount: Int,
-    public val environmentId: String,
 )
 
 /** Optional read-only SQL query service backed by the persistence layer. */
@@ -76,6 +77,8 @@ public interface BackendPersistence {
 
     public suspend fun createChild(
         parentAgentId: AgentId,
+        cwd: AgentCwd,
+        providerConfig: AgentProviderConfig,
         expectedOwner: KodexAgentSession? = null,
     ): StoredAgent
 
@@ -87,17 +90,13 @@ public interface BackendPersistence {
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
     public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
     public suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot
-    public fun sessionGroupNonce(
-        cwd: String?,
-        environmentId: String,
-    ): Flow<Long>
+    public fun sessionGroupNonce(cwd: AgentCwd): Flow<Long>
     public suspend fun listSessionGroups(): List<BackendSessionGroupSummary>
     public suspend fun listManagedSchedules(): List<ManagedScheduleEntry>
     public suspend fun listSessionsInGroup(
-        cwd: String?,
+        cwd: AgentCwd,
         includeArchived: Boolean,
         limit: Int?,
-        environmentId: String,
     ): BackendSessionGroupPage
 
     public suspend fun getEnvironments(): List<EnvironmentDescriptor> = emptyList()
@@ -112,6 +111,9 @@ public interface BackendPersistence {
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? = null
 
     public suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? = null
+    /** Durable read-only control/receipt view, without acquiring runtime residency. */
+    public suspend fun readAgentControlStorage(agentId: AgentId): KodexAgentStorage? =
+        sessionRepository.openSessions.value[agentId]?.storage
     public suspend fun validateEnvironmentDirectory(
         environmentId: String,
         query: DirectoryQuery,

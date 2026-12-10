@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import de.infix.testBalloon.framework.core.testSuite
@@ -12,7 +13,7 @@ import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
 import io.github.stream29.kodex.cli.sessionsettings.*
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.*
@@ -49,9 +50,9 @@ val offscreenSessionSettingsTest by testSuite {
             val initial = source.snapshot.settings
             val initialRunner = initial.runner as AgentRunnerSettings.Responses
             assertEquals(listOf(
-                0L to initial.copy(runner = initialRunner.copy(model = OpenAiModelId("catalog-b"))),
-                0L to initial.copy(runner = initialRunner.copy(reasoning = Reasoning(effort = ReasoningEffort.Max))),
-                0L to initial.copy(runner = initialRunner.copy(serviceTier = ServiceTier.Ultrafast)),
+                0L to initial.copy(runner = initialRunner.copy(providerConfig = initialRunner.providerConfig.copy(model = OpenAiModelId("catalog-b")))),
+                0L to initial.copy(runner = initialRunner.copy(providerConfig = initialRunner.providerConfig.copy(reasoningEffort = ReasoningEffort.Max))),
+                0L to initial.copy(runner = initialRunner.copy(providerConfig = initialRunner.providerConfig.copy(serviceTier = ServiceTier.Ultrafast))),
                 0L to initial.copy(requestUserInputMode = RequestUserInputMode.NoQuestion),
             ), source.writes)
             assertTrue(scene.hasDescription("Model: orphan"))
@@ -169,13 +170,15 @@ internal class SessionSettingsSource : SessionSettingsDataSource {
             revision = 0,
             sessionName = "Target",
             settings = KodexAgentSettings(
-                environmentId = "local",
-                cwd = "/fixture",
+                cwd = AgentCwd("local", "/fixture"),
                 name = "Target",
                 runner = AgentRunnerSettings.Responses(
-                    model = OpenAiModelId("orphan"),
-                    reasoning = Reasoning(effort = ReasoningEffort.Custom("provider-effort")),
-                    serviceTier = ServiceTier.Default,
+                    AgentProviderConfig.Responses(
+                        providerId = "test-provider",
+                        model = OpenAiModelId("orphan"),
+                        reasoningEffort = ReasoningEffort.Custom("provider-effort"),
+                        serviceTier = ServiceTier.Default,
+                    ),
                 ),
                 requestUserInputMode = RequestUserInputMode.AskUser,
             ),
@@ -196,14 +199,14 @@ internal class SessionSettingsSource : SessionSettingsDataSource {
     ): ReconfigureAgentExecutionResult {
         val current = snapshot.settings
         val updated = current.copy(
-            environmentId = request.targetEnvironmentId,
+
             cwd = request.targetCwd,
-            runner = request.targetRunner,
+            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
         )
         writes += expectedRevision to updated
         return ReconfigureAgentExecutionResult.Updated(
             commitIndex = 1,
-            workspace = AgentWorkspaceSnapshot(updated.environmentId, updated.cwd),
+            workspace = updated.cwd,
             runner = updated.runner,
         )
     }

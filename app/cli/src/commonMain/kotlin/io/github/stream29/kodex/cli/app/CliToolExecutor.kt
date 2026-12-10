@@ -6,7 +6,10 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -14,14 +17,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.wireKind
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
+import io.github.stream29.kodex.rpc.models.AgentControlStopResult
 import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
 import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
 import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
@@ -799,7 +808,16 @@ private suspend fun executeSessionAgentOperation(
         if (invocationId == null) activate(id)
         phase = "submit"
         mutationStarted = true
-        services.agent.submit(id, listOf(ContentItem.InputText(text)), invocationId)
+        val epoch = services.agent.getCacheNonce(id)
+        val command = TurnControl.Steer(
+            commandId = Uuid.generateV7().toString(),
+            targetEpoch = epoch,
+            events = listOf(StableUserMessage(listOf(ContentItem.InputText(text)))),
+        )
+        when (services.agent.submitControl(id, command, invocationId)) {
+            ControlAdmission.Accepted, is ControlAdmission.AlreadySettled -> Unit
+            ControlAdmission.PayloadConflict -> error("Control command identity conflict.")
+        }
     }
     fun agentReceipt(id: AgentId, accepted: Boolean = false): JsonObject = buildJsonObject {
         put("agent_id", id.value)
@@ -807,6 +825,68 @@ private suspend fun executeSessionAgentOperation(
     }
     fun fail(code: String, message: String, outcome: CliOperationOutcome): Int =
         writeOperationFailure(code, message, phase, outcome, agentId, rootAgentId, write, parentAgentId)
+
+    suspend fun foldSpawnOptions(command: SpawnOperation, source: SessionSpawnSource?): Pair<AgentCwd?, AgentProviderSelection?> {
+        var environments: List<EnvironmentDescriptor>? = null
+        suspend fun loadEnvironments(): List<EnvironmentDescriptor> =
+            environments ?: services.global.getEnvironments().also { environments = it }
+        var defaults: KodexNewSessionSettings? = null
+        suspend fun loadDefaults(): KodexNewSessionSettings =
+            defaults ?: services.global.getSettings().newSession.also { defaults = it }
+        var caller: KodexAgentSettings? = null
+        suspend fun loadCaller(source: SessionSpawnSource): KodexAgentSettings =
+            caller ?: (readLatestCommitOrNull(services.agent, source.agentId, AgentCommitType.SettingsTypes)
+                ?.commit as? KodexAgentSettings)?.also { caller = it }
+            ?: throw OperationRejected("invalid_source", "The calling Agent has no committed settings.")
+
+        val cwd = command.cwd?.let { path ->
+            phase = "resolve_environment"
+            val namedCwd = parseQualifiedCwd(path)?.let {
+                resolveNamedSpawnCwd(it, loadEnvironments(), allowUnqualified = canBeUnqualifiedCwd(path))
+            }
+            namedCwd ?: run {
+                val environmentId = if (source != null) loadCaller(source).cwd.environmentId
+                else loadDefaults().defaultEnvironmentId
+                    ?: loadEnvironments().singleOrNull { it.status == EnvironmentStatus.Online }?.environmentId?.value
+                    ?: throw OperationRejected(
+                        "environment_required",
+                        "An online Kodex daemon is required. Run `kodex environment list` and specify `--cwd <env_name>:<path>`.",
+                    )
+                AgentCwd(environmentId, path)
+            }
+        }
+        if (!command.hasResponsesOptions && !command.hasAcpOptions) return cwd to null
+
+        phase = "resolve_configuration"
+        suspend fun baseProvider(): AgentProviderSelection =
+            if (source == null) loadDefaults().providerConfig else when (val config = loadCaller(source).runner.providerConfig) {
+                is AgentProviderConfig.Responses -> config.toSelection()
+                is AgentProviderConfig.Acp -> config
+            }
+        val provider = if (command.hasAcpOptions) {
+            val base = baseProvider() as? AgentProviderConfig.Acp
+            val clientId = command.acpClientConfigId ?: base?.clientConfigId ?: throw OperationRejected(
+                "invalid_configuration", "--acp-config requires an inherited ACP profile or --acp-client.",
+            )
+            val inheritedOverrides = base?.takeIf { it.clientConfigId == clientId }?.configOverrides.orEmpty()
+            AgentProviderConfig.Acp(clientId, inheritedOverrides + command.acpConfigOverrides.toMap())
+        } else {
+            val base = if (command.providerId != null && command.model != null &&
+                command.reasoningEffort != null && command.serviceTier != null
+            ) null else baseProvider() as? AgentProviderSelection.Responses
+                ?: loadDefaults().providerConfig as? AgentProviderSelection.Responses
+                // Explicitly switching from ACP when the new-Session default is also ACP.
+                ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
+            AgentProviderSelection.Responses(
+                providerId = command.providerId,
+                model = command.model ?: checkNotNull(base).model,
+                reasoningEffort = command.reasoningEffort ?: checkNotNull(base).reasoningEffort,
+                serviceTier = command.serviceTier ?: checkNotNull(base).serviceTier,
+            )
+        }
+        return cwd to provider
+    }
+
     val result: JsonElement = try {
         when (command) {
             is SessionListCommand -> {
@@ -828,15 +908,7 @@ private suspend fun executeSessionAgentOperation(
                 if (text.isBlank()) throw OperationRejected("invalid_message", "A nonblank task is required.")
                 val source = readInvocationSource(env)
                     ?: throw OperationRejected("invalid_source", "Run this command from the calling Agent's tool context.")
-                val parsedCwd = command.cwd?.let { raw ->
-                    if ('\u0000' in raw) {
-                        throw OperationRejected("invalid_directory", "Working directory must not contain NUL bytes.")
-                    }
-                    parseQualifiedCwd(raw) ?: throw OperationRejected(
-                        "invalid_directory",
-                        "Working directory must be in the form <env_name>:<path>.",
-                    )
-                }
+                val (cwd, provider) = foldSpawnOptions(command, source)
                 phase = "spawn"
                 mutationStarted = true
                 when (val reply = services.agent.spawnSubagent(
@@ -844,13 +916,9 @@ private suspend fun executeSessionAgentOperation(
                         source = source,
                         message = text,
                         name = command.name,
-                        model = command.model,
-                        reasoningEffort = command.reasoningEffort,
-                        workingDirectory = parsedCwd?.path,
-                        expectedEnvironmentName = parsedCwd?.environmentName,
-                        providerId = command.providerId,
-                        acpClientConfigId = command.acpClientConfigId,
-                        acpConfigOverrides = command.acpConfigOverrides.toMap(),
+                        cwd = cwd,
+                        providerConfig = provider,
+                        requestUserInputMode = command.requestUserInputMode,
                     ),
                 )) {
                     is SubagentSpawnResult.Created -> buildJsonObject {
@@ -868,19 +936,16 @@ private suspend fun executeSessionAgentOperation(
                             OperationRejected("invalid_directory", "The child's working directory is not a valid directory.")
                         SubagentSpawnRejection.InvalidConfiguration ->
                             OperationRejected("invalid_configuration", "The child's name or model configuration is invalid.")
+                        SubagentSpawnRejection.ProviderUnavailable ->
+                            OperationRejected("provider_unavailable", "No usable Responses provider matches the request.")
                         SubagentSpawnRejection.InvalidMessage ->
                             OperationRejected("invalid_message", "A nonblank task is required.")
-                        SubagentSpawnRejection.EnvironmentNameMismatch ->
-                            OperationRejected(
-                                "environment_name_mismatch",
-                                "The requested environment must match the calling Agent's bound environment.",
-                            )
                         SubagentSpawnRejection.UnknownEnvironment ->
-                            OperationRejected("unknown_environment", "The calling Agent's daemon is not registered.")
+                            OperationRejected("unknown_environment", "The selected daemon is not registered.")
                         SubagentSpawnRejection.EnvironmentOffline ->
-                            OperationRejected("environment_offline", "The calling Agent's daemon is offline.")
+                            OperationRejected("environment_offline", "The selected daemon is offline.")
                         SubagentSpawnRejection.EnvironmentRevoked ->
-                            OperationRejected("environment_revoked", "The calling Agent's daemon has been revoked.")
+                            OperationRejected("environment_revoked", "The selected daemon has been revoked.")
                     }
                     is SubagentSpawnResult.Partial -> {
                         rootAgentId = reply.rootAgentId
@@ -897,73 +962,14 @@ private suspend fun executeSessionAgentOperation(
             is SessionSpawnCommand -> {
                 val message = command.message?.readText(readStdin)
                 val source = readInvocationSource(env)
-                val parsedCwd = command.cwd?.let { raw ->
-                    if ('\u0000' in raw) {
-                        throw OperationRejected("invalid_directory", "Working directory must not contain NUL bytes.")
-                    }
-                    parseQualifiedCwd(raw) ?: throw OperationRejected(
-                        "invalid_directory",
-                        "Working directory must be in the form <env_name>:<path>.",
-                    )
-                }
-                val overrideDir = parsedCwd?.path
-                val targetEnvId = if (parsedCwd != null) {
-                    phase = "resolve_environment"
-                    val named = services.global.getEnvironments().filter { !isTombstoneEnvironment(it) }
-                    when (val match = named.matchCwdEnvironment(parsedCwd.environmentName, EnvironmentDescriptor::displayName)) {
-                        CwdEnvironmentMatch.Unknown -> throw OperationRejected(
-                            "unknown_environment",
-                            "No environment is registered with that exact name. Run `kodex environment list` to view available environments.",
-                        )
-                        CwdEnvironmentMatch.Ambiguous -> throw OperationRejected(
-                            "ambiguous_environment",
-                            "Multiple registered environments share that name.",
-                        )
-                        is CwdEnvironmentMatch.Unique -> when (match.environment.status) {
-                            EnvironmentStatus.Online -> match.environment.environmentId.value
-                            EnvironmentStatus.Offline -> throw OperationRejected(
-                                "environment_offline",
-                                "The selected environment is offline. Start it or choose another online environment via `kodex environment list`.",
-                            )
-                            EnvironmentStatus.Revoked -> throw OperationRejected(
-                                "environment_revoked",
-                                "The selected environment has been revoked. Choose another online environment via `kodex environment list`.",
-                            )
-                        }
-                    }
-                } else if (source != null) {
-                    // Source inheritance is resolved and verified by the backend without reading the operator inventory.
-                    null
-                } else {
-                    phase = "select_environment"
-                    val online = services.global.getEnvironments()
-                        .filter { it.status == EnvironmentStatus.Online }
-                    when (online.size) {
-                        0 -> throw OperationRejected(
-                            "environment_required",
-                            "No Kodex daemons are online. Start an existing daemon or register one on the execution machine, then run `kodex environment list` to verify status.",
-                        )
-                        1 -> online.single().environmentId.value
-                        else -> throw OperationRejected(
-                            "environment_required",
-                            "Multiple Kodex daemons are online. Run `kodex environment list` and specify `--cwd <env_name>:<path>`.",
-                        )
-                    }
-                }
+                val (cwd, provider) = foldSpawnOptions(command, source)
                 phase = "create"
                 mutationStarted = true
                 val response = services.global.spawnSession(SessionSpawnRequest(
-                    launchDirectory = "",
-                    workingDirectory = overrideDir,
+                    cwd = cwd,
+                    providerConfig = provider,
                     source = source,
-                    model = command.model,
-                    reasoningEffort = command.reasoningEffort,
-                    serviceTier = command.serviceTier,
                     requestUserInputMode = command.requestUserInputMode,
-                    environmentId = targetEnvId,
-                    providerId = command.providerId,
-                    acpClientConfigId = command.acpClientConfigId,
-                    acpConfigOverrides = command.acpConfigOverrides.toMap(),
                 ))
                 val created = when (response) {
                     is SessionSpawnResult.Created -> response
@@ -971,6 +977,7 @@ private suspend fun executeSessionAgentOperation(
                         SessionSpawnRejection.InvalidSource -> throw OperationRejected("invalid_source", "The calling Agent is not live on the selected backend.")
                         SessionSpawnRejection.InvalidDirectory -> throw OperationRejected("invalid_directory", "The initial working directory is not a valid directory.")
                         SessionSpawnRejection.InvalidConfiguration -> throw OperationRejected("invalid_configuration", "The selected model does not support the requested configuration.")
+                        SessionSpawnRejection.ProviderUnavailable -> throw OperationRejected("provider_unavailable", "No usable Responses provider matches the request.")
                         SessionSpawnRejection.EnvironmentRequired -> throw OperationRejected(
                             "environment_required", "An online Kodex daemon is required. Run `kodex environment list` and specify `--cwd <env_name>:<path>`.",
                         )
@@ -1002,8 +1009,14 @@ private suspend fun executeSessionAgentOperation(
                 activate(command.agentId)
                 phase = "resume"
                 mutationStarted = true
-                if (!services.agent.requestResume(command.agentId)) {
-                    throw OperationRejected("resume_not_admitted", "The Agent cannot accept a new turn now.")
+                val resume = TurnControl.Resume(
+                    commandId = Uuid.generateV7().toString(),
+                    targetEpoch = services.agent.getCacheNonce(command.agentId),
+                )
+                when (services.agent.submitControl(command.agentId, resume)) {
+                    ControlAdmission.Accepted, is ControlAdmission.AlreadySettled -> Unit
+                    ControlAdmission.PayloadConflict ->
+                        throw OperationRejected("resume_not_admitted", "The Agent could not accept this resume command.")
                 }
                 agentReceipt(command.agentId, accepted = true)
             }
@@ -1011,7 +1024,15 @@ private suspend fun executeSessionAgentOperation(
                 activate(command.agentId)
                 phase = "stop"
                 mutationStarted = true
-                services.agent.cancelRunningTurn(command.agentId)
+                val observedLease = services.agent.getControlLease(command.agentId)?.leaseId
+                when (services.agent.stopTurn(command.agentId, observedLease)) {
+                    AgentControlStopResult.Requested,
+                    AgentControlStopResult.AlreadyRequested,
+                    AgentControlStopResult.NoActiveLease,
+                    -> Unit
+                    AgentControlStopResult.LeaseChanged ->
+                        throw OperationRejected("stop_target_changed", "The running turn changed before Stop was applied.")
+                }
                 agentReceipt(command.agentId)
             }
             is AgentCompleteCommand -> {
@@ -1094,7 +1115,31 @@ private suspend fun executeSessionAgentOperation(
                 activate(target)
                 phase = if (compact) "compact" else "clear_pending"
                 mutationStarted = true
-                val latest = if (compact) services.agent.forcedCompact(target) else services.agent.clearPending(target)
+                val commandId = Uuid.generateV7().toString()
+                val epoch = services.agent.getCacheNonce(target)
+                val control = if (compact) {
+                    TurnControl.Compact(commandId, epoch)
+                } else {
+                    TurnControl.ClearPending(commandId, epoch)
+                }
+                val admission = services.agent.submitControl(target, control)
+                val initial = (admission as? ControlAdmission.AlreadySettled)?.result
+                if (admission == ControlAdmission.PayloadConflict) error("Control command identity conflict.")
+                var result = initial ?: services.agent.getControlResult(target, commandId)
+                while (result == null) {
+                    kotlinx.coroutines.delay(50)
+                    result = services.agent.getControlResult(target, commandId)
+                }
+                val latest = when (result) {
+                    is ControlResult.Applied -> result.commitIndex
+                    is ControlResult.Rejected -> throw OperationRejected(
+                        "control_rejected", result.detail ?: "The control command was rejected: ${result.reason}.",
+                    )
+                    ControlResult.Cancelled -> throw OperationRejected("control_cancelled", "The control command was cancelled.")
+                    is ControlResult.OutcomeUnknown -> throw OperationRejected(
+                        "control_outcome_unknown", result.detail ?: "The control command outcome is unknown.",
+                    )
+                }
                 buildJsonObject {
                     put("agent_id", target.value)
                     put("latest_index", latest)
@@ -1214,6 +1259,13 @@ private fun readInvocationSource(env: (String) -> String?): SessionSpawnSource? 
     val id = env(KodexAgentIdEnvironmentVariable)
     val owner = env(KodexInvocationIdEnvironmentVariable)
     if (id == null && owner == null) return null
+    if (id != null && owner.isNullOrBlank()) {
+        throw OperationRejected(
+            "invalid_source",
+            "$KodexInvocationIdEnvironmentVariable is missing or blank while $KodexAgentIdEnvironmentVariable is set. " +
+                "Report the broken invocation context to the operator.",
+        )
+    }
     val index = id?.toIntOrNull()
     if (index == null || index < 0 || owner.isNullOrBlank()) {
         throw OperationRejected("invalid_source", "The calling Agent context could not be verified.")
@@ -1221,17 +1273,42 @@ private fun readInvocationSource(env: (String) -> String?): SessionSpawnSource? 
     return SessionSpawnSource(AgentId(index), owner)
 }
 
+private fun resolveNamedSpawnCwd(
+    cwd: QualifiedCwd, inventory: List<EnvironmentDescriptor>, allowUnqualified: Boolean,
+): AgentCwd? =
+    when (val match = inventory.filterNot(::isTombstoneEnvironment)
+        .matchCwdEnvironment(cwd.environmentName, EnvironmentDescriptor::displayName)) {
+        CwdEnvironmentMatch.Unknown -> if (allowUnqualified) null else throw OperationRejected(
+            "unknown_environment",
+            "No environment is registered with that exact name. Run `kodex environment list` to view available environments.",
+        )
+        CwdEnvironmentMatch.Ambiguous -> throw OperationRejected(
+            "ambiguous_environment", "Multiple registered environments share that name.",
+        )
+        is CwdEnvironmentMatch.Unique -> when (match.environment.status) {
+            EnvironmentStatus.Online -> AgentCwd(match.environment.environmentId.value, cwd.path)
+            EnvironmentStatus.Offline -> throw OperationRejected(
+                "environment_offline",
+                "The selected environment is offline. Start it or choose another online environment via `kodex environment list`.",
+            )
+            EnvironmentStatus.Revoked -> throw OperationRejected(
+                "environment_revoked",
+                "The selected environment has been revoked. Choose another online environment via `kodex environment list`.",
+            )
+        }
+    }
+
 private suspend fun readAgentStatus(services: FrontendBusiness, agentId: AgentId, now: () -> Instant): CliAgentStatusOutput {
     services.agent.keepAgentAlive(agentId)
     val (latestIndex, settings, tokenMeta) = readAgentStatusSnapshot(services.agent, agentId)
     val running = services.agent.getRunningTurn(agentId)
     val runner = settings.runner
-    val contextWindow = when (runner) {
-        is AgentRunnerSettings.Responses -> {
+    val provider = runner.providerConfig
+    val contextWindow = when (provider) {
+        is AgentProviderConfig.Responses -> {
             val catalogs = services.global.getProviderCatalogs()
-            val providerModels = runner.providerId?.let { id -> catalogs.firstOrNull { it.provider.id == id }?.models }
-                ?: catalogs.firstOrNull()?.models.orEmpty()
-            val modelInfo = providerModels.firstOrNull { it.slug == runner.model }
+            val providerModels = catalogs.firstOrNull { it.provider.id == provider.providerId }?.models.orEmpty()
+            val modelInfo = providerModels.firstOrNull { it.slug == provider.model }
             modelInfo?.effectiveContextWindow()?.let { effectiveWindow ->
                 if (tokenMeta != null) {
                     val status = modelInfo.contextWindowTokenStatus(
@@ -1251,7 +1328,7 @@ private suspend fun readAgentStatus(services: FrontendBusiness, agentId: AgentId
                 }
             }
         }
-        is AgentRunnerSettings.Acp -> {
+        is AgentProviderConfig.Acp -> {
             val usage = tokenMeta as? LlmRequestMeta.Usage
             val window = usage?.contextWindowTokens
             if (window != null && window > 0L) {
@@ -1262,16 +1339,17 @@ private suspend fun readAgentStatus(services: FrontendBusiness, agentId: AgentId
             } else null
         }
     }
+    val responses = provider as? AgentProviderConfig.Responses
     return CliAgentStatusOutput(
         agentId = agentId,
         name = settings.name,
-        cwd = settings.cwd,
+        cwd = settings.cwd.path,
         runnerKind = runner.wireKind,
-        providerId = (runner as? AgentRunnerSettings.Responses)?.providerId,
-        clientConfigId = (runner as? AgentRunnerSettings.Acp)?.clientConfigId,
-        model = (runner as? AgentRunnerSettings.Responses)?.model,
-        reasoningEffort = (runner as? AgentRunnerSettings.Responses)?.reasoning?.effort,
-        serviceTier = (runner as? AgentRunnerSettings.Responses)?.serviceTier,
+        providerId = responses?.providerId,
+        clientConfigId = (provider as? AgentProviderConfig.Acp)?.clientConfigId,
+        model = responses?.model,
+        reasoningEffort = responses?.reasoningEffort,
+        serviceTier = responses?.serviceTier,
         requestUserInputMode = settings.requestUserInputMode,
         running = running,
         latestIndex = latestIndex,

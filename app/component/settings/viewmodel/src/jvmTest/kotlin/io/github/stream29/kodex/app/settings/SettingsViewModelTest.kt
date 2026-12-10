@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.settings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -284,9 +287,8 @@ private class StubSessionSettingsViewModel(
     override fun switchRunnerToAcp(expectedRevision: Long, clientConfigId: String) = Unit
     override fun reconfigureExecution(
         expectedRevision: Long,
-        targetEnvironmentId: String,
-        targetCwd: String,
-        targetRunner: AgentRunnerSettings,
+        targetCwd: AgentCwd,
+        targetProviderConfig: AgentProviderConfig,
     ) = Unit
     override fun requestWorkingDirectory(expectedRevision: Long) = Unit
     override fun dismissWorkingDirectoryPicker(expected: SessionWorkingDirectoryPicker) = false
@@ -306,7 +308,7 @@ private class StubNewSessionSettingsViewModel(
 ) : NewSessionSettingsViewModel {
     private val defaults = KodexNewSessionSettings()
     override val state = MutableStateFlow(
-        NewSessionSettingsState(revision = 0, settings = defaults, modelOptions = listOf(defaults.model)),
+        NewSessionSettingsState(revision = 0, settings = defaults, modelOptions = listOf((defaults.providerConfig as AgentProviderSelection.Responses).model)),
     )
     override val operationFailure = MutableStateFlow(false)
     override fun updateProvider(expectedRevision: Long, providerId: String?) = Unit

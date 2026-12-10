@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -17,8 +19,6 @@ import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessUtf8
-import io.github.stream29.kodex.cli.rpc.HttpOutputPartState
-import io.github.stream29.kodex.cli.rpc.openHttpOutput
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
 import io.github.stream29.kodex.clientagent.ClientAgentDaemon
@@ -122,6 +122,9 @@ val activeTextDomainTest by testSuite(
         val gate = CompletableDeferred<Unit>()
         val msgDoneGate = CompletableDeferred<Unit>()
         val unknownGate = CompletableDeferred<Unit>()
+        val agentMessageSeen = CompletableDeferred<Unit>()
+        val reasoningSeen = CompletableDeferred<Unit>()
+        val searchSeen = CompletableDeferred<Unit>()
         val turnCounter = AtomicInteger()
         withRealActiveTextHttp(
             createClient = {
@@ -173,6 +176,7 @@ val activeTextDomainTest by testSuite(
                                     ),
                                 )
                                 emit(ResponsesStreamEvent.OutputItemAdded(1, agentMsg))
+                                agentMessageSeen.await()
                                 emit(ResponsesStreamEvent.OutputItemDone(1, agentMsg))
 
                                 val reasoning = ResponseItem.Reasoning(
@@ -180,11 +184,13 @@ val activeTextDomainTest by testSuite(
                                     summary = listOf(ReasoningItemReasoningSummary.SummaryText("Thinking...")),
                                 )
                                 emit(ResponsesStreamEvent.OutputItemAdded(2, reasoning))
+                                reasoningSeen.await()
                                 emit(ResponsesStreamEvent.OutputItemDone(2, reasoning))
 
                                 val ws = ResponseItem.WebSearchCall(id = ResponseItemId("ws-1"), status = "in_progress")
                                 emit(ResponsesStreamEvent.OutputItemAdded(3, ws))
                                 emit(ResponsesStreamEvent.WebSearchCallSearching("ws-1", 3))
+                                searchSeen.await()
                                 emit(ResponsesStreamEvent.OutputItemDone(3, ws.copy(status = "completed")))
 
                                 val other = ResponseItem.Other
@@ -202,11 +208,26 @@ val activeTextDomainTest by testSuite(
             },
         ) { f ->
             val id = f.root()
-            val statesSeen = mutableListOf<AgentStateSnapshot>()
+            val statesSeen = java.util.concurrent.CopyOnWriteArrayList<AgentStateSnapshot>()
             val collectorScope = CoroutineScope(coroutineContext)
             val stateJob = collectorScope.launch {
                 f.business { a ->
-                    a.getStateFlow(id).collect { statesSeen.add(it) }
+                    a.getStateFlow(id).collect { state ->
+                        statesSeen.add(state)
+                        // These are live snapshots, not a lossless event log. Keep each fixture
+                        // output active until the HTTP subscriber has observed it.
+                        when (state) {
+                            is AgentStateSnapshot.ActiveOutput.AgentMessage ->
+                                if (state.parts.size == 2) agentMessageSeen.complete(Unit)
+                            is AgentStateSnapshot.ActiveOutput.Reasoning ->
+                                if (state.parts.isNotEmpty()) reasoningSeen.complete(Unit)
+                            is AgentStateSnapshot.ActiveOutput.ToolCall ->
+                                if (state.presentation.kind == OutputToolKind.WebSearch &&
+                                    state.presentation.status == "searching"
+                                ) searchSeen.complete(Unit)
+                            else -> Unit
+                        }
+                    }
                 }
             }
             try {
@@ -236,20 +257,10 @@ val activeTextDomainTest by testSuite(
                     }
                     eventually { read0.isActive }
                     // Confirm initial non-empty text + delta arrived before prefix replacement.
-                    val outputView = openHttpOutput(id, a, initialSnap)
-                    try {
-                        withTimeout(8.seconds) {
-                            while (outputView.preview.value.parts.none {
-                                it is HttpOutputPartState.Text && it.slot == OutputSlot.MessageContent(0) && it.text == "Init0 tail"
-                            }) {
-                                delay(15)
-                            }
-                            while (outputView.preview.value.parts.none {
-                                it is HttpOutputPartState.Text && it.slot == OutputSlot.MessageContent(2) && it.text == "Second field"
-                            }) {
-                                delay(15)
-                            }
-                        }
+                    withTimeout(8.seconds) {
+                        a.awaitText(id, initialSnap, oldKey0, "Init0 tail")
+                        a.awaitText(id, initialSnap, key2, "Second field")
+                    }
 
                         gate.complete(Unit)
 
@@ -269,17 +280,8 @@ val activeTextDomainTest by testSuite(
                         }
                         assertEquals(BusinessErrorCode.OUTPUT_NOT_CURRENT, assertIs<BusinessCallFailure.Reported>(staleErr.failure).error.code)
 
-                        withTimeout(8.seconds) {
-                            while (outputView.preview.value.parts.none {
-                                it is HttpOutputPartState.Text && it.slot == OutputSlot.MessageContent(0) && it.text == "Replaced0"
-                            }) {
-                                delay(15)
-                            }
-                        }
+                        withTimeout(8.seconds) { a.awaitText(id, replacedSnap, newKey0, "Replaced0") }
                         assertNotEquals(oldKey0, newKey0)
-                    } finally {
-                        outputView.close()
-                    }
 
                     msgDoneGate.complete(Unit)
                     eventually {
@@ -296,8 +298,8 @@ val activeTextDomainTest by testSuite(
                     it.parts.size == 2
                 }
                 assertEquals(OutputPresentation.AgentMessage("worker", "parent"), agentSnap.presentation)
-                assertIs<OutputPart.EncryptedPlaceholder>(agentSnap.parts[0])
-                assertIs<OutputPart.Text>(agentSnap.parts[1])
+                assertIs<OutputPart.EncryptedPlaceholder>(agentSnap.parts.single { it.slot == OutputSlot.AgentMessageContent(0) })
+                assertIs<OutputPart.Text>(agentSnap.parts.single { it.slot == OutputSlot.AgentMessageContent(1) })
 
                 val reasoningSnap = statesSeen.filterIsInstance<AgentStateSnapshot.ActiveOutput.Reasoning>().first {
                     it.parts.isNotEmpty()
@@ -690,58 +692,48 @@ val activeTextDomainTest by testSuite(
             val id = f.root()
             f.business { a ->
                 // 1. Normal completion: OutputItemDone commits history & detaches preview without merging/writing Redis back.
-                val output1 = openHttpOutput(id, a)
-                try {
-                    a.submit(id, listOf(ContentItem.InputText("handoff-1")))
-                    a.requestResume(id)
-                    withTimeout(5.seconds) {
-                        while (output1.preview.value.parts.none { it is HttpOutputPartState.Text && it.text == "first-commit" }) {
-                            delay(15)
-                        }
-                    }
-                    holdBeforeDone.complete(Unit)
-                    a.getRunningTurnFlow(id).first { !it }
-                    withTimeout(5.seconds) {
-                        while (output1.snapshot.value is AgentStateSnapshot.ActiveOutput) delay(15)
-                    }
-                    assertTrue(output1.preview.value.parts.isEmpty())
-                } finally {
-                    output1.close()
+                a.submit(id, listOf(ContentItem.InputText("handoff-1")))
+                a.requestResume(id)
+                withTimeout(5.seconds) {
+                    val snap = a.getStateFlow(id).filterIsInstance<AgentStateSnapshot.ActiveOutput.Message>()
+                        .first { it.parts.any { part -> part is OutputPart.Text } }
+                    a.awaitText(id, snap, (snap.parts.single() as OutputPart.Text).textKey, "first-commit")
                 }
+                holdBeforeDone.complete(Unit)
+                a.getRunningTurnFlow(id).first { !it }
+                assertFalse(a.getState(id) is AgentStateSnapshot.ActiveOutput)
                 val afterFirst = a.getLatestIndex(id)
 
                 // 2. Preview unmounts BEFORE OutputItemDone / history commit -> does not wait for EOF or mutate history.
-                val output2 = openHttpOutput(id, a)
                 a.submit(id, listOf(ContentItem.InputText("handoff-2")))
                 a.requestResume(id)
                 withTimeout(5.seconds) {
-                    while (output2.preview.value.parts.none { it is HttpOutputPartState.Text && it.text == "second-commit" }) {
-                        delay(15)
-                    }
+                    val snap = a.getStateFlow(id).filterIsInstance<AgentStateSnapshot.ActiveOutput.Message>()
+                        .first { it.parts.any { part -> part is OutputPart.Text } }
+                    a.awaitText(id, snap, (snap.parts.single() as OutputPart.Text).textKey, "second-commit")
                 }
-                output2.close()
                 holdSecondBeforeDone.complete(Unit)
                 a.getRunningTurnFlow(id).first { !it }
                 val afterSecond = a.getLatestIndex(id)
                 assertTrue(afterSecond > afterFirst)
 
                 // 3. Failed turn with no OutputItemDone -> preview detaches cleanly, no assistant item committed.
-                val output3 = openHttpOutput(id, a)
-                try {
-                    a.submit(id, listOf(ContentItem.InputText("fail-turn")))
-                    a.requestResume(id)
-                    a.getRunningTurnFlow(id).first { !it }
-                    withTimeout(5.seconds) {
-                        while (output3.snapshot.value is AgentStateSnapshot.ActiveOutput) delay(15)
-                    }
-                    assertTrue(output3.preview.value.parts.isEmpty())
-                    assertFalse(output3.snapshot.value is AgentStateSnapshot.ActiveOutput)
-                    assertEquals(afterSecond + 1, a.getLatestIndex(id))
-                } finally {
-                    output3.close()
-                }
+                a.submit(id, listOf(ContentItem.InputText("fail-turn")))
+                a.requestResume(id)
+                a.getRunningTurnFlow(id).first { !it }
+                assertFalse(a.getState(id) is AgentStateSnapshot.ActiveOutput)
+                assertEquals(afterSecond + 1, a.getLatestIndex(id))
             }
         }
+    }
+}
+
+private suspend fun AgentBusiness.awaitText(
+    id: AgentId, snapshot: AgentStateSnapshot.ActiveOutput, key: io.github.stream29.kodex.rpc.models.TextKey, expected: String,
+) {
+    val text = StringBuilder()
+    followText(id, snapshot.nonce, key, 0u).first { chunk ->
+        text.append(chunk).toString() == expected
     }
 }
 
@@ -749,6 +741,7 @@ private class ActiveTextHttpFixture(
     val url: String,
     val prefix: String,
     val services: BackendServices,
+    val providerId: String,
     val store: RedisActiveTextStore,
     val fixture: FrontendHttpFixture,
     val hub: EnvironmentConnectionHub,
@@ -759,15 +752,10 @@ private class ActiveTextHttpFixture(
     val operator get() = fixture.operator.plaintextToken
 
     suspend fun root(): AgentId {
-        val id = repo.create(activeTextEnv.value)
+        val settings = cloudResponsesSettings(activeTextEnv.value, fixture.root.toString(), activeTextModel, providerId = providerId)
+        val id = repo.create(settings.cwd, settings.runner.providerConfig)
         repo.open(id).runtime.modify {
-            it.initialize(
-                KodexAgentSettings(
-                    environmentId = activeTextEnv.value,
-                    cwd = fixture.root.toString(),
-                    runner = AgentRunnerSettings.Responses(model = activeTextModel),
-                ),
-            )
+            it.initialize(settings)
         }
         return id
     }
@@ -815,11 +803,21 @@ private suspend fun withRealActiveTextHttp(
                     val bridge = CloudEnvironmentRuntimeBridge(dispatcher = f.database.ioDispatcher, sharedRedis = f.redis)
                     val registry = AgentCliCredentialRegistry()
                     val oauth = CloudOAuthCallbackHub()
+                    val providerRepository = PostgresProviderRepository(f.database)
+                    val provider = assertIs<ProviderMutationResult.Success>(providerRepository.upsertCodexApi(
+                        UpsertCodexApiProviderRequest(
+                            label = "Active text fixture",
+                            baseUrl = "https://fixture.invalid/v1",
+                            apiKey = "fixture-only",
+                        ),
+                        kotlin.time.Clock.System.now(),
+                    )).record
                     withBackendServicesWithPersistence(
                         home = Path(f.root.toString(), "home"),
                         codexHome = Path(f.root.toString(), "codex"),
                         agentsHome = Path(f.root.toString(), "agents"),
                         defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(enabled = false)),
+                        providerRepository = providerRepository,
                         createClient = { createClient() },
                         turnStore = redisTurns,
                         openOAuthListener = { _, _, _ -> error("OAuth unused") },
@@ -856,7 +854,7 @@ private suspend fun withRealActiveTextHttp(
                             val owner = services.sessionRepository.openSessions.value[host.agentId]
                             owner != null && owner.coroutineContext[kotlinx.coroutines.Job]?.isActive == true && owner.runtime.invocationId == host.invocationId &&
                                 hub.activeGeneration(host.environmentId) == host.connectionGeneration &&
-                                services.sessionRepository.getSessionEnvironmentId(host.agentId) == host.environmentId.value &&
+                                services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value &&
                                 services.sessionRepository.openSessions.value[host.agentId] === owner &&
                                 owner.coroutineContext[kotlinx.coroutines.Job]?.isActive == true
                         }
@@ -923,6 +921,7 @@ private suspend fun withRealActiveTextHttp(
                                     url = url,
                                     prefix = prefix,
                                     services = services,
+                                    providerId = provider.id,
                                     store = activeTextStore,
                                     fixture = f,
                                     hub = hub,

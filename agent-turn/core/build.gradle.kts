@@ -10,7 +10,5 @@ dependencies {
     api(project(":utils-redis"))
     implementation(libs.kotlin.logging)
     testImplementation(project(":agent-turn-in-memory"))
-    testImplementation(project(":agent-storage-in-memory"))
-    testImplementation(project(":agent-session-test"))
     testImplementation(libs.kotlinx.coroutines.test)
 }

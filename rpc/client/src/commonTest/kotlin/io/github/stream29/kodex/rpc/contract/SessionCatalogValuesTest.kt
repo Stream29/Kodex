@@ -2,7 +2,10 @@ package io.github.stream29.kodex.rpc.contract
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.RpcWireSerializers
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
@@ -16,10 +19,15 @@ import kotlin.time.Instant
 val sessionCatalogValuesTest by testSuite {
     val json = Json { serializersModule = RpcWireSerializers; encodeDefaults = true }
     val serializer = SessionCatalogEntry.serializer()
+    val cwd = AgentCwd("env-remote", "/work")
+    val providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))
+    val locationFields = """"cwd":{"environmentId":"env-remote","path":"/work"},"providerConfig":{"type":"responses","providerId":"test-provider","model":"fixture"}"""
 
-    test("catalog entry preserves metadata and sampled running and active flags") {
+    test("catalog entry preserves cwd, provider config, metadata, and sampled flags") {
         val entry = SessionCatalogEntry(
             rootAgentId = AgentId(42),
+            cwd = cwd,
+            providerConfig = AgentProviderConfig.Acp("client-1"),
             name = "Test session",
             createdAt = Instant.parse("2026-01-01T00:00:00Z"),
             updatedAt = Instant.parse("2026-01-02T03:04:05Z"),
@@ -29,32 +37,33 @@ val sessionCatalogValuesTest by testSuite {
         )
         val encoded = json.encodeToJsonElement(serializer, entry)
         assertEquals(
-            setOf("rootAgentId", "name", "createdAt", "updatedAt", "archived", "running", "isActive", "environmentId"),
+            setOf("rootAgentId", "cwd", "providerConfig", "name", "createdAt", "updatedAt", "archived", "running", "isActive"),
             encoded.jsonObject.keys,
         )
         assertEquals("Test session", encoded.jsonObject.getValue("name").jsonPrimitive.content)
+        assertEquals("acp", encoded.jsonObject.getValue("providerConfig").jsonObject.getValue("type").jsonPrimitive.content)
         assertEquals(entry, json.decodeFromJsonElement(serializer, encoded))
     }
 
     test("catalog business JSON rejects old name and sessionIndex fields") {
         for (oldField in listOf("threadName", "thread_name")) {
             assertFailsWith<SerializationException> {
-                json.decodeFromString(serializer, """{"rootAgentId":42,"$oldField":"Old name"}""")
+                json.decodeFromString(serializer, """{"rootAgentId":42,$locationFields,"$oldField":"Old name"}""")
             }
         }
         assertFailsWith<SerializationException> {
-            json.decodeFromString(serializer, """{"sessionIndex":1,"rootAgentId":42}""")
+            json.decodeFromString(serializer, """{"sessionIndex":1,"rootAgentId":42,$locationFields}""")
         }
     }
 
     test("active idle and running snapshots are independent of archived and default to false") {
-        assertEquals(false, SessionCatalogEntry(AgentId(0)).running)
-        assertEquals(false, SessionCatalogEntry(AgentId(0)).isActive)
-        assertEquals(false, json.decodeFromString(serializer, """{"rootAgentId":0}""").running)
-        assertEquals(false, json.decodeFromString(serializer, """{"rootAgentId":0}""").isActive)
+        val defaultEntry = SessionCatalogEntry(AgentId(0), cwd, providerConfig)
+        assertEquals(false, defaultEntry.running)
+        assertEquals(false, defaultEntry.isActive)
+        assertEquals(defaultEntry, json.decodeFromString(serializer, """{"rootAgentId":0,$locationFields}"""))
         for (archived in listOf(false, true)) {
             for ((active, running) in listOf(false to false, true to false, true to true)) {
-                val entry = SessionCatalogEntry(AgentId(1), archived = archived, running = running, isActive = active)
+                val entry = SessionCatalogEntry(AgentId(1), cwd, providerConfig, archived = archived, running = running, isActive = active)
                 assertEquals(
                     entry,
                     json.decodeFromString(serializer, json.encodeToString(serializer, entry)),
@@ -63,13 +72,13 @@ val sessionCatalogValuesTest by testSuite {
         }
     }
 
-    test("uninitialized metadata list order and empty catalogs round trip") {
-        val uninitialized = SessionCatalogEntry(AgentId(0))
+    test("optional metadata, list order, and empty catalogs round trip") {
+        val untitled = SessionCatalogEntry(AgentId(0), cwd, providerConfig)
         assertEquals(
-            uninitialized,
-            json.decodeFromString(serializer, """{"rootAgentId":0}"""),
+            untitled,
+            json.decodeFromString(serializer, """{"rootAgentId":0,$locationFields}"""),
         )
-        val entries = listOf(SessionCatalogEntry(AgentId(8), "Latest"), uninitialized)
+        val entries = listOf(SessionCatalogEntry(AgentId(8), cwd, providerConfig, "Latest"), untitled)
         val listSerializer = ListSerializer(serializer)
         assertEquals(
             entries,
@@ -80,8 +89,8 @@ val sessionCatalogValuesTest by testSuite {
 
     test("decoding preserves existing id and title validation") {
         for (encoded in listOf(
-            """{"rootAgentId":-1}""",
-            """{"rootAgentId":1,"name":" "}""",
+            """{"rootAgentId":-1,$locationFields}""",
+            """{"rootAgentId":1,$locationFields,"name":" "}""",
         )) {
             assertFailsWith<IllegalArgumentException> {
                 json.decodeFromString(serializer, encoded)

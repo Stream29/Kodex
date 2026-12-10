@@ -2,18 +2,25 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -41,6 +48,8 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
@@ -76,6 +85,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.bearerAuth
@@ -273,20 +283,21 @@ private object TurnTestLoginClient : OpenAiLoginClient {
     ): OpenAiLoginResult<OpenAiSubscriptionTokenRefresh> = error("Unused")
 }
 
-private data class CloudNodeContext(
+internal data class CloudNodeContext(
     val services: BackendServices,
     val handle: CloudBackendHandle,
     val turnStore: TurnStore,
 )
 
-private data class DualCloudContext(
+internal data class DualCloudContext(
     val database: PostgresDatabase,
     val nodeA: CloudNodeContext,
     val nodeB: CloudNodeContext,
     val operatorToken: String,
+    val turnPrefix: String,
 )
 
-private suspend fun withDualCloudBackend(
+internal suspend fun withDualCloudBackend(
     stack: ManagedTwoPieceStack,
     clientA: () -> OpenAiClient = {
         mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } }
@@ -353,9 +364,12 @@ private suspend fun withDualCloudBackend(
                             claimTtlMs = turnClaimTtlMs,
                         ).use { turnStoreB ->
                             val runtimeTurnStoreB = if (beforeAcpRelease == null) turnStoreB else object : TurnStore by turnStoreB {
-                                override suspend fun finishTurnAndWake(agentId: AgentId, turnId: String) {
-                                    beforeAcpRelease(agentId, turnId)
-                                    turnStoreB.finishTurnAndWake(agentId, turnId)
+                                override suspend fun releaseIfIdle(
+                                    agentId: AgentId,
+                                    leaseId: io.github.stream29.kodex.agentturn.contract.TurnLeaseId,
+                                ): io.github.stream29.kodex.agentturn.contract.TurnReleaseResult {
+                                    beforeAcpRelease(agentId, leaseId.value)
+                                    return turnStoreB.releaseIfIdle(agentId, leaseId)
                                 }
                             }
                             RedisTurnWakeups(sharedClient = redisA, streamKey = wakeupStreamKey).use { wakeupsA ->
@@ -370,7 +384,7 @@ private suspend fun withDualCloudBackend(
                                         agentsHome = Path(File(tempRoot, "agents-a").absolutePath),
                                         defaults = defaultBackendSettings().copy(
                                             sessionTitle = SessionTitleSettings(enabled = false),
-                                            newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model"), providerId = provider.id),
+                                            newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model"))),
                                         ),
                                         createLoginClient = { TurnTestLoginClient },
                                         createClient = { clientA() },
@@ -395,7 +409,7 @@ private suspend fun withDualCloudBackend(
                                             agentsHome = Path(File(tempRoot, "agents-b").absolutePath),
                                             defaults = defaultBackendSettings().copy(
                                                 sessionTitle = SessionTitleSettings(enabled = false),
-                                                newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model"), providerId = provider.id),
+                                                newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model"))),
                                             ),
                                             createLoginClient = { TurnTestLoginClient },
                                             createClient = { clientB() },
@@ -468,6 +482,7 @@ private suspend fun withDualCloudBackend(
                                                         nodeA = CloudNodeContext(servicesA, handleA, turnStoreA),
                                                         nodeB = CloudNodeContext(servicesB, handleB, turnStoreB),
                                                         operatorToken = tokenStore.createToken("turn-control-operator").plaintextToken,
+                                                        turnPrefix = turnPrefix,
                                                     )
                                                     withTrackOneCloudTestDaemon("http://127.0.0.1:${handleA.boundPort}", handleA, TurnControlDaemonId, daemonToken) {
                                                         if (acpPeer != null) {
@@ -499,22 +514,26 @@ private suspend fun withDualCloudBackend(
     }
 }
 
-private val TurnControlDaemonId = EnvironmentId("turn-control-test-daemon")
+internal val TurnControlDaemonId = EnvironmentId("turn-control-test-daemon")
 
-private suspend fun createInitializedUnopenedRootAgent(
+internal suspend fun createInitializedUnopenedRootAgent(
     ctx: DualCloudContext,
     cwd: String = "/multi-instance-work",
-    runner: AgentRunnerSettings = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+    runner: AgentRunnerSettings? = null,
 ): AgentId {
+    val boundRunner = runner ?: AgentRunnerSettings.Responses(AgentProviderConfig.Responses(
+        providerId = checkNotNull(ctx.nodeA.services.providerStore.defaultLlmProviderId()),
+        model = OpenAiModelId("test-model"),
+    ))
     val repoA = ctx.nodeA.services.sessionRepository
-    val agentId = repoA.create(TurnControlDaemonId.value)
+    val workspace = AgentCwd(TurnControlDaemonId.value, cwd)
+    val agentId = repoA.create(workspace, boundRunner.providerConfig)
     val session = repoA.open(agentId)
     session.runtime.modify { storage ->
         storage.initialize(
             KodexAgentSettings(
-                environmentId = TurnControlDaemonId.value,
-                cwd = cwd,
-                runner = runner,
+                cwd = workspace,
+                runner = boundRunner,
             ),
         )
     }
@@ -524,19 +543,23 @@ private suspend fun createInitializedUnopenedRootAgent(
     return agentId
 }
 
-private suspend fun DualCloudContext.createAcpRoot(): AgentId {
+internal suspend fun DualCloudContext.registerAcpProfile(id: String = "controlled-acp") {
     withTestBearerBusiness("http://127.0.0.1:${nodeB.handle.boundPort}", operatorToken) { api ->
         api.global.upsertAcpClientConfig(
-            "controlled-acp", "Controlled ACP", TurnControlDaemonId.value, "controlled-peer", emptyList(), emptyMap(),
+            id, "Controlled ACP", TurnControlDaemonId.value, "controlled-peer", emptyList(), emptyMap(),
         )
     }
+}
+
+internal suspend fun DualCloudContext.createAcpRoot(): AgentId {
+    registerAcpProfile()
     return createInitializedUnopenedRootAgent(
         this,
-        runner = AgentRunnerSettings.Acp(clientConfigId = "controlled-acp", externalSessionId = "external-acp"),
+        runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("controlled-acp"), externalSessionId = "external-acp"),
     )
 }
 
-private suspend fun HttpClient.submitToA15(ctx: DualCloudContext, id: AgentId, text: String) {
+internal suspend fun HttpClient.submitToA15(ctx: DualCloudContext, id: AgentId, text: String) {
     postAgentCommand(ctx, id, "messages", """{"content":[{"type":"input_text","text":"$text"}]}""")
 }
 
@@ -552,7 +575,7 @@ private suspend fun HttpClient.postAgentCommand(ctx: DualCloudContext, id: Agent
     assertEquals(HttpStatusCode.NoContent, response.status, response.bodyAsText())
 }
 
-private suspend fun ControlledAcpPeer.nextPrompt(vararg text: String): ControlledAcpPeer.Request =
+internal suspend fun ControlledAcpPeer.nextPrompt(vararg text: String): ControlledAcpPeer.Request =
     withTimeout(8.seconds) { requests.receive() }.also {
         assertEquals("session/prompt", it.method)
         assertEquals(text.toList(), it.texts)
@@ -565,23 +588,23 @@ private suspend fun ControlledAcpPeer.nextCancel(a: ControlledAcpPeer.Request) {
     assertEquals(a.sessionId, cancel.sessionId)
 }
 
-private suspend fun ControlledAcpPeer.expectNoRequest() {
+internal suspend fun ControlledAcpPeer.expectNoRequest() {
     assertNull(withTimeoutOrNull(350) { requests.receive() })
 }
 
-private suspend fun ControlledAcpPeer.message(request: ControlledAcpPeer.Request, text: String) =
+internal suspend fun ControlledAcpPeer.message(request: ControlledAcpPeer.Request, text: String) =
     update(request, buildJsonObject {
         put("sessionUpdate", "agent_message_chunk")
         put("content", buildJsonObject { put("type", "text"); put("text", text) })
     })
 
-private suspend fun PostgresAgentStorage.acpHistory() =
+internal suspend fun PostgresAgentStorage.acpHistory() =
     getFirstCommitsIn(0..latestIndex(), AgentCommitType.All, limit = 100)
 
 val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val stackFixture = testFixture { ManagedTwoPieceStack.start() } closeWith { stop() }
 
-    test("A15 cancels the in-flight ACP prompt before handoff on the same Bridge with a new lease") {
+    test("A15 cancels the in-flight ACP prompt before handoff on the same bridge and lease") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
             withDualCloudBackend(stackFixture(), acpPeer = peer) { ctx ->
@@ -615,13 +638,11 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     val b = peer.nextPrompt("B", "C")
                     assertEquals(a.bridgeId, b.bridgeId)
                     assertEquals(a.sessionId, b.sessionId)
-                    assertNotEquals(oldTurn.turnId, assertNotNull(ctx.nodeB.turnStore.getTurnState(id)).turnId)
-                    assertNotEquals(oldHistoryTurn, storage.getSettingsAt(storage.latestIndex()).turnId)
+                    assertEquals(oldTurn.turnId, assertNotNull(ctx.nodeB.turnStore.getTurnState(id)).turnId)
+                    assertEquals(oldHistoryTurn, storage.getSettingsAt(storage.latestIndex()).turnId)
                     val history = storage.acpHistory()
-                    val terminal = history.single { it.commit is StableTurnAborted }
+                    assertTrue(history.none { it.commit is StableTurnAborted })
                     val nextInput = history.filter { it.commit is StableUserMessage }.drop(1).first()
-                    assertTrue(terminal.index < nextInput.index)
-                    assertEquals("cancelled", assertIs<StableTurnAborted>(terminal.commit).rawStopReason)
                     assertTrue(history.any { (it.commit as? StableAcpToolCall)?.status == "failed" && it.index < nextInput.index })
                     assertTrue(storage.getUnstableAtOrNull(storage.latestIndex()).orEmpty().isEmpty())
                     assertTrue(history.any { (it.commit as? StableAssistantMessage)?.content == listOf(ContentItem.OutputText("A partial answer")) })
@@ -659,7 +680,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                         release.complete(Unit)
                         val b = peer.nextPrompt("B")
                         assertEquals(a.bridgeId, b.bridgeId)
-                        assertNotEquals(oldTurn, ctx.nodeB.turnStore.getTurnState(id)?.turnId)
+                        assertEquals(oldTurn, ctx.nodeB.turnStore.getTurnState(id)?.turnId)
                         val history = storage.acpHistory()
                         assertTrue(history.none { it.commit is StableTurnAborted })
                         assertTrue(history.any {
@@ -674,7 +695,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("explicit A34 Stop wins before handoff and reuses the pending ACP cancel") {
+    test("explicit A34 Stop reuses the pending ACP cancel and preserves queued input") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
             withDualCloudBackend(stackFixture(), acpPeer = peer) { ctx ->
@@ -685,24 +706,19 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     http.submitToA15(ctx, id, "B")
                     peer.nextCancel(a)
                     http.postAgentCommand(ctx, id, "turn/stop")
-                    ctx.nodeA.services.runtime.getRunningTurnFlow(id).first { !it }
-                    assertTrue(ctx.nodeB.turnStore.listControls(id).isEmpty())
-                    peer.expectNoRequest()
+                    val next = peer.nextPrompt("B")
+                    assertNotEquals(a.bridgeId, next.bridgeId, "The old Bridge still has no reply to A")
+                    assertEquals(a.sessionId, next.sessionId)
                     val aborted = PostgresAgentStorage(ctx.database, id).acpHistory().map { it.commit }
                         .filterIsInstance<StableTurnAborted>().single()
                     assertEquals(io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason.Cancelled, aborted.reason)
-                    assertEquals(0, assertNotNull(ctx.nodeB.handle.turnWatchdog).reconcileExpired())
-                    http.submitToA15(ctx, id, "Fresh")
-                    val next = peer.nextPrompt("Fresh")
-                    assertNotEquals(a.bridgeId, next.bridgeId, "The old Bridge still has no reply to A")
-                    assertEquals(a.sessionId, next.sessionId)
                     peer.finish(next)
                 }
             }
         }
     }
 
-    test("stale epoch, schedule and a structured answer do not cancel an active ACP prompt") {
+    test("a stale head does not preempt; schedule, subagent, terminal and answer Steers each preempt ACP") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
             withDualCloudBackend(stackFixture(), acpPeer = peer) { ctx ->
@@ -715,12 +731,40 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     ctx.nodeA.turnStore.enqueueControl(id, TurnControl.Steer(
                         "stale", epoch - 1, listOf(StableUserMessage(listOf(ContentItem.InputText("stale")))),
                     ))
+                    peer.expectNoRequest()
+                    peer.message(a, "Completed A")
+                    peer.finish(a)
+                    ctx.nodeA.services.runtime.getRunningTurnFlow(id).first { !it }
+                    http.submitToA15(ctx, id, "B")
+                    val b = peer.nextPrompt("B")
                     ctx.nodeA.turnStore.enqueueScheduleTriggerIfNotRecorded(id, "schedule", TurnControl.Steer(
                         "schedule", epoch, listOf(StableScheduleEvent(7, "Scheduled work")),
                     ))
-                    peer.expectNoRequest()
+                    peer.nextCancel(b)
+                    peer.finish(b, "cancelled")
+                    val scheduled = peer.nextPrompt("[Scheduled event #7]\nScheduled work")
 
-                    peer.update(a, Json.parseToJsonElement("""
+                    val repository = ctx.nodeB.services.sessionRepository as
+                        io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
+                    val child = repository.createChild(
+                        id, storage.getSettingsAt(storage.latestIndex()).cwd, AgentProviderConfig.Acp("controlled-acp"),
+                    ).agentId
+                    val childSession = assertNotNull(ctx.nodeB.services.sessionRepository.openAgent(child))
+                    childSession.runtime.modify { it.initialize(storage.getSettingsAt(storage.latestIndex())) }
+                    ctx.nodeB.services.runtime.completeAgent(child)
+                    peer.nextCancel(scheduled)
+                    peer.finish(scheduled, "cancelled")
+                    val completed = peer.nextPrompt("[${StableSubagentCompletedEvent(child).notice}]")
+
+                    val exit = StableTerminalExitedEvent(17, "worker", "exit 7", 7)
+                    val exitCommand = TurnControl.Steer("terminal-fixture", epoch, listOf(exit))
+                    ctx.nodeA.services.runtime.submitControl(id, exitCommand)
+                    peer.nextCancel(completed)
+                    peer.finish(completed, "cancelled")
+                    val terminal = peer.nextPrompt("[Terminal #17 (worker) exited with code 7]")
+                    assertIs<ControlResult.Applied>(storage.getControlResult(exitCommand.commandId))
+
+                    peer.update(terminal, Json.parseToJsonElement("""
                         {"sessionUpdate":"tool_call","toolCallId":"ask-1","name":"ask_question","status":"pending",
                          "args":{"questions":[{"id":"choice","question":"Pick a value"}]}}
                     """).jsonObject)
@@ -732,16 +776,92 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                         }
                         error("No question")
                     }
-                    http.submitToA15(ctx, id, "B")
-                    peer.expectNoRequest()
                     ctx.nodeB.services.runtime.submitAskUserAnswer(id, ask.askId, RequestUserInputResponse(
                         mapOf("choice" to RequestUserInputAnswer(listOf("blue"))),
                     ))
-                    peer.expectNoRequest()
-                    peer.finish(a)
-                    val next = peer.nextPrompt("[Scheduled event #7]\nScheduled work", "B", "[User answered ask #${ask.askId.value}]\n- choice: blue")
-                    assertEquals(a.bridgeId, next.bridgeId)
+                    peer.nextCancel(terminal)
+                    peer.finish(terminal, "cancelled")
+                    val next = peer.nextPrompt("[User answered ask #${ask.askId.value}]\n- choice: blue")
+                    for (prompt in listOf(b, scheduled, completed, terminal, next)) {
+                        assertEquals(a.bridgeId, prompt.bridgeId)
+                        assertEquals(a.sessionId, prompt.sessionId)
+                    }
+                    val commits = storage.acpHistory().map { it.commit }
+                    assertEquals(listOf(StableScheduleEvent(7, "Scheduled work")), commits.filterIsInstance<StableScheduleEvent>())
+                    assertEquals(listOf(StableSubagentCompletedEvent(child)), commits.filterIsInstance<StableSubagentCompletedEvent>())
+                    assertEquals(listOf(exit), commits.filterIsInstance<StableTerminalExitedEvent>())
+                    assertEquals(ask.askId, commits.filterIsInstance<StableAskUserEvent>().single().askId)
+                    assertTrue(commits.none { it is StableTurnAborted })
+                    peer.message(next, "Handled queued events")
                     peer.finish(next)
+                    ctx.nodeA.turnStore.subscribeTurnState(id).first { it == null }
+                    peer.expectNoRequest()
+                }
+            }
+        }
+    }
+
+    test("an unanswered ask and native ask create --wait do not shield ACP from steer") {
+        val executable = System.getenv("KODEX_TEST_CLOUD_CLI")
+            ?: java.nio.file.Path.of(
+                System.getProperty("user.dir"), "../../app/cli/build/bin/macosArm64/debugExecutable/kodex-cli.kexe",
+            ).normalize().toString()
+        val peer = ControlledAcpPeer()
+        withTimeout(45.seconds) {
+            withDualCloudBackend(stackFixture(), acpPeer = peer) { ctx ->
+                val id = ctx.createAcpRoot()
+                val storage = PostgresAgentStorage(ctx.database, id)
+                HttpClient(CIO).use { http ->
+                    http.submitToA15(ctx, id, "Before asks")
+                    val first = peer.nextPrompt("Before asks")
+                    peer.update(first, Json.parseToJsonElement("""
+                        {"sessionUpdate":"tool_call","toolCallId":"native-ask","name":"ask_question","status":"pending",
+                         "args":{"questions":[{"id":"native","question":"Is it ready?"}]}}
+                    """).jsonObject)
+                    val waiter = ProcessBuilder(executable, "ask", "create", "--agent", id.value.toString(), "--stdin", "--wait")
+                        .redirectErrorStream(true)
+                        .apply {
+                            environment()["KODEX_BACKEND_URL"] = "http://127.0.0.1:${ctx.nodeB.handle.boundPort}"
+                            environment()["KODEX_BACKEND_TOKEN"] = ctx.operatorToken
+                        }.start()
+                    try {
+                        waiter.outputStream.bufferedWriter().use {
+                            it.write("""{"questions":[{"id":"cli","header":"Fixture","question":"Pick a value"}]}""")
+                        }
+                        val asks = withTimeout(10.seconds) {
+                            var entries = storage.getAskUsersAt(storage.latestIndex())
+                            while (entries.size < 2 && waiter.isAlive) {
+                                delay(20)
+                                entries = storage.getAskUsersAt(storage.latestIndex())
+                            }
+                            assertEquals(2, entries.size, if (waiter.isAlive) null else waiter.inputStream.bufferedReader().readText())
+                            entries
+                        }
+                        assertTrue(asks.all { it.answer == null })
+                        val cliAsk = asks.single { it.deliveryMode == AskUserDeliveryMode.SynchronousCli }
+                        http.submitToA15(ctx, id, "Steer during both asks")
+                        peer.nextCancel(first)
+                        peer.finish(first, "cancelled")
+                        val next = peer.nextPrompt("Steer during both asks")
+                        assertEquals(first.bridgeId, next.bridgeId)
+                        assertEquals(first.sessionId, next.sessionId)
+                        assertTrue(waiter.isAlive)
+                        val answer = RequestUserInputResponse(mapOf("cli" to RequestUserInputAnswer(listOf("blue"))))
+                        ctx.nodeB.services.runtime.submitAskUserAnswer(id, cliAsk.askId, answer)
+                        withContext(Dispatchers.IO) {
+                            assertTrue(waiter.waitFor(8, TimeUnit.SECONDS), "CLI did not receive the answer")
+                            val output = waiter.inputStream.bufferedReader().readText()
+                            assertEquals(0, waiter.exitValue(), output)
+                            assertEquals(answer, Json.decodeFromString<RequestUserInputResponse>(output))
+                        }
+                        peer.expectNoRequest()
+                        peer.message(next, "Finished with an unanswered native ask")
+                        peer.finish(next)
+                        ctx.nodeA.turnStore.subscribeTurnState(id).first { it == null }
+                        assertTrue(storage.acpHistory().none { it.commit is StableTurnAborted })
+                    } finally {
+                        if (waiter.isAlive) waiter.destroyForcibly().waitFor(5, TimeUnit.SECONDS)
+                    }
                 }
             }
         }
@@ -763,7 +883,8 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     peer.disconnect(a)
                     ctx.nodeA.turnStore.subscribeTurnState(id).first { it?.turnId != oldTurn }
                     if (ctx.nodeB.turnStore.getTurnState(id) == null) {
-                        assertEquals(1, assertNotNull(ctx.nodeB.handle.turnWatchdog).reconcileExpired())
+                        // The background watchdog can claim this entry before this explicit sweep.
+                        assertNotNull(ctx.nodeB.handle.turnWatchdog).reconcileExpired()
                     }
                     val b = peer.nextPrompt("B")
                     assertNotEquals(a.bridgeId, b.bridgeId)
@@ -799,6 +920,67 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
         ManagedTwoPieceStack.start()
     } closeWith {
         stop()
+    }
+
+    test("completed child wakeup discards Redis controls without opening a session or revoking a live lease") {
+        withDualCloudBackend(stackFixture()) { ctx ->
+            val root = createInitializedUnopenedRootAgent(ctx)
+            val repo = ctx.nodeA.services.sessionRepository as
+                io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
+            val settings = PostgresAgentStorage(ctx.database, root).getSettingsAt(0)
+            val parent = repo.createChild(root, settings.cwd, settings.runner.providerConfig).agentId
+            val grandchild = repo.createChild(parent, settings.cwd, settings.runner.providerConfig).agentId
+            assertEquals(root, repo.markChildCompleted(parent))
+            assertTrue(assertNotNull(inspectPostgresAgentSnapshot(ctx.database, parent)).isCompletedChild)
+            assertFalse(assertNotNull(inspectPostgresAgentSnapshot(ctx.database, root)).isCompletedChild)
+
+            val session = assertNotNull(repo.openAgent(grandchild))
+            session.runtime.modify { it.initialize(settings) }
+            ctx.nodeA.services.runtime.completeAgent(grandchild)
+            assertTrue(assertNotNull(repo.getAgentRecord(grandchild)).completed)
+
+            val turns = ctx.nodeA.turnStore
+            assertTrue(turns.listControls(parent).isEmpty())
+            val prefix = ctx.turnPrefix
+            val controlsKey = "$prefix:{${parent.value}}:controls"
+            val watchdogKey = "$prefix:watchdog:active_turns"
+            val member = parent.value.toString()
+            SharedRedisClient.open(RedisConnectionConfig(uri = stackFixture().redisUri)).use { redis ->
+                redis.connectStrings().use { connection ->
+                    val raw = connection.async()
+                    assertEquals(0L, raw.exists(controlsKey).awaitRedisCancellable())
+                    assertNull(raw.zscore(watchdogKey, member).awaitRedisCancellable())
+                    val dirty = TurnControl.Steer(
+                        "late-completion", null, listOf(StableSubagentCompletedEvent(grandchild)),
+                    )
+                    raw.rpush(controlsKey, TurnControlJson.encodeToString(TurnControl.serializer(), dirty))
+                        .awaitRedisCancellable()
+                    raw.zadd(watchdogKey, 0.0, member).awaitRedisCancellable()
+                    val wakeups = raw.xlen("$prefix:wakeups").awaitRedisCancellable()
+                    val watchdog = assertNotNull(ctx.nodeB.handle.turnWatchdog)
+                    assertEquals(1, watchdog.reconcileExpired())
+                    assertEquals(0L, raw.exists(controlsKey).awaitRedisCancellable())
+                    assertNull(raw.zscore(watchdogKey, member).awaitRedisCancellable())
+                    assertNull(raw.hget("$prefix:watchdog:claims", member).awaitRedisCancellable())
+                    assertEquals(wakeups, raw.xlen("$prefix:wakeups").awaitRedisCancellable())
+                    assertEquals(0, watchdog.reconcileExpired())
+                }
+            }
+            val leaseId = "completed-child-test"
+            turns.startTurn(parent, leaseId)
+            val oldControl = TurnControl.Resume("legacy-recovery", targetEpoch = null)
+            turns.enqueueControl(parent, oldControl)
+            handleCloudTurnWakeup(parent, turns, repo)
+            assertEquals(leaseId, turns.getTurnState(parent)?.turnId)
+            assertEquals(oldControl, turns.listControls(parent).single().control)
+
+            turns.finishTurnAndWake(parent, leaseId)
+            handleCloudTurnWakeup(parent, turns, repo)
+            assertTrue(turns.listControls(parent).isEmpty())
+            assertNull(turns.getTurnState(parent))
+            assertNull(repo.openSessions.value[parent])
+            assertNull(ctx.nodeB.services.sessionRepository.openSessions.value[parent])
+        }
     }
 
     test("Scenario 1: Dual-instance wakeup, ownership, live Redis visibility, and cross-instance delete protection") {
@@ -853,7 +1035,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 assertTrue(ctx.nodeA.services.runtime.getRunningTurnFlow(agentId).first { it })
                 assertTrue(ctx.nodeA.services.sessionRepository.getEntry(agentId).running)
                 assertTrue(ctx.nodeA.services.sessionRepository.listEntries().single { it.rootAgentId == agentId }.running)
-                assertTrue(ctx.nodeA.services.global.listSessionGroups().single { it.cwd == "/scenario-1" }.hasRunning)
+                assertTrue(ctx.nodeA.services.global.listSessionGroups().single { it.cwd.path == "/scenario-1" }.hasRunning)
                 assertNotNull(ctx.nodeA.turnStore.getTurnState(agentId))
                 assertEquals(emptyList(), ctx.nodeA.services.runtime.getPendingSteer(agentId))
 
@@ -863,6 +1045,9 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                         val nextId = AgentsTable.insertReturning(listOf(AgentsTable.agentId)) {
                             it[rootAgentId] = agentId.value
                             it[parentAgentId] = agentId.value
+                            it[cwdEnvironment] = TurnControlDaemonId.value
+                            it[cwdPath] = "/scenario-1"
+                            it[providerConfig] = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))
                         }.single()[AgentsTable.agentId]
                         AgentId(nextId)
                     }
@@ -880,7 +1065,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 release.complete(Unit)
                 ctx.nodeA.services.runtime.getRunningTurnFlow(agentId).first { !it }
                 assertFalse(ctx.nodeA.services.runtime.getRunningTurn(agentId))
-                assertFalse(ctx.nodeA.services.global.listSessionGroups().single { it.cwd == "/scenario-1" }.hasRunning)
+                assertFalse(ctx.nodeA.services.global.listSessionGroups().single { it.cwd.path == "/scenario-1" }.hasRunning)
                 assertEquals(0, countSteerSnapshotRows(ctx.database))
             }
         }
@@ -1008,7 +1193,10 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                         listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                         createResponse {
                             flow {
-                                llmCalls.incrementAndGet()
+                                if (llmCalls.incrementAndGet() > 1) {
+                                    assistantFinalFlow("Preserved Responses input").collect { emit(it) }
+                                    return@flow
+                                }
                                 emit(
                                     ResponsesStreamEvent.OutputItemAdded(
                                         0,
@@ -1043,15 +1231,37 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 ctx.nodeA.services.runtime.submit(agentId, listOf(ContentItem.InputText("long task")))
                 entered.await()
                 assertTrue(ctx.nodeA.services.runtime.getRunningTurn(agentId))
+                val original = assertNotNull(ctx.nodeA.turnStore.getTurnState(agentId))
+                val storage = PostgresAgentStorage(ctx.database, agentId)
+                val epoch = storage.currentFrontier().epoch
+                // Keep the Steer behind a non-Steer head so Stop, not steer preemption,
+                // cancels this request. The old lease must not consume the queued input.
+                val barrier = TurnControl.Resume("stop-barrier", targetEpoch = epoch - 1)
+                ctx.nodeA.turnStore.enqueueControl(agentId, barrier)
+                val input = StableUserMessage(listOf(ContentItem.InputText("preserve me")))
+                val queued = TurnControl.Steer("stop-queued-input", epoch, listOf(input))
+                ctx.nodeA.turnStore.enqueueControl(agentId, queued)
+                assertEquals(listOf(barrier, queued), ctx.nodeA.turnStore.listControls(agentId).map { it.control })
 
                 // Node A calls cancelRunningTurn() with NO local openSession -> signalCancel cancels Node B cooperatively.
                 assertNull(ctx.nodeA.services.sessionRepository.openSessions.value[agentId])
                 ctx.nodeA.services.runtime.cancelRunningTurn(agentId)
                 cancelledOnB.await()
+                withTimeout(10.seconds) {
+                    while (storage.getControlResult(queued.commandId) == null) delay(20)
+                }
+                val applied = assertIs<ControlResult.Applied>(storage.getControlResult(queued.commandId))
+                val history = storage.acpHistory()
+                val abort = history.single { it.commit is StableTurnAborted }
+                assertEquals(io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason.Cancelled,
+                    assertIs<StableTurnAborted>(abort.commit).reason)
+                assertTrue(applied.commitIndex > abort.index)
+                assertEquals(listOf(applied.commitIndex), history.filter { it.commit == input }.map { it.index })
+                assertNotEquals(original.turnId, ctx.nodeA.turnStore.getTurnState(agentId)?.turnId)
                 ctx.nodeA.services.runtime.getRunningTurnFlow(agentId).first { !it }
                 assertNull(ctx.nodeA.turnStore.getTurnState(agentId))
                 assertFalse(ctx.nodeA.services.runtime.getRunningTurn(agentId))
-                assertEquals(1, llmCalls.get())
+                assertEquals(2, llmCalls.get())
             }
         }
     }
@@ -1126,7 +1336,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals(1, pendingSteers.size, "Steer must remain visible in Redis while parked on stale pending tool")
                 assertTrue(assertNotNull(inspectPostgresAgentSnapshot(ctx.database, agentId)).hasNonAwaitPending)
 
-                // Run TurnWatchdog.reconcileExpired(): claims expired lease, enqueues Resume via enqueueControlIfIdle + publishes RabbitMQ wakeup.
+                // Watchdog marks interrupted inference without replacing the queued steer, then wakes the control worker.
                 val watchdog = assertNotNull(ctx.nodeA.handle.turnWatchdog)
                 val reconciled = watchdog.reconcileExpired()
                 assertEquals(1, reconciled)
@@ -1251,12 +1461,10 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                     ),
                 )
 
-                // Execute stateless revertHistory from Node A (uses PG revertIfAt + Redis pruneControls).
-                ctx.nodeA.services.runtime.revertHistory(
-                    agentId = agentId,
-                    untilExclusive = 1,
-                    expectedCacheNonce = initialEpoch,
-                )
+                // This fencing scenario disables both wakeup workers, so exercise the atomic
+                // PostgreSQL history cut and Redis epoch-prune primitives directly.
+                directStorage.revertIfAt(expectedEpoch = initialEpoch, untilExclusive = 1)
+                ctx.nodeA.turnStore.pruneControls(agentId, maxEpoch = initialEpoch)
 
                 val postRevertFrontier = directStorage.currentFrontier()
                 assertEquals(initialEpoch + 1L, postRevertFrontier.epoch)

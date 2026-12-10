@@ -2,9 +2,13 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
@@ -17,6 +21,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
+import io.github.stream29.kodex.acp.backend.AcpLlmProvider
 import io.github.stream29.kodex.acp.backend.InMemoryAcpClientConfigStore
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -30,6 +35,8 @@ import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
@@ -169,7 +176,7 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 repository.delete(index)
                 subscription.await()
                 assertFailsWith<AgentNotFound> { rpc.getLatestIndex(index) }
-                val replacement = repository.create()
+                val replacement = repository.seedTestAgent()
                 repository.open(replacement)
                 assertEquals(-1, rpc.getLatestIndex(replacement))
             }
@@ -242,8 +249,6 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 val rpc = RestoringRpcClient(raw).withService<AgentRuntimeRpc>()
                 assertTrue(rpc.requestResume(index))
                 entered.await()
-                assertFalse(rpc.requestResume(index), "A concurrent RPC cannot claim the occupied slot.")
-                assertFailsWith<IllegalStateException> { backend.resume(index) }
             }
             assertTrue(backend.getRunningTurn(index), "Closing the admitting connection must not stop the turn.")
             assertEquals(before, session.storage.countCommitsIn(0..Int.MAX_VALUE, messages), "Resume must not append a user message.")
@@ -253,19 +258,24 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
         }
     }
 
-    test("an archived root can still resume while its completed bit is set") {
+    test("an archived root can still resume") {
         val entered = CompletableDeferred<Unit>()
         val client = mockOpenAiClient { createResponse { flow { entered.complete(Unit); awaitCancellation() } } }
         runtimeFixture(client) { repository, index, backend ->
             val entry = repository.getEntry(index)
             entry.archive()
             assertTrue(repository.getEntry(index).archived)
-            assertTrue(checkNotNull(repository.getAgentRecord(entry.rootAgentId)).completed)
+            assertFalse(checkNotNull(repository.getAgentRecord(entry.rootAgentId)).completed)
             val session = repository.openSessions.value.getValue(index)
-            session.runtime.appendUserMessage(listOf(ContentItem.InputText("resume archived root")))
+            session.runtime.modify { storage ->
+                storage.commit(StableUserMessage(listOf(ContentItem.InputText("resume archived root"))))
+            }
             withInMemoryRpc(registerServices = { registerService(AgentRuntimeRpc::class) { backend } }) { raw ->
                 val rpc = RestoringRpcClient(raw).withService<AgentRuntimeRpc>()
-                assertTrue(rpc.requestResume(entry.rootAgentId))
+                assertTrue(
+                    rpc.requestResume(entry.rootAgentId),
+                    "latest=${session.storage.latestIndex()}, state=${session.runtime.state.value}, turn=${session.runtime.runningTurn.value}",
+                )
                 entered.await()
                 rpc.cancelRunningTurn(entry.rootAgentId)
                 rpc.getRunningTurnFlow(entry.rootAgentId).first { !it }
@@ -288,20 +298,26 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
             repository.openSessions.value.getValue(index).runtime.appendUserMessage(listOf(ContentItem.InputText("run")))
             val waiter = async { rpc.resume(index) }
             entered.await()
-            assertFailsWith<IllegalStateException> { rpc.resume(index) }
             waiter.cancelAndJoin()
             assertTrue(rpc.getRunningTurn(index))
             rpc.cancelRunningTurn(index)
             rpc.getRunningTurnFlow(index).first { !it }
+            val storage = repository.openSessions.value.getValue(index).storage
+            val stoppedAt = storage.latestIndex()
             rpc.cancelRunningTurn(index)
-            assertEquals(AgentStateValue.UserMessage, rpc.getState(index))
+            assertEquals(stoppedAt, storage.latestIndex())
+            val abort = assertIs<StableTurnAborted>(
+                storage.getCommitAtOrBefore(stoppedAt, AgentCommitType.IndexTypes)?.commit,
+            )
+            assertEquals(TurnAbortReason.Cancelled, abort.reason)
         }
     }
 
-    test("manual compaction shares Stop and does not consume queued steer") {
+    test("manual compaction shares the FIFO with subsequent steer") {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val client = mockOpenAiClient {
+            createResponse { flowOf(ResponsesStreamEvent.Completed(Response(id = "after-compact", endTurn = true))) }
             createRemoteCompactionV2Response { _ ->
                 entered.complete(Unit)
                 release.await()
@@ -315,12 +331,11 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
             assertEquals(AgentStateValue.Compacting, rpc.getState(index))
             assertTrue(rpc.getRunningTurn(index))
             assertFailsWith<NoMatchException> { rpc.currentFlow(index, 0).first() }
-            assertFailsWith<IllegalStateException> { rpc.resume(index) }
-            val pending = listOf(StableUserMessage(listOf(ContentItem.InputText("queued"))))
             rpc.submit(index, listOf(ContentItem.InputText("queued")))
             release.complete(Unit)
             assertTrue(operation.await() > 1)
-            assertEquals(pending, rpc.getPendingSteer(index))
+            rpc.getRunningTurnFlow(index).first { !it }
+            assertEquals(emptyList(), rpc.getPendingSteer(index))
             assertFalse(rpc.getRunningTurn(index))
         }
     }
@@ -679,10 +694,12 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
         }
     }
 
-    test("compareAndSetSettings rejects runner/cwd/environment changes while reconfigureAgentExecution enforces same-provider, cross-provider compaction, ACP switch, and directory validation") {
+    test("reconfiguration validates targets, replays compatible history, and summarizes using the target when source ACP is offline") {
+        var summaryCalls = 0
         val summaryClient = mockOpenAiClient {
             listModels { OpenAiResult.Success(ModelsResponse()) }
             createResponse {
+                summaryCalls++
                 flowOf(
                     ResponsesStreamEvent.OutputItemDone(
                         0,
@@ -738,27 +755,28 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                         capabilities = setOf(ProviderCapability.Llm),
                     ),
                 )
-                val acpEnvs = listOf(
+                var acpEnvs = listOf(
                     AcpEnvironmentDescriptor(FixtureDaemonId, "Fixture daemon", online = true, agyAcp = true),
                     AcpEnvironmentDescriptor("other-env", "Other daemon", online = true, agyAcp = true),
                 )
                 val acpStore = InMemoryAcpClientConfigStore()
+                val acpEnvironmentProvider = object : AcpEnvironmentBridgeProvider {
+                    override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> = acpEnvs
+                    override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
+                        acpEnvs.firstOrNull { it.displayName == name }
+                    override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
+                        acpEnvs.firstOrNull { it.environmentId == environmentId }
+                    override suspend fun openTransport(
+                        environmentId: String,
+                        command: String,
+                        args: List<String>,
+                        agentId: AgentId?,
+                    ): Pair<Long, AcpTransport> = error("Switching must not attach an ACP transport")
+                }
                 val acpService = AcpClientConfigService(
                     scope = this,
                     store = acpStore,
-                    envProvider = object : AcpEnvironmentBridgeProvider {
-                        override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> = acpEnvs
-                        override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
-                            acpEnvs.firstOrNull { it.displayName == name }
-                        override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
-                            acpEnvs.firstOrNull { it.environmentId == environmentId }
-                        override suspend fun openTransport(
-                            environmentId: String,
-                            command: String,
-                            args: List<String>,
-                            agentId: AgentId?,
-                        ): Pair<Long, AcpTransport> = error("unused")
-                    },
+                    envProvider = acpEnvironmentProvider,
                 )
                 acpService.upsertClientConfig(
                     id = "acp-1",
@@ -777,21 +795,32 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                     defaults = emptyMap(),
                 )
 
+                val base = testKodexAgentDependencies(summaryClient)
                 val persistence = InMemoryBackendPersistence(
                     owner = this,
-                    dependencies = testKodexAgentDependencies(summaryClient),
+                    dependencies = KodexAgentDependencies(
+                        client = base.client,
+                        modelCatalog = base.modelCatalog,
+                        contextSettings = base.contextSettings,
+                        shellSettings = base.shellSettings,
+                        turnStore = base.turnStore,
+                        toolSetFactory = base.toolSetFactory,
+                        providerResolver = providerStore::resolveLlmExecutionTarget,
+                        acpProviderFactory = { state, agentId, _, _, _ ->
+                            AcpLlmProvider(state, agentId, acpService, acpEnvironmentProvider)
+                        },
+                    ),
                     acpClientConfigService = acpService,
                 )
                 try {
                     val eventBus = AgentEventBus(persistence.sessionRepository)
-                    val agentId = persistence.sessionRepository.create(FixtureDaemonId)
-                    val session = persistence.sessionRepository.open(agentId)
                     val initialSettings = KodexAgentSettings(
-                        environmentId = FixtureDaemonId,
-                        cwd = "/workspace/a",
+                        cwd = AgentCwd(FixtureDaemonId, "/workspace/a"),
                         name = "Reconfigure Test",
-                        runner = AgentRunnerSettings.Responses(providerId = p1.id, model = OpenAiModelId("m1")),
+                        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(p1.id, OpenAiModelId("m1"))),
                     )
+                    val agentId = persistence.sessionRepository.create(initialSettings.cwd, initialSettings.runner.providerConfig)
+                    val session = persistence.sessionRepository.open(agentId)
                     session.runtime.modify { it.initialize(initialSettings) }
                     val rpc = BackendAgentRuntimeRpc(
                         repository = persistence.sessionRepository,
@@ -804,20 +833,20 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                     // 1. compareAndSetSettings rejects runner, cwd, and environmentId changes.
                     val current = session.storage.getSettingsAt(session.storage.latestIndex())
                     assertFailsWith<IllegalArgumentException> {
-                        rpc.compareAndSetSettings(agentId, current, current.copy(cwd = "/workspace/b"))
+                        rpc.compareAndSetSettings(agentId, current, current.copy(cwd = current.cwd.copy(path = "/workspace/b")))
                     }
                     assertFailsWith<IllegalArgumentException> {
-                        rpc.compareAndSetSettings(agentId, current, current.copy(environmentId = "other-env"))
+                        rpc.compareAndSetSettings(agentId, current, current.copy(cwd = current.cwd.copy(environmentId = "other-env")))
                     }
                     assertFailsWith<IllegalArgumentException> {
                         rpc.compareAndSetSettings(
                             agentId,
                             current,
-                            current.copy(runner = AgentRunnerSettings.Responses(providerId = p1.id, model = OpenAiModelId("m2"))),
+                            current.copy(runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(p1.id, OpenAiModelId("m2")))),
                         )
                     }
 
-                    // Append conversation history so cross-provider / ACP switches trigger compaction.
+                    // Small plaintext history can be replayed across provider and protocol boundaries.
                     session.runtime.appendUserMessage(listOf(ContentItem.InputText("Work on task A")))
 
                     // 2. Directory validation rejects invalid directory ("not-a-directory" in fixture).
@@ -825,9 +854,8 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                         rpc.reconfigureAgentExecution(
                             agentId,
                             ReconfigureAgentExecutionRequest(
-                                targetEnvironmentId = FixtureDaemonId,
-                                targetCwd = "not-a-directory",
-                                targetRunner = current.runner,
+                                targetCwd = current.cwd.copy(path = "not-a-directory"),
+                                targetProviderConfig = current.runner.providerConfig,
                             ),
                         ),
                     )
@@ -839,9 +867,8 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                         rpc.reconfigureAgentExecution(
                             agentId,
                             ReconfigureAgentExecutionRequest(
-                                targetEnvironmentId = FixtureDaemonId,
-                                targetCwd = "/workspace/a",
-                                targetRunner = AgentRunnerSettings.Responses(providerId = p1.id, model = OpenAiModelId("m2")),
+                                targetCwd = current.cwd,
+                                targetProviderConfig = AgentProviderConfig.Responses(p1.id, OpenAiModelId("m2")),
                             ),
                         ),
                     )
@@ -849,35 +876,29 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                     assertEquals(windowBefore, session.storage.getSettingsAt(sameProviderResult.commitIndex).windowNumber)
                     assertEquals(
                         OpenAiModelId("m2"),
-                        assertIs<AgentRunnerSettings.Responses>(sameProviderResult.runner).model,
+                        assertIs<AgentRunnerSettings.Responses>(sameProviderResult.runner).providerConfig.model,
                     )
 
-                    // 4. Cross-provider switch compacts history into StableSummaryCompaction and advances window.
+                    // 4. Cross-provider switch replays compatible history without a checkpoint.
                     val crossProviderResult = assertIs<ReconfigureAgentExecutionResult.Updated>(
                         rpc.reconfigureAgentExecution(
                             agentId,
                             ReconfigureAgentExecutionRequest(
-                                targetEnvironmentId = FixtureDaemonId,
-                                targetCwd = "/workspace/a",
-                                targetRunner = AgentRunnerSettings.Responses(providerId = p2.id, model = OpenAiModelId("m3")),
+                                targetCwd = current.cwd,
+                                targetProviderConfig = AgentProviderConfig.Responses(p2.id, OpenAiModelId("m3")),
                             ),
                         ),
                     )
-                    assertTrue(crossProviderResult.compacted)
-                    assertEquals(windowBefore + 1, session.storage.getSettingsAt(crossProviderResult.commitIndex).windowNumber)
-                    val summaryCommit = assertIs<StableSummaryCompaction>(
-                        session.storage.getCommitAtOrBefore(crossProviderResult.commitIndex, AgentCommitType.IndexTypes)?.commit,
-                    )
-                    assertTrue(summaryCommit.summary.contains("Handoff summary"))
+                    assertFalse(crossProviderResult.compacted)
+                    assertEquals(windowBefore, session.storage.getSettingsAt(crossProviderResult.commitIndex).windowNumber)
 
-                    // 5. ACP switch rejects mismatched environment and succeeds for matching environment with compaction.
+                    // 5. ACP switch rejects mismatched environment and can replay into a valid binding.
                     val wrongEnvAcp = assertIs<ReconfigureAgentExecutionResult.Rejected>(
                         rpc.reconfigureAgentExecution(
                             agentId,
                             ReconfigureAgentExecutionRequest(
-                                targetEnvironmentId = FixtureDaemonId,
-                                targetCwd = "/workspace/a",
-                                targetRunner = AgentRunnerSettings.Acp(clientConfigId = acpOtherEnv.id),
+                                targetCwd = current.cwd,
+                                targetProviderConfig = AgentProviderConfig.Acp(acpOtherEnv.id),
                             ),
                         ),
                     )
@@ -888,14 +909,41 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                         rpc.reconfigureAgentExecution(
                             agentId,
                             ReconfigureAgentExecutionRequest(
-                                targetEnvironmentId = FixtureDaemonId,
-                                targetCwd = "/workspace/a",
-                                targetRunner = AgentRunnerSettings.Acp(clientConfigId = "acp-1"),
+                                targetCwd = current.cwd,
+                                targetProviderConfig = AgentProviderConfig.Acp("acp-1"),
                             ),
                         ),
                     )
-                    assertTrue(acpResult.compacted)
-                    assertEquals("acp-1", assertIs<AgentRunnerSettings.Acp>(acpResult.runner).clientConfigId)
+                    assertFalse(acpResult.compacted)
+                    assertEquals("acp-1", assertIs<AgentRunnerSettings.Acp>(acpResult.runner).providerConfig.clientConfigId)
+                    assertEquals(0, summaryCalls)
+
+                    // The ACP source is offline; the oversized active window forces the Responses
+                    // target codec through its replay/repair checks to target-side summarization.
+                    val sourceEnv = persistence.getEnvironments().single()
+                    persistence.upsertRemoteEnvironment(sourceEnv.copy(status = EnvironmentStatus.Offline))
+                    persistence.upsertRemoteEnvironment(sourceEnv.copy(environmentId = EnvironmentId("other-env")))
+                    acpEnvs = acpEnvs.map { if (it.environmentId == FixtureDaemonId) it.copy(online = false) else it }
+                    session.runtime.appendUserMessage(listOf(ContentItem.InputText("large source history ".repeat(30_000))))
+                    val beforeSwitch = session.storage.currentFrontier()
+                    val migrated = assertIs<ReconfigureAgentExecutionResult.Updated>(
+                        rpc.reconfigureAgentExecution(
+                            agentId,
+                            ReconfigureAgentExecutionRequest(
+                                targetCwd = AgentCwd("other-env", "/workspace/b"),
+                                targetProviderConfig = AgentProviderConfig.Responses(p1.id, OpenAiModelId("m4")),
+                                expectNonce = beforeSwitch.epoch.toString(),
+                            ),
+                        ),
+                    )
+                    assertTrue(migrated.compacted)
+                    assertEquals(beforeSwitch.latestIndex + 1, migrated.commitIndex)
+                    assertEquals(AgentCwd("other-env", "/workspace/b"), migrated.workspace)
+                    assertEquals(windowBefore + 1, session.storage.getSettingsAt(migrated.commitIndex).windowNumber)
+                    val summaryCommit = assertNotNull(session.storage.getCommitAtOrBefore(migrated.commitIndex, AgentCommitType.IndexTypes))
+                    assertEquals(migrated.commitIndex, summaryCommit.index)
+                    assertTrue(assertIs<StableSummaryCompaction>(summaryCommit.commit).summary.contains("Handoff summary"))
+                    assertEquals(1, summaryCalls)
                 } finally {
                     persistence.closeAndDrain()
                 }
@@ -951,15 +999,11 @@ internal suspend fun runtimeFixture(
         val repository = repoOwner.InMemoryKodexSessionRepository(testKodexAgentDependencies(client, execClient = execClient))
         try {
             val eventBus = AgentEventBus(repository)
-            val index = repository.create()
+            val index = repository.seedTestAgent()
             val session = repository.open(index)
             session.runtime.modify {
                 it.initialize(
-                    KodexAgentSettings(
-                        environmentId = FixtureDaemonId,
-                        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
-                        name = "Session $index",
-                    ),
+                    FixtureAgentSettings.copy(name = "Session $index"),
                 )
             }
             attachSessionTitleGeneration(

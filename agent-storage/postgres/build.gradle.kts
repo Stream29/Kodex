@@ -16,6 +16,7 @@ dependencies {
     implementation(libs.hikaricp)
     implementation(libs.kotlin.logging)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(project(":app-rpc-protocol"))
     testRuntimeOnly(libs.slf4j.simple)
 }
 
@@ -33,9 +34,15 @@ val pgTestEnvNames = listOf(
 )
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    for (name in listOf("agent-control-settlements", "agent-cwd-and-provider-config", "require-responses-provider-id")) {
+        val migration = rootProject.layout.projectDirectory.file("scripts/maintenance/$name.sql")
+        inputs.file(migration).withPathSensitivity(PathSensitivity.RELATIVE)
+        systemProperty("kodex.test.migration.$name", migration.asFile.absolutePath)
+    }
     for (envName in pgTestEnvNames) {
         providers.environmentVariable(envName).orNull?.let { value ->
             environment(envName, value)
         }
+        inputs.property(envName, providers.environmentVariable(envName).orElse(""))
     }
 }

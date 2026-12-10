@@ -10,9 +10,12 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.forcedCompact
+import io.github.stream29.kodex.agentstate.contract.submitControl
 import io.github.stream29.kodex.agentstate.impl.KodexAgentStateInvalidTransitionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -29,11 +32,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommand
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.ControlCommandStorage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentturn.contract.ControlRejection
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
@@ -69,6 +76,7 @@ import kotlinx.coroutines.withContext
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -119,13 +127,12 @@ val agentRuntimeRunningTurnTest by testSuite {
             }
             val runtime = faultingState.buildMasterAgentRuntime(
                 testKodexAgentDependencies(client),
-                environmentId = io.github.stream29.kodex.agentsession.test.TestDaemonId,
             )
             val actual = assertFailsWith<CancellationException> { runtime.resume() }
             // Crossing the request child can copy exceptions for JVM stack
             // recovery; preserve cancellation and cleanup, not object identity.
             assertEquals(cancellation.message, actual.message)
-            assertEquals(listOf(cleanup), actual.suppressedExceptions)
+            assertEquals(cleanup.message, assertIs<IOException>(actual.suppressedExceptions.single()).message)
             assertNull(runtime.runningTurn.value)
             val pending = root.runtime.state.value as KodexAgentStateValue.ToolPending
             assertEquals(listOf("pending"), pending.events.map { it.callId })
@@ -362,7 +369,8 @@ val agentRuntimeRunningTurnTest by testSuite {
             )
             val runtime = root.runtime
             val originalIndex = runtime.appendUserMessage(listOf(ContentItem.InputText("Compact this.")))
-            assertSame(failure, assertFailsWith<IllegalStateException> { runtime.forcedCompact() })
+            val actual = assertFailsWith<IllegalStateException> { runtime.forcedCompact() }
+            assertTrue(generateSequence<Throwable>(actual) { it.cause }.any { it === failure })
             assertNull(runtime.runningTurn.value)
             assertEquals(originalIndex, runtime.latestIndex.value)
             assertEquals(KodexAgentStateValue.UserMessage, runtime.state.value)
@@ -452,8 +460,8 @@ val agentRuntimeRunningTurnTest by testSuite {
                         }
                     },
                     KodexAgentSettings(
-                        environmentId = TestDaemonId,
-                        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                        cwd = AgentCwd(TestDaemonId, "."),
+                        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
                         autoCompactionTokenLimit = 20,
                     ),
                 )
@@ -543,7 +551,7 @@ val agentRuntimeRunningTurnTest by testSuite {
             }
         }
 
-        test("submit on crash-leftover non-await PendingToolCall queues steer without re-executing stale tools") {
+        test("draining steer rejects a crash-leftover non-await PendingToolCall without re-executing it") {
             var requests = 0
             val root = openTurnTestSession(
                 mockOpenAiClient {
@@ -570,12 +578,15 @@ val agentRuntimeRunningTurnTest by testSuite {
                 )
             }
             val queued = listOf(StableUserMessage(listOf(ContentItem.InputText("message after crash"))))
-            runtime.submit(queued)
+            val command = TurnControl.Steer("steer-crash-leftover", root.storage.cacheNonce(), queued)
+            runtime.submitControl(command)
+            runtime.drainControls()
 
-            // Must NOT start a background turn or re-execute the crash-leftover tool call.
             assertNull(runtime.runningTurn.value)
             assertEquals(0, requests)
-            assertEquals(queued, runtime.getPendingSteer())
+            assertTrue(runtime.getPendingSteer().isEmpty())
+            val result = assertIs<ControlResult.Rejected>(assertIs<ControlCommandStorage>(root.storage).getControlResult(command.commandId))
+            assertEquals(ControlRejection.PreconditionFailed, result.reason)
             val pending = runtime.state.value as KodexAgentStateValue.ToolPending
             assertEquals(listOf("crash_leftover_call"), pending.events.map { it.callId })
         }
@@ -585,12 +596,12 @@ val agentRuntimeRunningTurnTest by testSuite {
 private suspend fun CoroutineScope.openTurnTestSession(
     client: OpenAiClient,
     settings: KodexAgentSettings = KodexAgentSettings(
-        environmentId = TestDaemonId,
-        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+        cwd = AgentCwd(TestDaemonId, "."),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
     ),
 ): KodexAgentSession {
     val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
-    return repository.open(repository.create()).also { session ->
+    return repository.open(repository.create(settings.cwd, settings.runner.providerConfig)).also { session ->
         session.runtime.modify { it.initialize(settings) }
     }
 }

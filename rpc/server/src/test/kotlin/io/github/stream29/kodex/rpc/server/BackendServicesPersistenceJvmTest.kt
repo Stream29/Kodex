@@ -55,7 +55,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                 home = Path(root, "home"),
                 codexHome = Path(root, "codex"),
                 agentsHome = Path(root, "agents"),
-                defaults = defaultBackendSettings().copy(newSession = KodexNewSessionSettings(model = OpenAiModelId("test-default"))),
+                defaults = defaultBackendSettings().copy(newSession = KodexNewSessionSettings(providerConfig = FixtureProvider.toSelection().copy(providerId = null, model = OpenAiModelId("test-default")))),
                 createLoginClient = { JvmTestLoginClient },
                 createClient = {
                     mockOpenAiClient {
@@ -97,8 +97,9 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                     agentsHome = Path(root, "agents"),
                     defaults = defaultBackendSettings().copy(
                         sessionTitle = SessionTitleSettings(enabled = false),
-                        newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                        newSession = KodexNewSessionSettings(providerConfig = FixtureProvider.toSelection().copy(providerId = null)),
                     ),
+                    providerRepository = testLlmProviderRepository(),
                     createLoginClient = { JvmTestLoginClient },
                     createClient = {
                         mockOpenAiClient {
@@ -117,7 +118,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
 
                         assertEquals(emptyList(), global.getSessionCatalog(includeArchived = true))
 
-                        val sessionId = global.createSession(workspace.toString(), FixtureDaemonId)
+                        val sessionId = global.spawnTestSession(workspace.toString())
                         assertTrue(global.isRootAgent(sessionId))
 
                         val catalog = global.getSessionCatalog(includeArchived = false)

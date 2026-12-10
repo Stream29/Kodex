@@ -1,10 +1,12 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -32,7 +34,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -280,8 +282,7 @@ private class CoreTransport : BusinessHttpTransport {
             "state/changes" -> stream(A.getStateFlow, AgentStateSnapshot.AssistantMessage)
             "turn/running" -> value(A.getRunningTurn, false)
             "turn/running/changes" -> stream(A.getRunningTurnFlow, false)
-            "pending-steer" -> value(A.getPendingSteer, emptyList())
-            "pending-steer/changes" -> stream(A.getPendingSteerFlow, emptyList())
+            "controls/changes" -> stream(A.observeControls, ControlQueueSnapshot(emptyList()))
             "history/last" -> {
                 val body = BusinessJson.decode(BusinessRequests.HistoryPage.serializer(), checkNotNull(request.body))
                 if (AgentCommitType.SettingsSnapshot !in body.types) return value(A.getLastCommitsIn, emptyList())
@@ -290,10 +291,9 @@ private class CoreTransport : BusinessHttpTransport {
                     throw BusinessTransportUnavailable()
                 }
                 val settings = KodexAgentSettings(
-                    environmentId = "local",
-                    cwd = "/fixture",
+                    cwd = AgentCwd("local", "/fixture"),
                     name = "Settings for nonce $nonce",
-                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("fixture")),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
                 )
                 value(A.getLastCommitsIn, listOf(IndexedAgentCommit(0, settings, Instant.DISTANT_PAST)))
             }
@@ -301,12 +301,12 @@ private class CoreTransport : BusinessHttpTransport {
                 historyReply?.await()
                 value(A.countCommitsIn, 1)
             }
-            "workspace" -> value(A.getWorkspace, AgentWorkspaceSnapshot("local", "/fixture"))
+            "workspace" -> value(A.getWorkspace, AgentCwd("local", "/fixture"))
             "messages" -> raw("", BusinessJsonContentType, 204)
             "/api/environments/terminals/list" -> value(G.listEnvironmentTerminals, emptyList())
             // The auxiliary terminal projection is intentionally not part of this test's stream accounting.
             "/api/environments/terminals/list/changes" -> error(BusinessErrorCode.BUSY)
-            else -> error("Unexpected fixture path")
+            else -> error("Unexpected fixture path: ${request.target}")
         }
     }
 }

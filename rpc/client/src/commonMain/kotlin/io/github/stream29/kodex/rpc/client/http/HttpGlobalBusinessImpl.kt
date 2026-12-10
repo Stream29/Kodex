@@ -125,8 +125,6 @@ private class HttpGlobalBusiness(
         call(G.renameEnvironment, B.RenameEnvironment(environmentId, displayName))
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
         call(G.createEnvironmentConnectCommand, request)
-    override suspend fun getSessionEnvironmentId(rootAgentId: AgentId) =
-        http.unary(G.getSessionEnvironmentId, P.Agent(rootAgentId), Unit)
     override fun getSessionGroupsNonceFlow() = watch(G.getSessionGroupsNonceFlow)
     override fun unifiedSessionCatalogNonce() = watch(G.unifiedSessionCatalogNonce)
     override suspend fun listSessionGroupHeads() = call(G.listSessionGroupHeads)
@@ -139,13 +137,6 @@ private class HttpGlobalBusiness(
     override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String) =
         call(G.listSessionsInGroup, B.SessionGroupQuery(cwd, includeArchived, limit, environmentId))
     override suspend fun isRootAgent(agentId: AgentId) = http.unary(G.isRootAgent, P.Agent(agentId), Unit)
-    override suspend fun createSession(
-        cwd: String,
-        environmentId: String,
-        providerId: String?,
-        acpClientConfigId: String?,
-        acpConfigOverrides: Map<String, String>,
-    ) = call(G.createSession, B.CreateSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides))
     override suspend fun spawnSession(request: SessionSpawnRequest) = call(G.spawnSession, request)
 
     override suspend fun queryAgentSql(sql: String) = call(G.queryAgentSql, B.QuerySql(sql))

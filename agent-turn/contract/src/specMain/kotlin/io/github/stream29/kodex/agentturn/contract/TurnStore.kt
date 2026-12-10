@@ -61,6 +61,53 @@ public interface TurnStore : AutoCloseable {
         control: TurnControl,
     ): String
 
+    /** Admits a pending command or reports a conflicting identity. Check durable results before and after admission. */
+    public suspend fun submitControl(agentId: AgentId, control: TurnControl): ControlAdmission {
+        val admitted = TurnControlJson.decodeFromString(TurnControl.serializer(), enqueueControl(agentId, control))
+        return if (admitted.canonicalIdentity() == control.canonicalIdentity()) {
+            ControlAdmission.Accepted
+        } else {
+            ControlAdmission.PayloadConflict
+        }
+    }
+
+    public fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot> =
+        subscribeControls(agentId).map { queue -> ControlQueueSnapshot(queue.map { it.control }) }
+
+    public suspend fun peekHead(agentId: AgentId): TurnControlEnvelope? = peekControl(agentId)
+
+    /** Checks ownership and reads the head without removing it. Cancelling leases cannot claim new work. */
+    public suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId): TurnControlEnvelope?
+
+    /** Checks ownership and reads only the contiguous Steer prefix. */
+    public suspend fun claimLeadingSteers(agentId: AgentId, leaseId: TurnLeaseId): List<TurnControlEnvelope>
+
+    /** Acknowledges the exact head after durable settlement, including while the owner is cancelling. */
+    public suspend fun ackHead(agentId: AgentId, leaseId: TurnLeaseId, commandId: String): Boolean
+
+    /**
+     * A null [expectedLeaseId] represents an idle observation. A changed lease is never cancelled.
+     * With [StopInputPolicy.CancelQueuedUserInputs], already queued user-only inputs move to the
+     * Stop settlement list. Later input stays in FIFO.
+     */
+    public suspend fun stop(
+        agentId: AgentId,
+        expectedLeaseId: TurnLeaseId?,
+        inputPolicy: StopInputPolicy = StopInputPolicy.Preserve,
+    ): StopResult
+
+    /** Oldest Stop-scoped input awaiting durable settlement, accessible to current and recovery owners. */
+    public suspend fun peekStoppedInput(agentId: AgentId, leaseId: TurnLeaseId): TurnControlEnvelope?
+
+    /** Remove a Stop-scoped input only after checking its durable result or recording cancellation. */
+    public suspend fun ackStoppedInput(agentId: AgentId, leaseId: TurnLeaseId, commandId: String): Boolean
+
+    /** Leaves the lease in place if either queue has work. Enqueue after release publishes its own wakeup. */
+    public suspend fun releaseIfIdle(agentId: AgentId, leaseId: TurnLeaseId): TurnReleaseResult
+
+    /** Releases the exact lease, also when cancelling, and atomically wakes outstanding work. */
+    public suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId): TurnReleaseResult
+
     /**
      * Atomically appends [control] to [agentId]'s control queue ONLY if no active Turn exists
      * (idempotent by [TurnControl.commandId]), arming Watchdog and emitting a wakeup.
@@ -215,11 +262,34 @@ public interface TurnStore : AutoCloseable {
     public suspend fun claimExpiredWatchdog(limit: Int = 64): List<WatchdogEntry>
 
     /**
+     * Atomically wakes an idle Agent with work under this exact Watchdog claim. With no
+     * [recovery], neither queue is changed. An interrupted-inference marker is appended after
+     * existing work, unless Stop settlement or a Resume for the same epoch already covers it.
+     */
+    public suspend fun wakeWatchdogWorkIfClaimed(
+        entry: WatchdogEntry,
+        recovery: TurnControl.Resume? = null,
+    ): Boolean
+
+    /**
      * Atomically removes [entry] from the Watchdog set ONLY if no active Turn exists for
-     * [WatchdogEntry.agentId], the control queue is empty (`LLEN == 0`), AND its current score
-     * still equals [WatchdogEntry.expectedDeadlineMs].
+     * [WatchdogEntry.agentId], both work queues are empty, AND its current score
+     * still equals [WatchdogEntry.expectedDeadlineMs] under the same claim identity.
      */
     public suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean
+
+    /**
+     * For a missing or terminal Agent, atomically discards queued controls and pending Stop
+     * settlements and disarms Watchdog. A live Turn or a changed Watchdog claim leaves state
+     * untouched and returns `false`. Does not publish a wakeup or delete durable receipts.
+     */
+    public suspend fun discardWatchdogWorkIfClaimed(entry: WatchdogEntry): Boolean
+
+    /**
+     * Discards queued work for a terminal Agent without waiting for a Watchdog claim.
+     * Preserves receipts and leaves any active Turn and its work untouched.
+     */
+    public suspend fun discardTerminalWorkIfIdle(agentId: AgentId)
 
     /**
      * Atomically deletes all TurnStore state (lease, controls, watchdog entry) for a deleted Agent

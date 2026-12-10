@@ -17,12 +17,8 @@ public data class ProviderExecutionTarget(
     public val compactionMode: ResponsesCompactionMode,
 )
 
-/** Thrown when an explicit or default LLM provider is unavailable or has its `llm` capability disabled. */
+/** Thrown when the bound LLM provider is unavailable or has its `llm` capability disabled. */
 public class ProviderUnavailableException(
-    public val providerId: String?,
-    message: String = if (providerId != null) {
-        "Provider '$providerId' is unavailable or has LLM disabled."
-    } else {
-        "No LLM provider is configured."
-    },
+    public val providerId: String,
+    message: String = "Provider '$providerId' is unavailable or has LLM disabled.",
 ) : IllegalStateException(message)

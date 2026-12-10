@@ -17,6 +17,13 @@ private class FakeClock(var currentMs: Long = 1_000_000L) {
 val inMemoryTurnStoreTest by testSuite(
     testConfig = TestConfig.testScope(isEnabled = false),
 ) {
+    test("FIFO claims, lease-bound Stop, crash recovery and release") {
+        val clock = FakeClock()
+        InMemoryTurnStore(nowMs = clock::now).use { store ->
+            TurnStoreContractTests.testFifoClaimsAndScopedStop(store) { clock.advance(it) }
+        }
+    }
+
     test("startTurn uniqueness and heartbeatTurn renewal") {
         val clock = FakeClock()
         val store = InMemoryTurnStore(leaseTtlMs = 5_000L, claimTtlMs = 10_000L, nowMs = clock::now)
@@ -87,6 +94,13 @@ val inMemoryTurnStoreTest by testSuite(
             TurnStoreContractTests.testWatchdogClaimAndConditionalRemove(store) { delta -> clock.advance(delta) }
         } finally {
             store.close()
+        }
+    }
+
+    test("terminal watchdog cleanup discards both work queues only under the current idle claim") {
+        val clock = FakeClock()
+        InMemoryTurnStore(leaseTtlMs = 5_000L, claimTtlMs = 10_000L, nowMs = clock::now).use { store ->
+            TurnStoreContractTests.testWatchdogDiscardFencesStaleClaims(store) { clock.advance(it) }
         }
     }
 

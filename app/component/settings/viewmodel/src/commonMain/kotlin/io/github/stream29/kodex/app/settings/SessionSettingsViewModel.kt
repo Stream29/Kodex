@@ -1,8 +1,11 @@
 package io.github.stream29.kodex.app.settings
 
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameDependencies
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
@@ -92,13 +95,9 @@ private class SessionSettingsViewModelImpl(
             val llmCatalogs = catalogs.filter { ProviderCapability.Llm in it.provider.capabilities }
             val acpClients = dependencies.acpClients?.value.orEmpty()
             val environments = dependencies.environments?.value.orEmpty()
-            when (val runner = snapshot.settings.runner) {
-                is AgentRunnerSettings.Responses -> {
-                    val selectedEntry = if (runner.providerId != null) {
-                        llmCatalogs.firstOrNull { it.provider.id == runner.providerId }
-                    } else {
-                        llmCatalogs.firstOrNull()
-                    }
+            when (val runner = snapshot.settings.runner.providerConfig) {
+                is AgentProviderConfig.Responses -> {
+                    val selectedEntry = llmCatalogs.firstOrNull { it.provider.id == runner.providerId }
                     val modelOptions = (selectedEntry?.models.orEmpty().map { it.slug } + runner.model).distinct()
                     SessionSettingsState.Available(
                         snapshot = snapshot,
@@ -110,7 +109,7 @@ private class SessionSettingsViewModelImpl(
                         reconfigureError = reconfigureError.value,
                     )
                 }
-                is AgentRunnerSettings.Acp -> {
+                is AgentProviderConfig.Acp -> {
                     val client = acpClients.firstOrNull { it.id == runner.clientConfigId }
                     val configOptions = snapshot.liveAcpConfigOptions.ifEmpty {
                         client?.cachedConfigOptions.orEmpty()
@@ -140,16 +139,11 @@ private class SessionSettingsViewModelImpl(
 
     override fun updateProvider(expectedRevision: Long, providerId: String?) {
         val snapshot = currentWritable(expectedRevision) ?: return
-        val runner = snapshot.settings.runner as? AgentRunnerSettings.Responses ?: return
-        val normalized = providerId?.trim()?.takeIf(String::isNotEmpty)
-        val targetModels = if (normalized != null) {
-            dependencies.providerCatalogs.value
-                .firstOrNull { it.provider.id == normalized && ProviderCapability.Llm in it.provider.capabilities }
-                ?.models
-                .orEmpty()
-        } else {
-            emptyList()
-        }
+        val runner = snapshot.settings.runner.providerConfig as? AgentProviderConfig.Responses ?: return
+        val normalized = providerId?.trim()?.takeIf(String::isNotEmpty) ?: return
+        val targetModels = dependencies.providerCatalogs.value
+            .firstOrNull { it.provider.id == normalized && ProviderCapability.Llm in it.provider.capabilities }
+            ?.models.orEmpty()
         val nextModel = if (targetModels.isNotEmpty() && targetModels.none { it.slug == runner.model }) {
             targetModels.first().slug
         } else {
@@ -158,36 +152,34 @@ private class SessionSettingsViewModelImpl(
         val nextRunner = runner.copy(
             providerId = normalized,
             model = nextModel,
-            turnState = null,
-            previousResponseId = null,
         )
-        enqueueReconfigure(snapshot, snapshot.settings.environmentId, snapshot.settings.cwd, nextRunner)
+        enqueueReconfigure(snapshot, snapshot.settings.cwd.environmentId, snapshot.settings.cwd.path, nextRunner)
     }
 
     override fun updateModel(expectedRevision: Long, model: OpenAiModelId) {
         val snapshot = currentWritable(expectedRevision) ?: return
-        val runner = snapshot.settings.runner as? AgentRunnerSettings.Responses ?: return
-        enqueueReconfigure(snapshot, snapshot.settings.environmentId, snapshot.settings.cwd, runner.copy(model = model))
+        val runner = snapshot.settings.runner.providerConfig as? AgentProviderConfig.Responses ?: return
+        enqueueReconfigure(snapshot, snapshot.settings.cwd.environmentId, snapshot.settings.cwd.path, runner.copy(model = model))
     }
 
     override fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort) {
         val snapshot = currentWritable(expectedRevision) ?: return
-        val runner = snapshot.settings.runner as? AgentRunnerSettings.Responses ?: return
+        val runner = snapshot.settings.runner.providerConfig as? AgentProviderConfig.Responses ?: return
         enqueueReconfigure(
             snapshot,
-            snapshot.settings.environmentId,
-            snapshot.settings.cwd,
-            runner.copy(reasoning = runner.reasoning.copy(effort = reasoningEffort)),
+            snapshot.settings.cwd.environmentId,
+            snapshot.settings.cwd.path,
+            runner.copy(reasoningEffort = reasoningEffort),
         )
     }
 
     override fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier) {
         val snapshot = currentWritable(expectedRevision) ?: return
-        val runner = snapshot.settings.runner as? AgentRunnerSettings.Responses ?: return
+        val runner = snapshot.settings.runner.providerConfig as? AgentProviderConfig.Responses ?: return
         enqueueReconfigure(
             snapshot,
-            snapshot.settings.environmentId,
-            snapshot.settings.cwd,
+            snapshot.settings.cwd.environmentId,
+            snapshot.settings.cwd.path,
             runner.copy(serviceTier = serviceTier),
         )
     }
@@ -206,28 +198,27 @@ private class SessionSettingsViewModelImpl(
         if (trimmedId.isEmpty()) return
         val snapshot = currentWritable(expectedRevision) ?: return
         val client = dependencies.acpClients?.value?.firstOrNull { it.id == trimmedId }
-        val targetEnvId = client?.environmentId?.takeIf(String::isNotBlank) ?: snapshot.settings.environmentId
-        val currentAcp = snapshot.settings.runner as? AgentRunnerSettings.Acp
+        val targetEnvId = client?.environmentId?.takeIf(String::isNotBlank) ?: snapshot.settings.cwd.environmentId
+        val currentAcp = snapshot.settings.runner.providerConfig as? AgentProviderConfig.Acp
         val overrides = if (currentAcp != null && currentAcp.clientConfigId == trimmedId) {
             currentAcp.configOverrides
         } else {
             client?.defaults.orEmpty()
         }
-        val nextRunner = AgentRunnerSettings.Acp(
+        val nextRunner = AgentProviderConfig.Acp(
             clientConfigId = trimmedId,
             configOverrides = overrides,
-            externalSessionId = null,
         )
-        enqueueReconfigure(snapshot, targetEnvId, snapshot.settings.cwd, nextRunner)
+        enqueueReconfigure(snapshot, targetEnvId, snapshot.settings.cwd.path.takeIf { targetEnvId == snapshot.settings.cwd.environmentId } ?: "~", nextRunner)
     }
 
     override fun updateAcpConfigOption(expectedRevision: Long, optionId: String, value: String) {
         val trimmedOption = optionId.trim()
         if (trimmedOption.isEmpty()) return
         val snapshot = currentWritable(expectedRevision) ?: return
-        val currentAcp = snapshot.settings.runner as? AgentRunnerSettings.Acp ?: return
+        val currentAcp = snapshot.settings.runner.providerConfig as? AgentProviderConfig.Acp ?: return
         val nextRunner = currentAcp.copy(configOverrides = currentAcp.configOverrides + (trimmedOption to value))
-        enqueueReconfigure(snapshot, snapshot.settings.environmentId, snapshot.settings.cwd, nextRunner)
+        enqueueReconfigure(snapshot, snapshot.settings.cwd.environmentId, snapshot.settings.cwd.path, nextRunner)
     }
 
     override fun switchRunnerToResponses(
@@ -239,8 +230,13 @@ private class SessionSettingsViewModelImpl(
         val trimmedEnv = environmentId.trim()
         if (trimmedEnv.isEmpty()) return
         val snapshot = currentWritable(expectedRevision) ?: return
-        val nextRunner = buildDefaultResponsesRunner(providerId, model)
-        enqueueReconfigure(snapshot, trimmedEnv, snapshot.settings.cwd, nextRunner)
+        val current = snapshot.settings.runner.providerConfig as? AgentProviderConfig.Responses
+        val nextRunner = if (providerId == null && current != null) {
+            current.copy(model = model ?: current.model)
+        } else {
+            buildDefaultResponsesRunner(providerId, model) ?: return
+        }
+        enqueueReconfigure(snapshot, trimmedEnv, snapshot.settings.cwd.path.takeIf { trimmedEnv == snapshot.settings.cwd.environmentId } ?: "~", nextRunner)
     }
 
     override fun switchRunnerToAcp(expectedRevision: Long, clientConfigId: String) {
@@ -249,15 +245,11 @@ private class SessionSettingsViewModelImpl(
 
     override fun reconfigureExecution(
         expectedRevision: Long,
-        targetEnvironmentId: String,
-        targetCwd: String,
-        targetRunner: AgentRunnerSettings,
+        targetCwd: AgentCwd,
+        targetProviderConfig: AgentProviderConfig,
     ) {
-        val trimmedEnv = targetEnvironmentId.trim()
-        val trimmedCwd = targetCwd.trim()
-        if (trimmedEnv.isEmpty() || trimmedCwd.isEmpty()) return
         val snapshot = currentWritable(expectedRevision) ?: return
-        enqueueReconfigure(snapshot, trimmedEnv, trimmedCwd, targetRunner)
+        enqueueReconfigure(snapshot, targetCwd.environmentId, targetCwd.path, targetProviderConfig)
     }
 
     private fun updateSettings(
@@ -266,7 +258,7 @@ private class SessionSettingsViewModelImpl(
     ) {
         val snapshot = currentWritable(revision) ?: return
         val updated = snapshot.settings.transform()
-        commands.trySend(Command(snapshot.settings.cwd) {
+        commands.trySend(Command(snapshot.settings.cwd.path) {
             source.tryUpdateSettings(revision, updated)
         })
     }
@@ -275,15 +267,14 @@ private class SessionSettingsViewModelImpl(
         snapshot: SessionSettingsSnapshot,
         targetEnvironmentId: String,
         targetCwd: String,
-        targetRunner: AgentRunnerSettings,
+        targetRunner: AgentProviderConfig,
     ) {
         reconfigureError.value = null
         val request = ReconfigureAgentExecutionRequest(
-            targetEnvironmentId = targetEnvironmentId,
-            targetCwd = targetCwd,
-            targetRunner = targetRunner,
+            targetCwd = AgentCwd(targetEnvironmentId, targetCwd),
+            targetProviderConfig = targetRunner,
         )
-        commands.trySend(Command(snapshot.settings.cwd) {
+        commands.trySend(Command(snapshot.settings.cwd.path) {
             when (val result = source.tryReconfigureExecution(snapshot.revision, request)) {
                 is ReconfigureAgentExecutionResult.Updated -> {
                     if (active) reconfigureError.value = null
@@ -300,25 +291,27 @@ private class SessionSettingsViewModelImpl(
     private fun buildDefaultResponsesRunner(
         requestedProviderId: String?,
         requestedModel: OpenAiModelId?,
-    ): AgentRunnerSettings.Responses {
-        val defaults = dependencies.defaultNewSessionSettings?.value
+    ): AgentProviderConfig.Responses? {
+        val defaults = dependencies.defaultNewSessionSettings?.value?.providerConfig as? AgentProviderSelection.Responses
         val llmCatalogs = dependencies.providerCatalogs.value
             .filter { ProviderCapability.Llm in it.provider.capabilities }
         val resolvedProviderId = requestedProviderId?.trim()?.takeIf(String::isNotEmpty)
             ?: defaults?.providerId
             ?: llmCatalogs.firstOrNull()?.provider?.id
-        val providerModels = resolvedProviderId?.let { id ->
-            llmCatalogs.firstOrNull { it.provider.id == id }?.models
-        }.orEmpty()
+        if (resolvedProviderId == null) {
+            reconfigureError.value = "No Responses provider is configured."
+            return null
+        }
+        val providerModels = llmCatalogs.firstOrNull { it.provider.id == resolvedProviderId }?.models.orEmpty()
         val resolvedModel = requestedModel
             ?: defaults?.model?.takeIf { providerModels.isEmpty() || providerModels.any { m -> m.slug == it } }
             ?: providerModels.firstOrNull()?.slug
             ?: defaults?.model
-            ?: OpenAiModelId("gpt-5.6-sol")
-        return AgentRunnerSettings.Responses(
+            ?: (KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses).model
+        return AgentProviderConfig.Responses(
             providerId = resolvedProviderId,
             model = resolvedModel,
-            reasoning = Reasoning(effort = defaults?.reasoningEffort ?: ReasoningEffort.Medium),
+            reasoningEffort = defaults?.reasoningEffort ?: ReasoningEffort.Medium,
             serviceTier = defaults?.serviceTier ?: ServiceTier.Default,
         )
     }
@@ -328,12 +321,12 @@ private class SessionSettingsViewModelImpl(
         val settings = snapshot.settings
         val targetFactory = dependencies.createTargetDirectoryPicker
         if (targetFactory != null) {
-            val initialTarget = when (val runner = settings.runner) {
-                is AgentRunnerSettings.Responses -> WorkspaceTarget.BuiltIn(settings.environmentId)
-                is AgentRunnerSettings.Acp -> WorkspaceTarget.AcpClient(runner.clientConfigId, settings.environmentId)
+            val initialTarget = when (val runner = settings.runner.providerConfig) {
+                is AgentProviderConfig.Responses -> WorkspaceTarget.BuiltIn(settings.cwd.environmentId)
+                is AgentProviderConfig.Acp -> WorkspaceTarget.AcpClient(runner.clientConfigId, settings.cwd.environmentId)
             }
             lateinit var handle: SessionWorkingDirectoryPicker
-            val targetVm = targetFactory(initialTarget, settings.cwd) { target, directory ->
+            val targetVm = targetFactory(initialTarget, settings.cwd.path) { target, directory ->
                 selectTargetDirectory(handle, target, directory)
             } ?: return
             handle = SessionWorkingDirectoryPicker(expectedRevision, targetVm)
@@ -341,7 +334,7 @@ private class SessionSettingsViewModelImpl(
             mutableDirectoryPicker.value = handle
             return
         }
-        val browser = dependencies.createDirectoryPicker(settings.environmentId, settings.cwd) ?: return
+        val browser = dependencies.createDirectoryPicker(settings.cwd.environmentId, settings.cwd.path) ?: return
         lateinit var handle: SessionWorkingDirectoryPicker
         handle = SessionWorkingDirectoryPicker(
             expectedRevision,
@@ -361,27 +354,25 @@ private class SessionSettingsViewModelImpl(
         if (!dismissWorkingDirectoryPicker(expected)) return
         val snapshot = currentWritable(expected.expectedRevision) ?: return
         val nextRunner = when (target) {
-            is WorkspaceTarget.BuiltIn -> when (val current = snapshot.settings.runner) {
-                is AgentRunnerSettings.Responses -> current
-                is AgentRunnerSettings.Acp -> buildDefaultResponsesRunner(null, null)
+            is WorkspaceTarget.BuiltIn -> when (val current = snapshot.settings.runner.providerConfig) {
+                is AgentProviderConfig.Responses -> current
+                is AgentProviderConfig.Acp -> buildDefaultResponsesRunner(null, null) ?: return
             }
-            is WorkspaceTarget.AcpClient -> when (val current = snapshot.settings.runner) {
-                is AgentRunnerSettings.Acp -> if (current.clientConfigId == target.clientConfigId) {
-                    current.copy(externalSessionId = null)
+            is WorkspaceTarget.AcpClient -> when (val current = snapshot.settings.runner.providerConfig) {
+                is AgentProviderConfig.Acp -> if (current.clientConfigId == target.clientConfigId) {
+                    current
                 } else {
                     val client = dependencies.acpClients?.value?.firstOrNull { it.id == target.clientConfigId }
-                    AgentRunnerSettings.Acp(
+                    AgentProviderConfig.Acp(
                         clientConfigId = target.clientConfigId,
                         configOverrides = client?.defaults.orEmpty(),
-                        externalSessionId = null,
                     )
                 }
-                is AgentRunnerSettings.Responses -> {
+                is AgentProviderConfig.Responses -> {
                     val client = dependencies.acpClients?.value?.firstOrNull { it.id == target.clientConfigId }
-                    AgentRunnerSettings.Acp(
+                    AgentProviderConfig.Acp(
                         clientConfigId = target.clientConfigId,
                         configOverrides = client?.defaults.orEmpty(),
-                        externalSessionId = null,
                     )
                 }
             }
@@ -392,11 +383,11 @@ private class SessionSettingsViewModelImpl(
     private fun selectWorkingDirectory(expected: SessionWorkingDirectoryPicker, workingDirectory: String): Boolean {
         if (!dismissWorkingDirectoryPicker(expected)) return false
         val snapshot = currentWritable(expected.expectedRevision) ?: return true
-        val nextRunner = when (val runner = snapshot.settings.runner) {
-            is AgentRunnerSettings.Acp -> runner.copy(externalSessionId = null)
-            is AgentRunnerSettings.Responses -> runner
+        val nextRunner = when (val runner = snapshot.settings.runner.providerConfig) {
+            is AgentProviderConfig.Acp -> runner
+            is AgentProviderConfig.Responses -> runner
         }
-        enqueueReconfigure(snapshot, snapshot.settings.environmentId, workingDirectory, nextRunner)
+        enqueueReconfigure(snapshot, snapshot.settings.cwd.environmentId, workingDirectory, nextRunner)
         return true
     }
 
@@ -431,7 +422,7 @@ private class SessionSettingsViewModelImpl(
         val normalized = sessionName.trim()
         val snapshot = currentExpected(expectedRevision) ?: return
         if (normalized.isEmpty() || !snapshot.canRenameSession) return
-        commands.trySend(Command(snapshot.settings.cwd) {
+        commands.trySend(Command(snapshot.settings.cwd.path) {
             source.tryRenameSession(expectedRevision, normalized)
         })
     }
@@ -462,7 +453,6 @@ private fun ReconfigureAgentExecutionResult.Rejected.formatMessage(): String =
         ReconfigureAgentExecutionRejection.BaselineMismatch -> "Session changed concurrently. Please retry."
         ReconfigureAgentExecutionRejection.AgentBusy -> "Cannot reconfigure while a turn is running."
         ReconfigureAgentExecutionRejection.PendingAskUnanswered -> "Answer pending questions before reconfiguring."
-        ReconfigureAgentExecutionRejection.ChildEnvironmentChangeForbidden -> "Subagent environment cannot be changed."
         ReconfigureAgentExecutionRejection.InvalidPath -> "Invalid working directory path."
         ReconfigureAgentExecutionRejection.NotDirectory -> "Selected path is not a directory."
         ReconfigureAgentExecutionRejection.DirectoryUnavailable -> "Selected directory is unavailable."

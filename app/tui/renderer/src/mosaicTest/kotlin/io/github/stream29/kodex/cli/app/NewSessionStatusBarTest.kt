@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.cli.runtimeconfiguration.*
 
@@ -64,11 +66,11 @@ private fun configurationState(
     },
 )
 
-private fun configurationViewModel(settings: KodexAgentSettings): RuntimeConfigurationViewModel =
+private fun configurationViewModel(settings: io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings): RuntimeConfigurationViewModel =
     object : RuntimeConfigurationViewModel {
-        private val responses = settings.runner as AgentRunnerSettings.Responses
+        private val responses = settings.providerConfig as io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection.Responses
         override val state = MutableStateFlow(configurationState(RuntimeConfiguration(
-            responses.model, responses.reasoning.effort, responses.serviceTier, settings.requestUserInputMode, responses.providerId,
+            responses.model, responses.reasoningEffort, responses.serviceTier, settings.requestUserInputMode, responses.providerId,
         )))
         override val controls = MutableStateFlow(projectRuntimeMenuControls(state.value))
         override suspend fun select(selection: RuntimeMenuSelection) = RuntimeConfigurationResult.Applied
@@ -436,12 +438,12 @@ val newSessionStatusBarTest by testSuite {
     }
 }
 
-private fun testSettings(workingDirectory: Path): KodexAgentSettings = KodexAgentSettings(
-    environmentId = "",
-    cwd = workingDirectory.toString(),
-    runner = AgentRunnerSettings.Responses(
+private fun testSettings(workingDirectory: Path) = io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
+    cwd = AgentCwd("fixture", workingDirectory.toString()),
+    providerConfig = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection.Responses(
+        providerId = "test-provider",
         model = OpenAiModelId("test-model"),
-        reasoning = Reasoning(effort = ReasoningEffort.High),
+        reasoningEffort = ReasoningEffort.High,
     ),
 )
 

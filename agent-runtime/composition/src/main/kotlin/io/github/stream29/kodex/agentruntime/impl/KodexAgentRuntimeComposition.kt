@@ -1,12 +1,15 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+
 import kotlin.uuid.Uuid
 import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
 import kotlinx.coroutines.ensureActive
 import io.github.oshai.kotlinlogging.KLogger
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.agentruntime.contract.AcpTurnDriver
+import io.github.stream29.kodex.agentruntime.contract.AgentResponseRetryLimitExceededException
+import io.github.stream29.kodex.agentruntime.contract.AgentLlmProviderRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
@@ -15,17 +18,33 @@ import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResu
 import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstate.contract.ProviderTurn
+import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.ReconfigureExecutionResult
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
+import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.canAppendUserMessage
 import io.github.stream29.kodex.agentstate.contract.clearPending
+import io.github.stream29.kodex.agentstate.contract.canCompact
+import io.github.stream29.kodex.agentstate.contract.canRequestResponseApi
+import io.github.stream29.kodex.agentstate.contract.installControlOwner
+import io.github.stream29.kodex.agentstate.contract.isStableState
+import io.github.stream29.kodex.agentstate.contract.requireControlCommandStorage
+import io.github.stream29.kodex.agentstate.contract.submitControl
+import io.github.stream29.kodex.agentstate.contract.withTerminalControl
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -40,19 +59,36 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.StorageOwnerFence
+import io.github.stream29.kodex.agentstorage.contract.StorageOwnerMismatchException
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.withOwnerFence
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
+import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnControlEnvelope
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnHasPendingControlsException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnReleaseResult
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ControlRejection
+import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
+import io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation
+import io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver
+import io.github.stream29.kodex.agentstate.impl.observeTurnWork
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
+import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
+import io.github.stream29.kodex.openai.OpenAiFailureTermination
+import io.github.stream29.kodex.openai.contextWindowTokenStatus
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
 import io.github.stream29.kodex.tool.contract.Tool
@@ -72,6 +108,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -80,6 +117,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -103,11 +141,13 @@ import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
-import kotlin.time.Clock
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
-internal interface ResumableAgentLayer : KodexAgentState {
-    suspend fun resume()
-}
+private data class SamplingBoundary(val continuation: Boolean, val hasSteer: Boolean)
+private const val MAX_CONSECUTIVE_NO_PROGRESS_CONTINUATIONS = 8
+private val SemanticProgressCommitTypes =
+    AgentCommitType.All - AgentCommitType.LlmRequestMetaTypes - AgentCommitType.SettingsTypes
 
 /**
  * Builds the Agent runtime with tools supplied by the execution environment bridge.
@@ -120,34 +160,28 @@ public fun KodexAgentState.buildMasterAgentRuntime(
     dependencies: KodexAgentDependencies,
     admitTurn: suspend (() -> Unit) -> Unit = { claim -> claim() },
     turnStore: TurnStore = this.turnStore,
-    environmentId: String,
     recoverInterruptedTurns: Boolean = false,
     awaitLifecycleObserver: AwaitLifecycleObserver? = coroutineContext[AwaitLifecycleObserverContext]?.observer,
+    responsesProvider: AgentLlmProvider? = null,
 ): AgentRuntime {
     val sessionLogger = RuntimeLogger.session(storage.agentId?.value)
     return try {
         val logger = sessionLogger.agent()
         val runtime = try {
             val invocationId = Uuid.random().toString()
-            val fixedTools = fixedTools(dependencies, invocationId, environmentId)
-            val acpTurnDriver = dependencies.acpDriverFactory?.invoke(this, dependencies)
-            val delegate = fixedTools.tools.closeOnFailure {
-                compactionRuntime(
-                    modelCatalog = dependencies.modelCatalog,
-                    modelResolver = dependencies.modelResolver,
-                    logger = logger,
-                )
-                    .toolRuntime(
-                        tools = fixedTools.tools,
-                        logger = logger,
-                    )
-                    .also {
-                        coroutineContext.job.invokeOnCompletion {
-                            runCatching { acpTurnDriver?.close() }
-                            fixedTools.tools.closeAll(logger)
-                        }
-                    }
+            val fixedTools = fixedTools(dependencies, invocationId)
+            fixedTools.tools.closeOnFailure {
+                composeRuntime(
+                    dependencies, fixedTools, logger, invocationId, admitTurn, turnStore,
+                    recoverInterruptedTurns, awaitLifecycleObserver, responsesProvider,
+                ).also {
+                    coroutineContext.job.invokeOnCompletion { fixedTools.tools.closeAll(logger) }
+                }
             }
+        } catch (failure: Throwable) {
+            logger.error(failure) { "Agent runtime failed to open." }
+            throw failure
+        }.also {
             logger.info { "Agent runtime opened." }
             coroutineContext.job.invokeOnCompletion { failure ->
                 logger.logClosed(
@@ -156,21 +190,6 @@ public fun KodexAgentState.buildMasterAgentRuntime(
                     failedMessage = "Agent runtime closed after a failure.",
                 )
             }
-            AgentRuntimeImpl(
-                delegate = delegate,
-                unifiedExecToolClient = fixedTools.unifiedExecToolClient,
-                acpTurnDriver = acpTurnDriver,
-                logger = logger,
-                clock = dependencies.clock,
-                invocationId = invocationId,
-                admitTurn = admitTurn,
-                turnStore = turnStore,
-                recoverInterruptedTurns = recoverInterruptedTurns,
-                awaitLifecycleObserver = awaitLifecycleObserver,
-            ).also { it.observeParkedLifecycleAwaits() }
-        } catch (failure: Throwable) {
-            logger.error(failure) { "Agent runtime failed to open." }
-            throw failure
         }
         sessionLogger.info { "Session opened." }
         coroutineContext.job.invokeOnCompletion { failure ->
@@ -187,46 +206,146 @@ public fun KodexAgentState.buildMasterAgentRuntime(
     }
 }
 
+internal fun KodexAgentState.composeRuntime(
+    dependencies: KodexAgentDependencies,
+    fixedTools: KodexAgentFixedTools,
+    logger: KLogger,
+    invocationId: String,
+    admitTurn: suspend (() -> Unit) -> Unit = { it() },
+    turnStore: TurnStore = this.turnStore,
+    recoverInterruptedTurns: Boolean = false,
+    awaitLifecycleObserver: AwaitLifecycleObserver? = null,
+    responsesProvider: AgentLlmProvider? = null,
+): AgentRuntime = AgentRuntimeImpl(
+    delegate = this,
+    unifiedExecToolClient = fixedTools.unifiedExecToolClient,
+    tools = fixedTools.tools,
+    providers = ResidentLlmProviders(this, dependencies, responsesProvider ?: (this as? AgentLlmProvider)
+        ?: LegacyResponsesProvider(this), logger),
+    dependencies = dependencies,
+    logger = logger,
+    invocationId = invocationId,
+    admitTurn = admitTurn,
+    turnStore = turnStore,
+    recoverInterruptedTurns = recoverInterruptedTurns,
+    awaitLifecycleObserver = awaitLifecycleObserver,
+).also {
+    it.observeProviderLifecycle()
+    it.observeParkedLifecycleAwaits()
+}
+
 private const val TURN_HEARTBEAT_INTERVAL_MS: Long = 1_000L
 
 private interface ActiveTurnLease {
     val turnId: String
-    val controlMirror: StateFlow<List<TurnControlEnvelope>>
+    val owner: StorageOwnerFence
+    val host: RuntimeProviderHost
+    var executing: TurnControl?
+    var ranTurn: Boolean
+    var parked: Boolean
     suspend fun tryFinishIfIdle(): Boolean
-    suspend fun finishAndWake()
+}
+
+private class OwnedRuntimeTurn(val runtime: AgentRuntime, val lease: ActiveTurnLease) :
+    AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<OwnedRuntimeTurn>
 }
 
 @OptIn(ExperimentalAtomicApi::class, ExperimentalCoroutinesApi::class, kotlin.uuid.ExperimentalUuidApi::class)
 private class AgentRuntimeImpl(
-    private val delegate: ResumableAgentLayer,
+    private val delegate: KodexAgentState,
     override val unifiedExecToolClient: UnifiedExecClient,
-    private val acpTurnDriver: AcpTurnDriver?,
+    tools: List<Tool>,
+    private val providers: ResidentLlmProviders,
+    private val dependencies: KodexAgentDependencies,
     private val logger: KLogger,
-    private val clock: Clock,
     override val invocationId: String,
     private val admitTurn: suspend (() -> Unit) -> Unit,
     override val turnStore: TurnStore,
     private val recoverInterruptedTurns: Boolean,
     private val awaitLifecycleObserver: AwaitLifecycleObserver?,
 ) : AgentRuntime, KodexAgentState by delegate {
-    private val emptyAcpOptions = MutableStateFlow<List<AcpConfigOption>>(emptyList())
-    override val acpConfigOptions: StateFlow<List<AcpConfigOption>> =
-        acpTurnDriver?.liveConfigOptions ?: emptyAcpOptions.asStateFlow()
+    private val clock = dependencies.clock
+    private val toolRuntime = KodexToolRuntime(delegate, tools, logger, ::completeToolCall)
+    private val mutableAcpOptions = MutableStateFlow<List<AcpConfigOption>>(emptyList())
+    override val acpConfigOptions: StateFlow<List<AcpConfigOption>> = mutableAcpOptions.asStateFlow()
+    override val llmProviders: AgentLlmProviderRegistry get() = providers
 
-    override suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption> {
-        val driver = checkNotNull(acpTurnDriver) { "ACP turn driver is not configured for this runtime." }
-        return driver.setConfigOption(delegate, configId, value)
+    fun observeProviderLifecycle() {
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                coroutineScope {
+                    launch {
+                        latestIndex.collect {
+                            try {
+                                providers.current()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                logger.warn(failure) { "Could not resolve current provider for configuration observation." }
+                            }
+                        }
+                    }
+                    providers.currentProvider.flatMapLatest { provider ->
+                        provider?.observeConfigOptions()?.catch { failure ->
+                            logger.warn(failure) { "Unable to observe provider configuration options." }
+                            emit(emptyList())
+                        } ?: flowOf(emptyList())
+                    }.collect { mutableAcpOptions.value = it }
+                }
+            } finally {
+                mutableAcpOptions.value = emptyList()
+                providers.close()
+            }
+        }
     }
 
-    override suspend fun produceAcpHandoffSummary(snapshotIndex: Int): String? =
-        acpTurnDriver?.produceHandoffSummary(delegate, snapshotIndex)
+    override suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption> =
+        inOwnedTurn { lease -> requireCurrentProvider().setConfigOption(lease.host, configId, value) }
 
-    override suspend fun closeAcpBridge() {
-        acpTurnDriver?.closeBridge()
+    override suspend fun closeAcpBridge() = providers.closeAcp()
+
+    override suspend fun onEnvironmentDisconnected(environmentId: String, generation: Long) =
+        providers.onEnvironmentDisconnected(environmentId, generation)
+
+    override suspend fun switchLlm(request: SwitchLlmRequest): SwitchLlmResult = inOwnedTurn { lease ->
+        switchAtSafepoint(lease, request) {
+            providers.resolve(request.cwd, request.providerConfig)?.switchCodec
+        }
     }
 
-    override suspend fun onEnvironmentDisconnected(environmentId: String, generation: Long) {
-        acpTurnDriver?.onEnvironmentDisconnected(environmentId, generation)
+    override suspend fun switchLlm(request: SwitchLlmRequest, targetCodec: SwitchCodec): SwitchLlmResult =
+        inOwnedTurn { lease -> switchAtSafepoint(lease, request) { targetCodec } }
+
+    private suspend fun switchAtSafepoint(
+        lease: ActiveTurnLease,
+        request: SwitchLlmRequest,
+        resolveCodec: suspend () -> SwitchCodec?,
+    ): SwitchLlmResult {
+        val current = state.value
+        if (current is KodexAgentStateValue.ToolPending) return SwitchLlmResult.Rejected(SwitchLlmRejection.PendingTools)
+        if (!current.isStableState) return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
+        lease.host.requireActiveTurn()
+        try {
+            val codec = resolveCodec() ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable)
+            return delegate.switchLlm(request, codec)
+        } finally {
+            retireInactiveProviders()
+        }
+    }
+
+    private suspend fun retireInactiveProviders() {
+        try {
+            providers.retireInactive()
+        } catch (failure: Exception) {
+            // A projection/cleanup failure must not replace a durable switch result or its error.
+            logger.warn(failure) { "Could not reconcile resident providers after configuration change." }
+        }
+    }
+
+    private suspend fun <T> inOwnedTurn(block: suspend (ActiveTurnLease) -> T): T {
+        val current = currentCoroutineContext()[OwnedRuntimeTurn]
+        return if (current?.runtime === this) block(current.lease) else withRunningTurn(block = block)
     }
 
     override suspend fun reconfigureExecution(
@@ -238,21 +357,38 @@ private class AgentRuntimeImpl(
         checkpoint: CompactionCheckpoint?,
     ): ReconfigureExecutionResult = withRunningTurn { _ ->
         try {
-            val result = delegate.reconfigureExecution(
-                expectNonce = expectNonce,
-                targetEnvironmentId = targetEnvironmentId,
-                targetCwd = targetCwd,
-                targetRunner = targetRunner,
-                advanceWindow = advanceWindow,
-                checkpoint = checkpoint,
-            )
-            if (result.matched) {
-                acpTurnDriver?.closeBridge()
-            }
-            result
+            applyExecutionConfiguration(AgentCwd(targetEnvironmentId, targetCwd), targetRunner, advanceWindow, checkpoint, expectNonce)
         } finally {
             needsSubmittedSteerDrain.store(false)
         }
+    }
+    private val configurationExecutor = AtomicReference<(suspend (TurnControl.ReconfigureExecution) -> ControlResult)?>(null)
+
+    override fun configureControlExecutor(executor: suspend (TurnControl.ReconfigureExecution) -> ControlResult) {
+        configurationExecutor.store(executor)
+    }
+
+    override suspend fun applyExecutionConfiguration(
+        targetCwd: AgentCwd,
+        targetRunner: AgentRunnerSettings,
+        advanceWindow: Boolean,
+        checkpoint: CompactionCheckpoint?,
+    ): ReconfigureExecutionResult = applyExecutionConfiguration(
+        targetCwd, targetRunner, advanceWindow, checkpoint, storage.currentFrontier().epoch,
+    )
+
+    private suspend fun applyExecutionConfiguration(
+        targetCwd: AgentCwd,
+        targetRunner: AgentRunnerSettings,
+        advanceWindow: Boolean,
+        checkpoint: CompactionCheckpoint?,
+        expectNonce: Long?,
+    ): ReconfigureExecutionResult {
+        val result = delegate.reconfigureExecution(
+            expectNonce, targetCwd.environmentId, targetCwd.path, targetRunner, advanceWindow, checkpoint,
+        )
+        if (result.matched) retireInactiveProviders()
+        return result
     }
     private val turnAgentId: AgentId = delegate.agentId ?: AgentId(0)
     private val runningTurnSlot: MutableStateFlow<Job?> = MutableStateFlow(null)
@@ -285,14 +421,17 @@ private class AgentRuntimeImpl(
     override fun subscribePendingSteer(): Flow<List<AgentCommit.Steerable>> =
         turnStore.subscribePendingSteers(turnAgentId)
 
-    override suspend fun resume(): Unit = runAdmittedTurn()
+    override suspend fun resume(): Unit = runAdmittedTurn(continuationRequested = true)
 
-    override suspend fun resume(onAccepted: () -> Unit): Unit = runAdmittedTurn(onAccepted = onAccepted)
+    override suspend fun drainControls(): Unit = runAdmittedTurn()
+
+    override suspend fun resume(onAccepted: () -> Unit): Unit =
+        runAdmittedTurn(onAccepted = onAccepted, continuationRequested = true)
 
     override suspend fun resumeWithFailureObservation(
         onAccepted: (() -> Unit)?,
         onFailureReported: () -> Unit,
-    ): Unit = runAdmittedTurn(onAccepted = onAccepted, onFailureReported = onFailureReported)
+    ): Unit = runAdmittedTurn(onAccepted = onAccepted, onFailureReported = onFailureReported, continuationRequested = true)
 
     override fun requestAwaitDeadlineCheck(expected: PendingAwaitDeadline): Job =
         launchAwaitCheck(AwaitWake.Deadline(expected))
@@ -409,22 +548,17 @@ private class AgentRuntimeImpl(
         wake: AwaitWake? = null,
         onAccepted: (() -> Unit)? = null,
         onFailureReported: (() -> Unit)? = null,
+        continuationRequested: Boolean = false,
     ) {
         var completedNormally = false
         var started = false
         withRunningTurn(
-            onStopped = {
+            observeExecution = true,
+            continuationWithoutCommand = continuationRequested || wake != null,
+            onStopped = { explicitStop ->
                 if (started) {
                     delegate.clearPending()
-                    if (currentRunnerOrNull() is AgentRunnerSettings.Acp) {
-                        commitAcpCancelledIfNonTerminal()
-                        val queuedUserInputs = turnStore.listControls(turnAgentId).filter { envelope ->
-                            (envelope.control as? TurnControl.Steer)?.events?.let { events ->
-                                events.isNotEmpty() && events.all { it is StableUserMessage }
-                            } == true
-                        }
-                        turnStore.removeControlsBatch(turnAgentId, queuedUserInputs.map { it.raw })
-                    }
+                    if (explicitStop) commitCancelledIfNonTerminal()
                 }
             },
         ) { lease ->
@@ -435,46 +569,94 @@ private class AgentRuntimeImpl(
                 currentCoroutineContext().ensureActive()
                 onAccepted()
             }
-            started = wake == null
+            started = continuationRequested
             try {
-                // Self-heal any non-PendingAwait ordinary PendingToolCall / PendingAcpToolCall /
-                // PendingServerToolSearch left orphaned by a prior crash without replaying side effects.
-                delegate.healOrphanedPendingRecords("tool execution interrupted before completion")
-                if (wake != null) {
-                    if (resolvePendingAwaitEvents(wake) != AwaitResolution.Completed) {
-                        completedNormally = true
-                        return@withRunningTurn
+                settleStoppedInputs(lease)
+                var continuation = continuationRequested
+                if (continuationRequested || turnStore.listControls(turnAgentId).any {
+                        val resume = it.control as? TurnControl.Resume
+                        resume?.interruptedAtIndex != null &&
+                            (resume.expectedEpoch == null || resume.expectedEpoch == storage.currentFrontier().epoch)
                     }
-                    started = true
+                ) {
+                    currentCoroutineContext()[TurnExecutionObservation]?.recovery()
+                    delegate.healOrphanedPendingRecords("tool execution interrupted before completion")
+                }
+                if (wake != null) {
+                    continuation = resolvePendingAwaitEvents(wake) == AwaitResolution.Completed
+                    started = continuation
                 }
                 logger.info { "Agent turn started." }
                 var parkedOnAwaitEvent = false
+                var phase = CompactionPhase.PreTurn
+                var retries = 0
+                var noProgress = 0
                 while (true) {
                     needsSubmittedSteerDrain.store(false)
-                    parkedOnAwaitEvent = false
-                    val resumeControls = lease.controlMirror.value
-                        .ifEmpty { turnStore.listControls(turnAgentId) }
-                        .filter { it.control is TurnControl.Resume }
-                    val hadResumeControl = resumeControls.isNotEmpty()
-                    if (hadResumeControl) {
-                        turnStore.removeControlsBatch(turnAgentId, resumeControls.map { it.raw })
-                    }
-                    val currentRunner = currentRunnerOrNull()
-                    when (currentRunner) {
-                        null, is AgentRunnerSettings.Responses -> delegate.resume()
-                        is AgentRunnerSettings.Acp -> {
-                            val driver = checkNotNull(acpTurnDriver) {
-                                "ACP turn driver is not configured for this runtime."
+                    val boundary = advanceControls(lease, continuation)
+                    continuation = boundary.continuation
+                    if (boundary.hasSteer || (continuation && state.value.canRequestResponseApi)) {
+                        started = true
+                        parkedOnAwaitEvent = false
+                        val provider = requireCurrentProvider()
+                        val host = lease.host
+                        var beforeInputs = storage.latestIndex()
+                        var inputs = if (boundary.hasSteer) consumeLeadingSteer(lease, provider) else emptyList()
+                        if (inputs.isEmpty() && !continuation) continue
+                        lease.ranTurn = true
+                        if (inputs.isNotEmpty()) noProgress = 0
+                        if (shouldAutoCompact(provider)) {
+                            observeTurnWork {
+                                compactOwned(lease, CompactionTrigger.Auto, CompactionReason.ContextLimit, phase,
+                                    provider, ProviderTurn(inputs, beforeInputs))
                             }
-                            driver.runTurn(delegate, lease.controlMirror, hadResumeControl)
-                            // ACP has one remote prompt per turn. Its output/tools have settled;
-                            // queued controls need a new lease, even when the prompt ended naturally.
-                            lease.finishAndWake()
-                            break
+                            // A non-Steer head still bars input queued during compaction.
+                            if (host.hasValidLeadingSteer()) {
+                                if (inputs.isEmpty()) beforeInputs = storage.latestIndex()
+                                inputs += consumeLeadingSteer(lease, provider)
+                            }
+                        }
+                        val indexBeforeRequest = storage.latestIndex()
+                        val finish = requestLlm(lease, provider, ProviderTurn(inputs, beforeInputs), retries)
+                        continuation = finish != RequestFinish.Finish || state.value is KodexAgentStateValue.ToolPending
+                        phase = CompactionPhase.MidTurn
+                        when (finish) {
+                            RequestFinish.Finish -> {
+                                retries = 0
+                                noProgress = 0
+                            }
+                            RequestFinish.Continue -> {
+                                // Providers report a completed preemption as Continue. A live
+                                // head steer keeps the current retry budget, just as a cancelled
+                                // sampling attempt did before provider dispatch.
+                                val leadingSteer = host.hasValidLeadingSteer()
+                                if (!leadingSteer) retries = 0
+                                if (state.value is KodexAgentStateValue.ToolPending ||
+                                    leadingSteer || hasSemanticProgress(indexBeforeRequest)
+                                ) {
+                                    noProgress = 0
+                                } else if (++noProgress >= MAX_CONSECUTIVE_NO_PROGRESS_CONTINUATIONS) {
+                                    error("Exceeded maximum consecutive no-progress continuations ($MAX_CONSECUTIVE_NO_PROGRESS_CONTINUATIONS).")
+                                }
+                            }
+                            RequestFinish.Retryable -> {
+                                if (retries >= CompactionRetryPolicy.maxRetries) {
+                                    logger.error {
+                                        "Agent response retry limit exceeded (request=ordinary, " +
+                                            "retries=$retries, maxRetries=${CompactionRetryPolicy.maxRetries}, " +
+                                            "diagnostic=${delegate.lastResponseFailure})."
+                                    }
+                                    throw AgentResponseRetryLimitExceededException(CompactionRetryPolicy.maxRetries)
+                                }
+                                retries++
+                            }
                         }
                     }
-                    val pending = delegate.state.value as? KodexAgentStateValue.ToolPending
+                    var pending = (state.value as? KodexAgentStateValue.ToolPending)?.takeIf { continuation }
                     if (pending != null) {
+                        toolRuntime.handlePendingTools(pending)
+                        pending = state.value as? KodexAgentStateValue.ToolPending
+                        if (pending == null) continue
                         val unsupported = pending.events.filterNot { it is PendingAwait }
                         if (unsupported.isNotEmpty()) {
                             for (unmatched in unsupported) {
@@ -485,24 +667,27 @@ private class AgentRuntimeImpl(
                                     ),
                                 )
                             }
+                            continuation = true
                             continue
                         }
                         val awaitEvents = pending.events.filterIsInstance<PendingAwait>()
                         if (awaitEvents.isNotEmpty() && resolvePendingAwaitEvents() != AwaitResolution.Parked) {
+                            continuation = true
                             continue
                         }
                         if (awaitEvents.isNotEmpty()) {
                             parkedOnAwaitEvent = true
+                            continuation = false
                         }
                     }
-                    if (!lease.tryFinishIfIdle()) {
-                        if (hasWakeableSteer()) {
-                            continue
-                        }
-                    }
+                    if (continuation && state.value == KodexAgentStateValue.Empty) continuation = false
+                    if (continuation && !state.value.isStableState) state.first { it.isStableState }
+                    if (continuation) continue
+                    if (!lease.tryFinishIfIdle()) continue
                     break
                 }
-                if (parkedOnAwaitEvent) {
+                if (parkedOnAwaitEvent && state.value is KodexAgentStateValue.ToolPending) {
+                    lease.parked = true
                     observeParkedLifecycleAwaits()
                 } else {
                     emitStopEventsOnNormalStop(before)
@@ -523,10 +708,16 @@ private class AgentRuntimeImpl(
                 }
                 throw recoverable
             } catch (failure: Throwable) {
-                if (acceptedStart && mutableStopEvents.tryEmit(AgentStopEvent.UnhandledError(failure.message))) {
+                val diagnostic = currentCoroutineContext()[TurnExecutionObservation]?.failureDiagnosticId()
+                val message = when {
+                    diagnostic == null -> failure.message
+                    failure.message.isNullOrBlank() -> "Diagnostic ID: $diagnostic"
+                    else -> "${failure.message}\nDiagnostic ID: $diagnostic"
+                }
+                if (acceptedStart && mutableStopEvents.tryEmit(AgentStopEvent.UnhandledError(message))) {
                     onFailureReported?.invoke()
                 }
-                logger.error(failure) { "Agent turn failed." }
+                logger.warn { "Agent turn failed (type=${failure::class.simpleName})." }
                 throw failure
             }
         }
@@ -535,13 +726,290 @@ private class AgentRuntimeImpl(
         }
     }
 
-    private suspend fun currentRunnerOrNull(): AgentRunnerSettings? {
-        val latest = delegate.latestIndex.value
-        if (latest < 0) return null
-        return runCatching { delegate.storage.getSettingsAt(latest).runner }.getOrNull()
+    private suspend fun requireCurrentProvider(): AgentLlmProvider =
+        checkNotNull(providers.current()) { "No LLM provider is configured for the current execution binding." }
+
+    private suspend fun consumeLeadingSteer(lease: ActiveTurnLease, provider: AgentLlmProvider): List<AgentCommit.Steerable> {
+        val caller = currentCoroutineContext()
+        lease.host.requireActiveTurn()
+        provider.beforeConsumeSteer(lease.host, storage.getSettingsAt(storage.latestIndex()))
+        val inputs = withContext(NonCancellable) {
+            caller.ensureActive()
+            delegate.consumeSteer()
+        }
+        caller.ensureActive()
+        return inputs
     }
 
-    private suspend fun commitAcpCancelledIfNonTerminal() {
+    private suspend fun requestLlm(
+        lease: ActiveTurnLease,
+        provider: AgentLlmProvider,
+        turn: ProviderTurn,
+        retries: Int,
+    ): RequestFinish {
+        logger.info { "Agent response request started." }
+        return try {
+            lease.host.requireActiveTurn()
+            provider.requestLlm(lease.host, turn, delegate::resolveLlmRequestPrefix).also { finish ->
+                if (finish == RequestFinish.Retryable && state.value is KodexAgentStateValue.ToolPending) {
+                    provider.clearPending(lease.host, "user interrupt", includeAwaits = true)
+                }
+                logger.info { "Agent response request finished (reason=$finish)." }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (recoverable: RecoverableTurnInterruptionException) {
+            throw recoverable
+        } catch (failure: Throwable) {
+            // An unsealed failed stream must not expose its trailing tools to dispatch.
+            if (state.value is KodexAgentStateValue.ToolPending) {
+                withContext(NonCancellable) {
+                    runCatching { provider.clearPending(lease.host, "user interrupt", includeAwaits = true) }
+                        .onFailure { if (it !== failure) failure.addSuppressed(it) }
+                }
+            }
+            logger.error {
+                "Agent response request failed (type=${failure::class.simpleName}, request=ordinary, " +
+                    "retries=$retries, diagnostic=${(failure as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic ?: delegate.lastResponseFailure})."
+            }
+            throw failure
+        }
+    }
+
+    private suspend fun hasSemanticProgress(before: Int): Boolean {
+        val latest = storage.latestIndex()
+        return latest > before &&
+            storage.getLastCommitsIn((before + 1)..latest, SemanticProgressCommitTypes, limit = 1).isNotEmpty()
+    }
+
+    private suspend fun shouldAutoCompact(provider: AgentLlmProvider): Boolean {
+        val latest = storage.latestIndex()
+        val settings = storage.getSettingsAt(latest)
+        if (!state.value.canCompact || !provider.supportsAutoCompaction(settings)) return false
+        val config = settings.runner.providerConfig as? AgentProviderConfig.Responses
+        if (config != null && !delegate.isAutoCompactionEnabled()) return false
+        val tokens = storage.getLlmRequestMetaAtOrNull(latest)?.totalTokens ?: return false
+        if (config == null) return settings.autoCompactionTokenLimit?.let { tokens >= it } == true
+        val model = dependencies.modelResolver?.invoke(config.providerId, config.model)
+            ?: dependencies.modelCatalog.resolve(config.model)
+        return model.contextWindowTokenStatus(tokens, settings.autoCompactionTokenLimit).tokensUntilCompaction == 0L
+    }
+
+    private suspend fun settleStoppedInputs(lease: ActiveTurnLease) {
+        val id = TurnLeaseId(lease.turnId)
+        val commands = storage.requireControlCommandStorage()
+        while (true) {
+            val stopped = turnStore.peekStoppedInput(turnAgentId, id)?.control ?: return
+            if (commands.getControlResult(stopped.commandId) == null) {
+                delegate.modifyControl { store ->
+                    store.settleControl(store.currentFrontier(), lease.owner, stopped, ControlResult.Cancelled)
+                }
+            }
+            turnStore.ackStoppedInput(turnAgentId, id, stopped.commandId)
+        }
+    }
+
+    private suspend fun advanceControls(lease: ActiveTurnLease, continuation: Boolean): SamplingBoundary {
+        val id = TurnLeaseId(lease.turnId)
+        val commands = storage.requireControlCommandStorage()
+        val observation = currentCoroutineContext()[TurnExecutionObservation]
+        var obligation = continuation
+        settleStoppedInputs(lease)
+        while (true) {
+            val command = turnStore.claimHead(turnAgentId, id)?.control ?: return SamplingBoundary(obligation, false)
+            val existing = commands.getControlResult(command.commandId)
+            if (existing != null) {
+                if (existing is ControlResult.Applied) {
+                    when (command) {
+                        is TurnControl.Steer -> if (!obligation && hasInterruptedInference(existing.commitIndex)) {
+                            observation?.command(command, recovered = true)
+                            obligation = true
+                        }
+                        is TurnControl.Resume -> if (!obligation && requiresResume(command)) {
+                            observation?.command(command, recovered = true)
+                            obligation = true
+                        }
+                        is TurnControl.Revert -> obligation = false
+                        else -> Unit
+                    }
+                }
+                turnStore.ackHead(turnAgentId, id, command.commandId)
+                continue
+            }
+            val frontier = commands.currentFrontier()
+            var rejection: ControlResult.Rejected? = if (command.expectedEpoch != null && command.expectedEpoch != frontier.epoch) {
+                ControlResult.Rejected(ControlRejection.StaleEpoch)
+            } else null
+            if (rejection == null && command is TurnControl.Steer) {
+                if (command.events.isEmpty()) {
+                    applyEmptyControl(lease, command)
+                    turnStore.ackHead(turnAgentId, id, command.commandId)
+                    continue
+                }
+                if (delegate.state.value is KodexAgentStateValue.ToolPending &&
+                    resolvePendingAwaitEvents() == AwaitResolution.Completed
+                ) obligation = true
+                if (delegate.state.value.canAppendUserMessage && frontier.latestIndex >= 0) {
+                    return SamplingBoundary(obligation, true)
+                }
+                rejection = ControlResult.Rejected(ControlRejection.PreconditionFailed, "Cannot accept input in the current state.")
+            }
+            lease.executing = command
+            var observedEffect = false
+            val result = if (rejection != null) rejection else when (command) {
+                is TurnControl.Steer -> error("Steer must be accepted at the sampling boundary.")
+                is TurnControl.Resume -> {
+                    val pending = delegate.state.value as? KodexAgentStateValue.ToolPending
+                    if (pending != null && pending.events.all { it is PendingAwait } &&
+                        resolvePendingAwaitEvents() != AwaitResolution.Completed
+                    ) {
+                        ControlResult.Rejected(ControlRejection.PreconditionFailed, "Await conditions have not been met.")
+                    } else if (frontier.latestIndex < 0) {
+                        ControlResult.Rejected(ControlRejection.PreconditionFailed, "Agent is not initialized.")
+                    } else {
+                        obligation = obligation || requiresResume(command)
+                        applyEmptyControl(lease, command)
+                    }
+                }
+                is TurnControl.Compact -> {
+                    if (!delegate.state.value.canCompact || hasUnansweredAsk()) {
+                        ControlResult.Rejected(ControlRejection.PreconditionFailed, "Cannot compact while an operation is pending.")
+                    } else {
+                        observedEffect = true
+                        observation?.command(command)
+                        observeTurnWork {
+                            executeEffectControl(command) {
+                                compactOwned(lease, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+                                checkNotNull(commands.getControlResult(command.commandId))
+                            }
+                        }
+                    }
+                }
+                is TurnControl.ReconfigureExecution -> {
+                    val executor = configurationExecutor.load()
+                    if (!state.value.isStableState || state.value is KodexAgentStateValue.ToolPending) {
+                        ControlResult.Rejected(ControlRejection.PreconditionFailed, "Cannot switch while a tool or stream is pending.")
+                    } else if (executor == null) {
+                        ControlResult.Rejected(ControlRejection.Unsupported, "Execution configuration is unavailable.")
+                    } else {
+                        // The host validates the queue intent and calls switchLlm in this
+                        // owned terminal-control scope (or uses the live option setter).
+                        observedEffect = true
+                        observation?.command(command)
+                        observeTurnWork { executeEffectControl(command) { executor(command) } }
+                    }
+                }
+                is TurnControl.Revert -> {
+                    when {
+                        command.untilExclusive <= 0 || command.untilExclusive.toLong() > frontier.latestIndex.toLong() + 1L ->
+                            ControlResult.Rejected(ControlRejection.InvalidPayload, "Invalid history boundary.")
+                        !canRevertHistory(frontier.latestIndex, command.untilExclusive - 1) ->
+                            ControlResult.Rejected(ControlRejection.Unsupported, "History revert cannot rewind an ACP session.")
+                        else -> {
+                            delegate.modifyControl { store ->
+                                store.revertIfAt(store.currentFrontier(), lease.owner, command)
+                            }
+                            obligation = false
+                            checkNotNull(commands.getControlResult(command.commandId))
+                        }
+                    }
+                }
+                is TurnControl.ClearPending -> {
+                    // Each completed tool is committed with its reduced pending snapshot. A retry
+                    // resumes from that snapshot, and only the final receipt acknowledges cleanup.
+                    var committed = false
+                    var cleared = false
+                    executeEffectControl(
+                        command,
+                        terminalEffect = false,
+                        classifyFailure = {
+                            if (committed && !cleared) ControlResult.Rejected(
+                                ControlRejection.ExecutionFailed,
+                                failureCode = PendingClearPartiallyCommittedCode,
+                            ) else null
+                        },
+                    ) {
+                        requireCurrentProvider().clearPending(lease.host, "user interrupt", includeAwaits = true) {
+                            committed = true
+                        }
+                        cleared = true
+                        applyEmptyControl(lease, command)
+                    }
+                }
+            }
+            if (!observedEffect && result is ControlResult.Applied) {
+                observation?.command(command, recovered = command is TurnControl.Resume && command.interruptedAtIndex != null)
+            }
+            if (commands.getControlResult(command.commandId) == null) {
+                if (result is ControlResult.Applied) {
+                    applyEmptyControl(lease, command)
+                } else {
+                    delegate.modifyControl { store ->
+                        store.settleControl(store.currentFrontier(), lease.owner, command, result)
+                    }
+                }
+            }
+            turnStore.ackHead(turnAgentId, id, command.commandId)
+            lease.executing = null
+        }
+    }
+
+    private suspend fun applyEmptyControl(lease: ActiveTurnLease, command: TurnControl): ControlResult =
+        delegate.modifyControl { store ->
+            store.commitIfAt(store.currentFrontier(), lease.owner, command, emptyList(), clock.now())
+            checkNotNull(store.getControlResult(command.commandId))
+        }
+
+    private suspend fun hasUnansweredAsk(): Boolean {
+        val index = storage.latestIndex()
+        return index >= 0 && storage.getAskUsersAt(index).any { it.answer == null }
+    }
+
+    private suspend fun hasInterruptedInference(since: Int): Boolean {
+        val latest = storage.latestIndex()
+        if (latest < since) return false
+        return storage.getLastCommitsIn(since..latest, AgentCommitType.TurnTerminalTypes, limit = 1).isEmpty()
+    }
+
+    private suspend fun requiresResume(command: TurnControl.Resume): Boolean =
+        command.interruptedAtIndex?.let { hasInterruptedInference(it) } ?: true
+
+    private suspend fun executeEffectControl(
+        command: TurnControl,
+        terminalEffect: Boolean = true,
+        classifyFailure: (() -> ControlResult.Rejected?)? = null,
+        effect: suspend () -> ControlResult,
+    ): ControlResult = try {
+        if (terminalEffect) withTerminalControl(command, effect) else effect()
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (failure: StorageOwnerMismatchException) {
+        throw failure
+    } catch (failure: StorageFrontierMismatchException) {
+        throw failure
+    } catch (failure: RecoverableTurnInterruptionException) {
+        throw failure
+    } catch (failure: Exception) {
+        // The receipt can have committed before a subsequent bridge release failed.
+        storage.requireControlCommandStorage().getControlResult(command.commandId) ?: classifyFailure?.invoke() ?: run {
+            val diagnostic = (failure as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
+            if (diagnostic?.termination == OpenAiFailureTermination.ModerationBlocked) {
+                ControlResult.Rejected(
+                    ControlRejection.ExecutionFailed,
+                    detail = "OpenAI moderation blocked the operation.",
+                    failureCode = "OPENAI_MODERATION_BLOCKED:${diagnostic.reason?.name.orEmpty()}",
+                )
+            } else {
+                ControlResult.OutcomeUnknown(failure.message)
+            }
+        }
+    }
+
+    private suspend fun canRevertHistory(latest: Int, target: Int): Boolean =
+        storage.getSettingsAt(latest).runner.providerConfig !is AgentProviderConfig.Acp &&
+            storage.getSettingsAt(target).runner.providerConfig !is AgentProviderConfig.Acp
+
+    private suspend fun commitCancelledIfNonTerminal() {
         delegate.modify { storage ->
             val latest = storage.latestIndex()
             if (latest < 0) return@modify
@@ -554,7 +1022,7 @@ private class AgentRuntimeImpl(
                     listOf(
                         StableTurnAborted(
                             reason = TurnAbortReason.Cancelled,
-                            message = "ACP turn cancelled.",
+                            message = "Turn cancelled.",
                         ),
                     ),
                     clock.now(),
@@ -568,17 +1036,9 @@ private class AgentRuntimeImpl(
         reason: CompactionReason,
         phase: CompactionPhase,
     ): Int =
-        withRunningTurn { _ ->
+        withRunningTurn { lease ->
             try {
-                when (currentRunnerOrNull()) {
-                    null, is AgentRunnerSettings.Responses -> delegate.compact(trigger, reason, phase)
-                    is AgentRunnerSettings.Acp -> {
-                        val driver = checkNotNull(acpTurnDriver) {
-                            "ACP turn driver is not configured for this runtime."
-                        }
-                        driver.compact(delegate, trigger, reason, phase)
-                    }
-                }
+                compactOwned(lease, trigger, reason, phase)
             } finally {
                 // Per AgentRuntime.compact contract, standalone compaction preserves queued steer
                 // without consuming it or automatically launching a resume turn on completion.
@@ -586,9 +1046,40 @@ private class AgentRuntimeImpl(
             }
         }
 
+    private suspend fun compactOwned(
+        lease: ActiveTurnLease,
+        trigger: CompactionTrigger,
+        reason: CompactionReason,
+        phase: CompactionPhase,
+        provider: AgentLlmProvider? = null,
+        turn: ProviderTurn? = null,
+    ): Int {
+        logger.info { "Agent compaction started (trigger=$trigger, reason=$reason, phase=$phase)." }
+        return try {
+            lease.host.requireActiveTurn()
+            (provider ?: requireCurrentProvider()).compact(
+                lease.host, turn ?: ProviderTurn(emptyList(), storage.latestIndex()), trigger, reason, phase,
+            ).also {
+                logger.info { "Agent compaction completed (trigger=$trigger, reason=$reason, phase=$phase)." }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            val diagnostic = failure as? OpenAiFailureDiagnosticCarrier
+            logger.error {
+                "Agent compaction failed (trigger=$trigger, reason=$reason, phase=$phase, " +
+                    "request=remote_compaction_v2, retries=${diagnostic?.retries}, " +
+                    "operation_id=${diagnostic?.operationId}, diagnostic=${diagnostic?.failureDiagnostic})."
+            }
+            throw failure
+        }
+    }
+
     override suspend fun submit(events: List<AgentCommit.Steerable>) {
         if (events.isEmpty()) return
-        delegate.steer(events)
+        delegate.submitControl(TurnControl.Steer(
+            Uuid.generateV7().toString(), storage.currentFrontier().epoch, events,
+        ))
         ensureTurnRunningForSubmittedSteer()
     }
 
@@ -611,13 +1102,13 @@ private class AgentRuntimeImpl(
 
     private fun ensureTurnRunningForSubmittedSteer() {
         needsSubmittedSteerDrain.store(true)
-        if (runningTurnSlot.value == null && isActive && isWakeableStateForSubmittedSteer()) {
+        if (runningTurnSlot.value == null && isActive) {
             launchBackgroundResume()
         }
     }
 
     private suspend fun recheckSubmittedSteerAfterTurnRelease() {
-        if (runningTurnSlot.value == null && isActive && hasWakeableSteer()) {
+        if (runningTurnSlot.value == null && isActive && turnStore.hasPendingControls(turnAgentId)) {
             launchBackgroundResume()
         }
     }
@@ -625,7 +1116,7 @@ private class AgentRuntimeImpl(
     private fun launchBackgroundResume() {
         launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                resume()
+                drainControls()
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: ConcurrentAgentRuntimeResumeException) {
@@ -668,7 +1159,7 @@ private class AgentRuntimeImpl(
             null -> Unit
         }
 
-        val hasSteer = turnStore.listPendingSteers(turnAgentId).isNotEmpty()
+        val hasSteer = turnStore.peekHead(turnAgentId)?.control.let { it is TurnControl.Steer && it.events.isNotEmpty() }
         val missingByCall = if (hasSteer) emptyMap() else awaits.associate { pending ->
             pending.callId to pending.arguments.legacyTerminalIds.filter { it !in activeSessions }
         }.filterValues { it.isNotEmpty() }
@@ -849,41 +1340,40 @@ private class AgentRuntimeImpl(
     }
 
     private suspend fun <T> withRunningTurn(
-        onStopped: suspend () -> Unit = {},
+        observeExecution: Boolean = false,
+        continuationWithoutCommand: Boolean = false,
+        onStopped: suspend (explicitStop: Boolean) -> Unit = {},
         block: suspend (ActiveTurnLease) -> T,
     ): T {
         val turn = currentCoroutineContext().job
         var turnId: String? = null
+        var installedFence: StorageOwnerFence? = null
+        val commandStorage = storage.requireControlCommandStorage()
         var releasedTurnStore = false
         var cancellation: CancellationException? = null
         var recoverableInterruption: RecoverableTurnInterruptionException? = null
+        var failed = false
+        var explicitlyStopped = false
+        var observation: TurnExecutionObservation? = null
         var heartbeatJob: Job? = null
         var cancelWatcherJob: Job? = null
-        var controlMirrorJob: Job? = null
-        val mutableControlMirror = MutableStateFlow<List<TurnControlEnvelope>>(emptyList())
         val lease = object : ActiveTurnLease {
             override val turnId: String
                 get() = requireNotNull(turnId)
-            override val controlMirror: StateFlow<List<TurnControlEnvelope>> = mutableControlMirror.asStateFlow()
-
-            override suspend fun finishAndWake() = withContext(NonCancellable) {
-                val id = requireNotNull(turnId)
-                try {
-                    turnStore.finishTurnAndWake(turnAgentId, id)
-                    releasedTurnStore = true
-                } catch (cancelling: TurnCancellingException) {
-                    throw CancellationException("Turn $id is cancelling.", cancelling)
-                } catch (_: TurnInvalidException) {
-                    releasedTurnStore = true
-                }
+            override val owner: StorageOwnerFence
+                get() = checkNotNull(installedFence)
+            override val host: RuntimeProviderHost by lazy {
+                RuntimeProviderHost(delegate, turnStore, turnAgentId, owner, turn, clock)
             }
+            override var executing: TurnControl? = null
+            override var ranTurn: Boolean = false
+            override var parked: Boolean = false
 
             override suspend fun tryFinishIfIdle(): Boolean {
                 val id = turnId ?: return true
                 return try {
-                    turnStore.finishTurn(turnAgentId, id, force = false)
-                    releasedTurnStore = true
-                    true
+                    val result = turnStore.releaseIfIdle(turnAgentId, TurnLeaseId(id))
+                    (result != TurnReleaseResult.PendingWork).also { releasedTurnStore = it }
                 } catch (_: TurnHasPendingControlsException) {
                     false
                 } catch (cancelling: TurnCancellingException) {
@@ -910,18 +1400,7 @@ private class AgentRuntimeImpl(
             }
             turnId = acquiredTurnId
             acquiredLease.value = turn to acquiredTurnId
-            mutableControlMirror.value = turnStore.listControls(turnAgentId)
-            controlMirrorJob = launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    turnStore.subscribeControls(turnAgentId).collect { controls ->
-                        mutableControlMirror.value = controls
-                    }
-                } catch (_: CancellationException) {
-                    // Normal teardown.
-                } catch (failure: Throwable) {
-                    logger.warn(failure) { "Turn controlMirror subscription failed." }
-                }
-            }
+            installedFence = withContext(NonCancellable) { delegate.installControlOwner(TurnLeaseId(acquiredTurnId)) }
             cancelWatcherJob = launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
                     turnStore.subscribeTurnState(turnAgentId).collect { turnState ->
@@ -951,30 +1430,69 @@ private class AgentRuntimeImpl(
                     }
                 }
             }
-            return block(lease)
+            return commandStorage.withOwnerFence(lease.owner) {
+                // Refresh local state after ownership transfer and before reading the head.
+                delegate.modify {}
+                // Explicit cloud wakeups can run on a worker scope rather than the resident Agent scope.
+                val activeObservation = if (observeExecution) {
+                    (currentCoroutineContext()[TurnExecutionObserver] ?: coroutineContext[TurnExecutionObserver])
+                        ?.start?.invoke(turnAgentId, acquiredTurnId, continuationWithoutCommand)
+                } else null
+                observation = activeObservation
+                val owned = OwnedRuntimeTurn(this, lease)
+                withContext(if (activeObservation == null) owned else owned + activeObservation) { block(lease) }
+            }
+        } catch (cancelling: TurnCancellingException) {
+            val cancelled = CancellationException("Turn $turnId is cancelling.", cancelling)
+            cancellation = cancelled
+            throw cancelled
         } catch (cancelled: CancellationException) {
             cancellation = cancelled
             throw cancelled
         } catch (recoverable: RecoverableTurnInterruptionException) {
             recoverableInterruption = recoverable
             throw recoverable
+        } catch (failure: Throwable) {
+            failed = true
+            throw failure
         } finally {
             withContext(NonCancellable) {
                 heartbeatJob?.cancel()
                 cancelWatcherJob?.cancel()
-                controlMirrorJob?.cancel()
                 heartbeatJob?.join()
                 cancelWatcherJob?.join()
-                controlMirrorJob?.join()
                 val id = turnId
                 if (id != null && !releasedTurnStore) {
                     try {
-                        finishInterruptedTurn(
-                            id = id,
-                            cancelled = cancellation != null,
-                            recoverableFailure = recoverableInterruption != null,
-                            onStopped = onStopped,
-                        )
+                        val fence = installedFence
+                        if (fence != null) {
+                            commandStorage.withOwnerFence(fence) {
+                                finishInterruptedTurn(
+                                    id = id,
+                                    cancelled = cancellation != null,
+                                    recoverableFailure = recoverableInterruption != null,
+                                    onStopped = { explicitStop ->
+                                        explicitlyStopped = explicitStop
+                                        onStopped(explicitStop)
+                                        settleStoppedInputs(lease)
+                                        lease.executing?.let { command ->
+                                            if (commandStorage.getControlResult(command.commandId) == null) {
+                                                delegate.modifyControl { store ->
+                                                    val result = if (command is TurnControl.ReconfigureExecution &&
+                                                        command.intent is ExecutionConfigurationIntent.Patch.AcpOption
+                                                    ) ControlResult.OutcomeUnknown("ACP option update interrupted.")
+                                                    else ControlResult.Cancelled
+                                                    store.settleControl(store.currentFrontier(), fence, command, result)
+                                                }
+                                            }
+                                            turnStore.ackHead(turnAgentId, TurnLeaseId(id), command.commandId)
+                                        }
+                                    },
+                                )
+                            }
+                        } else {
+                            turnStore.releaseAndWake(turnAgentId, TurnLeaseId(id))
+                        }
                     } catch (_: TurnInvalidException) {
                         // The lease expired or was deleted. Do not mutate history under another owner.
                     } catch (failure: Throwable) {
@@ -983,9 +1501,24 @@ private class AgentRuntimeImpl(
                         logger.warn(failure) { "Failed to release Agent turn $id." }
                     }
                 }
+                installedFence?.let { fence ->
+                    runCatching { commandStorage.compareAndSetOwnerFence(fence, null) }
+                        .onFailure { logger.warn(it) { "Could not retire Agent owner fence." } }
+                }
             }
             runningTurnSlot.compareAndSet(turn, null)
             if (turnId != null) acquiredLease.compareAndSet(turn to turnId, null)
+            observation?.finish(
+                when {
+                    explicitlyStopped -> TurnExecutionObservation.Outcome.Cancelled
+                    cancellation != null && !recoverInterruptedTurns -> TurnExecutionObservation.Outcome.Cancelled
+                    cancellation != null || recoverableInterruption != null -> TurnExecutionObservation.Outcome.Interrupted
+                    failed -> TurnExecutionObservation.Outcome.Failure
+                    lease.parked -> TurnExecutionObservation.Outcome.Parked
+                    else -> TurnExecutionObservation.Outcome.Success
+                },
+                ranTurn = lease.ranTurn,
+            )
         }
     }
 
@@ -993,9 +1526,9 @@ private class AgentRuntimeImpl(
         id: String,
         cancelled: Boolean,
         recoverableFailure: Boolean,
-        onStopped: suspend () -> Unit,
+        onStopped: suspend (explicitStop: Boolean) -> Unit,
     ) {
-        var explicitStop = cancelled
+        var explicitStop = false
         if ((cancelled || recoverableFailure) && recoverInterruptedTurns) {
             try {
                 turnStore.releaseTurnForRecovery(turnAgentId, id)
@@ -1004,22 +1537,30 @@ private class AgentRuntimeImpl(
                 // Stop won the race with teardown or disconnect. Retire the turn instead of scheduling recovery.
                 explicitStop = true
             }
+        } else if (cancelled || recoverableFailure) {
+            val active = turnStore.getTurnState(turnAgentId)
+            explicitStop = active?.turnId == id && active.cancelling
         }
         try {
-            if (explicitStop) onStopped()
+            if (cancelled || explicitStop) onStopped(explicitStop)
         } finally {
-            turnStore.finishTurn(turnAgentId, id, force = true)
+            turnStore.releaseAndWake(turnAgentId, TurnLeaseId(id))
         }
     }
 
     override suspend fun completeToolCall(completed: AgentCommit.CompletedTool): Int {
+        suspend fun complete(): Int {
+            val lease = currentCoroutineContext()[OwnedRuntimeTurn]?.takeIf { it.runtime === this }?.lease
+            return if (lease != null) requireCurrentProvider().completeToolCall(lease.host, completed)
+            else delegate.completeToolCall(completed)
+        }
         val pending = delegate.pendingToolFor(completed)
-            ?: return delegate.completeToolCall(completed)
+            ?: return complete()
         val toolName = pending.loggingToolName()
-            ?: return delegate.completeToolCall(completed)
+            ?: return complete()
         val toolLogger = logger.tool(toolName, pending.callId)
         return try {
-            delegate.completeToolCall(completed).also {
+            complete().also {
                 toolLogger.info { "Tool call completed by host." }
             }
         } catch (cancellation: CancellationException) {
@@ -1070,7 +1611,7 @@ private fun KLogger.logClosed(
     }
 }
 
-private fun ResumableAgentLayer.pendingToolFor(
+private fun KodexAgentState.pendingToolFor(
     completed: AgentCommit.CompletedTool,
 ): PendingToolCall? {
     val callId = completed.callId ?: return null

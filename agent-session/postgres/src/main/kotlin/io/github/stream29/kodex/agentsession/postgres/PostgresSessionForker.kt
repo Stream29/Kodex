@@ -8,11 +8,12 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.creat
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgentCacheNonce
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
 import io.github.stream29.kodex.agentstorage.postgres.recomputeAwaitDeadline
-import io.github.stream29.kodex.agentstorage.postgres.recomputeSessionCatalog
-import io.github.stream29.kodex.agentstorage.postgres.sessionCatalogGroup
+import io.github.stream29.kodex.agentstorage.postgres.recomputeAgentExecution
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -42,8 +43,8 @@ import org.jetbrains.exposed.v1.jdbc.select
 
 internal data class AgentForkTxOutcome(
     val targetAgent: AgentId,
-    val settingsPayload: String,
-    val groupChanges: Set<SessionCatalogGroup>,
+    val settings: KodexAgentSettings,
+    val groupChanges: Set<AgentCwd>,
 )
 
 internal fun JdbcTransaction.executeAgentForkInTransaction(
@@ -104,44 +105,20 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         .singleOrNull()
         ?.get(maxIdxExpr) ?: 0
 
-    val (targetAgent, groups) = createCopyInTransaction(
-        sourceAgent = sourceAgentId,
-        window = checkpoint..last,
-    )
+    val settings = AgentCommitType.SettingsSnapshot.decodePayloadJson(payload) as KodexAgentSettings
+    val targetAgent = createRoot(settings.cwd, settings.runner.providerConfig)
+    val target = targetAgent.value
+    val rangeFilter: Op<Boolean> = (AgentCommitsTable.agentId eq source) and
+        ((AgentCommitsTable.commitIndex eq 0) or AgentCommitsTable.commitIndex.between(checkpoint, last))
+    copyForkRangeLocked(target, rangeFilter)
+    if (checkpoint > 0) carryForkSnapshotsLocked(source, target, checkpoint)
+    recomputeAgentExecution(targetAgent, isRoot = true)
+    recomputeAwaitDeadline(targetAgent)
     return AgentForkTxOutcome(
         targetAgent = targetAgent,
-        settingsPayload = payload,
-        groupChanges = groups,
+        settings = settings,
+        groupChanges = setOf(settings.cwd),
     )
-}
-
-internal fun JdbcTransaction.createCopyInTransaction(
-    sourceAgent: AgentId?,
-    window: IntRange?,
-    environmentIdOverride: String? = null,
-    clientConfigIdOverride: String? = null,
-): Pair<AgentId, Set<SessionCatalogGroup>> {
-    val resolvedEnvironmentId = environmentIdOverride?.trim()?.takeIf(String::isNotEmpty)
-        ?: sourceAgent?.let { queryAgentEnvironmentId(it) }
-        ?: error("An explicit execution environment is required for a new session.")
-    val targetAgent = createRoot(resolvedEnvironmentId, clientConfigId = clientConfigIdOverride)
-    if (sourceAgent != null) {
-        val copyWindow = requireNotNull(window) { "Fork copy requires an explicit commit window." }
-        val source = sourceAgent.value
-        val target = targetAgent.value
-        val rangeFilter: Op<Boolean> = (AgentCommitsTable.agentId eq source) and
-            ((AgentCommitsTable.commitIndex eq 0) or AgentCommitsTable.commitIndex.between(copyWindow.first, copyWindow.last))
-        copyForkRangeLocked(target, rangeFilter)
-        if (copyWindow.first > 0) {
-            carryForkSnapshotsLocked(source, target, copyWindow.first)
-        }
-        recomputeSessionCatalog(targetAgent)
-        recomputeAwaitDeadline(targetAgent)
-    }
-    val group = checkNotNull(sessionCatalogGroup(targetAgent))
-    val groupCwd = group.cwd
-    require(groupCwd == null || groupCwd.isNotEmpty()) { "An empty cwd is reserved for the unset-directory key." }
-    return targetAgent to setOf(group)
 }
 
 private fun JdbcTransaction.copyForkRangeLocked(target: Int, rangeCondition: Op<Boolean>) {

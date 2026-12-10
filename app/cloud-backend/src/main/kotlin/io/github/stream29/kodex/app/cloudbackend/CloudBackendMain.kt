@@ -237,7 +237,13 @@ internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-pas
 }
 
 internal open class ServeCommand(
-    private val createClient: (OpenAiAuthStore) -> ModelClient = { OpenAiClient(it) },
+    private val createClient: (OpenAiAuthStore) -> ModelClient = {
+        OpenAiClient(it, transportObserver = CloudTelemetry.active()?.transportObserver)
+    },
+    private val enableTurnWakeupWorker: Boolean = true,
+    private val enableTurnWatchdog: Boolean = true,
+    private val telemetryQueueSize: Int = 2048,
+    private val telemetryMetricInterval: java.time.Duration = java.time.Duration.ofSeconds(10),
 ) : PostgresCliCommand(name = "serve") {
     override fun help(context: Context): String = "Start the Kodex Cloud JVM Backend server."
 
@@ -396,6 +402,21 @@ internal open class ServeCommand(
                 "turnKeyPrefix=${serverConfig.turnKeyPrefix} wakeupStreamKey=$wakeupStreamKey"
         }
 
+        val telemetryEnabled = System.getenv("KODEX_OTEL_ENABLED").equals("true", ignoreCase = true)
+        val telemetry = if (telemetryEnabled) CloudTelemetry.create(
+            enabled = true,
+            endpoint = System.getenv("KODEX_OTEL_EXPORTER_OTLP_ENDPOINT"),
+            bearerToken = System.getenv("KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN"),
+            version = CloudBackendBuildInfo.version,
+            environment = System.getenv("KODEX_DEPLOYMENT_ENVIRONMENT")?.takeIf { it.isNotBlank() } ?: "unknown",
+            diagnosticDirectory = java.nio.file.Path.of(
+                System.getenv("KODEX_OTEL_DIAGNOSTIC_DIR")
+                    ?: "${System.getProperty("user.home")}/.kodex/otel-diagnostics",
+            ),
+            rootSampleRatio = System.getenv("KODEX_OTEL_ROOT_SAMPLE_RATIO")?.toDouble() ?: 1.0,
+            spanQueueSize = telemetryQueueSize,
+            metricInterval = telemetryMetricInterval,
+        ) else null
         // Serve owns shutdown; Ktor's independent hook can disconnect tools before their turns drain.
         System.setProperty("io.ktor.server.engine.ShutdownHook", "false")
         val shutdownSignal = CompletableDeferred<Unit>()
@@ -474,6 +495,8 @@ internal open class ServeCommand(
                                         agentCliRegistry = agentCliRegistry,
                                         turnStore = turnStore,
                                         turnWakeupSource = turnWakeups.asTurnWakeupSource(),
+                                        enableTurnWakeupWorker = enableTurnWakeupWorker,
+                                        enableTurnWatchdog = enableTurnWatchdog,
                                         drainSessionsOnShutdown = services::shutdownSessions,
                                     ) { handle ->
                                         cliLogger.info {
@@ -488,8 +511,12 @@ internal open class ServeCommand(
                 }
             }
         } finally {
-            shutdownComplete.countDown()
-            runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
+            try {
+                telemetry?.close()
+            } finally {
+                shutdownComplete.countDown()
+                runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
+            }
         }
     }
 }

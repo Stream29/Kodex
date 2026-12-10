@@ -54,25 +54,25 @@ private class TurnWatchdogImpl(
 
     private suspend fun reconcileExpiredEntry(entry: WatchdogEntry): Boolean {
         val snapshot = inspectAgent(entry.agentId)
-        val hasControls = turnStore.hasPendingControls(entry.agentId)
-        if (snapshot == null || (snapshot.isLegallyParked && !hasControls)) {
-            val removed = turnStore.removeWatchdogIfClaimed(entry)
-            if (removed) {
-                watchdogLogger.info { "Watchdog removed legally parked agent=${entry.agentId.value}" }
-            }
-            return removed
+        if (snapshot == null || snapshot.isCompletedChild) {
+            return turnStore.discardWatchdogWorkIfClaimed(entry)
         }
-
-        val resume = TurnControl.Resume(
-            commandId = Uuid.generateV7().toString(),
-            targetEpoch = snapshot.frontier.epoch,
-        )
-        val enqueued = turnStore.enqueueControlIfIdle(entry.agentId, resume)
-        if (!enqueued) {
-            return false
+        val recovery = snapshot.takeIf { !it.isLegallyParked && !entry.wasCancelling }?.let {
+            TurnControl.Resume(
+                commandId = Uuid.generateV7().toString(),
+                targetEpoch = it.frontier.epoch,
+                interruptedAtIndex = it.frontier.latestIndex,
+            )
         }
-        watchdogLogger.info { "Watchdog enqueued Resume wakeup for agent=${entry.agentId.value}" }
-        return true
+        if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery)) {
+            watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}" }
+            return true
+        }
+        val removed = turnStore.removeWatchdogIfClaimed(entry)
+        if (removed) {
+            watchdogLogger.info { "Watchdog removed idle agent=${entry.agentId.value}" }
+        }
+        return removed
     }
 
     override suspend fun runLoop(intervalMs: Long) {

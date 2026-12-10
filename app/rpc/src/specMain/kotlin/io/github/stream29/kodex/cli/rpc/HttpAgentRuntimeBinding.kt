@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -53,6 +54,8 @@ public interface HttpAgentRuntimeBinding : AutoCloseable {
     public val storage: ObservableKodexAgentStorage
     public val running: StateFlow<Boolean>
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
+    /** Pending turn controls; settings still come from the applied storage timeline. */
+    public val controls: StateFlow<ControlQueueSnapshot>
     public val previewState: HttpOutput? get() = null
 
     public suspend fun submit(content: List<ContentItem>, expectedInvocationId: String? = null)

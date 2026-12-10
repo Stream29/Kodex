@@ -536,11 +536,16 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("parent_agent_id", "INTEGER", nullable = true),
                 pgColumn("completed", "BOOLEAN"),
                 pgColumn("cache_nonce", "BIGINT"),
+                pgColumn("cwd_environment", "TEXT"),
+                pgColumn("cwd_path", "TEXT"),
+                pgColumn("provider_config", "JSONB"),
             ),
             primaryKey = listOf("agent_id"),
             indices = listOf(
                 "idx_agents_root_agent(root_agent_id)",
                 "idx_agents_roots(agent_id) WHERE parent_agent_id IS NULL",
+                "idx_agents_acp_client_config((provider_config->>'clientConfigId')) WHERE provider_config->>'type' = 'acp'",
+                "idx_agents_responses_provider((provider_config->>'providerId')) WHERE provider_config->>'type' = 'responses' AND provider_config->>'providerId' IS NOT NULL",
             ),
         ),
         PostgresAgentSqlRelation(
@@ -561,11 +566,10 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
             derived = true,
             columns = listOf(
                 pgColumn("root_agent_id", "INTEGER"),
-                pgColumn("environment_id", "TEXT"),
-                pgColumn("runner_kind", "TEXT"),
-                pgColumn("client_config_id", "TEXT", nullable = true),
+                pgColumn("cwd_environment", "TEXT"),
+                pgColumn("cwd_path", "TEXT"),
+                pgColumn("provider_config", "JSONB"),
                 pgColumn("name", "TEXT", nullable = true),
-                pgColumn("cwd", "TEXT", nullable = true),
                 pgColumn("archived", "BOOLEAN"),
                 pgColumn("created_at", "TIMESTAMPTZ", nullable = true),
                 pgColumn("updated_at", "TIMESTAMPTZ", nullable = true),
@@ -602,14 +606,14 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
         "sum",
     ),
     payloadPaths = mapOf(
-        "settings_snapshot" to listOf("$.environmentId", "$.name", "$.cwd", "$.runner.type"),
+        "settings_snapshot" to listOf("$.cwd.environmentId", "$.cwd.path", "$.name", "$.runner.type", "$.runner.providerConfig"),
         "event_terminal_exited" to listOf("$.session_id", "$.exit_code"),
         "llm_request_meta_response" to listOf("$.total_tokens", "$.latency_ms"),
     ),
     examples = listOf(
         PostgresAgentSqlExample(
             title = "Recently updated sessions (Responses and ACP)",
-            sql = "SELECT root_agent_id, environment_id, runner_kind, client_config_id, name, cwd, updated_at FROM session_catalog_view " +
+            sql = "SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name, updated_at FROM session_catalog_view " +
                 "WHERE NOT archived ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -269,8 +271,8 @@ val agentHistoryRendererStateTest by testSuite {
         coroutineScope {
             val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
-                    environmentId = "",
-                    runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                    cwd = AgentCwd("fixture", "."),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
                 ),
             )
             for (index in 1..30) {

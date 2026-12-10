@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.cli.auth
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -175,7 +178,8 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 unified.backendStore.update { current ->
                     current.copy(
                         toolRouting = ToolRoutingSettings(webSearchProviderId = p1.id, imageProviderId = p1.id),
-                        newSession = current.newSession.copy(providerId = p1.id),
+                        newSession = current.newSession.copy(providerConfig =
+                            (current.newSession.providerConfig as AgentProviderSelection.Responses).copy(providerId = p1.id)),
                         sessionTitle = current.sessionTitle.copy(providerId = p1.id),
                     )
                 }
@@ -190,7 +194,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 val afterToolDisable = unified.backendStore.settings.value
                 assertNull(afterToolDisable.toolRouting.webSearchProviderId)
                 assertNull(afterToolDisable.toolRouting.imageProviderId)
-                assertEquals(p1.id, afterToolDisable.newSession.providerId)
+                assertEquals(p1.id, (afterToolDisable.newSession.providerConfig as AgentProviderSelection.Responses).providerId)
                 assertEquals(p1.id, afterToolDisable.sessionTitle.providerId)
 
                 // Point image routing to p2 and verify p1 delete falls back newSession & sessionTitle to p2.
@@ -201,7 +205,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 val afterDeleteP1 = unified.backendStore.settings.value
                 assertNull(afterDeleteP1.toolRouting.webSearchProviderId)
                 assertEquals(p2.id, afterDeleteP1.toolRouting.imageProviderId)
-                assertEquals(p2.id, afterDeleteP1.newSession.providerId)
+                assertEquals(p2.id, (afterDeleteP1.newSession.providerConfig as AgentProviderSelection.Responses).providerId)
                 assertEquals(p2.id, afterDeleteP1.sessionTitle.providerId)
 
                 // Explicit deleted providerId must NEVER silently drift when resolving execution target.
@@ -216,7 +220,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 )
                 val afterLlmDisable = unified.backendStore.settings.value
                 assertEquals(p2.id, afterLlmDisable.toolRouting.imageProviderId)
-                assertNull(afterLlmDisable.newSession.providerId)
+                assertNull((afterLlmDisable.newSession.providerConfig as AgentProviderSelection.Responses).providerId)
                 assertNull(afterLlmDisable.sessionTitle.providerId)
                 assertNull(store.resolveLlmExecutionTarget(p2.id))
 
@@ -225,7 +229,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 val afterDeleteAll = unified.backendStore.settings.value
                 assertNull(afterDeleteAll.toolRouting.webSearchProviderId)
                 assertNull(afterDeleteAll.toolRouting.imageProviderId)
-                assertNull(afterDeleteAll.newSession.providerId)
+                assertNull((afterDeleteAll.newSession.providerConfig as AgentProviderSelection.Responses).providerId)
                 assertNull(afterDeleteAll.sessionTitle.providerId)
             } finally {
                 store.close()
@@ -239,6 +243,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
             val repo = InMemoryProviderRepository()
             val unified = UnifiedSettingsStore.open(InMemoryUnifiedSettingsPersistence(), defaultBackendSettings())
             val login = ControlledRefreshLoginClient()
+            val initialSweepFinished = CompletableDeferred<Unit>()
             val store = BackendProviderStore(
                 owner = this,
                 repository = repo,
@@ -246,10 +251,14 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 loginClient = login,
                 openAiClient = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } },
                 clock = clock,
-                waitMaintenance = { awaitCancellation() },
+                waitMaintenance = {
+                    initialSweepFinished.complete(Unit)
+                    awaitCancellation()
+                },
             )
             try {
                 store.start()
+                initialSweepFinished.await()
                 assertEquals(OpenAiAuthState.Unavailable.NotSelected, store.defaultAuthState.value)
 
                 val first = store.commitOAuthLogin(

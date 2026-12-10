@@ -8,14 +8,16 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archi
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogGroup
+import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionCatalogRow
+import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentstorage.postgres.StoredAgentAwaitDeadline
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentAwaitDeadline
 import io.github.stream29.kodex.agentstorage.postgres.queryAllAgentAwaitDeadlines
 import io.github.stream29.kodex.agentstorage.postgres.sessionCatalogGroup
+import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionCatalogRow
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -38,7 +40,6 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
-import org.jetbrains.exposed.v1.core.innerJoin
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
 
@@ -82,8 +83,7 @@ internal class PostgresSessionProjections(
     suspend fun queryActiveTurnIds(): Set<AgentId> =
         turnStore.listActiveAgentIds().also { lastKnownActiveTurnIds = it }
 
-    fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> =
-        groupNonces.group(cwd, environmentId)
+    fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = groupNonces.group(cwd)
 
     fun removeDeadline(agentId: AgentId) {
         mutableAwaitDeadlines.update { it - agentId }
@@ -114,7 +114,7 @@ internal class PostgresSessionProjections(
     }
 
     fun publishGroupsCommitted(
-        changes: Set<SessionCatalogGroup>,
+        changes: Set<AgentCwd>,
         activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
     ) {
         if (changes.isEmpty()) return
@@ -172,13 +172,13 @@ internal class PostgresSessionProjections(
         val activeTurnIds = queryActiveTurnIds()
         return database.suspendTransaction(dispatcher) {
             requireOpen()
-            SessionsTable
-                .select(RootCatalogColumns)
+            SessionCatalogViewTable
+                .select(SessionCatalogViewTable.columns)
                 .where {
-                    if (includeArchived) Op.TRUE else (SessionsTable.archived eq false)
+                    if (includeArchived) Op.TRUE else (SessionCatalogViewTable.archived eq false)
                 }
-                .orderBy(SessionsTable.rootAgentId to SortOrder.ASC)
-                .map { row -> toEntry(decodeCatalogEntryRow(row), activeSessions, activeTurnIds) }
+                .orderBy(SessionCatalogViewTable.rootAgentId to SortOrder.ASC)
+                .map { row -> toEntry(row.toPostgresSessionCatalogRow(), activeSessions, activeTurnIds) }
         }
     }
 
@@ -190,11 +190,11 @@ internal class PostgresSessionProjections(
         return database.suspendTransaction(dispatcher) {
             requireOpen()
             requireRoot(rootAgentId)
-            val row = SessionsTable
-                .select(RootCatalogColumns)
-                .where { SessionsTable.rootAgentId eq rootAgentId.value }
+            val row = SessionCatalogViewTable
+                .select(SessionCatalogViewTable.columns)
+                .where { SessionCatalogViewTable.rootAgentId eq rootAgentId.value }
                 .single()
-            toEntry(decodeCatalogEntryRow(row), activeSessions, activeTurnIds)
+            toEntry(row.toPostgresSessionCatalogRow(), activeSessions, activeTurnIds)
         }
     }
 
@@ -205,30 +205,27 @@ internal class PostgresSessionProjections(
             requireOpen()
             val running = runningGroups(activeTurnIds).values.toSet()
             readSessionGroupHeads().map { row ->
-                val groupKey = SessionCatalogGroup(cwd = row.cwd, environmentId = row.environmentId)
                 StoredSessionGroup(
                     cwd = row.cwd,
                     latestUpdatedAt = row.latestUpdatedAt,
-                    hasRunning = groupKey in running,
+                    hasRunning = row.cwd in running,
                     hasUnarchived = row.hasUnarchived,
-                    environmentId = row.environmentId,
                 )
             }
         }
     }
 
     suspend fun listSessionsInGroup(
-        cwd: String?,
+        cwd: AgentCwd,
         includeArchived: Boolean,
         limit: Int?,
-        environmentId: String,
     ): StoredSessionGroupPage = mutex.withLock {
         requireOpen()
         val active = openSessions.value
         val activeTurnIds = queryActiveTurnIds()
         val page = database.suspendTransaction(dispatcher) {
             requireOpen()
-            readSessionGroupPage(cwd, includeArchived, limit, environmentId)
+            readSessionGroupPage(cwd, includeArchived, limit)
         }
         StoredSessionGroupPage(page.entries.map { toEntry(it, active, activeTurnIds) }, page.hiddenCount)
     }
@@ -245,7 +242,7 @@ internal class PostgresSessionProjections(
     }
 
     private fun toEntry(
-        row: CatalogEntryRow,
+        row: PostgresSessionCatalogRow,
         activeSessions: Map<AgentId, KodexAgentSession>,
         activeTurnIds: Set<AgentId>,
     ): KodexSessionEntry {
@@ -259,9 +256,8 @@ internal class PostgresSessionProjections(
             override val lastActivityAt = row.updatedAt
             override val isActive = owner != null
             override val running = (owner?.runtime?.runningTurn?.value != null) || (rootId in activeTurnIds)
-            override val environmentId = row.environmentId
-            override val runnerKind = row.runnerKind
-            override val clientConfigId = row.clientConfigId
+            override val cwd = row.cwd
+            override val providerConfig = row.providerConfig
             override suspend fun archive() = archive(rootId, true)
             override suspend fun unarchive() = archive(rootId, false)
         }
@@ -269,7 +265,7 @@ internal class PostgresSessionProjections(
 
     private fun JdbcTransaction.runningGroups(
         activeTurnIds: Set<AgentId> = lastKnownActiveTurnIds,
-    ): Map<AgentId, SessionCatalogGroup> {
+    ): Map<AgentId, AgentCwd> {
         val runningAgentIds = buildSet {
             addAll(activeTurnIds)
             for ((id, owner) in openSessions.value) {
@@ -282,15 +278,12 @@ internal class PostgresSessionProjections(
         return SessionsTable
             .select(
                 SessionsTable.rootAgentId,
-                SessionsTable.cwd,
-                SessionsTable.environmentId,
+                SessionsTable.cwdPath,
+                SessionsTable.cwdEnvironment,
             )
             .where { SessionsTable.rootAgentId inList runningAgentIds.map { it.value } }
             .associate { row ->
-                AgentId(row[SessionsTable.rootAgentId]) to SessionCatalogGroup(
-                    cwd = row[SessionsTable.cwd],
-                    environmentId = row[SessionsTable.environmentId],
-                )
+                AgentId(row[SessionsTable.rootAgentId]) to AgentCwd(row[SessionsTable.cwdEnvironment], row[SessionsTable.cwdPath])
             }
     }
 
@@ -315,14 +308,6 @@ internal fun StoredAgentAwaitDeadline.toPendingAwaitDeadline(): PendingAwaitDead
     callId = callId,
     timeoutAt = deadline,
 )
-
-internal fun JdbcTransaction.queryAgentEnvironmentId(agentId: AgentId): String? =
-    AgentsTable
-        .innerJoin(SessionsTable, { rootAgentId }, { rootAgentId })
-        .select(SessionsTable.environmentId)
-        .where { AgentsTable.agentId eq agentId.value }
-        .singleOrNull()
-        ?.get(SessionsTable.environmentId)
 
 internal fun JdbcTransaction.queryAwaitDeadlines(): Map<AgentId, PendingAwaitDeadline> =
     queryAllAgentAwaitDeadlines().associate { stored ->

@@ -211,10 +211,6 @@ public object GlobalBusinessRoutes {
         g("G62", GlobalBusiness::createEnvironmentConnectCommand, "/environments/connect-command", Environment,
         errors = arrayOf(INVALID_REQUEST))
         .post(EnvironmentConnectRequest.serializer(), EnvironmentConnectCommand.serializer(), W)
-    public val getSessionEnvironmentId: BusinessHttpRoute<BusinessParameters.Agent, Unit, String> =
-        g("G38", GlobalBusiness::getSessionEnvironmentId, "/agents/{agentId}/environment",
-        SessionBinding, errors = arrayOf(SESSION_NOT_FOUND))
-        .get(agentUrl, String.serializer(), Q)
     public val getSessionGroupsNonceFlow: BusinessHttpRoute<Unit, Unit, Long> =
         g("G39", GlobalBusiness::getSessionGroupsNonceFlow, "/session-groups/changes", Global)
         .watch(noUrl, Long.serializer())
@@ -230,10 +226,6 @@ public object GlobalBusinessRoutes {
     public val isRootAgent: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
         g("G43", GlobalBusiness::isRootAgent, "/agents/{agentId}/is-root", PersistentAgent)
         .get(agentUrl, Boolean.serializer(), Q)
-    public val createSession: BusinessHttpRoute<Unit, BusinessRequests.CreateSession, AgentId> =
-        g("G44", GlobalBusiness::createSession, "/sessions", Directory,
-        errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))
-        .post(BusinessRequests.CreateSession.serializer(), AgentId.serializer(), W)
     public val spawnSession: BusinessHttpRoute<Unit, SessionSpawnRequest, SessionSpawnResult> =
         g("G45", GlobalBusiness::spawnSession, "/sessions/spawn", SpawnSource)
         .post(SessionSpawnRequest.serializer(), SessionSpawnResult.serializer(), W)
@@ -395,9 +387,9 @@ public object GlobalBusinessRoutes {
         startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
         getMcpServers, getMcpServersFlow, setMcpServerEnabled, reconnectMcpServer, logoutMcpServer,
         getSessionCatalog, getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment,
-        createEnvironmentConnectCommand, getSessionEnvironmentId,
+        createEnvironmentConnectCommand,
         getSessionGroupsNonceFlow, listSessionGroups, getSessionGroupNonceFlow, listSessionsInGroup, isRootAgent,
-        createSession, spawnSession, queryAgentSql, getAgentSqlSchema, createSchedule, listSchedules, deleteSchedule,
+        spawnSession, queryAgentSql, getAgentSqlSchema, createSchedule, listSchedules, deleteSchedule,
         listMcpTools, callMcpTool, archiveSession, unarchiveSession, forkAgent, forkAgentHistory, deleteSession,
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails,
         readEnvironmentTerminalOutput, followEnvironmentTerminalOutput, writeEnvironmentTerminal,

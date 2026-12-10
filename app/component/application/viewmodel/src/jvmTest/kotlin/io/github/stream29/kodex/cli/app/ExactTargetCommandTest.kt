@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -110,16 +113,16 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             renderer.cancelAndJoin()
             gate.proceed.complete(Unit)
             val persisted = assertNotNull(application.navigation.first { it.tabs.size == 1 }.selectedSession)
-            assertEquals(tmpDir, persisted.settings.value.cwd)
+            assertEquals(tmpDir, persisted.settings.value.cwd.path)
             assertEquals("later text", first.composer.state.value.text)
             assertEquals(later, first.composer.state.value.revision)
-            first.settings.first { it.cwd == tmpDir }
+            first.settings.first { it.cwd.path == tmpDir }
             val message = readFirstUserMessage(persisted.agentId)
             assertEquals(listOf(ContentItem.InputText("captured text")), message.content)
             assertNull(application.submitNewSession(original))
             assertNotNull(application.submitNewSession(later))
             assertEquals("", first.composer.state.value.text)
-            first.settings.first { it.cwd == backend.root.toString() }
+            first.settings.first { it.cwd.path == backend.root.toString() }
             assertEquals(2, application.navigation.value.tabs.size)
         }
     }
@@ -132,7 +135,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             Fs.createDirectories(chosenPath)
             val chosen = Fs.resolve(chosenPath).toString()
             first.updateWorkingDirectory(chosen)
-            first.settings.first { it.cwd == chosen }
+            first.settings.first { it.cwd.path == chosen }
             val renderer = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(revision) }
             gate.entered.await()
             renderer.cancelAndJoin()
@@ -142,7 +145,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val navigation = application.navigation.first { it.tabs.size == 1 }
             assertSame(navigation.builtInTabs.single(), navigation.selectedTab)
             assertEquals("", first.composer.state.value.text)
-            first.settings.first { it.cwd == backend.root.toString() }
+            first.settings.first { it.cwd.path == backend.root.toString() }
             assertEquals(1, backend.services.global.getSessionCatalog(true).size)
             assertEquals(0, first.closes)
             assertTrue(reports.value.isEmpty())
@@ -187,7 +190,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertSame(snapshot, application.navigation.value)
             assertSame(popup, application.popup.value)
             assertEquals("do not replay", first.composer.state.value.text)
-            first.settings.first { it.cwd == chosen }
+            first.settings.first { it.cwd.path == chosen }
             assertEquals(1, backend.services.global.getSessionCatalog(true).size)
             assertEquals(1, first.submissions)
             assertEquals(0, first.closes)
@@ -439,7 +442,7 @@ private class CommandApplicationFixture(
         return first.composer.state.value.revision
     }
     suspend fun openPersisted(): PersistedSessionViewModel =
-        application.openSession(backend.services.global.createSession(backend.root.toString(), "test-daemon"))
+        application.openSession(backend.services.global.spawnSession(SessionSpawnRequest(cwd = AgentCwd("test-daemon", backend.root.toString()))).let { (it as SessionSpawnResult.Created).rootAgentId })
 
     suspend fun readFirstUserMessage(agentId: AgentId): StableUserMessage = withTimeout(5.seconds) {
         while (true) {

@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
@@ -107,7 +110,7 @@ val backendOAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
                 val created = f.providers.providers.value.single()
                 assertEquals("work", created.label)
-                assertEquals(created.id, f.global.settings.value.newSession.providerId)
+                assertEquals(created.id, assertIs<AgentProviderSelection.Responses>(f.global.settings.value.newSession.providerConfig).providerId)
                 f.providers.defaultAuthState.first { it is OpenAiAuthState.Authenticated }
             } finally {
                 owned.closeAndJoin()

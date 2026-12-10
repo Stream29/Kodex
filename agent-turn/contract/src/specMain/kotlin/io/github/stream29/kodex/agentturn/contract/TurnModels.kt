@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlin.jvm.JvmInline
 
 /**
  * Shared JSON codec for [TurnControl], [TurnLeaseState], and [TurnWakeupEvent].
@@ -18,6 +19,15 @@ public val TurnControlJson: Json = Json {
     encodeDefaults = true
 }
 
+/** Identity of one execution lease. Callers must never reuse an ID for a new lease. */
+@Serializable
+@JvmInline
+public value class TurnLeaseId(public val value: String) {
+    init {
+        require(value.isNotBlank())
+    }
+}
+
 /**
  * Exclusive runtime lease identifying the active Turn owner and its Watchdog deadline.
  */
@@ -25,7 +35,9 @@ public val TurnControlJson: Json = Json {
 public data class TurnLease(
     public val turnId: String,
     public val deadlineEpochMs: Long,
-)
+) {
+    public val leaseId: TurnLeaseId get() = TurnLeaseId(turnId)
+}
 
 /**
  * Minimal runtime lease state for an active Turn (nullable when idle).
@@ -34,7 +46,9 @@ public data class TurnLease(
 public data class TurnLeaseState(
     public val turnId: String,
     public val cancelling: Boolean = false,
-)
+) {
+    public val leaseId: TurnLeaseId get() = TurnLeaseId(turnId)
+}
 
 /**
  * Persistent control command queued on an Agent's Redis control channel.
@@ -43,6 +57,11 @@ public data class TurnLeaseState(
 public sealed interface TurnControl {
     public val commandId: String
     public val targetEpoch: Long?
+    public val expectedEpoch: Long? get() = targetEpoch
+    /** Optional W3C trace context for the queued operation; never part of command identity. */
+    public val traceparent: String? get() = null
+    /** Producer wall clock for cross-process queue wait; absent for older producers. */
+    public val enqueuedAtEpochMs: Long? get() = null
 
     @Serializable
     @SerialName("steer")
@@ -50,6 +69,8 @@ public sealed interface TurnControl {
         override val commandId: String,
         override val targetEpoch: Long? = null,
         public val events: List<AgentCommit.Steerable>,
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
 
     @Serializable
@@ -57,7 +78,59 @@ public sealed interface TurnControl {
     public data class Resume(
         override val commandId: String,
         override val targetEpoch: Long? = null,
+        /** A Watchdog recovery obligation; a later terminal commit supersedes it. */
+        public val interruptedAtIndex: Int? = null,
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
+
+    @Serializable
+    @SerialName("reconfigure_execution")
+    public data class ReconfigureExecution(
+        override val commandId: String,
+        override val targetEpoch: Long?,
+        public val intent: ExecutionConfigurationIntent,
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
+    ) : TurnControl
+
+    @Serializable
+    @SerialName("compact")
+    public data class Compact(
+        override val commandId: String,
+        override val targetEpoch: Long?,
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
+    ) : TurnControl
+
+    @Serializable
+    @SerialName("revert")
+    public data class Revert(
+        override val commandId: String,
+        override val targetEpoch: Long,
+        /** First commit index excluded from the resulting history. */
+        public val untilExclusive: Int,
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
+    ) : TurnControl
+
+    @Serializable
+    @SerialName("clear_pending")
+    public data class ClearPending(
+        override val commandId: String,
+        override val targetEpoch: Long?,
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
+    ) : TurnControl
+}
+
+public fun TurnControl.withQueueObservation(traceparent: String?, enqueuedAtEpochMs: Long?): TurnControl = when (this) {
+    is TurnControl.Steer -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.Resume -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.ReconfigureExecution -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.Compact -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.Revert -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.ClearPending -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
 }
 
 /**
@@ -85,4 +158,6 @@ public data class TurnWakeupEvent(
 public data class WatchdogEntry(
     public val agentId: AgentId,
     public val expectedDeadlineMs: Long,
+    public val wasCancelling: Boolean = false,
+    public val claimId: String? = null,
 )

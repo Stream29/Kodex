@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -40,7 +43,7 @@ val backendServicesOAuthSocketTest by testSuite(compartment = { TestCompartment.
                 assertEquals(1, providers.size)
                 val created = providers.single()
                 assertEquals("work", created.label)
-                assertEquals(created.id, global.getSettings().newSession.providerId)
+                assertEquals(created.id, (global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).providerId)
                 val summary = global.getAuthenticationFlow().filterIsInstance<SettingsAuthenticationState.Authenticated>().first()
                 assertEquals("account", summary.accountId)
                 assertEquals(1, login.exchanges)

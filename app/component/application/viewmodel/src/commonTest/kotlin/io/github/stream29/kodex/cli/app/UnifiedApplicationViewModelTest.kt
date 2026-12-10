@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
@@ -36,7 +38,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -93,9 +95,8 @@ class UnifiedApplicationViewModelTest {
         val openedSession = FakePersistedSession(
             agentId = AgentId(42),
             initialSettings = KodexAgentSettings(
-                environmentId = "env-1",
-                cwd = "/repo",
-                runner = AgentRunnerSettings.Acp("acp-1", mapOf("mode" to "code")),
+                cwd = AgentCwd("env-1", "/repo"),
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp-1", mapOf("mode" to "code"))),
             ),
         )
         val registry = FakeSessionRegistry(mapOf(AgentId(42) to openedSession))
@@ -114,10 +115,10 @@ class UnifiedApplicationViewModelTest {
             assertEquals(listOf(providerEntry), newSession.providerCatalog.value)
 
             newSession.updateModelConfiguration("prov-1", OpenAiModelId("gpt-5.4"), ReasoningEffort.High, ServiceTier.Fast)
-            assertEquals("prov-1", draft.defaults.providerId)
-            assertEquals(OpenAiModelId("gpt-5.4"), draft.defaults.model)
-            assertEquals(ReasoningEffort.High, draft.defaults.reasoningEffort)
-            assertEquals(ServiceTier.Fast, draft.defaults.serviceTier)
+            assertEquals("prov-1", (draft.defaults.providerConfig as AgentProviderSelection.Responses).providerId)
+            assertEquals(OpenAiModelId("gpt-5.4"), (draft.defaults.providerConfig as AgentProviderSelection.Responses).model)
+            assertEquals(ReasoningEffort.High, (draft.defaults.providerConfig as AgentProviderSelection.Responses).reasoningEffort)
+            assertEquals(ServiceTier.Fast, (draft.defaults.providerConfig as AgentProviderSelection.Responses).serviceTier)
 
             val acpTarget = WorkspaceTarget.AcpClient("acp-1", "env-1")
             newSession.selectWorkspace(acpTarget, "/repo")
@@ -164,33 +165,35 @@ class UnifiedApplicationViewModelTest {
             override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String) = acpClient
         }
         val draft = FakeDraftPort(
-            environments = MutableStateFlow(listOf(env)),
+            environments = MutableStateFlow(listOf(env, env.copy(environmentId = EnvironmentId("env-2"), displayName = "Remote"))),
             initialDefaults = KodexNewSessionSettings(
-                providerId = "prov-default",
-                model = OpenAiModelId("gpt-5.4"),
-                reasoningEffort = ReasoningEffort.High,
-                serviceTier = ServiceTier.Fast,
+                providerConfig = AgentProviderSelection.Responses(
+                    providerId = "prov-default",
+                    model = OpenAiModelId("gpt-5.4"),
+                    reasoningEffort = ReasoningEffort.High,
+                    serviceTier = ServiceTier.Fast,
+                ),
             ),
         )
         val rootSession = FakePersistedSession(
             agentId = AgentId(1),
             initialSettings = KodexAgentSettings(
-                environmentId = "env-1",
-                cwd = "/workspace",
+                cwd = AgentCwd("env-1", "/workspace"),
                 runner = AgentRunnerSettings.Responses(
-                    providerId = "prov-existing",
-                    model = OpenAiModelId("gpt-5.4"),
-                    reasoning = Reasoning(effort = ReasoningEffort.Medium),
-                    serviceTier = ServiceTier.Default,
+                    AgentProviderConfig.Responses(
+                        providerId = "prov-existing",
+                        model = OpenAiModelId("gpt-5.4"),
+                        reasoningEffort = ReasoningEffort.Medium,
+                        serviceTier = ServiceTier.Default,
+                    ),
                 ),
             ),
         )
         val childTab = FakeAgentTab(
             agentId = AgentId(2),
             initialSettings = KodexAgentSettings(
-                environmentId = "env-1",
-                cwd = "/workspace",
-                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("gpt-5.4")),
+                cwd = AgentCwd("env-1", "/workspace"),
+                runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("gpt-5.4"))),
             ),
         )
         val registry = FakeSessionRegistry(
@@ -232,7 +235,7 @@ class UnifiedApplicationViewModelTest {
             assertTrue(picker.select(picker.draft.value, "/acp-cwd"))
             assertEquals("env-1", agent.reconfiguredEnvironmentId)
             assertEquals("/acp-cwd", agent.reconfiguredCwd)
-            assertEquals(AgentRunnerSettings.Acp("acp-1"), agent.reconfiguredRunner)
+            assertEquals(AgentProviderConfig.Acp("acp-1"), agent.reconfiguredRunner)
 
             // Now runner is ACP; reopen picker and switch back to BuiltIn
             val popup2 = assertNotNull(vm.openAgentWorkingDirectoryPopup(target))
@@ -241,19 +244,21 @@ class UnifiedApplicationViewModelTest {
             picker2.chooseTarget(WorkspaceTarget.BuiltIn("env-1"))
             assertTrue(picker2.select(picker2.draft.value, "/builtin-cwd"))
             assertEquals("/builtin-cwd", agent.reconfiguredCwd)
-            val responses = assertIs<AgentRunnerSettings.Responses>(agent.reconfiguredRunner)
+            val responses = assertIs<AgentProviderConfig.Responses>(agent.reconfiguredRunner)
             assertEquals("prov-default", responses.providerId)
             assertEquals(OpenAiModelId("gpt-5.4"), responses.model)
-            assertEquals(ReasoningEffort.High, responses.reasoning.effort)
+            assertEquals(ReasoningEffort.High, responses.reasoningEffort)
             assertEquals(ServiceTier.Fast, responses.serviceTier)
 
-            // Non-root agent tab keeps non-target WorkspaceDirectoryViewModel with canChangeEnvironment = false
+            // The child can select its own host without changing the root's configuration.
             val openedChild = vm.openAgent(AgentId(2))
             val childAgent = assertNotNull(openedChild.agent.value)
             val childPopup = assertNotNull(vm.openAgentWorkingDirectoryPopup(AgentPageActionTarget(openedChild, childAgent) { true }))
-            assertFalse(childPopup.viewModel is TargetDirectoryViewModel)
-            val workspacePicker = assertIs<WorkspaceDirectoryViewModel>(childPopup.viewModel)
-            assertFalse(workspacePicker.canChangeEnvironment)
+            val childPicker = assertIs<TargetDirectoryViewModel>(childPopup.viewModel)
+            childPicker.chooseTarget(WorkspaceTarget.BuiltIn("env-2"))
+            assertTrue(childPicker.select(childPicker.draft.value, "/remote-child"))
+            assertEquals(AgentCwd("env-2", "/remote-child"), childAgent.settings.value.cwd)
+            assertEquals(AgentCwd("env-1", "/builtin-cwd"), agent.settings.value.cwd)
         } finally {
             vm.shutdown()
         }
@@ -338,15 +343,9 @@ private class FakeDraftPort(
     var lastAcpClientId: String? = null
     var lastAcpOverrides: Map<String, String>? = null
 
-    private fun project() = KodexAgentSettings(
-        environmentId = environmentId.value,
-        cwd = workspace.value.directory,
-        runner = AgentRunnerSettings.Responses(
-            providerId = defaults.providerId,
-            model = defaults.model,
-            reasoning = Reasoning(effort = defaults.reasoningEffort),
-            serviceTier = defaults.serviceTier,
-        ),
+    private fun project() = io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
+        cwd = AgentCwd(environmentId.value, workspace.value.directory),
+        providerConfig = defaults.providerConfig,
         requestUserInputMode = defaults.requestUserInputMode,
     )
 
@@ -406,28 +405,27 @@ private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
     override val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
     override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
     override val lifecycle = MutableStateFlow(AgentLifecycleState.Open)
-    override val environmentId = MutableStateFlow(initialSettings.environmentId)
-    override val workspace = MutableStateFlow<AgentWorkspaceSnapshot?>(
-        AgentWorkspaceSnapshot(initialSettings.environmentId, initialSettings.cwd),
+    override val environmentId = MutableStateFlow(initialSettings.cwd.environmentId)
+    override val workspace = MutableStateFlow<AgentCwd?>(
+        initialSettings.cwd,
     )
     override val workspaceSyncState = MutableStateFlow<AgentWorkspaceSyncState>(AgentWorkspaceSyncState.Synced)
 
     var reconfiguredEnvironmentId: String? = null
     var reconfiguredCwd: String? = null
-    var reconfiguredRunner: AgentRunnerSettings? = null
+    var reconfiguredRunner: AgentProviderConfig? = null
 
     override suspend fun reconfigureExecution(
-        targetEnvironmentId: String,
-        targetCwd: String,
-        targetRunner: AgentRunnerSettings,
+        targetCwd: AgentCwd,
+        targetProviderConfig: AgentProviderConfig,
     ): KodexAgentSettings {
-        reconfiguredEnvironmentId = targetEnvironmentId
-        reconfiguredCwd = targetCwd
-        reconfiguredRunner = targetRunner
-        val updated = mutableSettings.value.copy(environmentId = targetEnvironmentId, cwd = targetCwd, runner = targetRunner)
+        reconfiguredEnvironmentId = targetCwd.environmentId
+        reconfiguredCwd = targetCwd.path
+        reconfiguredRunner = targetProviderConfig
+        val updated = mutableSettings.value.copy(cwd = targetCwd, runner = AgentRunnerSettings.fresh(targetProviderConfig))
         mutableSettings.value = updated
-        environmentId.value = targetEnvironmentId
-        workspace.value = AgentWorkspaceSnapshot(targetEnvironmentId, targetCwd)
+        environmentId.value = targetCwd.environmentId
+        workspace.value = targetCwd
         return updated
     }
 

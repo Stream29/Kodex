@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
@@ -12,6 +14,8 @@ import kotlin.time.Instant
  * Missing timestamps mean unavailable metadata, not an epoch value.
  *
  * @property rootAgentId Persisted root Agent ID uniquely addressing this Session.
+ * @property cwd Current working location of the root Agent.
+ * @property providerConfig Current provider configuration of the root Agent, without runtime state.
  * @property name Optional non-blank title; null renders as `Session <rootAgentId>`.
  * @property archived Persisted archive flag; independent of running/owner residency.
  * @throws IllegalArgumentException if the name is blank.
@@ -19,6 +23,8 @@ import kotlin.time.Instant
 @Serializable
 public data class SessionCatalogEntry(
     public val rootAgentId: AgentId,
+    public val cwd: AgentCwd,
+    public val providerConfig: AgentProviderConfig,
     public val name: String? = null,
     /** Exact timestamp at index zero; null when that record is absent. */
     public val createdAt: Instant? = null,
@@ -38,8 +44,6 @@ public data class SessionCatalogEntry(
      * This snapshot is not a keepalive or permission for later live access.
      */
     public val isActive: Boolean = false,
-    /** Optional bound execution environment identifier for this root Session. */
-    public val environmentId: String? = null,
 ) {
     init {
         require(name == null || name.isNotBlank()) {

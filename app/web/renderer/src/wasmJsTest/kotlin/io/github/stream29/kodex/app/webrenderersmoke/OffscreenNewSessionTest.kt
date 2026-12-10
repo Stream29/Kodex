@@ -11,7 +11,8 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
+import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
+import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
@@ -85,7 +86,10 @@ val offscreenNewSessionTest by testSuite {
                 override suspend fun shutdown() = Unit
             }
             val draft = object : NewSessionDraftPort {
-                override val settings = agent.settings
+                override val settings = MutableStateFlow(NewSessionDraftSettings(
+                    cwd = agent.settings.value.cwd,
+                    providerConfig = KodexNewSessionSettings().providerConfig,
+                ))
                 override val composer = agent.composer
                 override val workspace = location
                 override val environments = MutableStateFlow(listOf(
@@ -137,7 +141,7 @@ val offscreenNewSessionTest by testSuite {
             val app = object : NavigationApplication(emptyList()) {
                 override val newSession = model
                 override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
-                override suspend fun openWorkingDirectoryPopup(target: AgentSettingsViewModel): ApplicationPopupState.WorkingDirectory {
+                override suspend fun openWorkingDirectoryPopup(target: ExecutionSettingsEditor): ApplicationPopupState.WorkingDirectory {
                     assertSame(model, target)
                     val current = location.value
                     val picker = createTargetDirectoryViewModel(current.selectedTarget, current.directory, model.workspaceTargets,

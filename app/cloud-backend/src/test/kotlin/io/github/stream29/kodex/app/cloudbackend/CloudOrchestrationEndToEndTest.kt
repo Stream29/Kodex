@@ -2,6 +2,11 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.openai.RequestUserInputMode
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
@@ -20,7 +25,8 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -70,6 +76,7 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
@@ -210,6 +217,10 @@ private suspend fun withLiveTlsCloudBackend(
             val tokenStore = PostgresDeviceTokenStore(database)
             val oauthHub = CloudOAuthCallbackHub()
             SharedRedisClient.open(RedisConnectionConfig(uri = env.redisUri)).use { sharedRedis ->
+                val turnPrefix = "kodex:test:$schemaName"
+                val wakeupStream = "$turnPrefix:wakeups"
+                RedisTurnStore(sharedRedis, keyPrefix = turnPrefix, wakeupStreamKey = wakeupStream).use { turns ->
+                RedisTurnWakeups(sharedRedis, streamKey = wakeupStream).use { wakeups ->
                 val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
                 withBackendServicesWithPersistence(
                     home = Path(File(tempRoot, "home").absolutePath),
@@ -217,10 +228,11 @@ private suspend fun withLiveTlsCloudBackend(
                     agentsHome = Path(File(tempRoot, "agents").absolutePath),
                     defaults = defaultBackendSettings().copy(
                         sessionTitle = SessionTitleSettings(enabled = false),
-                        newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                        newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                     ),
+                    providerRepository = cloudTestProviderRepository(),
                     createLoginClient = { OrchestrationStubLoginClient },
-                    turnStore = InMemoryTurnStore(),
+                    turnStore = turns,
                     createClient = {
                         mockOpenAiClient {
                             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -247,6 +259,7 @@ private suspend fun withLiveTlsCloudBackend(
                             privateKeyPath = keyFile.absolutePath,
                         ),
                         environmentHub = hubConfig,
+                        turnKeyPrefix = turnPrefix,
                     )
                     withCloudBackendServer(
                         config = serverConfig,
@@ -255,9 +268,10 @@ private suspend fun withLiveTlsCloudBackend(
                         services = services,
                         oauthCallbackHub = oauthHub,
                         checkRedisReady = { sharedRedis.ping() },
-                        checkTurnWakeupWorkerReady = { true },
                         environmentBridge = environmentBridge,
                         sharedRedis = sharedRedis,
+                        turnStore = turns,
+                        turnWakeupSource = wakeups.asTurnWakeupSource(),
                         drainSessionsOnShutdown = services::shutdownSessions,
                     ) { handle ->
                         assertTrue(handle.isTls, "Expected Direct TLS HTTPS/WSS server")
@@ -280,6 +294,8 @@ private suspend fun withLiveTlsCloudBackend(
                             httpClient.close()
                         }
                     }
+                }
+                }
                 }
             }
         }
@@ -431,21 +447,28 @@ val cloudAcpNewSessionTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (acpSessionCloudEnv == null) TestConfig.disable() else TestConfig,
 ) {
-    test("ACP bridge credentials follow the resident invocation through HTTP delegation and completion") {
+    test("cross-environment ACP bridge credentials follow the child host and completion wakes the parent") {
         withTimeout(60.seconds) {
             withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
                 val environment = EnvironmentId("acp-delegation")
+                val childEnvironment = EnvironmentId("acp-delegation-child")
                 val daemon = ctx.tokenStore.createToken("ACP daemon", TokenRole.EnvironmentAgent, environment)
+                val childDaemon = ctx.tokenStore.createToken("ACP child daemon", TokenRole.EnvironmentAgent, childEnvironment)
                 val operator = ctx.tokenStore.createToken("ACP operator", TokenRole.FrontendClient).plaintextToken
                 val peer = ControlledAcpPeer(ctx.certFile, supportsSystemPromptAppend = true)
+                val childPeer = ControlledAcpPeer(ctx.certFile, supportsSystemPromptAppend = true)
                 val repository = ctx.services.sessionRepository
 
                 peer.connected(ctx.handle, environment, daemon.plaintextToken) {
+                    childPeer.connected(ctx.handle, childEnvironment, childDaemon.plaintextToken) {
                     withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
                         val profile = api.global.upsertAcpClientConfig(
                             null, "Fixture ACP", environment.value, "fixture-acp", emptyList(), emptyMap(),
                         )
-                        val root = api.global.createSession("/fixture", environment.value, acpClientConfigId = profile.id)
+                        val childProfile = api.global.upsertAcpClientConfig(
+                            null, "Child ACP", childEnvironment.value, "fixture-acp", emptyList(), emptyMap(),
+                        )
+                        val root = api.global.spawnTestSession("/fixture", environment.value, AgentProviderConfig.Acp(profile.id))
                         api.agent.submit(root, listOf(ContentItem.InputText("First parent turn")))
                         val firstOpen = peer.bridgeOpens.receive()
                         val firstOwner = repository.openSessions.value.getValue(root)
@@ -456,8 +479,8 @@ val cloudAcpNewSessionTest by testSuite(
                         assertEquals(firstOpen.bridgeId, newSession.bridgeId)
                         assertEquals("session/new", newSession.method)
                         val rootInstructions = newSession.systemPromptAppend()
-                        assertContains(rootInstructions, """`kodex agent spawn --name "<name>" --message "<task>"`""")
-                        assertFalse("kodex agent complete" in rootInstructions)
+                        assertContains(rootInstructions, "`kodex agent spawn --name NAME (--message TEXT | --stdin)`")
+                        assertFalse("run `kodex agent complete` before finishing" in rootInstructions)
                         val firstPrompt = peer.requests.receive()
                         peer.finish(firstPrompt)
                         api.agent.getRunningTurnFlow(root).first { !it }
@@ -484,12 +507,21 @@ val cloudAcpNewSessionTest by testSuite(
 
                         val task = "Inspect the fixture and report its status."
                         val name = "Fixture reviewer"
-                        val request = SubagentSpawnRequest(parentSource, task, name)
+                        val request = SubagentSpawnRequest(
+                            parentSource, name, task,
+                            cwd = AgentCwd(childEnvironment.value, "/fixture"),
+                            providerConfig = AgentProviderConfig.Acp(childProfile.id),
+                            requestUserInputMode = RequestUserInputMode.NoQuestion,
+                        )
                         val denied = assertFailsWith<BusinessCallException> {
                             ctx.withBridgeBusiness(firstOpen) { it.agent.spawnSubagent(request.copy(source = firstOpen.spawnSource())) }
                         }
                         assertEquals(BusinessErrorCode.UNAUTHENTICATED, denied.reportedError?.code)
                         val receipt = ctx.withBridgeBusiness(parentOpen) {
+                            assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidConfiguration),
+                                it.agent.spawnSubagent(request.copy(providerConfig = null)))
+                            assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidDirectory),
+                                it.agent.spawnSubagent(request.copy(cwd = AgentCwd(childEnvironment.value, "relative"))))
                             assertIs<SubagentSpawnResult.Created>(it.agent.spawnSubagent(request))
                         }
                         assertEquals(root, receipt.rootAgentId)
@@ -505,21 +537,23 @@ val cloudAcpNewSessionTest by testSuite(
                         val created = parentStorage.getCommitsIn(0..parentStorage.latestIndex(), setOf(AgentCommitType.EventSubagentCreated)).single()
                         assertEquals(StableSubagentCreatedEvent(child, name, task), created.commit)
 
-                        val childOpen = peer.bridgeOpens.receive()
+                        val childOpen = childPeer.bridgeOpens.receive()
                         val childOwner = repository.openSessions.value.getValue(child)
                         assertEquals(SessionSpawnSource(child, childOwner.runtime.invocationId), childOpen.spawnSource())
                         assertEquals(ctx.baseHttps, childOpen.environment.getValue("KODEX_BACKEND_URL"))
-                        val childSession = peer.sessionOpens.receive()
+                        val childSession = childPeer.sessionOpens.receive()
                         assertEquals(childOpen.bridgeId, childSession.bridgeId)
                         assertEquals("session/new", childSession.method)
                         val childInstructions = childSession.systemPromptAppend()
                         assertContains(childInstructions, "You are subagent #$child, delegated by Agent #$root.")
                         assertContains(childInstructions, "Your Agent hierarchy (root to you) is $root → $child.")
                         assertContains(childInstructions, "run `kodex agent complete`")
-                        val childPrompt = peer.requests.receive()
+                        val childPrompt = childPeer.requests.receive()
                         assertEquals(childOpen.bridgeId, childPrompt.bridgeId)
                         assertEquals(listOf(task), childPrompt.texts)
                         val childStorage = childOwner.storage
+                        assertEquals(RequestUserInputMode.NoQuestion, childStorage.getSettingsAt(0).requestUserInputMode)
+                        assertEquals(AgentCwd(childEnvironment.value, "/fixture"), api.agent.getWorkspace(child))
                         val input = childStorage.getCommitsIn(0..childStorage.latestIndex(), setOf(AgentCommitType.UserMessage)).single()
                         assertEquals(StableUserMessage(listOf(ContentItem.InputText(task))), input.commit)
 
@@ -527,30 +561,29 @@ val cloudAcpNewSessionTest by testSuite(
                         api.agent.getRunningTurnFlow(root).first { !it }
                         ctx.withBridgeBusiness(childOpen) {
                             val source = childOpen.spawnSource()
+                            assertEquals(AgentCwd(childEnvironment.value, "/fixture"), it.agent.getWorkspace(child))
                             it.agent.completeAgent(source.agentId, source.invocationId)
                         }
                         val completed = StableSubagentCompletedEvent(child)
                         assertTrue(assertNotNull(repository.getAgentRecord(child)).completed)
-                        assertContains(api.agent.getPendingSteer(root), completed)
-                        // The fixture queues completions without a turn wakeup worker.
-                        assertTrue(api.agent.requestResume(root))
                         val completionPrompt = peer.requests.receive()
                         assertEquals(parentOpen.bridgeId, completionPrompt.bridgeId)
                         assertEquals(listOf("[${completed.notice}]"), completionPrompt.texts)
                         val completion = parentStorage.getCommitsIn(0..parentStorage.latestIndex(), setOf(AgentCommitType.EventSubagentCompleted)).single()
                         assertEquals(completed, completion.commit)
                         assertTrue(completion.index > created.index)
-                        peer.finish(childPrompt)
+                        childPeer.finish(childPrompt)
                         peer.finish(completionPrompt)
                         api.agent.getRunningTurnFlow(child).first { !it }
                         api.agent.getRunningTurnFlow(root).first { !it }
+                    }
                     }
                 }
             }
         }
     }
 
-    test("a listed and probed ACP client can create a root through G44 and run on the current daemon generation") {
+    test("G45 spawns a root from a non-local default ACP configuration and reconnects on its new generation") {
         withTimeout(60.seconds) {
             lateinit var cloud: LiveTlsCloudContext
             val environmentId = EnvironmentId("new-session-acp")
@@ -581,16 +614,23 @@ val cloudAcpNewSessionTest by testSuite(
                         assertEquals(probeOpen.bridgeId, peer.bridgeCloses.receive().bridgeId)
                         assertTrue(probeOpen.environment.isEmpty())
 
-                        val response = ctx.postAcpCommand(operator, "sessions", BusinessRequests.CreateSession(
-                            cwd, environmentId.value, acpClientConfigId = configId,
-                            acpConfigOverrides = mapOf("parent" to "retained"),
-                        ))
-                        val body = response.bodyAsText()
-                        assertEquals(HttpStatusCode.OK, response.status, "G102 and G105 succeeded, then G44 returned $body")
-                        root = OrchestrationJson.decodeFromString<AgentId>(body)
+                        val settings = api.global.getSettings()
+                        val acpDefaults = KodexNewSessionSettings(
+                            environmentId.value, AgentProviderConfig.Acp(configId, mapOf("parent" to "retained")),
+                        )
+                        val invalid = assertFailsWith<BusinessCallException> {
+                            api.global.compareAndSetSettings(settings, settings.copy(
+                                newSession = acpDefaults.copy(defaultEnvironmentId = "other-env"),
+                            ))
+                        }
+                        assertEquals(BusinessErrorCode.INVALID_SETTINGS, invalid.reportedError?.code)
+                        assertEquals(settings, api.global.getSettings())
+                        assertTrue(api.global.compareAndSetSettings(settings, settings.copy(newSession = acpDefaults)))
+                        root = assertIs<SessionSpawnResult.Created>(api.global.spawnSession(SessionSpawnRequest())).rootAgentId
                         assertEquals(root, api.global.getSessionCatalog(includeArchived = false).single().rootAgentId)
-                        assertEquals(environmentId.value, api.global.getSessionEnvironmentId(root))
-                        assertEquals(AgentRunnerSettings.Acp(configId, configOverrides = mapOf("default" to "stored", "parent" to "retained")), ctx.readRunner(root))
+                        assertEquals(AgentCwd(environmentId.value, cwd), api.agent.getWorkspace(root))
+                        assertEquals(AgentProviderConfig.Acp(configId, mapOf("default" to "stored", "parent" to "retained")),
+                            ctx.readRunner(root).providerConfig)
                         synchronized(ctx.handle.environmentHub.stateLock) {
                             assertTrue(ctx.handle.environmentHub.liveSessions.getValue(environmentId).acpBridges.isEmpty())
                         }
@@ -604,7 +644,7 @@ val cloudAcpNewSessionTest by testSuite(
                         assertEquals(root.value.toString(), opened.environment["KODEX_AGENT_ID"])
                         assertTrue(opened.environment.getValue("KODEX_BACKEND_TOKEN").isNotBlank())
                         val prompt = peer.requests.receive()
-                        assertEquals(opened.bridgeId, prompt.bridgeId, "G44 itself should not open a separate bridge")
+                        assertEquals(opened.bridgeId, prompt.bridgeId, "G45 itself should not open a separate bridge")
                         assertEquals("session/prompt", prompt.method)
                         assertEquals(listOf("first prompt"), prompt.texts)
                         external = prompt.sessionId
@@ -620,8 +660,8 @@ val cloudAcpNewSessionTest by testSuite(
                     assertFalse(offline.online)
                     ctx.postAcpCommand(operator, "acp/clients/probe", BusinessRequests.ProbeAcpClientConfig(configId, cwd))
                         .assertAcpRejection(BusinessErrorCode.UNAVAILABLE)
-                    ctx.postAcpCommand(operator, "sessions", BusinessRequests.CreateSession(cwd, environmentId.value, acpClientConfigId = configId))
-                        .assertAcpRejection(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
+                    assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentOffline),
+                        api.global.spawnSession(SessionSpawnRequest()))
                     assertEquals(root, api.global.getSessionCatalog(false).single().rootAgentId)
                 }
                 val replacement = ControlledAcpPeer(ctx.certFile)
@@ -648,6 +688,55 @@ val cloudAcpNewSessionTest by testSuite(
         }
     }
 
+    test("disconnecting an ACP child's environment leaves the other environment's active parent bridge intact") {
+        withTimeout(60.seconds) {
+            withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
+                val alpha = EnvironmentId("isolation-parent")
+                val beta = EnvironmentId("isolation-child")
+                val alphaToken = ctx.tokenStore.createToken("parent daemon", TokenRole.EnvironmentAgent, alpha).plaintextToken
+                val betaToken = ctx.tokenStore.createToken("child daemon", TokenRole.EnvironmentAgent, beta).plaintextToken
+                val operator = ctx.tokenStore.createToken("isolation operator", TokenRole.FrontendClient).plaintextToken
+                val parentPeer = ControlledAcpPeer(ctx.certFile)
+                val childPeer = ControlledAcpPeer(ctx.certFile)
+                parentPeer.connected(ctx.handle, alpha, alphaToken) {
+                    withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
+                        val parentProfile = api.global.upsertAcpClientConfig(
+                            null, "Parent", alpha.value, "fixture-acp", emptyList(), emptyMap(),
+                        )
+                        val parent = api.global.spawnTestSession("/fixture", alpha.value, AgentProviderConfig.Acp(parentProfile.id))
+                        api.agent.submit(parent, listOf(ContentItem.InputText("Parent stays active")))
+                        val parentOpen = parentPeer.bridgeOpens.receive()
+                        val parentPrompt = parentPeer.requests.receive()
+                        var child: AgentId? = null
+                        childPeer.connected(ctx.handle, beta, betaToken) {
+                            val childProfile = api.global.upsertAcpClientConfig(
+                                null, "Child", beta.value, "fixture-acp", emptyList(), emptyMap(),
+                            )
+                            child = assertIs<SubagentSpawnResult.Created>(api.agent.spawnSubagent(SubagentSpawnRequest(
+                                parentOpen.spawnSource(), "child", "Child interrupted",
+                                cwd = AgentCwd(beta.value, "~"), providerConfig = AgentProviderConfig.Acp(childProfile.id),
+                            ))).agentId
+                            val open = childPeer.bridgeOpens.receive()
+                            assertEquals(child, open.spawnSource().agentId)
+                            assertEquals(open.bridgeId, childPeer.requests.receive().bridgeId)
+                            assertTrue(api.agent.getRunningTurn(checkNotNull(child)))
+                        }
+                        ctx.handle.environmentHub.environments.first { rows ->
+                            rows.any { it.environmentId == beta && it.status == EnvironmentStatus.Offline }
+                        }
+                        api.agent.getRunningTurnFlow(checkNotNull(child)).first { !it }
+                        assertTrue(api.agent.getRunningTurn(parent))
+                        assertEquals(parentOpen.generation, ctx.handle.environmentHub.activeGeneration(alpha))
+                        assertEquals(AgentCwd(alpha.value, "/fixture"), api.agent.getWorkspace(parent))
+                        parentPeer.finish(parentPrompt)
+                        api.agent.getRunningTurnFlow(parent).first { !it }
+                        assertTrue(parentPeer.bridgeCloses.tryReceive().isFailure)
+                    }
+                }
+            }
+        }
+    }
+
     test("G45 A01 and A38 validate the registered ACP binding before writing") {
         withTimeout(60.seconds) {
             withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
@@ -667,63 +756,59 @@ val cloudAcpNewSessionTest by testSuite(
                             val wrong = api.global.upsertAcpClientConfig(
                                 "other-profile", "Other", other.value, "fixture-other", emptyList(), emptyMap(),
                             )
-                            val root = api.global.createSession(cwd, environment.value, acpClientConfigId = configured.id,
-                                acpConfigOverrides = mapOf("parent" to "only", "shared" to "parent"))
-                            val builtIn = api.global.createSession(cwd, environment.value)
+                            val workspace = AgentCwd(environment.value, cwd)
+                            val parentConfig = AgentProviderConfig.Acp(configured.id, mapOf("parent" to "only", "shared" to "parent"))
+                            val root = api.global.spawnTestSession(cwd, environment.value, parentConfig)
+                            val builtIn = api.global.spawnTestSession(cwd, environment.value)
                             val originalBuiltIn = assertIs<AgentRunnerSettings.Responses>(ctx.readRunner(builtIn))
                             val source = SessionSpawnSource(root, ctx.services.sessionRepository.openSessions.value.getValue(root).runtime.invocationId)
-                            val spawn = SessionSpawnRequest(cwd, workingDirectory = cwd, source = source, acpConfigOverrides = mapOf("shared" to "request"))
-                            val child = SubagentSpawnRequest(source, "delegated", "child", acpConfigOverrides = mapOf("shared" to "request"))
-                            val switch = ReconfigureAgentExecutionRequest(targetEnvironmentId = environment.value, targetCwd = cwd,
-                                targetRunner = AgentRunnerSettings.Acp(configured.id, configOverrides = mapOf("switch" to "only"), externalSessionId = "not-owned"))
+                            val spawn = SessionSpawnRequest(workspace, source = source)
+                            val child = SubagentSpawnRequest(source, "child", "delegated")
+                            val switch = ReconfigureAgentExecutionRequest(targetCwd = workspace,
+                                targetProviderConfig = AgentProviderConfig.Acp(configured.id, mapOf("switch" to "only")))
 
                             val before = api.global.queryAgentSql("SELECT agent_id FROM agents ORDER BY agent_id")
                             assertNotNull(before.rows)
                             for (id in listOf("missing-profile", wrong.id)) {
-                                ctx.postAcpCommand(operator, "sessions", BusinessRequests.CreateSession(cwd, environment.value, acpClientConfigId = id))
-                                    .assertAcpRejection(
-                                    if (id == wrong.id) BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY else BusinessErrorCode.INVALID_REQUEST,
-                                )
                                 assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration),
-                                    api.global.spawnSession(spawn.copy(acpClientConfigId = id)))
+                                    api.global.spawnSession(spawn.copy(providerConfig = AgentProviderConfig.Acp(id))))
                                 assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidConfiguration),
-                                    api.agent.spawnSubagent(child.copy(acpClientConfigId = id)))
+                                    api.agent.spawnSubagent(child.copy(providerConfig = AgentProviderConfig.Acp(id))))
                                 val rejected = assertIs<ReconfigureAgentExecutionResult.Rejected>(
-                                    api.agent.reconfigureAgentExecution(builtIn, switch.copy(targetRunner = AgentRunnerSettings.Acp(id))),
+                                    api.agent.reconfigureAgentExecution(builtIn, switch.copy(targetProviderConfig = AgentProviderConfig.Acp(id))),
                                 )
                                 assertEquals(if (id == wrong.id) ReconfigureAgentExecutionRejection.AcpEnvironmentMismatch
                                     else ReconfigureAgentExecutionRejection.AcpClientUnavailable, rejected.reason)
                             }
                             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration),
-                                api.global.spawnSession(spawn.copy(environmentId = other.value)))
+                                api.global.spawnSession(spawn.copy(cwd = AgentCwd(other.value, cwd))))
                             assertEquals(before.rows, api.global.queryAgentSql("SELECT agent_id FROM agents ORDER BY agent_id").rows)
                             assertEquals(originalBuiltIn, ctx.readRunner(builtIn))
-                            assertEquals(environment.value, api.global.getSessionEnvironmentId(builtIn))
+                            assertEquals(workspace, api.agent.getWorkspace(builtIn))
 
                             api.agent.submit(root, listOf(ContentItem.InputText("parent")))
                             val parentPrompt = peer.requests.receive()
                             peer.finish(parentPrompt)
                             api.agent.getRunningTurnFlow(root).first { !it }
                             val explicitOptions = mapOf("shared" to "request")
-                            val inheritedOptions = explicitOptions + ("parent" to "only")
-                            for ((selection, expected) in listOf(configured.id to explicitOptions, null to inheritedOptions)) {
-                                val spawned = assertIs<SessionSpawnResult.Created>(api.global.spawnSession(spawn.copy(acpClientConfigId = selection)))
-                                assertEquals(AgentRunnerSettings.Acp(configured.id, configOverrides = expected), ctx.readRunner(spawned.rootAgentId))
-                                val spawnedChild = assertIs<SubagentSpawnResult.Created>(api.agent.spawnSubagent(child.copy(acpClientConfigId = selection)))
+                            for ((selection, expected) in listOf(AgentProviderConfig.Acp(configured.id, explicitOptions) to explicitOptions,
+                                null to parentConfig.configOverrides)) {
+                                val spawned = assertIs<SessionSpawnResult.Created>(api.global.spawnSession(spawn.copy(providerConfig = selection)))
+                                assertEquals(AgentProviderConfig.Acp(configured.id, expected), ctx.readRunner(spawned.rootAgentId).providerConfig)
+                                val spawnedChild = assertIs<SubagentSpawnResult.Created>(api.agent.spawnSubagent(child.copy(providerConfig = selection)))
                                 val childPrompt = peer.requests.receive()
                                 assertEquals("session/prompt", childPrompt.method)
                                 assertEquals(listOf("delegated"), childPrompt.texts)
                                 assertTrue(childPrompt.sessionId != parentPrompt.sessionId)
                                 val runner = assertIs<AgentRunnerSettings.Acp>(ctx.readRunner(spawnedChild.agentId))
-                                assertEquals(configured.id, runner.clientConfigId)
-                                assertEquals(expected, runner.configOverrides)
+                                assertEquals(AgentProviderConfig.Acp(configured.id, expected), runner.providerConfig)
                                 peer.finish(childPrompt)
                                 api.agent.getRunningTurnFlow(spawnedChild.agentId).first { !it }
                             }
                             val switched = assertIs<ReconfigureAgentExecutionResult.Updated>(
                                 api.agent.reconfigureAgentExecution(builtIn, switch),
                             )
-                            assertEquals(AgentRunnerSettings.Acp(configured.id, configOverrides = mapOf("shared" to "default", "switch" to "only")), switched.runner)
+                            assertEquals(AgentProviderConfig.Acp(configured.id, mapOf("shared" to "default", "switch" to "only")), switched.runner.providerConfig)
                             assertEquals(switched.runner, ctx.readRunner(builtIn))
                             assertTrue(api.global.deleteAcpClientConfig(wrong.id))
                             assertEquals(configured.id, api.global.listAcpClientConfigs().single().id)
@@ -882,8 +967,8 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
 
                     // Create a real persisted Session in PG via frontend-1 so `agents` table has a row.
                     val sessionId = withTestBearerBusiness(ctx.baseHttps, frontend1Token.plaintextToken, ctx.certFile) { fe1 ->
-                        fe1.global.createSession(alphaWork.absolutePath, envAlphaId.value).also {
-                            assertEquals(envAlphaId.value, fe1.global.getSessionEnvironmentId(it))
+                        fe1.global.spawnTestSession(alphaWork.absolutePath, envAlphaId.value).also {
+                            assertEquals(envAlphaId.value, fe1.agent.getWorkspace(it).environmentId)
                             fe1.agent.keepAgentAlive(it)
                         }
                     }
@@ -1100,9 +1185,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                             BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER,
                             assertIs<BusinessCallFailure.Reported>(sqlFailure.failure).error.code,
                         )
-                        val cookieSessionId = browserPorts.global.createSession(betaWork.absolutePath, envBetaId.value)
+                        val cookieSessionId = browserPorts.global.spawnTestSession(betaWork.absolutePath, envBetaId.value)
                         assertTrue(browserPorts.global.isRootAgent(cookieSessionId))
-                        assertEquals(envBetaId.value, browserPorts.global.getSessionEnvironmentId(cookieSessionId))
+                        assertEquals(envBetaId.value, browserPorts.agent.getWorkspace(cookieSessionId).environmentId)
                         val catalog = browserPorts.global.getSessionCatalog(includeArchived = false)
                         assertTrue(catalog.any { it.rootAgentId == sessionId })
                         assertTrue(catalog.any { it.rootAgentId == cookieSessionId })
@@ -1204,7 +1289,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     val fe1Job = launch {
                         try {
                             withTestBearerBusiness(ctx.baseHttps, fe1Token.plaintextToken, ctx.certFile) { fe1 ->
-                                val sessionId = fe1.global.createSession(alphaWork.absolutePath, envAlphaId.value)
+                                val sessionId = fe1.global.spawnTestSession(alphaWork.absolutePath, envAlphaId.value)
                                 fe1.agent.keepAgentAlive(sessionId)
                                 val nonce1 = fe1.agent.getCacheNonce(sessionId)
                                 val latestIdx1 = fe1.agent.getLatestIndex(sessionId)

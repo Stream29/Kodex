@@ -165,12 +165,12 @@ val offscreenApplicationFrameTest by testSuite {
         val newAgent = SidebarTestAgent()
         val oldSession = NavigationSession(7, "old", oldAgent)
         val replacement = NavigationSession(7, "new", newAgent)
-        val directory = mutableListOf<AgentSettingsViewModel>()
+        val directory = mutableListOf<ExecutionSettingsEditor>()
         val settings = mutableListOf<Pair<PersistedSessionViewModel?, SettingsPage>>()
         val gate = CompletableDeferred<Unit>()
         val failure = IllegalStateException("directory unavailable in root fixture")
         val app = object : NavigationApplication(listOf(oldSession)) {
-            override suspend fun openWorkingDirectoryPopup(target: AgentSettingsViewModel): ApplicationPopupState.WorkingDirectory {
+            override suspend fun openWorkingDirectoryPopup(target: ExecutionSettingsEditor): ApplicationPopupState.WorkingDirectory {
                 directory += target
                 gate.await()
                 throw failure

@@ -3,7 +3,7 @@ package io.github.stream29.kodex.app.agent.contract
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,8 +15,8 @@ private val UnboundEnvironmentIdFlow: StateFlow<String> = MutableStateFlow("").a
 private val DefaultNullEnvironmentDescriptorFlow: StateFlow<EnvironmentDescriptor?> =
     MutableStateFlow<EnvironmentDescriptor?>(null).asStateFlow()
 
-private val DefaultNullWorkspaceFlow: StateFlow<AgentWorkspaceSnapshot?> =
-    MutableStateFlow<AgentWorkspaceSnapshot?>(null).asStateFlow()
+private val DefaultNullWorkspaceFlow: StateFlow<AgentCwd?> =
+    MutableStateFlow<AgentCwd?>(null).asStateFlow()
 
 private val DefaultSyncedWorkspaceFlow: StateFlow<AgentWorkspaceSyncState> =
     MutableStateFlow<AgentWorkspaceSyncState>(AgentWorkspaceSyncState.Synced).asStateFlow()
@@ -38,7 +38,7 @@ public actual fun defaultAgentEnvironmentIdState(): StateFlow<String> = UnboundE
 public actual fun defaultAgentEnvironmentDescriptorState(): StateFlow<EnvironmentDescriptor?> =
     DefaultNullEnvironmentDescriptorFlow
 
-public actual fun defaultAgentWorkspaceState(): StateFlow<AgentWorkspaceSnapshot?> =
+public actual fun defaultAgentWorkspaceState(): StateFlow<AgentCwd?> =
     DefaultNullWorkspaceFlow
 
 public actual fun defaultAgentWorkspaceSyncState(): StateFlow<AgentWorkspaceSyncState> =

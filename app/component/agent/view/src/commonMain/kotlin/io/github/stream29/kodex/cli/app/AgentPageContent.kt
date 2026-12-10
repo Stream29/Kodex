@@ -35,8 +35,8 @@ public actual fun AgentPageContent(
         val followsLatest = viewModel.history.followsLatest.collectAsState().value
         val rawEnvironmentId = viewModel.environmentId.collectAsState().value
         val environmentId = (workspaceSnapshot?.environmentId ?: rawEnvironmentId).trim()
-        val effectiveSettings = if (workspaceSnapshot != null && workspaceSnapshot.workingDirectory != settings.cwd) {
-            settings.copy(cwd = workspaceSnapshot.workingDirectory)
+        val effectiveSettings = if (workspaceSnapshot != null && workspaceSnapshot != settings.cwd) {
+            settings.copy(cwd = workspaceSnapshot)
         } else {
             settings
         }

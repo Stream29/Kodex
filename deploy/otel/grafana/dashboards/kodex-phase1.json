@@ -1,0 +1,205 @@
+{
+  "uid": "kodex-phase1",
+  "title": "Kodex | Phase 1 observability",
+  "description": "Private backend telemetry. A gap is no data, not a success. Attempt, logical call, and final turn are different populations.",
+  "schemaVersion": 41,
+  "version": 1,
+  "editable": false,
+  "timezone": "browser",
+  "tags": ["kodex", "observability", "phase-1"],
+  "time": {"from": "now-1h", "to": "now"},
+  "refresh": "30s",
+  "annotations": {
+    "list": [
+      {
+        "name": "First observed deployment version",
+        "enable": true,
+        "iconColor": "#7eb26d",
+        "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+        "target": {
+          "refId": "Anno",
+          "interval": "1m",
+          "expr": "max by (service_version, deployment_environment_name) (target_info{job=\"kodex-otel\",service_version!=\"\"}) unless max by (service_version, deployment_environment_name) (target_info{job=\"kodex-otel\",service_version!=\"\"} offset 1m)"
+        },
+        "titleFormat": "Version {{service_version}} first seen",
+        "textFormat": "Observed in {{deployment_environment_name}} (first telemetry, not deploy time)",
+        "tagKeys": "deployment_environment_name,service_version"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Provider HTTP attempts / s by provider, model, status, stage and error",
+      "description": "Physical attempts, including retries. Missing status means no HTTP status was captured. Click an exemplar on a failed attempt to open Tempo.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (provider, model, http_status_code, stage, error_code) (rate(kodex_provider_attempts_total[5m]))", "legendFormat": "{{provider}} / {{model}} · {{http_status_code}} · {{stage}} · {{error_code}}", "range": true, "exemplar": true}
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Provider error rate by failure class",
+      "description": "Each class / all attempts to the same provider/model. HTTP, transport, stream and response errors count; cancellations don't. A missing class line is not an observed failure. Failure exemplars are also isolated in the next panel.",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percentunit"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (provider, model, http_status_code, stage, error_code) (rate(kodex_provider_attempts_total{outcome=~\"http_error|transport_error|stream_error|response_error\"}[5m])) / on (provider, model) group_left() (sum by (provider, model) (rate(kodex_provider_attempts_total[5m])) > 0)", "legendFormat": "{{provider}} / {{model}} · {{http_status_code}} · {{stage}} · {{error_code}}", "range": true, "exemplar": true}
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Provider failed attempt latency and trace exemplars",
+      "description": "Timeline of failed attempts only. Exemplar Y values are individual attempt durations; lines show the p95 for each failure class.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.95, sum by (le, provider, model, http_status_code, stage, error_code) (rate(kodex_provider_attempt_duration_seconds_bucket{outcome=~\"http_error|transport_error|stream_error|response_error\"}[5m])))", "legendFormat": "{{provider}} / {{model}} · {{http_status_code}} · {{stage}} · {{error_code}}", "range": true, "exemplar": true}
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Entry 400 vs upstream provider 400",
+      "description": "Two different populations: Kodex route validation vs physical outbound attempts. Pre-routing HTTP engine rejections are not covered.",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (route) (rate(kodex_http_server_requests_total{status_code=\"400\"}[5m]))", "legendFormat": "Entry · {{route}}", "range": true},
+        {"refId": "B", "expr": "sum by (provider, model) (rate(kodex_provider_attempts_total{http_status_code=\"400\"}[5m]))", "legendFormat": "Upstream · {{provider}} / {{model}}", "range": true, "exemplar": true}
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Logical model call and final turn failure rates",
+      "description": "Denominators are logical calls and final turns, respectively; a successful retry does not make the final outcome fail. Nothing is drawn when the denominator is zero or missing.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 16, "w": 24, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percentunit"}},
+      "targets": [
+        {"refId": "A", "expr": "(sum by (operation) (rate(kodex_model_calls_total{outcome=\"failure\"}[10m])) or sum by (operation) (rate(kodex_model_calls_total[10m])) * 0) / (sum by (operation) (rate(kodex_model_calls_total[10m])) > 0)", "legendFormat": "Logical model call · {{operation}}", "range": true},
+        {"refId": "B", "expr": "(sum(rate(kodex_turns_total{outcome=\"failure\"}[10m])) or sum(rate(kodex_turns_total[10m])) * 0) / (sum(rate(kodex_turns_total[10m])) > 0)", "legendFormat": "Final turn", "range": true}
+      ]
+    },
+    {
+      "id": 6,
+      "title": "SSE handshake to first business frame",
+      "description": "Successful first business frames only; heartbeats are not frames. This is server-observed time, not client rendering time.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 23, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.50, sum by (le, route) (rate(kodex_sse_handshake_to_first_business_frame_seconds_bucket{outcome=\"first_frame\"}[5m])))", "legendFormat": "p50 · {{route}}", "range": true},
+        {"refId": "B", "expr": "histogram_quantile(0.95, sum by (le, route) (rate(kodex_sse_handshake_to_first_business_frame_seconds_bucket{outcome=\"first_frame\"}[5m])))", "legendFormat": "p95 · {{route}}", "range": true}
+      ]
+    },
+    {
+      "id": 7,
+      "title": "SSE setup outcomes / s and termination reasons / s",
+      "description": "First-frame outcomes and end-of-connection outcomes are independent points in the lifecycle. Unknown is not proof the client disconnected.",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 23, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (route, outcome) (rate(kodex_sse_handshake_to_first_business_frame_seconds_count[5m]))", "legendFormat": "Setup · {{route}} · {{outcome}}", "range": true},
+        {"refId": "B", "expr": "sum by (route, termination_reason) (rate(kodex_sse_connection_duration_seconds_count[5m]))", "legendFormat": "End · {{route}} · {{termination_reason}}", "range": true}
+      ]
+    },
+    {
+      "id": 8,
+      "title": "SSE connection duration by termination reason",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 31, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.95, sum by (le, route, termination_reason) (rate(kodex_sse_connection_duration_seconds_bucket[5m])))", "legendFormat": "p95 · {{route}} · {{termination_reason}}", "range": true}
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Turn enqueue wait and execution stage latency",
+      "description": "p95 computed from histograms. Stage durations can overlap; don't add them to derive the end-to-end duration.",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 31, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.95, sum by (le, outcome) (rate(kodex_turn_enqueue_wait_seconds_bucket[5m])))", "legendFormat": "Wait p95 · {{outcome}}", "range": true},
+        {"refId": "B", "expr": "histogram_quantile(0.95, sum by (le, stage, outcome) (rate(kodex_turn_execution_duration_seconds_bucket[5m])))", "legendFormat": "Execution p95 · {{stage}} · {{outcome}}", "range": true}
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Independent /healthz and /readyz availability",
+      "description": "1 = HTTP 2xx; 0 = fresh non-2xx or unreachable. Gaps = no fresh sample. Scrape up is a separate series, not application status.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 39, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"min": 0, "max": 1, "custom": {"spanNulls": false}}},
+      "targets": [
+        {"refId": "A", "expr": "kodex_probe_up{job=\"kodex-probe\"}", "legendFormat": "{{endpoint}}", "range": true},
+        {"refId": "B", "expr": "up{job=\"kodex-probe\"}", "legendFormat": "Probe exporter scrape", "range": true}
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Independent probe TTFB and HTTP status",
+      "description": "TTFB is recorded for received HTTP responses, including 503. Status 0 with no TTFB means a fresh attempt never got valid HTTP headers.",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 39, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {
+        "defaults": {"unit": "s"},
+        "overrides": [{"matcher": {"id": "byFrameRefID", "options": "B"}, "properties": [{"id": "unit", "value": "none"}, {"id": "custom.axisPlacement", "value": "right"}, {"id": "custom.axisLabel", "value": "HTTP status"}]}]
+      },
+      "targets": [
+        {"refId": "A", "expr": "kodex_probe_ttfb_seconds{job=\"kodex-probe\"}", "legendFormat": "TTFB · {{endpoint}}", "range": true},
+        {"refId": "B", "expr": "kodex_probe_http_status_code{job=\"kodex-probe\"}", "legendFormat": "Status · {{endpoint}}", "range": true}
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Telemetry loss by pipeline boundary / s",
+      "description": "Collector refused points/spans, exporter enqueue or terminal send failures, and SDK drops. Do not sum across these boundaries. Missing telemetry does not imply zero loss.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 47, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "kodex:telemetry_loss_per_second:rate5m", "legendFormat": "{{source}} · {{signal}} · {{deployment_environment_name}}", "range": true}
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Collector scrape and exporter queue pressure",
+      "description": "Queue fill is per exporter; no queue series means not reported. A failed scrape is loss of visibility, not a healthy zero.",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 47, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percentunit"}},
+      "targets": [
+        {"refId": "A", "expr": "otelcol_exporter_queue_size{job=\"kodex-collector\"} / (otelcol_exporter_queue_capacity{job=\"kodex-collector\"} > 0)", "legendFormat": "Queue fill · {{exporter}}", "range": true},
+        {"refId": "B", "expr": "up{job=~\"kodex-otel|kodex-collector\"}", "legendFormat": "Scrape · {{job}}", "range": true}
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Currently observed deployment versions",
+      "description": "Last exported resources, not the deploy system of record. Concurrent lines can indicate a rolling update. Version appearances also annotate the timeline.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 55, "w": 24, "h": 6},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "count by (service_version, deployment_environment_name) (target_info{job=\"kodex-otel\",service_version!=\"\"})", "legendFormat": "{{deployment_environment_name}} · {{service_version}}", "range": true}
+      ]
+    }
+  ]
+}

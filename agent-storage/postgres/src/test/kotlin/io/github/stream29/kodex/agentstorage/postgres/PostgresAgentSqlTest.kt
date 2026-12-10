@@ -48,23 +48,19 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
     test("kodex_sql_ro allows public reads and rejects writes, DDL, private tables, multi-statement, and oversized SQL") {
         withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
             db.transaction {
-                AgentsTable.insert {
-                    it[agentId] = 12
-                    it[rootAgentId] = 12
-                }
+                insertTestAgent(12, path = "/work")
                 SessionsTable.insert {
                     it[rootAgentId] = 12
-                    it[environmentId] = StorageTestDaemonId
-                    it[runnerKind] = SessionsTable.ResponsesKind
+                    it[cwdEnvironment] = StorageTestDaemonId
                     it[name] = "demo"
-                    it[cwd] = "/work"
+                    it[cwdPath] = "/work"
                 }
                 AgentCommitsTable.insert {
                     it[agentId] = 12
                     it[commitIndex] = 0
                     it[type] = "settings_snapshot"
                     it[createdAt] = Instant.parse("2026-11-27T00:00:00Z")
-                    it[payloadJson] = """{"environmentId":"$StorageTestDaemonId","runner":{"type":"responses","model":"gpt-5"},"name":"demo","cwd":"/work"}"""
+                    it[payloadJson] = """{"runner":{"type":"responses","providerConfig":{"providerId":"${StorageTestProvider.providerId}","model":"synthetic"}},"name":"demo","cwd":{"environmentId":"$StorageTestDaemonId","path":"/work"}}"""
                 }
                 SchedulesTable.insert {
                     it[rootAgentId] = 12
@@ -77,12 +73,12 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             val engine = PostgresAgentSql(db)
 
             val ok = engine.query(
-                "SELECT a.agent_id, a.completed, c.environment_id, c.name, (SELECT payload_json::json->>'cwd' FROM agent_commits WHERE agent_id = a.agent_id LIMIT 1) AS cwd " +
+                "SELECT a.agent_id, a.completed, c.cwd_environment, c.name, (SELECT payload_json::json#>>'{cwd,path}' FROM agent_commits WHERE agent_id = a.agent_id LIMIT 1) AS cwd " +
                     "FROM agents AS a JOIN session_catalog_view AS c ON c.root_agent_id = a.agent_id",
             )
             assertNull(ok.error, ok.toString())
             assertEquals(false, ok.truncated)
-            assertEquals(listOf("agent_id", "completed", "environment_id", "name", "cwd"), ok.columns)
+            assertEquals(listOf("agent_id", "completed", "cwd_environment", "name", "cwd"), ok.columns)
             assertEquals(
                 listOf(
                     listOf(

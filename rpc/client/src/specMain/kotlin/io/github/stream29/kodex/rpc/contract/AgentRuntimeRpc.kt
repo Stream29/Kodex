@@ -12,10 +12,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentControlStopResult
+import io.github.stream29.kodex.rpc.models.AgentControlLease
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
@@ -108,7 +115,7 @@ public interface AgentRuntimeRpc {
         ranges: List<WorkIntervalRange>,
     ): List<WorkIntervalSummary> = emptyList()
 
-    /** Atomically reconfigures `(environmentId, cwd, runner)` with optional compaction. */
+    /** Atomically reconfigures the Agent's working location and provider configuration, with optional compaction. */
     public suspend fun reconfigureAgentExecution(
         agentId: AgentId,
         request: ReconfigureAgentExecutionRequest,
@@ -349,4 +356,26 @@ public interface AgentRuntimeRpc {
      * pendingSteer, cancel history operations, close the owner or renew TTL.
      */
     public suspend fun cancelRunningTurn(agentId: AgentId): Unit
+
+    /** Durable, idempotent control admission. Repeating a command ID with different payload conflicts. */
+    public suspend fun submitControl(
+        agentId: AgentId,
+        command: TurnControl,
+        expectedInvocationId: String? = null,
+    ): ControlAdmission
+
+    /** Queue state is an observation only; collection does not admit or execute commands. */
+    public fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot>
+
+    /** Reads the durable settlement for a command, or null while it remains unsettled/unknown. */
+    public suspend fun getControlResult(agentId: AgentId, commandId: String): ControlResult?
+
+    /** Current lease identity; null means idle. Used as the expected identity for Stop. */
+    public suspend fun getControlLease(agentId: AgentId): AgentControlLease?
+
+    /** Current lease identity and cancellation state, including the initial snapshot. */
+    public fun observeControlLease(agentId: AgentId): Flow<AgentControlLease?>
+
+    /** Stops only the exact observed lease; null means stop only if the target is still idle. */
+    public suspend fun stopTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): AgentControlStopResult
 }

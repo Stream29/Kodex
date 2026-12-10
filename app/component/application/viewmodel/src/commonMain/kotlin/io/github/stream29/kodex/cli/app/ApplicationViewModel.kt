@@ -1,9 +1,14 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
+import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
@@ -453,18 +458,13 @@ internal class ApplicationViewModelImpl(
             }
             val initialSnapshot = agent.workspace.value
             val envId = initialSnapshot?.environmentId ?: resolveEnvironmentId(target.tab, agent)
-            val initialCwd = initialSnapshot?.workingDirectory ?: agent.settings.value.cwd
-            val isRootAgent = target.tab is PersistedSessionViewModel &&
-                target.tab.rootAgent.value === agent &&
-                mutableNavigation.value.parentAgentIds[target.tab.agentId] == null
-            if (isRootAgent) {
-                newSession.refreshWorkspaceTargets()
-            }
-            val created = if (isRootAgent && newSession.workspaceTargets.value.isNotEmpty()) {
-                val currentRunner = agent.settings.value.runner
+            val initialCwd = initialSnapshot?.path ?: agent.settings.value.cwd.path
+            newSession.refreshWorkspaceTargets()
+            val created = if (newSession.workspaceTargets.value.isNotEmpty()) {
+                val currentRunner = agent.settings.value.runner.providerConfig
                 val initialTarget = when (currentRunner) {
-                    is AgentRunnerSettings.Acp -> WorkspaceTarget.AcpClient(currentRunner.clientConfigId, envId)
-                    is AgentRunnerSettings.Responses -> WorkspaceTarget.BuiltIn(envId)
+                    is AgentProviderConfig.Acp -> WorkspaceTarget.AcpClient(currentRunner.clientConfigId, envId)
+                    is AgentProviderConfig.Responses -> WorkspaceTarget.BuiltIn(envId)
                 }
                 ApplicationPopupState.WorkingDirectory(createTargetDirectoryViewModel(
                     initialTarget = initialTarget,
@@ -476,40 +476,38 @@ internal class ApplicationViewModelImpl(
                     check(agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
                         "Workspace is unsynced. Retry workspace sync before changing the working directory."
                     }
-                    val latestRunner = agent.settings.value.runner
+                    val latestRunner = agent.settings.value.runner.providerConfig
                     val targetEnvId = selectedTarget.environmentId.ifEmpty { envId }
                     val targetRunner = when (selectedTarget) {
                         is WorkspaceTarget.AcpClient -> {
-                            if (latestRunner is AgentRunnerSettings.Acp && latestRunner.clientConfigId == selectedTarget.clientConfigId) {
+                            if (latestRunner is AgentProviderConfig.Acp && latestRunner.clientConfigId == selectedTarget.clientConfigId) {
                                 latestRunner
                             } else {
-                                AgentRunnerSettings.Acp(clientConfigId = selectedTarget.clientConfigId)
+                                AgentProviderConfig.Acp(selectedTarget.clientConfigId)
                             }
                         }
                         is WorkspaceTarget.BuiltIn -> {
-                            if (latestRunner is AgentRunnerSettings.Responses) {
+                            if (latestRunner is AgentProviderConfig.Responses) {
                                 latestRunner
                             } else {
-                                val defaultResponses = newSession.settings.value.runner as? AgentRunnerSettings.Responses
-                                AgentRunnerSettings.Responses(
-                                    providerId = defaultResponses?.providerId,
-                                    model = defaultResponses?.model ?: OpenAiModelId("gpt-5.4"),
-                                    reasoning = defaultResponses?.reasoning ?: Reasoning(),
-                                    serviceTier = defaultResponses?.serviceTier ?: ServiceTier.Default,
-                                )
+                                val defaults = newSession.settings.value.providerConfig as? AgentProviderSelection.Responses
+                                    ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
+                                val id = defaults.providerId ?: agent.providerCatalog.value.firstOrNull {
+                                    ProviderCapability.Llm in it.provider.capabilities
+                                }?.provider?.id ?: error("No Responses provider is configured.")
+                                defaults.bind(id)
                             }
                         }
                     }
                     try {
                         agent.reconfigureExecution(
-                            targetEnvironmentId = targetEnvId,
-                            targetCwd = cwd,
-                            targetRunner = targetRunner,
+                            targetCwd = AgentCwd(targetEnvId, cwd),
+                            targetProviderConfig = targetRunner,
                         )
                     } catch (unsupported: UnsupportedOperationException) {
                         if (selectedTarget == initialTarget) {
                             if (targetEnvId == envId && agent.workspace.value == null) {
-                                check(resolveEnvironmentId(target.tab, agent) == envId && agent.settings.value.cwd == initialCwd) {
+                                check(resolveEnvironmentId(target.tab, agent) == envId && agent.settings.value.cwd.path == initialCwd) {
                                     "The working directory changed. Open the picker again."
                                 }
                                 agent.updateWorkingDirectory(cwd)
@@ -538,7 +536,7 @@ internal class ApplicationViewModelImpl(
                     initialEnvironmentId = envId,
                     initialDirectory = initialCwd,
                     environments = newSession.environments,
-                    canChangeEnvironment = false,
+                    canChangeEnvironment = true,
                     createPicker = createDirectoryPicker,
                 ) { chosenEnvId, cwd ->
                     check(isCurrentPage(target)) { "The working directory changed. Open the picker again." }
@@ -546,7 +544,7 @@ internal class ApplicationViewModelImpl(
                         "Workspace is unsynced. Retry workspace sync before changing the working directory."
                     }
                     if (chosenEnvId == envId && agent.workspace.value == null) {
-                        check(resolveEnvironmentId(target.tab, agent) == envId && agent.settings.value.cwd == initialCwd) {
+                        check(resolveEnvironmentId(target.tab, agent) == envId && agent.settings.value.cwd.path == initialCwd) {
                             "The working directory changed. Open the picker again."
                         }
                         agent.updateWorkingDirectory(cwd)
@@ -626,7 +624,7 @@ internal class ApplicationViewModelImpl(
         }
 
     override suspend fun openWorkingDirectoryPopup(
-        target: AgentSettingsViewModel,
+        target: ExecutionSettingsEditor,
     ): ApplicationPopupState.WorkingDirectory = commandMutex.withLock {
         ensureOpen()
         val sessionOwner = requireOwned(target)
@@ -644,7 +642,11 @@ internal class ApplicationViewModelImpl(
             target is AgentTabViewModel -> target.environmentId.value
             else -> ""
         }
-        val initialCwd = draftWorkspace?.directory ?: target.settings.value.cwd
+        val initialCwd = draftWorkspace?.directory ?: if (target === newSession) {
+            newSession.settings.value.cwd.path
+        } else {
+            (target as AgentSettingsViewModel).settings.value.cwd.path
+        }
         val selection = if (target === newSession) {
             newSession.refreshWorkspaceTargets()
             lateinit var popup: ApplicationPopupState.WorkingDirectory
@@ -818,7 +820,7 @@ internal class ApplicationViewModelImpl(
         }
     }
 
-    private fun requireOwned(target: AgentSettingsViewModel): AgentTabViewModel? {
+    private fun requireOwned(target: ExecutionSettingsEditor): AgentTabViewModel? {
         if (target === newSession) return null
         return requireNotNull(mutableNavigation.value.builtInTabs.firstOrNull { child ->
             child === target || child.agent.value === target

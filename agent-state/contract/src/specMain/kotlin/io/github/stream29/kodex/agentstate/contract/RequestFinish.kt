@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.agentstate.contract
 
 /**
- * Normal result of one [KodexAgentState.requestResponseApi] call.
+ * Normal result of one [AgentLlmProvider.requestLlm] call.
  *
  * This is deliberately separate from the state-side streaming output. The
  * active output SharedFlow is released at `OutputItemDone`, while protocol
@@ -14,7 +14,7 @@ public enum class RequestFinish {
     /** The server completed this request and ended the logical turn. */
     Finish,
 
-    /** The server completed this request and explicitly requested another response. */
+    /** Sampling can continue after a safe point, including after steer preemption. */
     Continue,
 
     /** A failed or missing terminal allows Runtime's bounded retry policy. */

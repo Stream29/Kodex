@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.rpc
 
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -102,7 +104,7 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
             }
         }) {
             try {
-                val index = services.global.createSession(home.toString())
+                val index = services.global.spawnFixtureSession(home.toString())
                 val cancelled = async(start = CoroutineStart.UNDISPATCHED) { views.open(index) }
                 entered.await()
                 val next = async(start = CoroutineStart.UNDISPATCHED) { views.open(index) }
@@ -223,7 +225,7 @@ private class SessionFrontendFixture(
     val home: Path,
 ) : CoroutineScope {
     suspend fun create(name: String = "Test Session"): RpcSessionView {
-        val session = views.open(services.global.createSession(home.toString()))
+        val session = views.open(services.global.spawnFixtureSession(home.toString()))
         session.rename(name)
         session.name.first { it == name }
         session.settings.first { it.name == name }
@@ -250,7 +252,7 @@ private suspend fun sessionFrontend(
             defaults = defaultBackendSettings().let {
                 it.copy(
                     sessionTitle = SessionTitleSettings(false),
-                    newSession = it.newSession.copy(model = OpenAiModelId("test-model")),
+                    newSession = it.newSession.copy(providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("test-model"))),
                 )
             },
             createClient = { client }, createLoginClient = { OwnershipLoginClient },

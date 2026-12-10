@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.cli.settings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -33,7 +36,7 @@ val backendSettingsCasTest by testSuite(
         withSettingsDirectory { directory ->
             val initial = backendDefaults()
             val store = UnifiedSettingsStore.open(directory, initial).backendStore
-            val different = initial.copy(activeCredentialId = "cred-1")
+            val different = initial.withDefaultEnvironment("test-env")
             assertFalse(store.compareAndSet(different, different))
             assertEquals(initial, store.settings.value)
             assertFalse(SystemCoroutineFileSystem.exists(directory))
@@ -75,7 +78,7 @@ val backendSettingsCasTest by testSuite(
             val initial = backendDefaults()
             val unified = UnifiedSettingsStore.open(directory, initial)
             val store = unified.backendStore
-            val actual = store.update { it.copy(activeCredentialId = "cred-1") }
+            val actual = store.update { it.withDefaultEnvironment("test-env") }
             val text = SystemCoroutineFileSystem.readString(unified.path)
             val rejected = initial.copy(sessionTitle = initial.sessionTitle.copy(enabled = false))
             assertFalse(store.compareAndSet(initial, rejected))
@@ -89,9 +92,8 @@ val backendSettingsCasTest by testSuite(
             val initial = backendDefaults()
             val store = UnifiedSettingsStore.open(directory, initial).backendStore
             val update = initial.copy(
-                activeCredentialId = "cred-1",
                 sessionTitle = initial.sessionTitle.copy(enabled = false),
-                newSession = initial.newSession.copy(model = OpenAiModelId("selected")),
+                newSession = KodexNewSessionSettings("test-env", AgentProviderSelection.Responses(model = OpenAiModelId("selected"))),
             )
             assertTrue(store.compareAndSet(initial.copy(), update))
             assertEquals(update, store.settings.value)
@@ -106,7 +108,7 @@ val backendSettingsCasTest by testSuite(
             var writes = 0
             fileSystem.afterWrite = { writes++ }
             val store = UnifiedSettingsStore.open(directory, initial, fileSystem).backendStore
-            val proposal = initial.copy(activeCredentialId = "cred-1")
+            val proposal = initial.withDefaultEnvironment("test-env")
             var validations = 0
             val validate: (BackendSettings, BackendSettings) -> Unit =
                 { current, update ->
@@ -131,7 +133,7 @@ val backendSettingsCasTest by testSuite(
             val initial = backendDefaults()
             val unified = UnifiedSettingsStore.open(directory, initial)
             val store = unified.backendStore
-            val actual = initial.copy(activeCredentialId = "cred-1")
+            val actual = initial.withDefaultEnvironment("test-env")
             store.update { actual }
             val original = SystemCoroutineFileSystem.readString(unified.path)
             val failure = IllegalStateException("validation rejected")
@@ -154,7 +156,7 @@ val backendSettingsCasTest by testSuite(
             val fileSystem = FaultingSettingsFileSystem()
             val unified = UnifiedSettingsStore.open(directory, initial, fileSystem)
             val store = unified.backendStore
-            val proposal = initial.copy(activeCredentialId = "cred-1")
+            val proposal = initial.withDefaultEnvironment("test-env")
             val failure = CancellationException("CAS completion lost")
             fileSystem.afterMove = { throw failure }
             assertSame(failure, assertFailsWith<CancellationException> {
@@ -174,7 +176,7 @@ val backendSettingsCasTest by testSuite(
             fileSystem.afterWrite = { writes++ }
             val store = UnifiedSettingsStore.open(directory, initial, fileSystem).backendStore
             val proposals = (0 until 8).map { index ->
-                initial.copy(newSession = initial.newSession.copy(model = OpenAiModelId("model-$index")))
+                initial.withDefaultEnvironment("env-$index")
             }
             val results = coroutineScope {
                 proposals.map { value ->
@@ -201,7 +203,7 @@ val backendSettingsCasTest by testSuite(
             }
             coroutineScope {
                 val comparison = async {
-                    store.compareAndSet(initial, initial.copy(activeCredentialId = "cred-1"))
+                    store.compareAndSet(initial, initial.withDefaultEnvironment("test-env"))
                 }
                 try {
                     withTimeout(10.seconds) { entered.await() }
@@ -216,7 +218,7 @@ val backendSettingsCasTest by testSuite(
                     finish.complete(Unit)
                     assertTrue(comparison.await())
                     val result = update.await()
-                    assertEquals("cred-1", result.activeCredentialId)
+                    assertEquals("test-env", result.newSession.defaultEnvironmentId)
                     assertFalse(result.sessionTitle.enabled)
                 } finally {
                     finish.complete(Unit)
@@ -237,7 +239,7 @@ val backendSettingsCasTest by testSuite(
                 if (entered.complete(Unit)) finish.await()
             }
             coroutineScope {
-                val update = async { store.update { it.copy(activeCredentialId = "cred-1") } }
+                val update = async { store.update { it.withDefaultEnvironment("test-env") } }
                 try {
                     withTimeout(10.seconds) { entered.await() }
                     val comparison = async(start = CoroutineStart.UNDISPATCHED) {
@@ -272,7 +274,7 @@ val backendSettingsCasTest by testSuite(
                 entered.complete(Unit)
                 finish.await()
             }
-            val updated = initial.copy(activeCredentialId = "cred-1")
+            val updated = initial.withDefaultEnvironment("test-env")
             coroutineScope {
                 val comparison = async { store.compareAndSet(initial, updated) }
                 try {
@@ -296,12 +298,13 @@ val backendSettingsCasTest by testSuite(
         withSettingsDirectory { directory ->
             val initial = backendDefaults()
             val unified = UnifiedSettingsStore.open(directory, initial)
-            writeFixture(unified.path, "backend:\n  active_credential_id: \" \"\n")
+            val invalid = "backend:\n  new_session: {service_tier: unknown}\n"
+            writeFixture(unified.path, invalid)
             assertFailsWith<IllegalArgumentException> {
                 unified.readCandidate()
             }
             assertEquals(initial, unified.backendSettings.value)
-            assertEquals("backend:\n  active_credential_id: \" \"\n", SystemCoroutineFileSystem.readString(unified.path))
+            assertEquals(invalid, SystemCoroutineFileSystem.readString(unified.path))
         }
     }
 
@@ -314,7 +317,7 @@ val backendSettingsCasTest by testSuite(
             val failure = IOException("replacement failed")
             fileSystem.beforeMove = { throw failure }
             assertSame(failure, assertFailsWith<IOException> {
-                store.compareAndSet(initial, initial.copy(activeCredentialId = "cred-1"))
+                store.compareAndSet(initial, initial.withDefaultEnvironment("test-env"))
             })
             assertEquals(initial, store.settings.value)
             assertFalse(SystemCoroutineFileSystem.exists(unified.path))
@@ -335,7 +338,7 @@ val backendSettingsCasTest by testSuite(
             }
             coroutineScope {
                 val comparison = launch {
-                    store.compareAndSet(initial, initial.copy(activeCredentialId = "cred-1"))
+                    store.compareAndSet(initial, initial.withDefaultEnvironment("test-env"))
                 }
                 try {
                     withTimeout(10.seconds) { entered.await() }

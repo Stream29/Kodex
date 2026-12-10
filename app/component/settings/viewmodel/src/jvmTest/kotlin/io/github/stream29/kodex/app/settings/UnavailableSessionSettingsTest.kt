@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.settings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -33,19 +35,20 @@ val unavailableSessionSettingsTest by testSuite {
             val source = TestUnavailableSessionSettingsDataSource
             val state = source.state
             val settings = KodexAgentSettings(
-                environmentId = "env-unused",
-                cwd = "/unused",
+                cwd = AgentCwd("env-unused", "/unused"),
                 runner = AgentRunnerSettings.Responses(
-                    model = OpenAiModelId("unused"),
-                    reasoning = Reasoning(effort = ReasoningEffort.High),
-                    serviceTier = ServiceTier.Fast,
+                    AgentProviderConfig.Responses(
+                        providerId = "test-provider",
+                        model = OpenAiModelId("unused"),
+                        reasoningEffort = ReasoningEffort.High,
+                        serviceTier = ServiceTier.Fast,
+                    ),
                 ),
                 requestUserInputMode = RequestUserInputMode.NoQuestion,
             )
             val request = ReconfigureAgentExecutionRequest(
-                targetEnvironmentId = "env-unused",
-                targetCwd = "/unused",
-                targetRunner = settings.runner,
+                targetCwd = AgentCwd("env-unused", "/unused"),
+                targetProviderConfig = settings.runner.providerConfig,
             )
             repeat(3) {
                 assertSame(state, source.state)

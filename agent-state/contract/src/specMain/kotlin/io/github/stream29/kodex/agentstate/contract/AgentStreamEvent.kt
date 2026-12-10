@@ -14,8 +14,8 @@ public enum class AgentStreamKind {
 }
 
 /**
- * Protocol-neutral streaming output events emitted by any [TurnDriver] (`ResponsesTurnDriver`
- * or `AcpBridgeTurnDriver`), projected through FHP-07 (`ActiveTextOutputProjector` ->
+ * Protocol-neutral streaming output events emitted by an [AgentLlmProvider],
+ * projected through FHP-07 (`ActiveTextOutputProjector` ->
  * `RedisActiveTextStore` -> `CloudActiveTextRoutes` -> `HttpOutput`), and consumed directly
  * by shared history streaming views.
  */

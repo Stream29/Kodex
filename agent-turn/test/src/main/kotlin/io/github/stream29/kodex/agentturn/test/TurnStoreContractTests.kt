@@ -2,12 +2,18 @@ package io.github.stream29.kodex.agentturn.test
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.StopInputPolicy
+import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnHasPendingControlsException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnReleaseResult
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.openai.ContentItem
@@ -54,6 +60,58 @@ private fun userSteer(cmdId: String, text: String, targetEpoch: Long? = null): T
  * [TurnStore] implementations (such as Redis).
  */
 public object TurnStoreContractTests {
+    public suspend fun testFifoClaimsAndScopedStop(store: TurnStore, advanceMs: suspend (Long) -> Unit) {
+        val agent = AgentId(117)
+        val epoch = 9_007_199_254_740_993L
+        val first = userSteer("first", "a", epoch)
+        val compact = TurnControl.Compact("compact", epoch)
+        val second = userSteer("second", "b", epoch)
+        val third = userSteer("third", "c", epoch)
+        val later = userSteer("later", "d", epoch)
+        val secondRaw = TurnControlJson.encodeToString(TurnControl.serializer(), second)
+        assertEq(ControlAdmission.Accepted, store.submitControl(agent, first))
+        assertEq(ControlAdmission.Accepted, store.submitControl(agent, compact))
+        val old = store.startTurn(agent, "first-lease").leaseId
+        assertEq(ControlAdmission.Accepted, store.submitControl(agent, second))
+        assertEq(ControlAdmission.Accepted, store.submitControl(agent, third))
+        assertEq(ControlAdmission.PayloadConflict, store.submitControl(agent, second.copy(targetEpoch = epoch - 1)))
+        assertEq(ControlAdmission.Accepted, store.submitControl(agent, second))
+        assertEq(listOf(first), store.claimLeadingSteers(agent, old).map { it.control })
+        assertEq(first, store.claimHead(agent, old)?.control)
+        assertEq(false, store.ackHead(agent, old, compact.commandId))
+        assertEq(false, store.ackHead(agent, TurnLeaseId("stale"), first.commandId))
+        assertEq(TurnReleaseResult.PendingWork, store.releaseIfIdle(agent, old))
+        assertEq(true, store.ackHead(agent, old, first.commandId))
+        assertEq(compact, store.peekHead(agent)?.control)
+        assertEq(emptyList<TurnControl>(), store.claimLeadingSteers(agent, old).map { it.control })
+        assertEq(StopResult.LeaseChanged, store.stop(agent, null))
+        assertEq(StopResult.LeaseChanged, store.stop(agent, TurnLeaseId("stale")))
+        assertEq(StopResult.Requested, store.stop(agent, old, StopInputPolicy.CancelQueuedUserInputs))
+        assertEq(second, store.peekStoppedInput(agent, old)?.control)
+        assertEq(secondRaw, store.peekStoppedInput(agent, old)?.raw, "Stop preserves raw queued JSON")
+        assertEq(false, store.ackStoppedInput(agent, old, third.commandId))
+        assertEq(ControlAdmission.PayloadConflict, store.submitControl(agent, second.copy(targetEpoch = null)))
+        assertEq(ControlAdmission.Accepted, store.submitControl(agent, later))
+        assertEq(StopResult.AlreadyRequested, store.stop(agent, old, StopInputPolicy.CancelQueuedUserInputs))
+        assertThrows<TurnCancellingException> { store.claimHead(agent, old) }
+        assertEq(listOf(compact, later), store.observeControls(agent).first().commands)
+        advanceMs(15_000L)
+        assertTrueCheck(store.claimExpiredWatchdog().any { it.agentId == agent }, "Stop receipts survive owner eviction")
+        val replacement = store.startTurn(agent, "replacement-lease").leaseId
+        assertEq(false, store.ackStoppedInput(agent, old, second.commandId))
+        assertEq(false, store.ackHead(agent, old, compact.commandId))
+        assertThrows<TurnInvalidException> { store.claimHead(agent, old) }
+        assertEq(true, store.ackStoppedInput(agent, replacement, second.commandId))
+        assertEq(true, store.ackStoppedInput(agent, replacement, third.commandId))
+        assertEq(true, store.ackHead(agent, replacement, compact.commandId))
+        assertEq(listOf(later), store.claimLeadingSteers(agent, replacement).map { it.control })
+        assertEq(TurnReleaseResult.ReleasedAndWoken, store.releaseAndWake(agent, replacement))
+        val last = store.startTurn(agent, "last-lease").leaseId
+        assertEq(true, store.ackHead(agent, last, later.commandId))
+        assertEq(TurnReleaseResult.Released, store.releaseIfIdle(agent, last))
+        assertEq(StopResult.NoActiveLease, store.stop(agent, last))
+    }
+
     public suspend fun testStartTurnAndHeartbeat(
         store: TurnStore,
         advanceMs: suspend (Long) -> Unit,
@@ -89,7 +147,8 @@ public object TurnStoreContractTests {
 
     public suspend fun testEnqueueControlIdempotencyAndSubscriptions(store: TurnStore): Unit = coroutineScope {
         val agent = AgentId(104)
-        val steer1 = userSteer("cmd-1", "first")
+        val traceparent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+        val steer1 = userSteer("cmd-1", "first").copy(traceparent = traceparent)
         val steer2 = userSteer("cmd-2", "second")
 
         val subscribed = CompletableDeferred<Unit>()
@@ -106,8 +165,12 @@ public object TurnStoreContractTests {
             withTimeout(5.seconds) { subscribed.await() }
             val raw1 = store.enqueueControl(agent, steer1)
             // Idempotent retry with same commandId must not duplicate.
-            val raw1Dup = store.enqueueControl(agent, steer1)
-            assertEq(raw1, raw1Dup, "idempotent enqueue returns same raw")
+            val raw1Dup = store.enqueueControl(agent, steer1.copy(
+                traceparent = "00-1123456789abcdef0123456789abcdef-0123456789abcdef-01",
+            ))
+            assertEq(raw1, raw1Dup, "idempotent retry preserves original raw and traceparent")
+            assertEq(traceparent,
+                store.peekControl(agent)?.control?.traceparent, "original traceparent is retained")
             assertEq(1, store.listControls(agent).size, "no duplicate queued")
 
             store.enqueueControl(agent, steer2)
@@ -284,6 +347,37 @@ public object TurnStoreContractTests {
         store.removeControlMatching(agent, raw)
         assertEq(false, store.removeWatchdogIfClaimed(WatchdogEntry(agent, entry.expectedDeadlineMs + 1)), "wrong score")
         assertEq(true, store.removeWatchdogIfClaimed(entry), "remove succeeds when idle and no controls")
+    }
+
+    public suspend fun testWatchdogDiscardFencesStaleClaims(
+        store: TurnStore,
+        advanceMs: suspend (Long) -> Unit,
+    ) {
+        val agent = AgentId(113)
+        val original = store.startTurn(agent, "expired")
+        val input = userSteer("legacy-input", "awaiting Stop settlement")
+        val resume = TurnControl.Resume("old-resume")
+        store.enqueueControl(agent, input)
+        assertEq(StopResult.Requested, store.stop(agent, original.leaseId, StopInputPolicy.CancelQueuedUserInputs))
+        store.enqueueControl(agent, resume)
+
+        advanceMs(6_000L)
+        val stale = store.claimExpiredWatchdog().single()
+        val fresh = store.startTurn(agent, "fresh")
+        assertEq(false, store.discardWatchdogWorkIfClaimed(stale), "cannot discard a live owner's work")
+        assertEq(input, store.peekStoppedInput(agent, fresh.leaseId)?.control)
+        assertEq(resume, store.peekControl(agent)?.control)
+        store.releaseAndWake(agent, fresh.leaseId)
+        assertEq(false, store.discardWatchdogWorkIfClaimed(stale), "same deadline does not restore a stale claim")
+        assertEq(true, store.hasPendingControls(agent))
+
+        advanceMs(11_000L)
+        val claimed = store.claimExpiredWatchdog().single()
+        assertEq(true, store.discardWatchdogWorkIfClaimed(claimed))
+        assertEq(false, store.hasPendingControls(agent))
+        assertEq(false, store.discardWatchdogWorkIfClaimed(claimed), "the claim was disarmed")
+        advanceMs(11_000L)
+        assertEq(emptyList<WatchdogEntry>(), store.claimExpiredWatchdog())
     }
 
     public suspend fun testActiveTurnAgentsSubscriptionAndDelete(store: TurnStore): Unit = coroutineScope {

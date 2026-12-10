@@ -50,7 +50,6 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(project(":rpc-in-memory"))
     testImplementation(project(":rpc-client"))
-    testImplementation(project(":app-rpc"))
     testImplementation(libs.ktor.client.cio)
     testImplementation(libs.ktor.server.cio)
 }

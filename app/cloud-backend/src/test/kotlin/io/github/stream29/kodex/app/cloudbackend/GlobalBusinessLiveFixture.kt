@@ -98,7 +98,7 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                     val owner = services.sessionRepository.openSessions.value[host.agentId]
                     owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
                         hub.activeGeneration(host.environmentId) == host.connectionGeneration &&
-                        services.sessionRepository.getSessionEnvironmentId(host.agentId) == host.environmentId.value &&
+                        services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value &&
                         services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive &&
                         hub.activeGeneration(host.environmentId) == host.connectionGeneration
                 }
@@ -126,12 +126,12 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                     sendPipeline.intercept(ApplicationSendPipeline.After) {
                         val content = subject as? OutgoingContent ?: return@intercept
                         val path = context.request.path()
-                        if (path == "/api/sessions" && (content.status ?: context.response.status()) == HttpStatusCode.OK &&
+                        if (path == "/api/sessions/spawn" && (content.status ?: context.response.status()) == HttpStatusCode.OK &&
                             dropCreate.compareAndSet(true, false)
                         ) {
                             context.abortBusinessTransport()
                             finish()
-                            throw CancellationException("Test drops the real G44 receipt after handler completion")
+                            throw CancellationException("Test drops the real G45 receipt after handler completion")
                         }
                         val drop = when (path) {
                             "/api/session-groups/changes" -> eofGroups

@@ -54,6 +54,7 @@ class AcpV1BridgeSystemPromptTest {
     @Test
     fun childPromptIsDeliveredOnNewResumeAndLoadFallback() = runTest {
         val prompt = renderAcpSystemPromptAppend(listOf(7, 11, 29))
+        assertDelegationGuidance(prompt)
         for ((capabilities, appendField) in listOf(
             """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""" to "systemPrompt",
             """{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}""" to "_meta",
@@ -154,21 +155,22 @@ class AcpV1BridgeSystemPromptTest {
     fun renderedAcpPromptSharesCliButNeverAdvertisesBuiltInTools() {
         val prompt = renderAcpSystemPromptAppend(listOf(7))
         assertEquals(renderSharedKodexCliInstructions() + "\n\n" + renderAcpSessionRuntimeInstructions(), prompt)
+        assertDelegationGuidance(prompt)
         val runtime = prompt.substringAfter("<acp_session_runtime_instructions>", "").substringBefore("</acp_session_runtime_instructions>")
         for (text in listOf(
             "KODEX_AGENT_ID", "KODEX_INVOCATION_ID", "KODEX_BACKEND_URL", "KODEX_BACKEND_TOKEN",
-            """Create subagents only by running `kodex agent spawn --name "<name>" --message "<task>"` with your shell tool. Give each child a self-contained task. If the command fails, report the CLI error.""",
-            "Environments & terminals:", "kodex environment list", "kodex terminal spawn --env",
-            "MCP & cloud tools:", "kodex tool list", "kodex search", "kodex image",
-            "Session, ask & schedules:", "kodex agent", "kodex ask create --wait", "kodex schedule",
-            "Multi-session & events:", "kodex session", "kodex agent sql", "kodex event await",
+            "Do not use the ACP host's native subagent tools to delegate work",
+            "Your shell tool runs on this host", "kodex terminal spawn --env",
+            "Backend MCP servers can also be hosted on other environments",
+            "kodex ask create --wait", "kodex schedule",
         )) {
             assertContains(runtime, text)
         }
-        for (text in listOf("KODEX_ACP_SESSION_ID", "kodex acp")) {
+        for (text in listOf("kodex agent spawn", "kodex agent complete", "kodex session spawn")) {
             assertFalse(text in runtime, text)
         }
-        for (text in listOf("await_event", "set_cwd", "read_media", "exec_command", "kodex agent complete", "kodex terminal await")) {
+        for (text in listOf("await_event", "set_cwd", "read_media", "exec_command", "kodex terminal await",
+            "KODEX_ACP_SESSION_ID", "--acp-session")) {
             assertFalse(text in prompt, text)
         }
     }
@@ -183,6 +185,26 @@ class AcpV1BridgeSystemPromptTest {
         assertContains(hierarchy, "subagent #29, delegated by Agent #11")
         assertContains(hierarchy, "7 → 11 → 29")
         assertContains(hierarchy, "run `kodex agent complete`")
+    }
+
+    private fun assertDelegationGuidance(prompt: String) {
+        for (text in listOf(
+            "`kodex agent spawn --name NAME (--message TEXT | --stdin)`",
+            "The only way to delegate a task to a direct child",
+            "`--cwd <env_name>:<path>`",
+            "`kodex agent complete [--agent ID]`",
+            "`kodex session spawn [--message TEXT | --stdin]`: Create an independent Session only when the user explicitly requests",
+            "Never use this command to delegate a subtask.",
+            "archive it after accepting its result.",
+            "If `agent spawn` is unavailable or rejected, report the error or blocker directly. Never fall back to `kodex session spawn`.",
+            "Never unset or strip `KODEX_AGENT_ID` or `KODEX_INVOCATION_ID` (for example, with `env -u`) to bypass invocation context.",
+            "kodex acp (envs | client list|add|probe|delete)",
+        )) {
+            assertContains(prompt, text)
+        }
+        for (text in listOf("kodex acp spawn", "kodex acp list", "kodex acp (envs | list", "acp config --set")) {
+            assertFalse(text in prompt, text)
+        }
     }
 }
 

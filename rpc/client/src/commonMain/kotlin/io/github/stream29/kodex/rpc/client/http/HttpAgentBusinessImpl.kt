@@ -5,9 +5,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
@@ -15,7 +21,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
@@ -45,7 +51,7 @@ private class HttpAgentBusinessAdapter(
             override fun getCacheNonceFlow(agentId: AgentId) = observe(A.getCacheNonceFlow, agentId)
             override fun getLatestIndexFlow(agentId: AgentId) = observe(A.getLatestIndexFlow, agentId)
             override fun getStateFlow(agentId: AgentId) = observe(A.getStateFlow, agentId)
-            override fun getPendingSteerFlow(agentId: AgentId) = observe(A.getPendingSteerFlow, agentId)
+            override fun observeControls(agentId: AgentId) = observe(A.observeControls, agentId)
             override fun getRunningTurnFlow(agentId: AgentId) = observe(A.getRunningTurnFlow, agentId)
             override fun getAcpConfigOptionsFlow(agentId: AgentId) = observe(A.getAcpConfigOptionsFlow, agentId)
             override suspend fun getLastCommitsIn(
@@ -63,6 +69,32 @@ private class HttpAgentBusinessAdapter(
 
     override suspend fun cancelRunningTurn(agentId: AgentId) =
         client.unary(A.cancelRunningTurn, P.Agent(agentId), Unit)
+
+    override suspend fun submitControl(
+        agentId: AgentId,
+        command: TurnControl,
+        expectedInvocationId: String?,
+    ): ControlAdmission =
+        client.unary(
+            A.submitControl,
+            P.Agent(agentId),
+            B.ControlSubmission(command, expectedInvocationId),
+        )
+
+    override fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot> =
+        client.snapshots(A.observeControls, P.Agent(agentId), Unit)
+
+    override suspend fun getControlResult(agentId: AgentId, commandId: String): ControlResult? =
+        client.unary(A.getControlResult, P.ControlResult(agentId, commandId), Unit)
+
+    override suspend fun getControlLease(agentId: AgentId) =
+        client.unary(A.getControlLease, P.Agent(agentId), Unit)
+
+    override fun observeControlLease(agentId: AgentId) =
+        client.snapshots(A.observeControlLease, P.Agent(agentId), Unit)
+
+    override suspend fun stopTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?) =
+        client.unary(A.stopTurn, P.Agent(agentId), AgentControlStopRequest(expectedLeaseId))
 
     override suspend fun spawnSubagent(request: SubagentSpawnRequest) = client.unary(A.spawnSubagent, Unit, request)
     override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?) =
@@ -90,7 +122,7 @@ private class HttpAgentBusinessAdapter(
         client.unary(A.compareAndSetSettings, P.Agent(agentId), B.CompareAndSet(expect, update))
     override suspend fun getWorkspace(agentId: AgentId) =
         client.unary(A.getWorkspace, P.Agent(agentId), Unit)
-    override suspend fun compareAndSetWorkspace(agentId: AgentId, expect: AgentWorkspaceSnapshot, update: AgentWorkspaceSnapshot) =
+    override suspend fun compareAndSetWorkspace(agentId: AgentId, expect: AgentCwd, update: AgentCwd) =
         client.unary(A.compareAndSetWorkspace, P.Agent(agentId), B.CompareAndSet(expect, update))
     override suspend fun reconfigureAgentExecution(agentId: AgentId, request: ReconfigureAgentExecutionRequest) =
         client.unary(A.reconfigureAgentExecution, P.Agent(agentId), request)

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -12,22 +14,22 @@ import kotlin.test.*
 
 val sessionSettingsContractTest by testSuite {
     val responsesSettings = KodexAgentSettings(
-        environmentId = "env-1",
-        cwd = "/cwd",
+        cwd = AgentCwd("env-1", "/cwd"),
         name = "name",
         runner = AgentRunnerSettings.Responses(
-            providerId = "prov-1",
-            model = OpenAiModelId("current"),
-            reasoning = Reasoning(effort = ReasoningEffort.Medium),
-            serviceTier = ServiceTier.Default,
+            AgentProviderConfig.Responses(
+                providerId = "prov-1",
+                model = OpenAiModelId("current"),
+                reasoningEffort = ReasoningEffort.Medium,
+                serviceTier = ServiceTier.Default,
+            ),
         ),
         requestUserInputMode = RequestUserInputMode.AskUser,
     )
     val acpSettings = KodexAgentSettings(
-        environmentId = "env-1",
-        cwd = "/cwd",
+        cwd = AgentCwd("env-1", "/cwd"),
         name = "acp-session",
-        runner = AgentRunnerSettings.Acp(clientConfigId = "acp-1"),
+        runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp(clientConfigId = "acp-1")),
     )
 
     test("snapshot constructors enforce authoritative revision, name, environment, and compaction limit invariants") {
@@ -38,7 +40,7 @@ val sessionSettingsContractTest by testSuite {
             SessionSettingsSnapshot(0, "  ", responsesSettings, true)
         }
         assertFailsWith<IllegalArgumentException> {
-            SessionSettingsSnapshot(0, "name", responsesSettings.copy(environmentId = " "), true)
+            SessionSettingsSnapshot(0, "name", responsesSettings.copy(cwd = responsesSettings.cwd.copy(environmentId = " ")), true)
         }
         assertFailsWith<IllegalArgumentException> {
             SessionSettingsSnapshot(0, "name", responsesSettings.copy(autoCompactionTokenLimit = 0L), true)
@@ -47,7 +49,7 @@ val sessionSettingsContractTest by testSuite {
 
     test("frontend options must be unique and include exact stored model for Responses, while Acp allows empty modelOptions") {
         val responsesSnapshot = SessionSettingsSnapshot(0, "name", responsesSettings, true)
-        val responsesModel = (responsesSettings.runner as AgentRunnerSettings.Responses).model
+        val responsesModel = (responsesSettings.runner as AgentRunnerSettings.Responses).providerConfig.model
         assertFailsWith<IllegalArgumentException> {
             SessionSettingsState.Available(responsesSnapshot, modelOptions = emptyList())
         }

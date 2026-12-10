@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.settings.SettingsUpdateQueue
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createNewSessionDefaultsViewModel
@@ -36,6 +37,18 @@ private class RpcNewSessionDefaultsDependencies(
     override val defaults = global.settings.projectState { it.newSession }
     override val providerCatalogs = global.providerCatalogs
     override val operationFailure = global.operationFailure
+    override val environments = global.environments
+    override val acpClients = global.acpClients
+
+    override fun admitExecutionDefaults(
+        expected: KodexNewSessionSettings,
+        environmentId: String?,
+        providerConfig: AgentProviderSelection,
+    ) = admit(
+        expected.defaultEnvironmentId to expected.providerConfig,
+        { it.defaultEnvironmentId to it.providerConfig },
+        { it.copy(defaultEnvironmentId = environmentId, providerConfig = providerConfig) },
+    )
 
     private fun <F> admit(
         expected: F,
@@ -52,14 +65,27 @@ private class RpcNewSessionDefaultsDependencies(
             catch (failure: Throwable) { global.reportOperationFailure(failure) }
         }
     }
+    private fun <F> admitResponses(
+        expected: F,
+        select: (AgentProviderSelection.Responses) -> F,
+        replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
+    ) = admit(
+        true to expected,
+        { value ->
+            val responses = value.providerConfig as? AgentProviderSelection.Responses
+            (responses != null) to responses?.let(select)
+        },
+        { it.copy(providerConfig = replace(it.providerConfig as AgentProviderSelection.Responses)) },
+    )
+
     override fun admitProvider(expected: String?, requested: String?) =
-        admit(expected, { it.providerId }, { it.copy(providerId = requested) })
+        admitResponses(expected, { it.providerId }, { it.copy(providerId = requested) })
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) =
-        admit(expected, { it.model }, { it.copy(model = requested) })
+        admitResponses(expected, { it.model }, { it.copy(model = requested) })
     override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) =
-        admit(expected, { it.reasoningEffort }, { it.copy(reasoningEffort = requested) })
+        admitResponses(expected, { it.reasoningEffort }, { it.copy(reasoningEffort = requested) })
     override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) =
-        admit(expected, { it.serviceTier }, { it.copy(serviceTier = requested) })
+        admitResponses(expected, { it.serviceTier }, { it.copy(serviceTier = requested) })
     override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) =
         admit(expected, { it.requestUserInputMode }, { it.copy(requestUserInputMode = requested) })
     override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }

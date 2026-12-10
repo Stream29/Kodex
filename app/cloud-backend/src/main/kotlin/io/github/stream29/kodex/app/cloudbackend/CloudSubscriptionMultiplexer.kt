@@ -394,8 +394,9 @@ internal class CloudSubscriptionMultiplexer(
                 override val status: HttpStatusCode = HttpStatusCode.OK
 
                 override suspend fun writeTo(channel: ByteWriteChannel) {
+                    observation.sseHandshake()
                     var first = true
-                    suspend fun write(bytes: ByteArray) {
+                    suspend fun write(bytes: ByteArray, businessFrame: Boolean = true) {
                         try {
                             lease.whileValid { channel.writeFrame(bytes, timing.write, lease::ensureActive) }
                         } catch (stopped: BusinessSubscriptionStopped) {
@@ -404,8 +405,8 @@ internal class CloudSubscriptionMultiplexer(
                         if (first) {
                             first = false
                             lease.firstFrameWritten()
-                            observation.firstFrame()
                         }
+                        if (businessFrame) observation.firstFrame()
                     }
                     try {
                         val firstOpened = pendingOpened
@@ -414,7 +415,7 @@ internal class CloudSubscriptionMultiplexer(
                         var lastKeepalive = TimeSource.Monotonic.markNow()
                         while (true) {
                             if (timing.keepalive < idle && lastKeepalive.elapsedNow() >= timing.keepalive) {
-                                write(muxKeepaliveBytes)
+                                write(muxKeepaliveBytes, businessFrame = false)
                                 lastKeepalive = TimeSource.Monotonic.markNow()
                                 continue
                             }
@@ -430,7 +431,7 @@ internal class CloudSubscriptionMultiplexer(
                             }
                             if (next == null) {
                                 if (timing.keepalive >= idle) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
-                                write(muxKeepaliveBytes)
+                                write(muxKeepaliveBytes, businessFrame = false)
                                 lastKeepalive = TimeSource.Monotonic.markNow()
                             } else if (next.isClosed) {
                                 next.exceptionOrNull()?.let { throw it }

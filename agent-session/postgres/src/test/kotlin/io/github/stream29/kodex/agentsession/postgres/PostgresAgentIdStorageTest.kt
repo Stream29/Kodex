@@ -9,6 +9,9 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
@@ -54,7 +57,9 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
-private fun settings(name: String) = KodexAgentSettings(model = OpenAiModelId("test"), name = name)
+private val TestCwd = AgentCwd(TestDaemonId, ".")
+private val TestProvider = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test"))
+private fun settings(name: String) = KodexAgentSettings(TestCwd, name, AgentRunnerSettings.fresh(TestProvider))
 
 private fun JdbcTransaction.alignAgentIdSequenceForTest(minWatermark: Long? = null) {
     val maxExpr = AgentsTable.agentId.max()
@@ -83,11 +88,11 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                 }
                 testKodexAgentDependencies(client).use { dependencies ->
                     scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
-                        val rootId = repository.create(TestDaemonId)
+                        val rootId = repository.create(TestCwd, TestProvider)
                         assertTrue(repository.isRootAgent(rootId))
                         val root = repository.open(rootId)
                         assertEquals(rootId, root.runtime.agentId)
-                        val childId = repository.createChild(rootId).agentId
+                        val childId = repository.createChild(rootId, TestCwd, TestProvider).agentId
                         assertFalse(repository.isRootAgent(childId))
                         assertFalse(repository.isRootAgent(AgentId(9999)))
 
@@ -131,11 +136,14 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                 AgentsTable.batchInsert(listOf(90, 12), shouldReturnGeneratedValues = false) { id ->
                     this[AgentsTable.agentId] = id
                     this[AgentsTable.rootAgentId] = id
+                    this[AgentsTable.cwdEnvironment] = TestDaemonId
+                    this[AgentsTable.cwdPath] = "."
+                    this[AgentsTable.providerConfig] = TestProvider
                 }
                 SessionsTable.batchInsert(listOf(12, 90), shouldReturnGeneratedValues = false) { id ->
-                    this[SessionsTable.kind] = SessionsTable.BuiltInKind
                     this[SessionsTable.rootAgentId] = id
-                    this[SessionsTable.environmentId] = TestDaemonId
+                    this[SessionsTable.cwdEnvironment] = TestDaemonId
+                    this[SessionsTable.cwdPath] = "."
                 }
                 alignAgentIdSequenceForTest()
             }
@@ -151,8 +159,8 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         assertEquals(AgentId(90), root.runtime.agentId)
                         root.runtime.modify { it.initialize(settings("real root")) }
                         repository.open(AgentId(12)).runtime.modify { it.initialize(settings("unrelated root")) }
-                        val child = repository.createChild(AgentId(90))
-                        val grandchild = repository.createChild(child.agentId)
+                        val child = repository.createChild(AgentId(90), TestCwd, TestProvider)
+                        val grandchild = repository.createChild(child.agentId, TestCwd, TestProvider)
                         assertEquals(StoredAgent(AgentId(91), AgentId(90), AgentId(90), false), child)
                         assertEquals(StoredAgent(AgentId(92), AgentId(90), AgentId(91), false), grandchild)
                         assertNull(repository.markChildCompleted(AgentId(90)))
@@ -162,10 +170,10 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         assertFalse(repository.discardUninitializedChild(AgentId(90)))
                         assertFalse(repository.discardUninitializedChild(AgentId(91)))
                         assertFalse(repository.discardUninitializedChild(AgentId(92)))
-                        val transient = repository.createChild(AgentId(90))
+                        val transient = repository.createChild(AgentId(90), TestCwd, TestProvider)
                         assertTrue(repository.discardUninitializedChild(transient.agentId))
                         assertNull(repository.getAgentRecord(transient.agentId))
-                        assertFailsWith<IllegalArgumentException> { repository.createChild(transient.agentId) }
+                        assertFailsWith<IllegalArgumentException> { repository.createChild(transient.agentId, TestCwd, TestProvider) }
 
                         val creation = StableSubagentCreatedEvent(child.agentId)
                         val completion = StableSubagentCompletedEvent(child.agentId)
@@ -217,7 +225,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
                         assertNull(repository.getAgentRecord(AgentId(91)))
                         assertNull(repository.getAgentRecord(AgentId(92)))
                         assertEquals(AgentId(12), repository.getEntry(AgentId(12)).rootAgentId)
-                        val created = repository.create(TestDaemonId)
+                        val created = repository.create(TestCwd, TestProvider)
                         assertEquals(AgentId(95), created)
                     }
                 }
@@ -233,7 +241,7 @@ val postgresAgentIdStorageTest by testSuite(compartment = { TestCompartment.Real
             try {
                 testKodexAgentDependencies().use { dependencies ->
                     scope.PostgresKodexSessionRepository(db, dependencies).use { repository ->
-                        val agentId = repository.create(TestDaemonId)
+                        val agentId = repository.create(TestCwd, TestProvider)
                         val source = repository.open(agentId)
                         source.runtime.modify {
                             it.initialize(settings("initial settings"))

@@ -7,6 +7,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import kotlinx.serialization.json.JsonPrimitive
 
 internal fun ResponseItem.toAgentStreamKind(): AgentStreamKind = when (this) {
     is ResponseItem.Message -> AgentStreamKind.Message
@@ -42,7 +43,9 @@ internal fun ResponseItem.toInitialAgentStreamEvents(): List<AgentStreamEvent> =
                     is AgentMessageInputContent.EncryptedContent -> "[encrypted content]"
                 }
                 if (text.isNotBlank()) {
-                    add(AgentStreamEvent.TextReplace(index.toString(), text))
+                    add(AgentStreamEvent.TextReplace(
+                        index.toString(), text, isText = part is AgentMessageInputContent.InputText,
+                    ))
                 }
             }
         }
@@ -152,7 +155,9 @@ internal fun ResponsesStreamEvent.toAgentStreamEvents(currentToolKey: String?): 
     is ResponsesStreamEvent.WebSearchCallInProgress -> listOf(AgentStreamEvent.ToolStatusChanged("starting"))
     is ResponsesStreamEvent.WebSearchCallSearching -> listOf(AgentStreamEvent.ToolStatusChanged("searching"))
     is ResponsesStreamEvent.WebSearchCallCompleted -> listOf(AgentStreamEvent.ToolStatusChanged("completed"))
-    is ResponsesStreamEvent.Other -> listOf(AgentStreamEvent.UnknownItem(payload.toString()))
+    is ResponsesStreamEvent.Other -> listOf(AgentStreamEvent.UnknownItem(
+        (payload as? JsonPrimitive)?.takeIf { it.isString }?.content ?: payload.toString(),
+    ))
     else -> emptyList()
 }
 

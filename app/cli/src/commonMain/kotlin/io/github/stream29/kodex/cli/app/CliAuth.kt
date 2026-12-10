@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
@@ -51,7 +52,7 @@ internal suspend fun executeProviderList(rpc: GlobalBusiness, writeStdout: (Stri
             CliProviderListOutput.serializer(),
             CliProviderListOutput(
                 toolRouting = settings.toolRouting,
-                defaultProviderId = settings.newSession.providerId,
+                defaultProviderId = (settings.newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId,
                 providers = providers,
             ),
         ),

@@ -13,6 +13,9 @@ public data class OpenAiFailureDiagnostic(
     public val errorCode: String? = null,
     public val errorType: String? = null,
     public val errorMessage: String? = null,
+    public val errorParam: String? = null,
+    public val oaiRequestId: String? = null,
+    public val cfRay: String? = null,
     public val incompleteReason: String? = null,
 ) {
     override fun toString(): String =
@@ -21,7 +24,9 @@ public data class OpenAiFailureDiagnostic(
             "responseId=${responseId?.let(::escapeOpenAiDiagnosticText)}, " +
             "errorCode=${errorCode?.let(::escapeOpenAiDiagnosticText)}, " +
             "errorType=${errorType?.let(::escapeOpenAiDiagnosticText)}, " +
-            "errorMessage=${errorMessage?.let(::escapeOpenAiDiagnosticText)}, " +
+                "errorMessage=${errorMessage?.let(::escapeOpenAiDiagnosticText)}, " +
+                "errorParam=$errorParam, oaiRequestId=${oaiRequestId?.let(::escapeOpenAiDiagnosticText)}, " +
+                "cfRay=${cfRay?.let(::escapeOpenAiDiagnosticText)}, " +
             "incompleteReason=${incompleteReason?.let(::escapeOpenAiDiagnosticText)})"
 }
 

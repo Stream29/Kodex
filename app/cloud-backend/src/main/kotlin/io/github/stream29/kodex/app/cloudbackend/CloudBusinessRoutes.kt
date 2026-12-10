@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.opentelemetry.api.trace.SpanKind
+import io.opentelemetry.api.trace.StatusCode
+import io.opentelemetry.context.Context
+import io.opentelemetry.extension.kotlin.asContextElement
+
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
@@ -37,6 +42,7 @@ import io.ktor.server.request.receiveChannel
 import io.ktor.server.request.uri
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.request.httpMethod
 import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingCall
@@ -219,9 +225,9 @@ internal class CloudBusinessRoutes(
             handle {
                 val requestId = call.callId ?: UUID.randomUUID().toString().also { call.response.header(HttpHeaders.XRequestId, it) }
                 call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
-                val observation = BusinessObservation(spec, requestId, observe)
+                val observation = BusinessObservation(spec, requestId, call.request.httpMethod.value, observe)
                 try {
-                    call.serve(observation)
+                    observation.inContext { call.serve(observation) }
                 } catch (failure: CancellationException) {
                     observation.finish(BusinessOutcome.Cancelled, call.response.status()?.value)
                     throw failure
@@ -382,6 +388,9 @@ internal enum class BusinessOutcome { Ok, Error, Timeout, Revoked, Expired, Slow
 internal data class BusinessObservationEvent(
     val operation: String,
     val route: String,
+    val method: String = "GET",
+    val sse: Boolean = false,
+    val firstFrameObserved: Boolean = false,
     val requestId: String,
     val stage: BusinessStage,
     val outcome: BusinessOutcome,
@@ -419,11 +428,13 @@ internal fun logBusinessObservation(event: BusinessObservationEvent) {
 internal class BusinessObservation(
     private val spec: BusinessHttpRoute<*, *, *>,
     val requestId: String,
+    private val method: String = spec.method.name,
     private val observe: (BusinessObservationEvent) -> Unit,
 ) {
     val start: TimeMark = TimeSource.Monotonic.markNow()
     private var terminal = false
     private var admitted = false
+    private var firstFrameObserved = false
     private var proto: String? = null
     private var encoding = "identity"
     private var responseByteCount: Long? = null
@@ -432,6 +443,23 @@ internal class BusinessObservation(
     private var writerFailure: String? = null
     private val jettyWriteFailure = AtomicReference<String?>(null)
     private var observingJettyWrite = false
+    private val telemetry = CloudTelemetry.active()
+    private val serverSpan = telemetry?.tracer?.spanBuilder("HTTP $method ${spec.pathTemplate}")
+        ?.setNoParent()
+        ?.setSpanKind(SpanKind.SERVER)
+        ?.setAttribute("http.request.method", method)
+        ?.setAttribute("http.route", spec.pathTemplate)
+        ?.setAttribute("kodex.operation", spec.id)
+        ?.startSpan()
+    private val spanContext = serverSpan?.storeInContext(Context.root())
+    private var handshake: TimeMark? = null
+
+    suspend fun inContext(block: suspend () -> Unit) {
+        val context = spanContext
+        if (context == null) block() else kotlinx.coroutines.withContext(context.asContextElement()) { block() }
+    }
+
+    fun sseHandshake() { handshake = TimeSource.Monotonic.markNow() }
 
     fun beginUnary(protocol: String) { proto = protocol }
 
@@ -480,12 +508,21 @@ internal class BusinessObservation(
         }
     }
 
-    fun firstFrame() = record(BusinessStage.FirstSse, BusinessOutcome.Ok, start, 200)
+    fun firstFrame() {
+        if (firstFrameObserved) return
+        firstFrameObserved = true
+        record(BusinessStage.FirstSse, BusinessOutcome.Ok, handshake ?: start, 200)
+    }
 
     fun finish(outcome: BusinessOutcome, status: Int?, code: BusinessErrorCode? = null, sseLimit: BusinessSseLimitReason? = null) {
         if (!terminal) {
             terminal = true
             record(BusinessStage.End, outcome, start, status, code, sseLimit)
+            status?.let { serverSpan?.setAttribute("http.response.status_code", it.toLong()) }
+            if (status != null && status >= 500) serverSpan?.setStatus(StatusCode.ERROR)
+            serverSpan?.setAttribute("kodex.outcome", outcome.name.lowercase())
+            code?.let { serverSpan?.setAttribute("error.code", it.name.lowercase()) }
+            serverSpan?.end()
         }
     }
 
@@ -526,10 +563,20 @@ internal class BusinessObservation(
         stage: BusinessStage, outcome: BusinessOutcome, since: TimeMark,
         status: Int? = null, code: BusinessErrorCode? = null, sseLimit: BusinessSseLimitReason? = null,
     ) {
-        observe(
-            BusinessObservationEvent(
+        if (serverSpan?.isRecording == true) {
+            val attributes = io.opentelemetry.api.common.Attributes.builder()
+                .put("kodex.stage", stage.name.lowercase())
+                .put("kodex.outcome", outcome.name.lowercase())
+            status?.let { attributes.put("http.response.status_code", it.toLong()) }
+            code?.let { attributes.put("error.code", it.name.lowercase()) }
+            serverSpan.addEvent("business.observation", attributes.build())
+        }
+        val event = BusinessObservationEvent(
                 operation = spec.id,
                 route = spec.pathTemplate,
+                method = method,
+                sse = spec.response.event != null,
+                firstFrameObserved = firstFrameObserved,
                 requestId = requestId,
                 stage = stage,
                 outcome = outcome,
@@ -545,8 +592,11 @@ internal class BusinessObservation(
                 writeFailure = if (stage == BusinessStage.End && outcome != BusinessOutcome.Ok) {
                     jettyWriteFailure.get() ?: writerFailure ?: "none"
                 } else null,
-            ),
         )
+        if (telemetry != null && spanContext != null) {
+            telemetry.observe(event, spanContext, handshake?.elapsedNow()?.inWholeNanoseconds?.div(1e9))
+        }
+        observe(event)
     }
 }
 

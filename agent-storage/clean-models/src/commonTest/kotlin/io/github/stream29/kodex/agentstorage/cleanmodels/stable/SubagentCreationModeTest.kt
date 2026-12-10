@@ -12,14 +12,14 @@ val subagentCreationModeTest by testSuite {
         val serializer = KodexAgentSettings.serializer()
         fun read(extra: String) = OpenAiJsonCodec.decodeFromString(
             serializer,
-            """{"environmentId":"env-1","runner":{"type":"responses","model":"fixture"}$extra}""",
+            """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"fixture"}}$extra}""",
         )
         assertEquals(SubagentCreationMode.AutoApprove, read("").subagentCreationMode)
         assertEquals(SubagentCreationMode.AutoApprove, read(""","subagentCreationMode":"auto_approve"""").subagentCreationMode)
         assertEquals(SubagentCreationMode.Reject, read(""","subagentCreationMode":"reject"""").subagentCreationMode)
         val value = KodexAgentSettings(
-            environmentId = "env-1",
-            runner = AgentRunnerSettings.Responses(model = OpenAiModelId("fixture")),
+            cwd = AgentCwd("env-1", "."),
+            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
             subagentCreationMode = SubagentCreationMode.Reject,
         )
         val payload = OpenAiJsonCodec.encodeToJsonElement(serializer, value).jsonObject

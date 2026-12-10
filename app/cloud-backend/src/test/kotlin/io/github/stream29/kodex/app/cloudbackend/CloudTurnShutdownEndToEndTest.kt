@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import com.github.ajalt.clikt.core.main
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -16,6 +19,8 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -25,14 +30,10 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.openai.client.OpenAiClient
-import io.github.stream29.kodex.openai.client.OpenAiClientConfig
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -76,6 +77,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
 private const val CompletedPrompt = "turn-shutdown-already-completed"
@@ -84,20 +86,6 @@ private const val ModelPrompt = "turn-shutdown-waiting-for-model"
 private const val ToolPrompt = "turn-shutdown-waiting-for-tool"
 private const val ToolCallId = "unknown-result-call"
 private const val LeaseTtlMs = 4_000L
-
-/** Runs the production serve command and shutdown hook; only the model client is redirected. */
-internal object CloudTurnShutdownProcess {
-    @JvmStatic
-    fun main(args: Array<String>) {
-        val modelUrl = args.first()
-        buildCloudBackendCli(ServeCommand {
-            OpenAiClient(
-                InMemoryOpenAiAuthStore(OpenAiSubscriptionAuthState("loopback-only", null)),
-                OpenAiClientConfig(baseUrl = modelUrl, accountBaseUrl = modelUrl),
-            )
-        }).main(args.drop(1))
-    }
-}
 
 val cloudTurnShutdownEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val stackFixture = testFixture { ManagedTwoPieceStack.start() } closeWith { stop() }
@@ -144,6 +132,12 @@ private suspend fun verifyTurnRecoveryAfterSignal(stack: ManagedTwoPieceStack, s
                 admin.transaction { exec("""DROP SCHEMA "$namespace" CASCADE""") }
             }
         }
+    } catch (failure: Throwable) {
+        for (name in listOf("old.log", "new.log")) {
+            val output = File(scratch, name)
+            if (output.isFile) failure.addSuppressed(AssertionError("$name:\n${output.readText()}"))
+        }
+        throw failure
     } finally {
         scratch.deleteRecursively()
     }
@@ -159,10 +153,6 @@ private suspend fun runTurnShutdownScenario(
     signal: String,
 ) {
     ensureKodexCloudPostgresSchema(database)
-    val defaults = defaultBackendSettings()
-    PostgresUnifiedSettingsPersistence(database).save(
-        UnifiedSettings(defaults.copy(sessionTitle = defaults.sessionTitle.copy(enabled = false)), CliFrontendSettings()),
-    )
     val tokenStore = PostgresDeviceTokenStore(database)
     val frontendToken = tokenStore.createToken("shutdown frontend", TokenRole.FrontendClient).plaintextToken
     val daemonId = EnvironmentId(namespace)
@@ -179,18 +169,36 @@ private suspend fun runTurnShutdownScenario(
     }
     model.start()
     try {
+        val provider = assertIs<ProviderMutationResult.Success>(
+            PostgresProviderRepository(database).upsertCodexApi(
+                UpsertCodexApiProviderRequest(label = "Shutdown fixture", baseUrl = model.url, apiKey = "loopback-only"),
+                Clock.System.now(),
+            ),
+        ).record
+        val defaults = defaultBackendSettings()
+        PostgresUnifiedSettingsPersistence(database).save(
+            UnifiedSettings(
+                defaults.copy(
+                    newSession = defaults.newSession.copy(
+                        providerConfig = (defaults.newSession.providerConfig as AgentProviderSelection.Responses).copy(providerId = provider.id),
+                    ),
+                    sessionTitle = defaults.sessionTitle.copy(enabled = false),
+                ),
+                CliFrontendSettings(),
+            ),
+        )
         val activeTurnIds = mutableMapOf<AgentId, String>()
-        val old = RecoveryBackendProcess(stack, namespace, prefix, model.url, File(scratch, "old.log"))
+        val old = RecoveryBackendProcess(stack, namespace, prefix, File(scratch, "old.log"))
         val (waiting, inFlight, completed, stopped) = old.use {
             val baseUrl = old.awaitReady()
             withTrackOneCloudTestDaemon(baseUrl, null, daemonId, daemonToken, handleOperation = tool) {
                 withTestBearerBusiness(baseUrl, frontendToken) { frontend ->
-                    frontend.globalRpc.getEnvironmentsFlow().first { entries ->
+                    frontend.global.getEnvironmentsFlow().first { entries ->
                         entries.any { it.environmentId == daemonId && it.status == EnvironmentStatus.Online }
                     }
                     suspend fun submit(prompt: String): AgentId {
-                        val result = frontend.globalRpc.spawnSession(
-                            SessionSpawnRequest("/shutdown-test", workingDirectory = "/shutdown-test", environmentId = daemonId.value),
+                        val result = frontend.global.spawnSession(
+                            SessionSpawnRequest(AgentCwd(daemonId.value, "/shutdown-test")),
                         )
                         return assertIs<SessionSpawnResult.Created>(result, "$result").rootAgentId.also {
                             frontend.agent.submit(it, listOf(ContentItem.InputText(prompt)))
@@ -240,7 +248,7 @@ private suspend fun runTurnShutdownScenario(
         }
 
         model.recovering = true
-        RecoveryBackendProcess(stack, namespace, prefix, model.url, File(scratch, "new.log")).use { replacement ->
+        RecoveryBackendProcess(stack, namespace, prefix, File(scratch, "new.log")).use { replacement ->
             val baseUrl = replacement.awaitReady()
             withTrackOneCloudTestDaemon(baseUrl, null, daemonId, daemonToken, handleOperation = tool) {
                 // No frontend commands at all on the replacement. Read only from the durable stores.
@@ -371,13 +379,13 @@ private class RecoveryBackendProcess(
     stack: ManagedTwoPieceStack,
     schema: String,
     prefix: String,
-    modelUrl: String,
     private val output: File,
 ) : AutoCloseable {
     private val process = ProcessBuilder(
         File(System.getProperty("java.home"), "bin/java").absolutePath,
         "-XX:ActiveProcessorCount=2", "-cp", checkNotNull(System.getProperty("kodex.test.backend-classpath")),
-        CloudTurnShutdownProcess::class.java.name, modelUrl, "serve", "--insecure-http", "--host", "127.0.0.1", "--port", "0",
+        "io.github.stream29.kodex.app.cloudbackend.CloudBackendMainKt", "serve", "--insecure-http",
+        "--host", "127.0.0.1", "--port", "0",
         "--pg-host", stack.pgHost, "--pg-port", stack.pgPort.toString(), "--pg-database", stack.pgDb,
         "--pg-user", stack.pgUser, "--pg-schema", schema,
         "--redis-uri", stack.redisUri, "--turn-key-prefix", prefix, "--command-admission-namespace", schema,

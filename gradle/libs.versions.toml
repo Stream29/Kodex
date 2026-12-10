@@ -33,6 +33,7 @@ exposed = "1.6.1"
 slf4j = "2.0.17"
 bcpkix = "1.80"
 logback = "1.5.18"
+opentelemetry = "1.49.0"
 shadow = "9.6.1"
 
 [libraries]
@@ -118,6 +119,11 @@ bcpkix-jdk18on = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bc
 bcprov-jdk18on = { module = "org.bouncycastle:bcprov-jdk18on", version = "1.80.2" }
 webauthn4j-core = { module = "com.webauthn4j:webauthn4j-core", version = "0.32.1.RELEASE" }
 logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
+opentelemetry-api = { module = "io.opentelemetry:opentelemetry-api", version.ref = "opentelemetry" }
+opentelemetry-sdk = { module = "io.opentelemetry:opentelemetry-sdk", version.ref = "opentelemetry" }
+opentelemetry-exporter-otlp = { module = "io.opentelemetry:opentelemetry-exporter-otlp", version.ref = "opentelemetry" }
+opentelemetry-extension-kotlin = { module = "io.opentelemetry:opentelemetry-extension-kotlin", version.ref = "opentelemetry" }
+opentelemetry-proto = { module = "io.opentelemetry.proto:opentelemetry-proto", version = "1.5.0-alpha" }
 
 [bundles]
 ktor-client-linux-engines = ["ktor-client-curl"]

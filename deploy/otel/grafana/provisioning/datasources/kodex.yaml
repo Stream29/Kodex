@@ -1,0 +1,23 @@
+apiVersion: 1
+datasources:
+  - name: Kodex Prometheus
+    uid: kodex-prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      prometheusType: Prometheus
+      prometheusVersion: 3.5.3
+      timeInterval: 15s
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: kodex-tempo
+  - name: Kodex Tempo
+    uid: kodex-tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    editable: false

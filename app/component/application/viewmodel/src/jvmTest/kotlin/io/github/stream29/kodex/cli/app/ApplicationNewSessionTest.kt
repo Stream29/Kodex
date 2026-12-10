@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -54,7 +56,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             Fs.createDirectories(cwdPath)
             val cwd = Fs.resolve(cwdPath).toString()
             singleton.updateWorkingDirectory(cwd)
-            singleton.settings.first { it.cwd == cwd }
+            singleton.settings.first { it.cwd.path == cwd }
             composer.update(" \n unsent draft \n ", 4)
             val input = composer.state.value
             vm.selectTab(tab)
@@ -63,13 +65,13 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertSame(composer, singleton.composer)
             assertSame(configuration, singleton.runtimeConfiguration)
             assertEquals(input, composer.state.value)
-            assertEquals(cwd, singleton.settings.value.cwd)
+            assertEquals(cwd, singleton.settings.value.cwd.path)
             val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
             assertSame(created, vm.navigation.value.selectedSession)
             assertEquals(listOf(tab, created), vm.navigation.value.builtInTabs)
-            assertEquals(cwd, created.settings.value.cwd)
+            assertEquals(cwd, created.settings.value.cwd.path)
             assertEquals("", composer.state.value.text)
-            singleton.settings.first { it.cwd == Fs.resolve(home).toString() }
+            singleton.settings.first { it.cwd.path == Fs.resolve(home).toString() }
             assertEquals(ComposerLifecycle.Open, composer.state.value.lifecycle)
             assertFalse(configuration.state.value.closed)
         }
@@ -86,16 +88,16 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val target = Fs.resolve(targetPath).toString()
             val originalCwd = root.settings.value.cwd
             vm.openNewSession(cwd = target)
-            draft.settings.first { it.cwd == target }
+            draft.settings.first { it.cwd.path == target }
             assertSame(draft, vm.newSession)
             assertEquals(input, draft.composer.state.value)
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             assertEquals(listOf(root), vm.navigation.value.builtInTabs)
             assertEquals(originalCwd, root.settings.value.cwd)
             val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
-            assertEquals(target, created.settings.value.cwd)
+            assertEquals(target, created.settings.value.cwd.path)
             // The same draft resets to the launch directory, not the selected group's directory.
-            draft.settings.first { it.cwd == Fs.resolve(home).toString() }
+            draft.settings.first { it.cwd.path == Fs.resolve(home).toString() }
         }
     }
     test("selecting a sidebar group prefills both environment and cwd, then resets to the last daemon's home") {
@@ -132,7 +134,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
 
                 vm.openNewSession("remote-linux", target)
                 assertEquals("remote-linux", draft.environmentId.value)
-                draft.settings.first { it.cwd == target }
+                draft.settings.first { it.cwd.path == target }
                 assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
 
                 // Opening directory picker for the draft forwards the draft's selected remote environmentId!
@@ -143,14 +145,14 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
 
                 val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
                 assertEquals("remote-linux", created.environmentId.value)
-                assertEquals(target, created.settings.value.cwd)
+                assertEquals(target, created.settings.value.cwd.path)
 
                 assertEquals("remote-linux", draft.environmentId.value)
-                draft.settings.first { it.cwd == "/home/remote-linux" }
+                draft.settings.first { it.cwd.path == "/home/remote-linux" }
 
                 vm.openNewSession("remote-mac")
                 assertEquals("remote-mac", draft.environmentId.value)
-                draft.settings.first { it.cwd == "/home/remote-mac" }
+                draft.settings.first { it.cwd.path == "/home/remote-mac" }
             } finally {
                 vm.shutdown()
             }
@@ -199,21 +201,21 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             singleton.updateModelConfiguration(OpenAiModelId("from-singleton"), ReasoningEffort.Max, ServiceTier.Fast)
             singleton.updateRequestUserInputMode(RequestUserInputMode.NoQuestion)
             val projected = page.state.first {
-                it.settings.model == OpenAiModelId("from-singleton") &&
+                (it.settings.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("from-singleton") &&
                     it.settings.requestUserInputMode == RequestUserInputMode.NoQuestion
             }
-            assertEquals(ReasoningEffort.Max, projected.settings.reasoningEffort)
-            assertEquals(ServiceTier.Fast, projected.settings.serviceTier)
+            assertEquals(ReasoningEffort.Max, (projected.settings.providerConfig as AgentProviderSelection.Responses).reasoningEffort)
+            assertEquals(ServiceTier.Fast, (projected.settings.providerConfig as AgentProviderSelection.Responses).serviceTier)
             page.updateModel(projected.revision, OpenAiModelId("from-settings"))
-            val model = page.state.first { it.settings.model == OpenAiModelId("from-settings") }
+            val model = page.state.first { (it.settings.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("from-settings") }
             page.updateReasoningEffort(model.revision, ReasoningEffort.High)
-            val effort = page.state.first { it.settings.reasoningEffort == ReasoningEffort.High }
+            val effort = page.state.first { (it.settings.providerConfig as AgentProviderSelection.Responses).reasoningEffort == ReasoningEffort.High }
             page.updateServiceTier(effort.revision, ServiceTier.Ultrafast)
-            val tier = page.state.first { it.settings.serviceTier == ServiceTier.Ultrafast }
+            val tier = page.state.first { (it.settings.providerConfig as AgentProviderSelection.Responses).serviceTier == ServiceTier.Ultrafast }
             page.updateRequestUserInputMode(tier.revision, RequestUserInputMode.AskUser)
             singleton.settings.first {
-                val runner = it.runner as? AgentRunnerSettings.Responses
-                runner?.model == OpenAiModelId("from-settings") && runner.reasoning.effort == ReasoningEffort.High &&
+                val runner = it.providerConfig as? AgentProviderSelection.Responses
+                runner?.model == OpenAiModelId("from-settings") && runner.reasoningEffort == ReasoningEffort.High &&
                     runner.serviceTier == ServiceTier.Ultrafast && it.requestUserInputMode == RequestUserInputMode.AskUser
             }
             assertEquals(original, tab.settings.value)

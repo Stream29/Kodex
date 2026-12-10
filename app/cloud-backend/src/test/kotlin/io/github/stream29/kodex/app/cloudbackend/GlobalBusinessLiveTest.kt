@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
@@ -96,13 +100,14 @@ val globalBusinessLiveTest by testSuite(
                     try {
                         nonces.receive()
                         val askingRef = daemon(A, "unified") {
-                            val asking = g.createSession(shared, A.value)
-                            val waiting = g.createSession(shared, A.value)
-                            val idle = g.createSession(shared, A.value)
-                            val archived = g.createSession(shared, A.value)
-                            val scheduled = g.createSession(shared, A.value)
-                            val both = g.createSession(shared, A.value)
-                            val child = sessions.createChild(idle).agentId
+                            val asking = g.spawnTestSession(shared, A.value)
+                            val waiting = g.spawnTestSession(shared, A.value)
+                            val idle = g.spawnTestSession(shared, A.value)
+                            val archived = g.spawnTestSession(shared, A.value)
+                            val scheduled = g.spawnTestSession(shared, A.value)
+                            val both = g.spawnTestSession(shared, A.value)
+                            val idleSettings = sessions.open(idle).storage.getSettingsAt(0)
+                            val child = sessions.createChild(idle, idleSettings.cwd, idleSettings.runner.providerConfig).agentId
                             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Decision", "Proceed?")))
                             val pending = AskUserSnapshot(listOf(AskUserEntry(AskId(1), questions, createdAt = Clock.System.now())))
                             sessions.open(asking).storage.commit(pending)
@@ -212,8 +217,9 @@ val globalBusinessLiveTest by testSuite(
                     val contextQuery = ContextPathQuery("custom/relative", listOf("custom/relative", "./legacy"), "/unused")
                     assertEquals(g.evaluateContextPaths(contextQuery), g.evaluateContextPaths(contextQuery.copy(launchBaseDirectory = "/other")))
                     assertFalse(g.revokeEnvironment(EnvironmentId("unused")))
-                    reported(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) { g.createSession(shared, A.value) }
-                    assertIs<SessionSpawnResult.Rejected>(g.spawnSession(SessionSpawnRequest(shared)))
+                    assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.UnknownEnvironment),
+                        g.spawnSession(SessionSpawnRequest(AgentCwd(A.value, shared))))
+                    assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired), g.spawnSession(SessionSpawnRequest()))
                     daemon(A, "目录-A") { a ->
                         daemon(B, "目录-B") { b ->
                             val reqA = q.copy(environmentId = " ${A.value} ")
@@ -228,20 +234,20 @@ val globalBusinessLiveTest by testSuite(
                                 DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, shared),
                                 g.validateDirectory(q.copy(path = "$shared/missing/tail")),
                             )
-                            val rootA = g.createSession(shared, A.value)
+                            val rootA = g.spawnTestSession(shared, A.value)
                             val rootB = assertIs<SessionSpawnResult.Created>(
-                                g.spawnSession(SessionSpawnRequest(shared, workingDirectory = shared, environmentId = B.value)),
+                                g.spawnSession(SessionSpawnRequest(AgentCwd(B.value, shared))),
                             ).rootAgentId
                             assertTrue(g.isRootAgent(rootA))
                             assertFalse(g.isRootAgent(missing))
-                            assertEquals(A.value, g.getSessionEnvironmentId(rootA))
-                            assertEquals(B.value, g.getSessionEnvironmentId(rootB))
-                            reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.getSessionEnvironmentId(missing) }
-                            assertEquals(setOf(A.value, B.value), g.listSessionGroups().filter { it.cwd == shared }.map { it.environmentId }.toSet())
+                            assertEquals(A.value, services.sessionRepository.getAgentCwd(rootA)?.environmentId)
+                            assertEquals(B.value, services.sessionRepository.getAgentCwd(rootB)?.environmentId)
+                            assertNull(services.sessionRepository.getAgentCwd(missing))
+                            assertEquals(setOf(A.value, B.value),
+                                g.listSessionGroups().filter { it.cwd.path == shared }.map { it.cwd.environmentId }.toSet())
                             assertEquals(listOf(rootB), g.listSessionsInGroup(shared, false, 1, " ${B.value} ").entries.map { it.rootAgentId })
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listSessionsInGroup("", true, environmentId = A.value) }
-                            assertEquals(emptyList(), g.listSessionsInGroup(null, true, environmentId = A.value).entries)
-                            assertNull(g.listSessionsInGroup(null, true, environmentId = A.value).cwd)
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listSessionsInGroup(null, true, environmentId = A.value) }
                             assertEquals(setOf(rootA, rootB), g.getSessionCatalog(false).map { it.rootAgentId }.toSet())
                             val before = services.sessionRepository.openSessions.value.getValue(rootA)
                             g.archiveSession(rootA)
@@ -341,9 +347,9 @@ val globalBusinessLiveTest by testSuite(
                             val beforeCreate = g.getSessionCatalog(true).size
                             dropCreate.set(true)
                             assertEquals(BusinessCallFailure.Unconfirmed,
-                                assertFailsWith<BusinessCallException> { g.createSession(shared, A.value) }.failure)
+                                assertFailsWith<BusinessCallException> { g.spawnTestSession(shared, A.value) }.failure)
                             assertEquals(beforeCreate + 1, g.getSessionCatalog(true).size)
-                            assertEquals(1, observations.count { it.operation == "G44" && it.stage == BusinessStage.End && it.outcome == BusinessOutcome.Cancelled })
+                            assertEquals(1, observations.count { it.operation == "G45" && it.stage == BusinessStage.End && it.outcome == BusinessOutcome.Cancelled })
 
                             val forked = g.forkAgent(rootA)
                             val forkedHistory = g.forkAgentHistory(rootA, 1, before.storage.cacheNonce.value)
@@ -439,13 +445,14 @@ val globalBusinessLiveTest by testSuite(
                     assertEquals(FrontendErrorAdmission.Admitted, g.reportFrontendError(null))
                     assertError(BusinessErrorCode.REQUEST_TOO_LARGE, request("/api/frontend-errors", HttpMethod.Post,
                         bearer = operator, body = """{"message":"${"中".repeat(2731)}"}""", nonce = nonce()))
-                    assertEquals(emptyList(), g.listProviders())
-                    assertEquals(emptyList(), g.getProvidersFlow().first())
+                    val providers = g.listProviders()
+                    assertEquals("Test Responses Provider", providers.single().label)
+                    assertEquals(providers, g.getProvidersFlow().first())
                     reported(BusinessErrorCode.CREDENTIAL_NOT_FOUND) {
                         g.updateProvider(UpdateProviderRequest(id = "missing-credential-id", label = "Updated"))
                     }
                     assertFalse(g.deleteProvider("missing-credential-id"))
-                    assertEquals(emptyList(), g.getProvidersFlow().first())
+                    assertEquals(providers, g.getProvidersFlow().first())
                 }
             }
         }
@@ -457,8 +464,8 @@ val globalBusinessLiveTest by testSuite(
                 withGlobalMcpTestPeer { peer ->
                     daemon(A, "auth-probe") { a ->
                         business { g ->
-                            val owner = g.createSession(shared, A.value)
-                            val other = g.createSession(shared, A.value)
+                            val owner = g.spawnTestSession(shared, A.value)
+                            val other = g.spawnTestSession(shared, A.value)
                             val cli = restricted(owner, A)
                             val current = g.getSettings()
                             val configured = mapOf(
@@ -495,7 +502,7 @@ val globalBusinessLiveTest by testSuite(
 
                             // G79 is covered by its own HTTP fixture with both CLI identities.
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27", "G79") }
-                            assertEquals(85, every.size)
+                            assertEquals(83, every.size)
                             val sampleOpaqueRef = "AAAAAAAAAAAAAAAAAAAAAA"
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
@@ -675,7 +682,7 @@ val globalBusinessLiveTest by testSuite(
                             val spawnEnvelope = Json.parseToJsonElement(spawnOut).jsonObject
                             assertTrue(spawnEnvelope.getValue("ok").jsonPrimitive.boolean)
                             val rootAgentId = AgentId(spawnEnvelope.getValue("result").jsonObject.getValue("root_agent_id").jsonPrimitive.int)
-                            assertEquals(A.value, g.getSessionEnvironmentId(rootAgentId))
+                            assertEquals(A.value, services.sessionRepository.getAgentCwd(rootAgentId)?.environmentId)
                             assertEquals(
                                 rootAgentId,
                                 g.listSessionsInGroup("/work/shared/host-a", true, environmentId = A.value).entries.single().rootAgentId,
@@ -732,8 +739,8 @@ val globalBusinessLiveTest by testSuite(
                             }
                             assertEquals(200, childWsResp.status.value)
                             assertEquals(
-                                AgentWorkspaceSnapshot(A.value, "/work/shared/host-a"),
-                                BusinessJson.decode(AgentWorkspaceSnapshot.serializer(), childWsResp.bodyAsText().encodeToByteArray()),
+                                AgentCwd(A.value, "/work/shared/host-a"),
+                                BusinessJson.decode(AgentCwd.serializer(), childWsResp.bodyAsText().encodeToByteArray()),
                             )
 
                             val (childBadExit, childBadOut, _) = execCli(
@@ -744,7 +751,7 @@ val globalBusinessLiveTest by testSuite(
                             )
                             assertNotEquals(0, childBadExit)
                             val childErr = Json.parseToJsonElement(childBadOut).jsonObject.getValue("error").jsonObject
-                            assertEquals("environment_name_mismatch", childErr.getValue("code").jsonPrimitive.content)
+                            assertEquals("environment_offline", childErr.getValue("code").jsonPrimitive.content)
                             assertEquals("rejected", childErr.getValue("outcome").jsonPrimitive.content)
                             assertFalse("host-a" in childBadOut)
                             assertFalse(A.value in childBadOut)

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.settings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
@@ -9,22 +10,17 @@ import kotlinx.serialization.Serializable
 /**
  * Defaults used to construct a new thread's first settings snapshot.
  *
- * @property serviceTier Requested routing seeded into new threads, not the
- * tier actually used by a response or proof of account access. Changing this
- * default does not rewrite existing threads. [ServiceTier.Ultrafast] is an
- * explicit opt-in; missing values keep [ServiceTier.Default].
+ * [defaultEnvironmentId] selects the default environment when no source Agent is
+ * supplied. For an ACP [providerConfig], the backend must validate that the
+ * configured client belongs to this environment.
  */
 @Serializable
 public data class KodexNewSessionSettings(
-    public val providerId: String? = null,
-    public val model: OpenAiModelId = OpenAiModelId("gpt-5.6-sol"),
-    public val reasoningEffort: ReasoningEffort = ReasoningEffort.Medium,
-    public val serviceTier: ServiceTier = ServiceTier.Default,
+    public val defaultEnvironmentId: String? = null,
+    public val providerConfig: AgentProviderSelection = AgentProviderSelection.Responses(
+        model = OpenAiModelId("gpt-5.6-sol"),
+        reasoningEffort = ReasoningEffort.Medium,
+        serviceTier = ServiceTier.Default,
+    ),
     public val requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
-) {
-    init {
-        require(providerId == null || providerId.isNotBlank()) {
-            "New session providerId must be null or non-blank."
-        }
-    }
-}
+)

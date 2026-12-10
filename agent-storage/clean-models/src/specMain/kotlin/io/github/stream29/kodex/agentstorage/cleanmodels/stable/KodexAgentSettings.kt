@@ -2,6 +2,9 @@ package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.Reasoning
+import io.github.stream29.kodex.openai.ReasoningContext
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.ReasoningSummary
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.ServiceTier
@@ -9,23 +12,20 @@ import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ThreadGoal
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.UpdatePlanArgs
-import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
  * Self-contained agent-thread settings visible at an agent state index.
  *
- * Carries top-level `(environmentId, cwd, name, runner)` with zero duplicated
+ * Carries top-level `(cwd, name, runner)` with zero duplicated
  * OpenAI fields so subagents, reverts, forks, and session catalog projections
  * are 100% self-contained.
  */
 @Serializable
 @SerialName("settings")
 public data class KodexAgentSettings(
-    public val environmentId: String,
-    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
-    public val cwd: String = ".",
+    public val cwd: AgentCwd,
     public val name: String = "",
     public val runner: AgentRunnerSettings,
     /**
@@ -58,16 +58,80 @@ public data class KodexAgentSettings(
     public val subagentCreationMode: SubagentCreationMode = SubagentCreationMode.AutoApprove,
 ) : AgentCommit
 
-/** Polymorphic execution runner settings bound to an agent window. */
+/** Stable environment identity and directory for an Agent's working location. */
 @Serializable
-public sealed interface AgentRunnerSettings {
+public data class AgentCwd(
+    public val environmentId: String,
+    public val path: String,
+) {
+    init {
+        require(environmentId.isNotBlank()) { "environmentId must not be blank." }
+        require(path.isNotBlank()) { "path must not be blank." }
+    }
+}
+
+/** User-selected execution provider configuration, without driver continuation state. */
+@Serializable
+public sealed interface AgentProviderConfig {
+    @Serializable
+    @SerialName("responses")
+    public data class Responses(
+        public val providerId: String,
+        public val model: OpenAiModelId,
+        public val reasoningEffort: ReasoningEffort = ReasoningEffort.Medium,
+        public val serviceTier: ServiceTier = ServiceTier.Default,
+    ) : AgentProviderConfig {
+        init {
+            require(providerId.isNotBlank()) { "Responses providerId must not be blank." }
+        }
+
+        public fun toSelection(): AgentProviderSelection.Responses =
+            AgentProviderSelection.Responses(providerId, model, reasoningEffort, serviceTier)
+    }
+
+    @Serializable
+    @SerialName("acp")
+    public data class Acp(
+        public val clientConfigId: String,
+        public val configOverrides: Map<String, String> = emptyMap(),
+    ) : AgentProviderConfig, AgentProviderSelection
+}
+
+/** New-session preferences and creation input, before the backend binds an execution provider. */
+@Serializable
+public sealed interface AgentProviderSelection {
     @Serializable
     @SerialName("responses")
     public data class Responses(
         public val providerId: String? = null,
         public val model: OpenAiModelId,
-        public val reasoning: Reasoning = Reasoning(),
+        public val reasoningEffort: ReasoningEffort = ReasoningEffort.Medium,
         public val serviceTier: ServiceTier = ServiceTier.Default,
+    ) : AgentProviderSelection {
+        public fun bind(providerId: String): AgentProviderConfig.Responses =
+            AgentProviderConfig.Responses(providerId, model, reasoningEffort, serviceTier)
+    }
+}
+
+/** Polymorphic execution runner settings bound to an agent window. */
+@Serializable
+public sealed interface AgentRunnerSettings {
+    public val providerConfig: AgentProviderConfig
+
+    public companion object {
+        public fun fresh(providerConfig: AgentProviderConfig): AgentRunnerSettings =
+            when (providerConfig) {
+                is AgentProviderConfig.Responses -> Responses(providerConfig)
+                is AgentProviderConfig.Acp -> Acp(providerConfig)
+            }
+    }
+
+    @Serializable
+    @SerialName("responses")
+    public data class Responses(
+        override val providerConfig: AgentProviderConfig.Responses,
+        public val reasoningSummary: ReasoningSummary = ReasoningSummary.Auto,
+        public val reasoningContext: ReasoningContext = ReasoningContext.Auto,
         public val turnState: String? = null,
         public val previousResponseId: String? = null,
         public val toolChoice: ToolChoice = ToolChoice.Auto,
@@ -77,13 +141,19 @@ public sealed interface AgentRunnerSettings {
         public val promptCacheKey: String? = null,
         public val installationId: String? = null,
         public val sessionId: String? = null,
-    ) : AgentRunnerSettings
+    ) : AgentRunnerSettings {
+        public val reasoning: Reasoning
+            get() = Reasoning(
+                effort = providerConfig.reasoningEffort,
+                summary = reasoningSummary,
+                context = reasoningContext,
+            )
+    }
 
     @Serializable
     @SerialName("acp")
     public data class Acp(
-        public val clientConfigId: String,
-        public val configOverrides: Map<String, String> = emptyMap(),
+        override val providerConfig: AgentProviderConfig.Acp,
         public val externalSessionId: String? = null,
     ) : AgentRunnerSettings
 }

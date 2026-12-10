@@ -41,7 +41,7 @@ public fun testKodexAgentDependencies(
         shellSettings = TestAgentContextSettings,
         clock = clock,
         turnStore = turnStore,
-        toolSetFactory = execClient?.let { fake -> { _, _, _, _ -> emptyList<io.github.stream29.kodex.tool.contract.Tool>() to fake } },
+        toolSetFactory = execClient?.let { fake -> { _, _, _ -> emptyList<io.github.stream29.kodex.tool.contract.Tool>() to fake } },
     ).withTestToolSet()
 }
 
@@ -59,7 +59,11 @@ public fun KodexAgentDependencies.withTestToolSet(): KodexAgentDependencies {
         turnStore = turnStore,
         remoteContextProvider = remoteContextProvider,
         additionalToolSpecs = additionalToolSpecs,
-        toolSetFactory = { _, _, _, _ -> emptyList<io.github.stream29.kodex.tool.contract.Tool>() to TestExecClient },
+        registeredEnvironmentNames = registeredEnvironmentNames,
+        providerResolver = providerResolver,
+        modelResolver = modelResolver,
+        acpProviderFactory = acpProviderFactory,
+        toolSetFactory = { _, _, _ -> emptyList<io.github.stream29.kodex.tool.contract.Tool>() to TestExecClient },
     )
 }
 

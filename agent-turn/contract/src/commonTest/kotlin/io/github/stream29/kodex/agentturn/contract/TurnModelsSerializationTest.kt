@@ -61,6 +61,24 @@ val turnModelsSerializationTest by testSuite {
         }
     }
 
+    test("traceparent queue compatibility, identity, and wakeups") {
+        val legacy = "{\"type\":\"resume\",\"commandId\":\"legacy\",\"targetEpoch\":2}"
+        val legacyDecoded = TurnControlJson.decodeFromString(TurnControl.serializer(), legacy)
+        assertEquals(null, legacyDecoded.traceparent)
+
+        val parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+        val command = TurnControl.Resume("new", targetEpoch = 2L, traceparent = parent, enqueuedAtEpochMs = 123L)
+        val encoded = TurnControlJson.encodeToString(TurnControl.serializer(), command)
+        assertEquals(command, TurnControlJson.decodeFromString(TurnControl.serializer(), encoded))
+        assertTrue(encoded.contains("\"traceparent\":\"$parent\""))
+        val oldReader = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        assertEquals(LegacyResume("new", 2L), oldReader.decodeFromString(LegacyResume.serializer(), encoded))
+        assertEquals(command.copy(traceparent = null, enqueuedAtEpochMs = null).canonicalIdentity(), command.canonicalIdentity())
+
+        val wakeupJson = TurnControlJson.encodeToString(TurnWakeupEvent.serializer(), TurnWakeupEvent(AgentId(1)))
+        assertFalse(wakeupJson.contains("traceparent"))
+    }
+
     test("TurnWakeupEvent, TurnLease, and WatchdogEntry round-trip") {
         val wakeup = TurnWakeupEvent(agentId = AgentId(17))
         assertEquals(
@@ -90,3 +108,6 @@ val turnModelsSerializationTest by testSuite {
         )
     }
 }
+
+@kotlinx.serialization.Serializable
+private data class LegacyResume(val commandId: String, val targetEpoch: Long?)

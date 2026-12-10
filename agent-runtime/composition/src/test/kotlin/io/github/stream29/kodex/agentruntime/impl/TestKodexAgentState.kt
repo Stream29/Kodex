@@ -1,5 +1,17 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.oshai.kotlinlogging.KLogger
+import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
+import io.github.stream29.kodex.tool.contract.Tool
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.ShellSettings
+import io.github.stream29.kodex.utils.shellclient.ShellType
+import kotlinx.coroutines.flow.MutableStateFlow
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
@@ -51,9 +63,8 @@ internal fun testResponsesSettings(
     cwd: String = ".",
     autoCompactionTokenLimit: Long? = null,
 ): KodexAgentSettings = KodexAgentSettings(
-    environmentId = environmentId,
-    cwd = cwd,
-    runner = AgentRunnerSettings.Responses(model = model),
+    cwd = AgentCwd(environmentId, cwd),
+    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = model)),
     autoCompactionTokenLimit = autoCompactionTokenLimit,
 )
 
@@ -62,3 +73,22 @@ internal suspend fun KodexAgentStateContract.appendUserMessage(content: List<Con
     consumeSteer()
     return latestIndex.value
 }
+
+internal fun KodexAgentStateContract.composeTestRuntime(
+    modelCatalog: OpenAiModelCatalogStore,
+    logger: KLogger,
+    tools: List<Tool> = emptyList(),
+) = composeRuntime(
+    dependencies = KodexAgentDependencies(
+        client = mockOpenAiClient {},
+        modelCatalog = modelCatalog,
+        contextSettings = io.github.stream29.kodex.agentstate.test.TestAgentContextSettings,
+        shellSettings = MutableStateFlow(object : ShellSettings {
+            override val shell: Shell = Shell(ShellType.Sh, Path("/bin/sh"))
+        }),
+    ),
+    fixedTools = KodexAgentFixedTools(tools, NoopUnifiedExecClient()),
+    logger = logger,
+    invocationId = "test-invocation",
+    responsesProvider = LegacyResponsesProvider(this),
+)

@@ -1,0 +1,114 @@
+groups:
+  - name: kodex-phase1
+    rules:
+      # Recording expressions are the trigger source shared by Prometheus and Grafana.
+      - record: kodex:provider_400:breach
+        expr: |
+          (
+            sum by (deployment_environment_name, provider, model) (
+              increase(kodex_provider_attempts_total{http_status_code="400"}[5m])
+            ) >= 3
+          )
+          and
+          (
+            sum by (deployment_environment_name, provider, model) (
+              increase(kodex_provider_attempts_total{http_status_code="400"}[5m])
+            )
+            / sum by (deployment_environment_name, provider, model) (increase(kodex_provider_attempts_total[5m]))
+            > 0.10
+          )
+          and
+          (
+            sum by (deployment_environment_name, provider, model) (increase(kodex_provider_attempts_total[5m])) >= 20
+          )
+      - record: kodex:turn_failures:breach
+        expr: |
+          (
+            sum by (deployment_environment_name) (increase(kodex_turns_total{outcome="failure"}[10m]))
+            / sum by (deployment_environment_name) (increase(kodex_turns_total[10m]))
+            > 0.05
+          )
+          and
+          (sum by (deployment_environment_name) (increase(kodex_turns_total[10m])) >= 10)
+      - record: kodex:sse_disconnects:breach
+        expr: |
+          (
+            sum by (deployment_environment_name, route) (
+              increase(kodex_sse_connection_duration_seconds_count{termination_reason=~"error|timeout"}[10m])
+            )
+            / sum by (deployment_environment_name, route) (increase(kodex_sse_connection_duration_seconds_count[10m]))
+            > 0.05
+          )
+          and
+          (sum by (deployment_environment_name, route) (increase(kodex_sse_connection_duration_seconds_count[10m])) >= 10)
+      - record: kodex:telemetry_loss_per_second:rate5m
+        expr: |
+          label_replace(sum(rate(otelcol_receiver_refused_spans_total{job="kodex-collector"}[5m])), "source", "receiver_refused_spans", "", ".*")
+          or label_replace(sum(rate(otelcol_receiver_refused_metric_points_total{job="kodex-collector"}[5m])), "source", "receiver_refused_metric_points", "", ".*")
+          or label_replace(sum(rate(otelcol_exporter_enqueue_failed_spans_total{job="kodex-collector"}[5m])), "source", "exporter_enqueue_failed_spans", "", ".*")
+          or label_replace(sum(rate(otelcol_exporter_enqueue_failed_metric_points_total{job="kodex-collector"}[5m])), "source", "exporter_enqueue_failed_metric_points", "", ".*")
+          or label_replace(sum(rate(otelcol_exporter_send_failed_spans_total{job="kodex-collector"}[5m])), "source", "exporter_send_failed_spans", "", ".*")
+          or label_replace(sum(rate(otelcol_exporter_send_failed_metric_points_total{job="kodex-collector"}[5m])), "source", "exporter_send_failed_metric_points", "", ".*")
+          or label_replace(sum by (signal, deployment_environment_name) (rate(kodex_telemetry_dropped_total[5m])), "source", "sdk_dropped", "", ".*")
+      - record: kodex:probe_unavailable:breach
+        expr: 1 - kodex_probe_up
+      - record: kodex:probe_missing:breach
+        expr: |
+          (up{job="kodex-probe"} == bool 0)
+          or absent(up{job="kodex-probe"})
+          or (absent(kodex_probe_up{job="kodex-probe", endpoint="/healthz"}) and on (job) (up{job="kodex-probe"} == 1))
+          or (absent(kodex_probe_up{job="kodex-probe", endpoint="/readyz"}) and on (job) (up{job="kodex-probe"} == 1))
+      - record: kodex:collector_missing:breach
+        expr: |
+          (up{job=~"kodex-otel|kodex-collector"} == bool 0)
+          or absent(up{job="kodex-otel"})
+          or absent(up{job="kodex-collector"})
+      - alert: KodexProvider400Rate
+        expr: kodex:provider_400:breach > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Upstream provider 400 rate is elevated"
+          description: "Fires if >10% of attempts are HTTP 400 with >=20 attempts and >=3 HTTP 400s in 5m (per environment/provider/model) for 2m. Recovers when any gate clears. This is not the Kodex entry HTTP 400 rate."
+      - alert: KodexTurnFinalFailureRate
+        expr: kodex:turn_failures:breach > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Final turn failure rate is elevated"
+          description: "Fires if >5% of >=10 finished turns in 10m fail for 5m. Recovers at or below 5%, or below the volume gate. A failed attempt in a recovered turn is not a final failure."
+      - alert: KodexSseDisconnectRate
+        expr: kodex:sse_disconnects:breach > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "SSE error or timeout termination rate is elevated"
+          description: "Fires if error/timeout accounts for >5% of >=10 SSE terminations per route in 10m for 5m. Recovers at or below 5%, or below the volume gate. Unknown and cancelled are shown separately and are not classified as disconnects here."
+      - alert: KodexTelemetryLoss
+        expr: kodex:telemetry_loss_per_second:rate5m > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Telemetry refused, dropped, or failed to export"
+          description: "Fires on a positive 5m rate for 1m, per source. Recovers after the rate becomes zero; a missing Collector scrape is a separate alert. Do not add rates across pipeline boundaries."
+      - alert: KodexProbeUnavailable
+        expr: kodex:probe_unavailable:breach > 0
+        for: 45s
+        labels: {severity: critical}
+        annotations:
+          summary: "Independent probe observed an unavailable Kodex endpoint"
+          description: "Fires when a fresh probe returns a non-2xx or no HTTP response for 45s. Recovers on a fresh 2xx. Loss of probe samples clears this condition and is covered by KodexProbeMissing."
+      - alert: KodexProbeMissing
+        expr: kodex:probe_missing:breach > 0
+        for: 45s
+        labels: {severity: critical}
+        annotations:
+          summary: "Independent probe scrape or fresh endpoint samples missing"
+          description: "Fires if the probe target is absent, scrape fails, or either endpoint sample is absent for 45s. Recovers when the probe scrapes successfully and both fresh endpoint samples are present, regardless of app status."
+      - alert: KodexCollectorMissing
+        expr: kodex:collector_missing:breach > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Collector application or internal metrics scrape missing"
+          description: "Fires if either Collector scrape is absent or failing for 1m. Recovers after both scrapes resume; an empty application series is not evidence of successful operations."

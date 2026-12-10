@@ -15,6 +15,7 @@ import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
 import io.github.stream29.kodex.rpc.models.TextKey
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.Serializable
@@ -34,6 +35,7 @@ public object BusinessParameters {
     @Serializable public data class Output(
         public val agentId: AgentId, public val nonce: Long, public val textKey: TextKey, public val offset: UInt,
     )
+    @Serializable public data class ControlResult(public val agentId: AgentId, public val commandId: String)
 }
 
 /** Only HTTP request envelopes; existing reusable request and result values retain their identities. */
@@ -54,13 +56,6 @@ public object BusinessRequests {
         public val includeArchived: Boolean,
         public val limit: Int? = null,
         public val environmentId: String = "",
-    )
-    @Serializable public data class CreateSession(
-        public val cwd: String,
-        public val environmentId: String,
-        public val providerId: String? = null,
-        public val acpClientConfigId: String? = null,
-        public val acpConfigOverrides: Map<String, String> = emptyMap(),
     )
     @Serializable public data class QuerySql(public val sql: String)
     @Serializable public data class CreateSchedule(public val trigger: ScheduleTriggerSpec, public val description: String)
@@ -130,6 +125,11 @@ public object BusinessRequests {
     )
     @Serializable public data class RenameSession(
         public val name: String,
+    )
+    @Serializable public data class ControlSubmission(
+        public val command: TurnControl,
+        /** Optional live invocation fence for child-originated Steer submissions. */
+        public val expectedInvocationId: String? = null,
     )
 }
 

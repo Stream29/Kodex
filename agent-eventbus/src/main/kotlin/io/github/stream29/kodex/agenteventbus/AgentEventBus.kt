@@ -15,15 +15,16 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 /**
  * Backend-global event delivery bus enumerating all external wakeup paths into an Agent.
  *
- * When a distributed [TurnStore] is configured, ID-addressed steer submissions atomically
- * enqueue `TurnControl.Steer` + arm Watchdog + emit a wakeup into [TurnStore]. When no external
- * [TurnStore] is wired (single-process / in-memory mode), submissions resolve the target directly
- * via [KodexSessionRepository.openAgent] and invoke the runtime synchronously.
+ * Steer submissions use [controlSubmission] to atomically enqueue `TurnControl.Steer`,
+ * arm Watchdog and emit a wakeup into [TurnStore]. Single-process hosts drain this same
+ * queue using their local runtime owner.
  *
  * Deadline submissions open only a matching await. Captured-session operations and watched
  * terminal exits stay local.
  */
 public interface AgentEventBus {
+    public val controlSubmission: AgentControlSubmission
+
     /**
      * Delivers a user message (`StableUserMessage`) to [agentId].
      *
@@ -40,7 +41,7 @@ public interface AgentEventBus {
     /** Records creation on the captured calling parent without waking or steering it. */
     public suspend fun recordSubagentCreation(parent: KodexAgentSession, event: StableSubagentCreatedEvent)
 
-    /** Queues a completion notification for the child’s direct parent through normal steer. */
+    /** Queues a completion notification for the child's direct parent unless that parent is a completed subagent. */
     public suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId)
 
     /**
@@ -58,7 +59,7 @@ public interface AgentEventBus {
     )
 
     /**
-     * Delivers a fired schedule trigger (`StableScheduleEvent`) to [agentId].
+     * Delivers a fired schedule trigger (`StableScheduleEvent`) unless [agentId] is a completed subagent.
      */
     public suspend fun submitScheduleTrigger(
         agentId: AgentId,

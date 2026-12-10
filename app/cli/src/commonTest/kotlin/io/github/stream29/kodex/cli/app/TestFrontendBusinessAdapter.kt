@@ -163,7 +163,6 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
             mapLegacy { rpc.renameEnvironment(environmentId, displayName) }
         override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand =
             mapLegacy { rpc.createEnvironmentConnectCommand(request) }
-        override suspend fun getSessionEnvironmentId(rootAgentId: AgentId): String = mapLegacy { rpc.getSessionEnvironmentId(rootAgentId) }
         override fun getSessionGroupsNonceFlow(): Flow<Long> = rpc.getSessionGroupsNonceFlow().mapLegacyFlow()
         override fun unifiedSessionCatalogNonce() = rpc.unifiedSessionCatalogNonce().mapLegacyFlow()
         override suspend fun listSessionGroupHeads() = mapLegacy { rpc.listSessionGroupHeads() }
@@ -175,13 +174,6 @@ private fun GlobalRpc.asGlobalBusiness(): GlobalBusiness {
         override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String): SessionGroupPage =
             mapLegacy { rpc.listSessionsInGroup(cwd, includeArchived, limit, environmentId) }
         override suspend fun isRootAgent(agentId: AgentId): Boolean = mapLegacy { rpc.isRootAgent(agentId) }
-        override suspend fun createSession(
-            cwd: String,
-            environmentId: String,
-            providerId: String?,
-            acpClientConfigId: String?,
-            acpConfigOverrides: Map<String, String>,
-        ): AgentId = mapLegacy { rpc.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides) }
         override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = mapLegacy { rpc.spawnSession(request) }
         override suspend fun queryAgentSql(sql: String): AgentSqlQueryResult = mapLegacy { rpc.queryAgentSql(sql) }
         override suspend fun getAgentSqlSchema(): AgentSqlSchemaResult = mapLegacy { rpc.getAgentSqlSchema() }
@@ -308,6 +300,28 @@ private fun AgentRuntimeRpc.asAgentBusiness(): AgentBusiness {
         override suspend fun getRunningTurn(agentId: AgentId): Boolean = mapLegacy { rpc.getRunningTurn(agentId) }
         override fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean> = rpc.getRunningTurnFlow(agentId).mapLegacyFlow()
         override suspend fun cancelRunningTurn(agentId: AgentId): Unit = mapLegacy { rpc.cancelRunningTurn(agentId) }
+        override suspend fun submitControl(
+            agentId: AgentId,
+            command: io.github.stream29.kodex.agentturn.contract.TurnControl,
+            expectedInvocationId: String?,
+        ): io.github.stream29.kodex.agentturn.contract.ControlAdmission =
+            mapLegacy { rpc.submitControl(agentId, command, expectedInvocationId) }
+        override fun observeControls(agentId: AgentId): Flow<io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot> =
+            rpc.observeControls(agentId).mapLegacyFlow()
+        override suspend fun getControlResult(
+            agentId: AgentId,
+            commandId: String,
+        ): io.github.stream29.kodex.agentturn.contract.ControlResult? =
+            mapLegacy { rpc.getControlResult(agentId, commandId) }
+        override suspend fun getControlLease(agentId: AgentId): io.github.stream29.kodex.rpc.models.AgentControlLease? =
+            mapLegacy { rpc.getControlLease(agentId) }
+        override fun observeControlLease(agentId: AgentId): Flow<io.github.stream29.kodex.rpc.models.AgentControlLease?> =
+            rpc.observeControlLease(agentId).mapLegacyFlow()
+        override suspend fun stopTurn(
+            agentId: AgentId,
+            expectedLeaseId: io.github.stream29.kodex.agentturn.contract.TurnLeaseId?,
+        ): io.github.stream29.kodex.rpc.models.AgentControlStopResult =
+            mapLegacy { rpc.stopTurn(agentId, expectedLeaseId) }
     }
 }
 

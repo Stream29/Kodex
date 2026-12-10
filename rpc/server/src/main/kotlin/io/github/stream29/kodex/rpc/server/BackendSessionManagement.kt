@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agentsession.contract.AgentForkCacheNonceMismatch
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
@@ -15,17 +14,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.cli.auth.BackendProviderStore
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.attachSessionTitleGeneration
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.openai.Reasoning
-import io.github.stream29.kodex.rpc.models.DirectoryQuery
-import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -49,13 +42,10 @@ import kotlin.uuid.Uuid
 
 internal class BackendSessionManagement(
     private val repository: KodexSessionRepository,
-    private val newSessionDefaults: () -> KodexNewSessionSettings,
     private val titleSettings: () -> SessionTitleSettings,
     private val titleGenerator: SessionTitleGenerator,
-    private val providerStore: BackendProviderStore? = null,
-    private val acpClientConfigService: AcpClientConfigService? = null,
     private val checkAdmission: () -> Unit = {},
-    private val validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult? = { _, _ -> null },
+    private val creation: AgentCreationResolver,
 ) {
     private val operations: CoroutineScope = repository.supervisorChildScope()
     private val commands = Mutex()
@@ -78,101 +68,11 @@ internal class BackendSessionManagement(
         }
     }
 
-    suspend fun createSession(
-        cwd: String,
-        environmentId: String,
-        providerId: String? = null,
-        acpClientConfigId: String? = null,
-        acpConfigOverrides: Map<String, String> = emptyMap(),
-    ): AgentId = inBackend {
-        commands.withLock {
-            val normalizedEnvId = environmentId.trim()
-            if (normalizedEnvId.isEmpty()) throw globalRejection(
-                BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
-                "Select an online kodex daemon before creating a session.",
-            )
-            val normalizedProviderId = providerId?.trim()?.takeIf(String::isNotEmpty)
-            val normalizedAcpId = acpClientConfigId?.trim()?.takeIf(String::isNotEmpty)
-            if (normalizedProviderId != null && normalizedAcpId != null) {
-                throw globalRejection(
-                    BusinessErrorCode.INVALID_REQUEST,
-                    "Specify either providerId or acpClientConfigId, not both.",
-                )
-            }
-            val resolvedCwd = requireValidatedDirectory(normalizedEnvId, cwd, invalid = {
-                globalRejection(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, it)
-            }) { query ->
-                validateEnvironmentDirectory(normalizedEnvId, query)
-            }
-            val defaults = newSessionDefaults()
-            val runner: AgentRunnerSettings = if (normalizedAcpId != null) {
-                val config = when (val binding = acpClientConfigService.resolveBinding(normalizedAcpId, normalizedEnvId)) {
-                    is AcpClientBinding.Valid -> binding.config
-                    is AcpClientBinding.Unknown -> throw globalRejection(BusinessErrorCode.INVALID_REQUEST, binding.message)
-                    is AcpClientBinding.EnvironmentMismatch ->
-                        throw globalRejection(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, binding.message)
-                    AcpClientBinding.Unavailable ->
-                        throw globalRejection(BusinessErrorCode.UNAVAILABLE, AcpClientBinding.Unavailable.message)
-                }
-                AgentRunnerSettings.Acp(
-                    clientConfigId = config.id,
-                    configOverrides = config.defaults + acpConfigOverrides,
-                )
-            } else {
-                val resolvedProviderId = normalizedProviderId
-                    ?: defaults.providerId
-                    ?: providerStore?.defaultLlmProviderId()
-                if (normalizedProviderId != null && providerStore != null) {
-                    val record = providerStore.getProviderRecord(normalizedProviderId)
-                    if (record == null || ProviderCapability.Llm !in record.capabilities) {
-                        throw globalRejection(
-                            BusinessErrorCode.INVALID_REQUEST,
-                            "LLM provider '$normalizedProviderId' does not exist or does not support LLM execution.",
-                        )
-                    }
-                }
-                AgentRunnerSettings.Responses(
-                    providerId = resolvedProviderId,
-                    model = defaults.model,
-                    reasoning = Reasoning(effort = defaults.reasoningEffort),
-                    serviceTier = defaults.serviceTier,
-                )
-            }
-            val initialSettings = KodexAgentSettings(
-                environmentId = normalizedEnvId,
-                cwd = resolvedCwd,
-                requestUserInputMode = defaults.requestUserInputMode,
-                runner = runner,
-            )
-            create(
-                initialSettings = initialSettings,
-                attachAutoTitle = true,
-                environmentId = normalizedEnvId,
-            ) { "Session $it" }.first
-        }
-    }
-
-    suspend fun getSessionEnvironmentId(agentId: AgentId): String = inBackend {
-        repository.getSessionEnvironmentId(agentId)
-            ?.trim()
-            ?.takeIf(String::isNotEmpty)
-            ?: throw SessionNotFound()
-    }
-
     suspend fun spawnSession(
         request: SessionSpawnRequest,
         modelsForProvider: (providerId: String?) -> List<ModelInfo>,
     ): SessionSpawnResult = inBackend {
         commands.withLock {
-            val requestedEnvironmentId = request.environmentId
-            if (requestedEnvironmentId != null && requestedEnvironmentId.isBlank()) {
-                return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-            }
-            val requestedProviderId = request.providerId?.trim()?.takeIf(String::isNotEmpty)
-            val requestedAcpId = request.acpClientConfigId?.trim()?.takeIf(String::isNotEmpty)
-            if (requestedProviderId != null && requestedAcpId != null) {
-                return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-            }
             val inherited = request.source?.let { source ->
                 val owner = repository.openSessions.value[source.agentId]
                 if (owner == null || !owner.coroutineContext.job.isActive || owner.runtime.invocationId != source.invocationId) {
@@ -181,77 +81,13 @@ internal class BackendSessionManagement(
                 owner.storage.getSettingsAtOrNull(Int.MAX_VALUE)
                     ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
             }
-            val sourceEnvId = request.source?.let { source ->
-                repository.getSessionEnvironmentId(source.agentId)?.trim()?.takeIf(String::isNotEmpty)
-                    ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
-            }
-            val effectiveEnvironmentId = requestedEnvironmentId?.trim()
-                ?: sourceEnvId
-                ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired)
-            // Forbid inheriting or rebasing cwd across different execution environments.
-            val inheritedCwd = inherited?.cwd?.takeIf { sourceEnvId == effectiveEnvironmentId }
-            val target = request.workingDirectory ?: inheritedCwd ?: "~"
-            val cwd = when (val result = validateEnvironmentDirectory(
-                effectiveEnvironmentId,
-                DirectoryQuery(target, inheritedCwd.orEmpty(), effectiveEnvironmentId),
+            val initial = when (val resolved = creation.resolve(
+                inherited, request.cwd, request.providerConfig, request.requestUserInputMode, modelsForProvider,
             )) {
-                is DirectoryValidationResult.Directory -> result.path
-                is DirectoryValidationResult.Failure ->
-                    return@withLock SessionSpawnResult.Rejected(result.reason.toSpawnRejection())
-                null -> return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentOffline)
+                is AgentCreation.Ready -> resolved.settings
+                is AgentCreation.Rejected -> return@withLock SessionSpawnResult.Rejected(resolved.reason)
             }
-            val defaults = newSessionDefaults()
-            val inheritedResponses = inherited?.runner as? AgentRunnerSettings.Responses
-            val inheritedAcp = inherited?.runner as? AgentRunnerSettings.Acp
-            val inheritedAcpBinding = inheritedAcp?.takeIf {
-                requestedProviderId == null && requestedAcpId == null && request.model == null &&
-                    request.reasoningEffort == null && request.serviceTier == null
-            }
-            val acpId = requestedAcpId ?: inheritedAcpBinding?.clientConfigId
-
-            val runner: AgentRunnerSettings = when {
-                acpId != null -> {
-                    val config = acpClientConfigService.resolveBinding(acpId, effectiveEnvironmentId).configForSpawn()
-                        ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-                    AgentRunnerSettings.Acp(
-                        clientConfigId = config.id,
-                        configOverrides = (inheritedAcpBinding?.configOverrides ?: config.defaults) + request.acpConfigOverrides,
-                    )
-                }
-
-                else -> {
-                    if (requestedProviderId != null && providerStore != null) {
-                        val record = providerStore.getProviderRecord(requestedProviderId)
-                        if (record == null || ProviderCapability.Llm !in record.capabilities) {
-                            return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-                        }
-                    }
-                    val resolvedProviderId = requestedProviderId
-                        ?: inheritedResponses?.providerId
-                        ?: defaults.providerId
-                        ?: providerStore?.defaultLlmProviderId()
-                    val model = request.model ?: inheritedResponses?.model ?: defaults.model
-                    val effort = request.reasoningEffort ?: inheritedResponses?.reasoning?.effort ?: defaults.reasoningEffort
-                    val tier = request.serviceTier ?: inheritedResponses?.serviceTier ?: defaults.serviceTier
-                    if (!supportsSpawnConfiguration(modelsForProvider(resolvedProviderId), model, request.model != null, effort, tier)) {
-                        return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-                    }
-                    AgentRunnerSettings.Responses(
-                        providerId = resolvedProviderId,
-                        model = model,
-                        reasoning = Reasoning(effort = effort),
-                        serviceTier = tier,
-                    )
-                }
-            }
-
-            val initial = KodexAgentSettings(
-                environmentId = effectiveEnvironmentId,
-                cwd = cwd,
-                requestUserInputMode = request.requestUserInputMode ?: inherited?.requestUserInputMode ?: defaults.requestUserInputMode,
-                runner = runner,
-            )
-            val (rootAgentId, created) = create(initial, attachAutoTitle = true, environmentId = effectiveEnvironmentId) { "Session $it" }
+            val (rootAgentId, created) = create(initial)
             SessionSpawnResult.Created(rootAgentId, created.runtime.invocationId)
         }
     }
@@ -389,25 +225,18 @@ internal class BackendSessionManagement(
         }
     }
 
-    private suspend fun create(
-        initialSettings: KodexAgentSettings,
-        attachAutoTitle: Boolean,
-        environmentId: String,
-        name: (AgentId) -> String,
-    ): Pair<AgentId, KodexAgentSession> {
-        val rootAgentId = repository.create(environmentId)
+    private suspend fun create(initialSettings: KodexAgentSettings): Pair<AgentId, KodexAgentSession> {
+        val rootAgentId = repository.create(initialSettings.cwd, initialSettings.runner.providerConfig)
         try {
             val session = repository.open(rootAgentId)
-            session.runtime.modify { it.initialize(initialSettings.copy(name = name(rootAgentId))) }
-            if (attachAutoTitle) {
-                attachSessionTitleGeneration(
-                    scope = session.runtime,
-                    agentState = session.runtime,
-                    settings = titleSettings,
-                    generator = titleGenerator,
-                    manuallyRenamed = { repository.isManuallyRenamed(rootAgentId) },
-                )
-            }
+            session.runtime.modify { it.initialize(initialSettings.copy(name = "Session $rootAgentId")) }
+            attachSessionTitleGeneration(
+                scope = session.runtime,
+                agentState = session.runtime,
+                settings = titleSettings,
+                generator = titleGenerator,
+                manuallyRenamed = { repository.isManuallyRenamed(rootAgentId) },
+            )
             return rootAgentId to session
         } catch (failure: Throwable) {
             withContext(NonCancellable) {

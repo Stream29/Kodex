@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.openai.client.OpenAiOperation
+import io.github.stream29.kodex.openai.client.OpenAiOperationContext
+import kotlinx.coroutines.withContext
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
@@ -132,33 +136,35 @@ public suspend fun requestLocalCompactionSummary(
     val deltaBuf = StringBuilder()
     var finalText: String? = null
 
-    client.createResponse(
-        model = model,
-        input = historyInput + summaryPrompt,
-        instructions = LocalCompactionInstructions,
-        store = false,
-        tools = emptyList(),
-        reasoning = Reasoning(effort = ReasoningEffort.Low),
-        target = target,
-    ).collect { event ->
-        when (event) {
-            is ResponsesStreamEvent.OutputTextDelta -> deltaBuf.append(event.delta)
-            is ResponsesStreamEvent.OutputTextDone -> {
-                if (event.text.isNotBlank()) finalText = event.text
+    withContext(OpenAiOperationContext(OpenAiOperation.Compaction)) {
+        client.createResponse(
+            model = model,
+            input = historyInput + summaryPrompt,
+            instructions = LocalCompactionInstructions,
+            store = false,
+            tools = emptyList(),
+            reasoning = Reasoning(effort = ReasoningEffort.Low),
+            target = target,
+        ).collect { event ->
+            when (event) {
+                is ResponsesStreamEvent.OutputTextDelta -> deltaBuf.append(event.delta)
+                is ResponsesStreamEvent.OutputTextDone -> {
+                    if (event.text.isNotBlank()) finalText = event.text
+                }
+                is ResponsesStreamEvent.OutputItemDone -> {
+                    val msg = event.item as? ResponseItem.Message
+                    val text = msg?.content
+                        ?.filterIsInstance<ContentItem.OutputText>()
+                        ?.joinToString("\n") { it.text }
+                        ?.trim()
+                    if (!text.isNullOrBlank()) finalText = text
+                }
+                is ResponsesStreamEvent.Failed -> {
+                    val msg = event.response.error?.message ?: "Local compaction summary request failed."
+                    throw IllegalStateException(msg)
+                }
+                else -> Unit
             }
-            is ResponsesStreamEvent.OutputItemDone -> {
-                val msg = event.item as? ResponseItem.Message
-                val text = msg?.content
-                    ?.filterIsInstance<ContentItem.OutputText>()
-                    ?.joinToString("\n") { it.text }
-                    ?.trim()
-                if (!text.isNullOrBlank()) finalText = text
-            }
-            is ResponsesStreamEvent.Failed -> {
-                val msg = event.response.error?.message ?: "Local compaction summary request failed."
-                throw IllegalStateException(msg)
-            }
-            else -> Unit
         }
     }
 

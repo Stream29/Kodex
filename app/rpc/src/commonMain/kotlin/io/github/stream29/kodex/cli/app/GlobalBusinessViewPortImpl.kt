@@ -138,7 +138,6 @@ private class GlobalBusinessViewPort(private val g: GlobalBusiness) : GlobalRpc 
         knownRejection { g.renameEnvironment(environmentId, displayName) }
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
         g.createEnvironmentConnectCommand(request)
-    override suspend fun getSessionEnvironmentId(rootAgentId: AgentId) = knownRejection { g.getSessionEnvironmentId(rootAgentId) }
     override fun getSessionGroupsNonceFlow() = g.getSessionGroupsNonceFlow()
     override fun unifiedSessionCatalogNonce() = g.unifiedSessionCatalogNonce()
     override suspend fun listSessionGroupHeads() = g.listSessionGroupHeads()
@@ -149,13 +148,6 @@ private class GlobalBusinessViewPort(private val g: GlobalBusiness) : GlobalRpc 
     override suspend fun listSessionsInGroup(cwd: String?, includeArchived: Boolean, limit: Int?, environmentId: String) =
         g.listSessionsInGroup(cwd, includeArchived, limit, environmentId)
     override suspend fun isRootAgent(agentId: AgentId) = g.isRootAgent(agentId)
-    override suspend fun createSession(
-        cwd: String,
-        environmentId: String,
-        providerId: String?,
-        acpClientConfigId: String?,
-        acpConfigOverrides: Map<String, String>,
-    ) = g.createSession(cwd, environmentId, providerId, acpClientConfigId, acpConfigOverrides)
     override suspend fun spawnSession(request: SessionSpawnRequest) = g.spawnSession(request)
     override suspend fun queryAgentSql(sql: String) = g.queryAgentSql(sql)
     override suspend fun getAgentSqlSchema() = g.getAgentSqlSchema()

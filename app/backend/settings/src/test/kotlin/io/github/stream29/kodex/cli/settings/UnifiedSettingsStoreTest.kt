@@ -35,7 +35,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
             val changed = original.frontend.copy(newLineKey = NewLineKey.Enter)
             assertTrue(store.compareAndSetFrontend(original.frontend, changed))
             assertEquals(original.backend, store.current.backend)
-            store.backendStore.update { it.copy(activeCredentialId = "cred-1") }
+            store.backendStore.update { it.withDefaultEnvironment("test-env") }
             assertEquals(changed, store.current.frontend)
             val reopened = UnifiedSettingsStore.open(directory, backendDefaults())
             assertEquals(store.current, reopened.current)
@@ -45,11 +45,11 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
         withSettingsDirectory { directory ->
             val store = UnifiedSettingsStore.open(directory, backendDefaults())
             SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  active_credential_id: cred-1\n  daemon_ttl_seconds: 9\nfrontend: {}\n")
-            assertEquals(null, store.current.backend.activeCredentialId)
-            assertEquals("cred-1", store.readCandidate().backend.activeCredentialId)
+            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  new_session: {default_environment_id: test-env}\n  daemon_ttl_seconds: 9\nfrontend: {}\n")
+            assertEquals(null, store.current.backend.newSession.defaultEnvironmentId)
+            assertEquals("test-env", store.readCandidate().backend.newSession.defaultEnvironmentId)
             store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(enabled = !it.sessionTitle.enabled)) }
-            assertEquals(null, store.readCandidate().backend.activeCredentialId)
+            assertEquals(null, store.readCandidate().backend.newSession.defaultEnvironmentId)
             assertFalse(store.readCandidate().backend.sessionTitle.enabled)
         }
     }
@@ -57,7 +57,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
         withSettingsDirectory { directory ->
             val store = UnifiedSettingsStore.open(directory, backendDefaults())
             SystemCoroutineFileSystem.createDirectories(directory)
-            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  active_credential_id: cred-1\nfrontend:\n  new_line_key: enter\n")
+            SystemCoroutineFileSystem.writeString(store.path, "backend:\n  new_session: {default_environment_id: test-env}\nfrontend:\n  new_line_key: enter\n")
             val expected = store.current
             val candidate = store.readCandidate()
             assertFailsWith<IllegalArgumentException> {
@@ -68,7 +68,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
             assertFalse(store.acceptReload(expected, candidate) { _, _ -> })
             val latest = store.current
             assertTrue(store.acceptReload(latest, candidate) { _, _ -> })
-            assertEquals("cred-1", store.current.backend.activeCredentialId)
+            assertEquals("test-env", store.current.backend.newSession.defaultEnvironmentId)
             assertEquals(NewLineKey.Enter, store.current.frontend.newLineKey)
         }
     }
@@ -92,19 +92,19 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
         }
         val store = UnifiedSettingsStore.open(memoryPersistence, backendDefaults())
         assertEquals(backendDefaults(), store.current.backend)
-        assertTrue(store.backendStore.compareAndSet(store.current.backend, store.current.backend.copy(activeCredentialId = "cred-db")))
-        assertEquals("cred-db", persisted?.backend?.activeCredentialId)
+        assertTrue(store.backendStore.compareAndSet(store.current.backend, store.current.backend.withDefaultEnvironment("env-db")))
+        assertEquals("env-db", persisted?.backend?.newSession?.defaultEnvironmentId)
         assertTrue(store.compareAndSetFrontend(store.current.frontend, store.current.frontend.copy(newLineKey = NewLineKey.Enter)))
         assertEquals(NewLineKey.Enter, persisted?.frontend?.newLineKey)
 
         // External DB update is observed via readCandidate + acceptReload.
         val currentPersisted = requireNotNull(persisted)
-        val external = currentPersisted.copy(backend = currentPersisted.backend.copy(activeCredentialId = "cred-reloaded"))
+        val external = currentPersisted.copy(backend = currentPersisted.backend.withDefaultEnvironment("env-reloaded"))
         persisted = external
         val candidate = store.readCandidate()
-        assertEquals("cred-reloaded", candidate.backend.activeCredentialId)
+        assertEquals("env-reloaded", candidate.backend.newSession.defaultEnvironmentId)
         assertTrue(store.acceptReload(store.current, candidate) { _, _ -> })
-        assertEquals("cred-reloaded", store.current.backend.activeCredentialId)
+        assertEquals("env-reloaded", store.current.backend.newSession.defaultEnvironmentId)
     }
 }
 
@@ -140,13 +140,15 @@ internal class FaultingSettingsFileSystem : CoroutineFileSystem by SystemCorouti
 }
 
 internal fun backendDefaults(): BackendSettings = BackendSettings(
-    activeCredentialId = null,
     shell = Shell(ShellType.Sh, Path("/bin/sh")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),
     sessionTitle = SessionTitleSettings(),
     mcpServers = emptyMap(),
 )
+
+internal fun BackendSettings.withDefaultEnvironment(id: String): BackendSettings =
+    copy(newSession = newSession.copy(defaultEnvironmentId = id))
 
 internal suspend fun writeFixture(path: Path, text: String) {
     SystemCoroutineFileSystem.createDirectories(requireNotNull(path.parent))

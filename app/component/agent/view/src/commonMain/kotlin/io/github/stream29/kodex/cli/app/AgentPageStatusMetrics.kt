@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
@@ -17,7 +18,7 @@ public actual fun agentPageStatusMetrics(
     val effectiveUsed = usedTokens ?: llmRequestMeta?.totalTokens
     if (effectiveUsed == null && sample == null) return null
     val window = llmRequestMeta?.contextWindowTokens ?: (runner as? AgentRunnerSettings.Responses)?.let { responses ->
-        models.firstOrNull { it.slug == responses.model }?.effectiveContextWindow()
+        models.contextWindow(responses.providerConfig.model)
     }
     return AgentStatusMetrics(effectiveUsed, window, sample)
 }
@@ -27,9 +28,8 @@ internal fun agentPageStatusMetrics(
     model: OpenAiModelId,
     models: List<ModelInfo>,
     sample: ResponseTpsSample?,
-): AgentStatusMetrics? = agentPageStatusMetrics(
-    usedTokens = usedTokens,
-    runner = AgentRunnerSettings.Responses(model = model),
-    models = models,
-    sample = sample,
-)
+): AgentStatusMetrics? = if (usedTokens == null && sample == null) null
+    else AgentStatusMetrics(usedTokens, models.contextWindow(model), sample)
+
+private fun List<ModelInfo>.contextWindow(model: OpenAiModelId): Long? =
+    firstOrNull { it.slug == model }?.effectiveContextWindow()

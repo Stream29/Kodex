@@ -7,11 +7,13 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
+import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
+import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
@@ -24,7 +26,6 @@ import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
@@ -132,10 +133,10 @@ val agentEventBusTest by testSuite(
                     repository.stopEvents.collect { stopEvents += it.event }
                 }
 
-                val agentId = repository.create()
+                val agentId = repository.createTestAgent()
                 val session = repository.open(agentId)
                 session.runtime.modify { storage ->
-                    storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model")))
+                    storage.initialize(EventBusTestSettings)
                 }
                 val createdAsk = session.runtime.createAskUser(
                     RequestUserInputArgs(
@@ -146,6 +147,7 @@ val agentEventBusTest by testSuite(
                 )
 
                 bus.submitUserMessage(agentId, listOf(ContentItem.InputText("Wait for answer then schedule.")))
+                runCurrent()
                 session.runtime.runningTurn.value?.join()
                 runCurrent()
 
@@ -165,6 +167,7 @@ val agentEventBusTest by testSuite(
                     answers = mapOf("q1" to RequestUserInputAnswer(answers = listOf("yes"))),
                 )
                 bus.submitAskUserAnswer(agentId, createdAsk.askId, response)
+                runCurrent()
                 val reopened = assertNotNull(repository.openSessions.value[agentId])
                 reopened.runtime.runningTurn.value?.join()
                 runCurrent()
@@ -178,6 +181,7 @@ val agentEventBusTest by testSuite(
 
                 // Schedule trigger wakes await_2 and finishes with AssistantMessage stop event.
                 bus.submitScheduleTrigger(agentId, scheduleId = 42L, description = "Nightly check")
+                runCurrent()
                 reopened.runtime.runningTurn.value?.join()
                 runCurrent()
 
@@ -251,10 +255,10 @@ val agentEventBusTest by testSuite(
             )
             try {
                 val bus = AgentEventBus(repository)
-                val agentId = repository.create()
+                val agentId = repository.createTestAgent()
                 val session = repository.open(agentId)
                 session.runtime.modify { storage ->
-                    storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model")))
+                    storage.initialize(EventBusTestSettings)
                 }
 
                 bus.submitUserMessage(agentId, listOf(ContentItem.InputText("Watch missing terminal.")))
@@ -281,14 +285,26 @@ val agentEventBusDaemonTerminalTest by testSuite(
 ) {
     for (alreadyExited in listOf(false, true)) {
         test("opaque terminal-only waits allow duplicates and handle an already observed exit=$alreadyExited") {
-            val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
+            val terminalState = MutableStateFlow(
+                AwaitLifecycleObserver.Terminal(AwaitLifecycleObserver.TerminalState.Running),
+            )
+            val observer = object : AwaitLifecycleObserver {
+                override suspend fun agent(id: AgentId): AwaitLifecycleObserver.Agent? = null
+                override suspend fun terminal(id: EnvironmentTerminalRef): AwaitLifecycleObserver.Terminal? =
+                    terminalState.value.takeIf { id == FakeTerminalId }
+                override fun observeAgent(id: AgentId) = flowOf(null)
+                override fun observeTerminal(id: EnvironmentTerminalRef) = terminalState
+            }
+            val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob() + AwaitLifecycleObserverContext(observer))
             try {
                 var requests = 0
                 val client = mockOpenAiClient {
                     createResponse {
                         if (++requests == 1) {
                             val input = AwaitEventArguments(
-                                List(2) { AwaitEventInput.TerminalExited(terminalId = FakeTerminalId) }, name = "Wait for terminal exit",
+                                List(2) { AwaitEventInput.TerminalExited(terminalId = FakeTerminalId) } +
+                                    AwaitEventInput.Timeout(durationMillis = 60_000),
+                                name = "Wait for terminal exit",
                             )
                             flowOf(
                                 ResponsesStreamEvent.OutputItemDone(0, ResponseItem.FunctionCall(
@@ -310,9 +326,9 @@ val agentEventBusDaemonTerminalTest by testSuite(
                 }
                 val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client, execClient = FakeDaemonTerminalClient()))
                 AgentEventBus(repository)
-                val session = repository.open(repository.create())
+                val session = repository.open(repository.createTestAgent())
                 val runtime = session.runtime
-                runtime.modify { it.initialize(KodexAgentSettings(OpenAiModelId("test-model"))) }
+                runtime.modify { it.initialize(EventBusTestSettings) }
                 val exec = runtime.unifiedExecToolClient.execCommand(ExecCommandArguments(
                     command = "fixture wait for input", name = "Wait for fixture input", yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
                 ))
@@ -320,6 +336,9 @@ val agentEventBusDaemonTerminalTest by testSuite(
                 val process = runtime.unifiedExecToolClient.activeSessions.value.values.single()
                 if (alreadyExited) {
                     process.writeStdin("complete\n", closeInput = true)
+                    terminalState.value = AwaitLifecycleObserver.Terminal(
+                        AwaitLifecycleObserver.TerminalState.Exited,
+                    )
                     withTimeout(5.seconds) { process.exitCode.first { it != null } }
                 }
                 runtime.appendUserMessage(listOf(ContentItem.InputText("wait")))
@@ -328,6 +347,9 @@ val agentEventBusDaemonTerminalTest by testSuite(
                     assertIs<KodexAgentStateValue.ToolPending>(runtime.state.value)
                     assertNull(runtime.runningTurn.value)
                     process.writeStdin("complete\n", closeInput = true)
+                    terminalState.value = AwaitLifecycleObserver.Terminal(
+                        AwaitLifecycleObserver.TerminalState.Exited,
+                    )
                     withTimeout(5.seconds) {
                         runtime.state.first { it == KodexAgentStateValue.AssistantMessage }
                         runtime.runningTurn.first { it == null }
@@ -367,10 +389,10 @@ val agentEventBusDaemonTerminalTest by testSuite(
 
             val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client, execClient = FakeDaemonTerminalClient()))
             AgentEventBus(repository)
-            val agentId = repository.create()
+            val agentId = repository.createTestAgent()
             val session = repository.open(agentId)
             session.runtime.modify { storage ->
-                storage.initialize(KodexAgentSettings(model = OpenAiModelId("test-model")))
+                storage.initialize(EventBusTestSettings)
             }
 
             val execOut = session.runtime.unifiedExecToolClient.execCommand(

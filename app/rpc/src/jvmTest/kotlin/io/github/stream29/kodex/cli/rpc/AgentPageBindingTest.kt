@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -36,7 +37,7 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
         frontend(response = { if (respondImmediately) answer() else awaitCancellation() }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val spawned = services.global.spawnSession(SessionSpawnRequest(
-                launchDirectory = "", workingDirectory = home.toString(), environmentId = "test-daemon",
+                cwd = AgentCwd("test-daemon", home.toString()),
                 requestUserInputMode = RequestUserInputMode.AskUser,
             ))
             val root = assertIs<SessionSpawnResult.Created>(spawned, spawned.toString())
@@ -81,21 +82,20 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                         settings.tryReconfigureExecution(
                             oldSettings.revision,
                             ReconfigureAgentExecutionRequest(
-                                targetEnvironmentId = oldSettings.settings.environmentId,
-                                targetCwd = cwdA,
-                                targetRunner = oldRunner.copy(model = OpenAiModelId("child-a")),
+                                targetCwd = AgentCwd(oldSettings.settings.cwd.environmentId, cwdA),
+                                targetProviderConfig = oldRunner.providerConfig.copy(model = OpenAiModelId("child-a")),
                             ),
                         ),
                     )
                 } finally {
                     respondImmediately = false
                 }
-                a.settings.first { it.cwd == cwdA }
+                a.settings.first { it.cwd.path == cwdA }
                 val aRunner = assertIs<AgentRunnerSettings.Responses>(a.settings.value.runner)
                 val bRunner = assertIs<AgentRunnerSettings.Responses>(b.settings.value.runner)
-                assertEquals(OpenAiModelId("child-a"), aRunner.model)
-                assertNotEquals(aRunner.model, bRunner.model)
-                assertEquals(SystemCoroutineFileSystem.resolve(home).toString(), rootAgent.settings.value.cwd)
+                assertEquals(OpenAiModelId("child-a"), aRunner.providerConfig.model)
+                assertNotEquals(aRunner.providerConfig.model, bRunner.providerConfig.model)
+                assertEquals(SystemCoroutineFileSystem.resolve(home).toString(), rootAgent.settings.value.cwd.path)
                 b.composer.update("keep B")
                 rootAgent.composer.update("keep root")
 
@@ -126,8 +126,8 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 } finally {
                     respondImmediately = false
                 }
-                b.settings.first { it.cwd == cwdB }
-                assertEquals(cwdA, a.settings.value.cwd)
+                b.settings.first { it.cwd.path == cwdB }
+                assertEquals(cwdA, a.settings.value.cwd.path)
                 val oldA = a.composer.update("send to A")
                 assertNotEquals(a.composer.state.value.ownerId, b.composer.state.value.ownerId)
                 assertNotEquals(rootAgent.composer.state.value.ownerId, a.composer.state.value.ownerId)
@@ -150,14 +150,13 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                         settings.tryReconfigureExecution(
                             snapshot.snapshot.revision,
                             ReconfigureAgentExecutionRequest(
-                                targetEnvironmentId = snapshot.snapshot.settings.environmentId,
-                                targetCwd = cwdB,
-                                targetRunner = snapshot.snapshot.settings.runner,
+                                targetCwd = AgentCwd(snapshot.snapshot.settings.cwd.environmentId, cwdB),
+                                targetProviderConfig = snapshot.snapshot.settings.runner.providerConfig,
                             ),
                         ),
                     )
                 }
-                assertEquals(cwdA, a.settings.value.cwd)
+                assertEquals(cwdA, a.settings.value.cwd.path)
                 services.runtime.cancelRunningTurn(aid)
                 a.running.first { !it }
                 val nonce = services.runtime.getCacheNonce(aid)
@@ -194,7 +193,7 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
             }
         }) {
             SystemCoroutineFileSystem.createDirectories(home)
-            val rootId = services.global.createSession(home.toString())
+            val rootId = services.global.spawnFixtureSession(home.toString())
             val session = views.open(rootId)
             val agent = assertIs<RpcAgentViewModel>(session.rootAgent.value)
             val owner = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))

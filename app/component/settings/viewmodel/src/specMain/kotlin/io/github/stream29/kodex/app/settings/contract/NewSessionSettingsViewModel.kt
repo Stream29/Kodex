@@ -1,20 +1,23 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Canonical persisted defaults, not a current draft or existing Session's configuration.
- * Render the five fields in provider/model/reasoning/tier/questions order. Model choices
+ * Responses model choices
  * dynamically reflect the selected provider's [ProviderCatalogEntry.models] plus the missing
  * current model; reasoning uses None/Minimal/Low/Medium/High/XHigh/Max, tier and questions
  * use enum entries. Stored custom effort remains displayable.
  * [revision] advances only when [settings] changes, never for catalog-only changes.
  * [active] false disables all fields/menus, retaining the last projection for passive display.
  *
- * @throws IllegalArgumentException if revision is negative, options repeat or omit settings.model.
+ * @throws IllegalArgumentException if revision is negative or Responses model options are invalid.
  */
 public data class NewSessionSettingsState(
     public val revision: Long,
@@ -23,13 +26,16 @@ public data class NewSessionSettingsState(
     public val modelOptions: List<OpenAiModelId>,
     public val selectedProviderUnavailable: Boolean = false,
     public val active: Boolean = true,
+    public val environments: List<EnvironmentDescriptor> = emptyList(),
+    public val acpClients: List<AcpClientConfig> = emptyList(),
 ) {
     init {
         require(revision >= 0) { "A New Session Settings revision must not be negative." }
         require(modelOptions.distinct().size == modelOptions.size) {
             "New Session Settings model options must be unique."
         }
-        require(settings.model in modelOptions) { "The default New Session model must be selectable." }
+        val responses = settings.providerConfig as? AgentProviderSelection.Responses
+        require(responses == null || responses.model in modelOptions) { "The default New Session model must be selectable." }
     }
 }
 
@@ -47,6 +53,15 @@ public interface NewSessionDefaultsDependencies {
     public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>
     /** Existing application-level failure authority, not a component-local error store. */
     public val operationFailure: StateFlow<Boolean>
+    public val environments: StateFlow<List<EnvironmentDescriptor>>? get() = null
+    public val acpClients: StateFlow<List<AcpClientConfig>>? get() = null
+
+    /** Admits the environment and provider together, so ACP defaults never have a mismatched host. */
+    public fun admitExecutionDefaults(
+        expected: KodexNewSessionSettings,
+        environmentId: String?,
+        providerConfig: AgentProviderSelection,
+    ): Boolean = false
 
     /**
      * Freezes the provider field baseline and admits into the host queue.
@@ -101,6 +116,9 @@ public interface NewSessionSettingsViewModel : AutoCloseable {
     public val state: StateFlow<NewSessionSettingsState>
     /** Borrowed failure projection; host should render it once or disable this panel's banner. */
     public val operationFailure: StateFlow<Boolean>
+
+    public fun updateDefaultEnvironment(expectedRevision: Long, environmentId: String?): Unit = Unit
+    public fun updateDefaultAcpClient(expectedRevision: Long, clientConfigId: String?): Unit = Unit
 
     /**
      * Admits a provider change against the current field baseline. When switching to a provider

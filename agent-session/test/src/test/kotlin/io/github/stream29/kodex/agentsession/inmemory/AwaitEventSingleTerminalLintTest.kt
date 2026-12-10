@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -364,14 +366,14 @@ private suspend fun CoroutineScope.openAwaitLintSession(
     observer: AwaitLifecycleObserver,
     client: OpenAiClient,
     settings: KodexAgentSettings = KodexAgentSettings(
-        environmentId = TestDaemonId,
-        runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+        cwd = AgentCwd(TestDaemonId, "."),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
     ),
 ): KodexAgentSession {
     val repository = (this + AwaitLifecycleObserverContext(observer)).InMemoryKodexSessionRepository(
         testKodexAgentDependencies(client),
     )
-    return repository.open(repository.create()).also { session ->
+    return repository.open(repository.create(settings.cwd, settings.runner.providerConfig)).also { session ->
         session.runtime.modify { it.initialize(settings) }
     }
 }

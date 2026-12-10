@@ -12,6 +12,7 @@ kotlin {
             dependencies {
                 api(libs.kotlinx.coroutines.core)
                 api(libs.kotlinx.serialization.core)
+                api(project(":acp-contract"))
                 api(project(":agent-storage-core"))
                 api(project(":agent-storage-clean-models"))
                 api(project(":agent-turn-contract"))

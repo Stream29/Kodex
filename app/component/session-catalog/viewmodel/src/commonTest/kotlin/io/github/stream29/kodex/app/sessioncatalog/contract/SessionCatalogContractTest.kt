@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.serialization.builtins.ListSerializer
@@ -13,10 +15,12 @@ import kotlin.time.Instant
 val sessionCatalogContractTest by testSuite {
     val json = Json { encodeDefaults = true }
     val serializer = SessionCatalogEntry.serializer()
+    val cwd = AgentCwd("fixture", "/work")
+    val provider = AgentProviderConfig.Acp("fixture-acp")
 
     test("entryKeepsPersistedIdentityAndValidatesDisplayName") {
         val entry = SessionCatalogEntry(
-            rootAgentId = AgentId(103),
+            rootAgentId = AgentId(103), cwd = cwd, providerConfig = provider,
             name = "Thread",
         )
 
@@ -32,7 +36,7 @@ val sessionCatalogContractTest by testSuite {
 
     test("catalogDatesRoundTripWithoutADuplicateActivityField") {
         val entry = SessionCatalogEntry(
-            rootAgentId = AgentId(103),
+            rootAgentId = AgentId(103), cwd = cwd, providerConfig = provider,
             name = "Thread",
             createdAt = Instant.parse("2026-01-01T00:00:00.123456789Z"),
             updatedAt = Instant.parse("2026-01-02T03:04:05.987654321Z"),
@@ -43,21 +47,21 @@ val sessionCatalogContractTest by testSuite {
         val encoded = json.encodeToJsonElement(serializer, entry)
 
         assertEquals(
-            setOf("rootAgentId", "name", "createdAt", "updatedAt", "archived", "running", "isActive", "environmentId"),
+            setOf("rootAgentId", "name", "createdAt", "updatedAt", "archived", "running", "isActive", "cwd", "providerConfig"),
             encoded.jsonObject.keys,
         )
         assertEquals(entry, json.decodeFromJsonElement(serializer, encoded))
     }
 
     test("catalogDatesAreIndependentlyNullableAndDefaultToAbsent") {
-        val empty = SessionCatalogEntry(rootAgentId = AgentId(100))
+        val empty = SessionCatalogEntry(rootAgentId = AgentId(100), cwd = cwd, providerConfig = provider)
         assertNull(empty.createdAt)
         assertNull(empty.updatedAt)
-        assertEquals(empty, json.decodeFromString(serializer, """{"rootAgentId":100}"""))
+        assertEquals(empty, json.decodeFromString(serializer, """{"rootAgentId":100,"cwd":{"environmentId":"fixture","path":"/work"},"providerConfig":{"type":"acp","clientConfigId":"fixture-acp"}}"""))
         val timestamp = Instant.parse("2026-01-02T03:04:05Z")
         for (created in listOf(null, timestamp)) {
             for (updated in listOf(null, timestamp)) {
-                val entry = SessionCatalogEntry(rootAgentId = AgentId(101), createdAt = created, updatedAt = updated)
+                val entry = SessionCatalogEntry(rootAgentId = AgentId(101), cwd = cwd, providerConfig = provider, createdAt = created, updatedAt = updated)
                 assertEquals(
                     entry,
                     json.decodeFromString(serializer, json.encodeToString(serializer, entry)),
@@ -68,13 +72,13 @@ val sessionCatalogContractTest by testSuite {
 
     test("catalogActivityDefaultsToFalseWithoutInferringItFromMetadata") {
         val entry = SessionCatalogEntry(
-            rootAgentId = AgentId(103),
+            rootAgentId = AgentId(103), cwd = cwd, providerConfig = provider,
             name = "Persisted",
             updatedAt = Instant.parse("2026-01-02T03:04:05Z"),
         )
         assertEquals(false, entry.isActive)
         assertEquals(false, entry.running)
-        val decoded = json.decodeFromString(serializer, """{"rootAgentId":103}""")
+        val decoded = json.decodeFromString(serializer, """{"rootAgentId":103,"cwd":{"environmentId":"fixture","path":"/work"},"providerConfig":{"type":"acp","clientConfigId":"fixture-acp"}}""")
         assertEquals(AgentId(103), decoded.rootAgentId)
         assertEquals(false, decoded.isActive)
         assertEquals(false, decoded.running)
@@ -84,7 +88,7 @@ val sessionCatalogContractTest by testSuite {
         for (archived in listOf(false, true)) {
             for ((active, running) in listOf(false to false, true to false, true to true)) {
                 val entry = SessionCatalogEntry(
-                    rootAgentId = AgentId(103),
+                    rootAgentId = AgentId(103), cwd = cwd, providerConfig = provider,
                     archived = archived,
                     running = running,
                     isActive = active,
@@ -100,11 +104,11 @@ val sessionCatalogContractTest by testSuite {
     test("catalogDateSnapshotsPreserveListOrderAndValues") {
         val entries = listOf(
             SessionCatalogEntry(
-                rootAgentId = AgentId(108),
+                rootAgentId = AgentId(108), cwd = cwd, providerConfig = provider,
                 createdAt = Instant.parse("2026-01-02T00:00:00Z"),
                 updatedAt = Instant.parse("2026-01-01T00:00:00Z"),
             ),
-            SessionCatalogEntry(rootAgentId = AgentId(100)),
+            SessionCatalogEntry(rootAgentId = AgentId(100), cwd = cwd, providerConfig = provider),
         )
         val listSerializer = ListSerializer(serializer)
         assertEquals(

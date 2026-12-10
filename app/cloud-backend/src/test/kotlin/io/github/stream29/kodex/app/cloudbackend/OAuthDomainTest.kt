@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
@@ -121,7 +124,7 @@ val oauthDomainTest by testSuite(
                     val created = g.listProviders().single()
                     createdId = created.id
                     assertEquals("work", created.label)
-                    assertEquals(createdId, g.getSettings().newSession.providerId)
+                    assertEquals(createdId, assertIs<AgentProviderSelection.Responses>(g.getSettings().newSession.providerConfig).providerId)
 
                     // Multiple independent observers read the same non-consumed Committed state.
                     val firstRead = g.getOAuthAttempt(started.ref)

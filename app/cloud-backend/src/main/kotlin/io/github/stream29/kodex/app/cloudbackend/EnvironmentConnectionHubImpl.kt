@@ -29,7 +29,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -80,7 +79,7 @@ public class EnvironmentConnectionHub(
     internal fun acceptAcpChunk(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpStreamChunk) {
         val bridge = currentAcpBridge(live, frame.generation, frame.bridgeId) ?: return
         val cause = bridge.acceptChunk(frame.dataBase64) ?: return
-        endAcpBridge(live, bridge, cause)
+        bridge.end(cause)
     }
 
     internal fun acceptAcpState(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpBridgeStatePush) {
@@ -88,31 +87,20 @@ public class EnvironmentConnectionHub(
         when (val state = frame.state) {
             AcpBridgeState.Ready -> bridge.markReady()
             // A daemon's free-form message may contain stderr or other sensitive data.
-            is AcpBridgeState.Exited -> endAcpBridge(live, bridge, AcpBridgeCloseCause.RemoteExit(state.exitCode))
+            // Closing this transport notifies its provider through the incoming stream. A
+            // generation-wide broadcast here can close a different or newly recovered bridge.
+            is AcpBridgeState.Exited -> bridge.end(AcpBridgeCloseCause.RemoteExit(state.exitCode))
         }
     }
 
-    private fun endAcpBridge(
-        live: LiveAgentSession,
-        bridge: EnvironmentAcpTransport,
-        cause: AcpBridgeCloseCause,
-    ) {
-        if (!bridge.end(cause)) return
-        // Do not block the WebSocket reader while other bridges await replies on this connection.
-        live.wsSession.launch {
-            notifyAcpDisconnected(live, bridge.bridgeId)
-        }
-    }
-
-    private suspend fun notifyAcpDisconnected(live: LiveAgentSession, bridgeId: String? = null) {
+    private suspend fun notifyAcpDisconnected(live: LiveAgentSession) {
         try {
             onAcpEnvironmentDisconnected?.invoke(live.environmentId.value, live.generation.value)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             hubLogger.warn {
-                "ACP disconnect cleanup failed for ${live.environmentId}/${live.generation}" +
-                    (bridgeId?.let { " bridgeId=$it" } ?: "") + " (${failure.javaClass.simpleName})."
+                "ACP disconnect cleanup failed for ${live.environmentId}/${live.generation} (${failure.javaClass.simpleName})."
             }
         }
     }

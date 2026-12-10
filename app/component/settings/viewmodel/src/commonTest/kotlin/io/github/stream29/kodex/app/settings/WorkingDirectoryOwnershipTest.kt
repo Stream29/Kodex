@@ -2,13 +2,14 @@
 
 package io.github.stream29.kodex.app.settings
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,7 +78,7 @@ val workingDirectoryOwnershipTest by testSuite {
                 runCurrent()
                 assertEquals(
                     listOf(7L to "/selected"),
-                    source.reconfigures.map { it.first to it.second.targetCwd },
+                    source.reconfigures.map { it.first to it.second.targetCwd.path },
                 )
             } finally {
                 editor.close()
@@ -198,13 +199,15 @@ val workingDirectoryOwnershipTest by testSuite {
 
 private class DirectorySettingsSource : SessionSettingsDataSource {
     val settings = KodexAgentSettings(
-        environmentId = "env-1",
-        cwd = "/initial",
+        cwd = AgentCwd("env-1", "/initial"),
         name = "captured",
         runner = AgentRunnerSettings.Responses(
-            model = OpenAiModelId("test"),
-            reasoning = Reasoning(effort = ReasoningEffort.High),
-            serviceTier = ServiceTier.Default,
+            AgentProviderConfig.Responses(
+                providerId = "test-provider",
+                model = OpenAiModelId("test"),
+                reasoningEffort = ReasoningEffort.High,
+                serviceTier = ServiceTier.Default,
+            ),
         ),
         requestUserInputMode = RequestUserInputMode.AskUser,
     )
@@ -231,8 +234,8 @@ private class DirectorySettingsSource : SessionSettingsDataSource {
         reconfigures += expectedRevision to request
         return ReconfigureAgentExecutionResult.Updated(
             commitIndex = 1,
-            workspace = AgentWorkspaceSnapshot(request.targetEnvironmentId, request.targetCwd),
-            runner = request.targetRunner,
+            workspace = request.targetCwd,
+            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
         )
     }
 

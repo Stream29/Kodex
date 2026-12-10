@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.oshai.kotlinlogging.KLogger
+import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -18,30 +19,17 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 /**
- * Runtime layer over a static borrowed [tools] catalog.
+ * Dispatches pending local tools against a static borrowed [tools] catalog.
  */
 internal class KodexToolRuntime(
-    private val delegate: ResumableAgentLayer,
+    private val state: KodexAgentState,
     tools: List<Tool>,
     private val logger: KLogger,
-) : ResumableAgentLayer by delegate {
+    private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Int,
+) {
     private val toolsByName: Map<ToolName, Tool> = ToolRouting.index(tools)
 
-    override suspend fun resume() {
-        while (true) {
-            val pending = state.value as? KodexAgentStateValue.ToolPending
-            if (pending == null) {
-                delegate.resume()
-                val nextPending = state.value as? KodexAgentStateValue.ToolPending ?: return
-                if (!handlePendingTools(nextPending)) return
-            } else {
-                if (!handlePendingTools(pending)) return
-            }
-        }
-    }
-
-    private suspend fun handlePendingTools(pending: KodexAgentStateValue.ToolPending): Boolean {
-        var handledEvent = false
+    suspend fun handlePendingTools(pending: KodexAgentStateValue.ToolPending) {
         for (pendingEvent in pending.events) {
             when (pendingEvent) {
                 is PendingInvalidToolCall -> {
@@ -51,7 +39,6 @@ internal class KodexToolRuntime(
                             warn { "Tool call input is invalid." }
                             completeToolCall(pendingEvent.completedEvent())
                         }
-                    handledEvent = true
                 }
 
                 else -> {
@@ -61,11 +48,9 @@ internal class KodexToolRuntime(
                     toolLogger.runToolCall {
                         handleToolCall(pendingEvent) { tool.handle(pendingEvent) }
                     }
-                    handledEvent = true
                 }
             }
         }
-        return handledEvent && state.value !is KodexAgentStateValue.ToolPending
     }
 
     private suspend fun KLogger.handleToolCall(
@@ -90,7 +75,7 @@ internal class KodexToolRuntime(
             pending.toFailedToolEvent("Tool execution failed.")
         }
         // State-bound tools may atomically persist their own specialized output.
-        val remainsPending = (state.value as? KodexAgentStateValue.ToolPending)
+        val remainsPending = (state.state.value as? KodexAgentStateValue.ToolPending)
             ?.events
             ?.any { event -> event.callId == pending.callId }
             ?: false
@@ -104,15 +89,6 @@ internal class KodexToolRuntime(
         }
     }
 }
-
-internal fun ResumableAgentLayer.toolRuntime(
-    tools: List<Tool>,
-    logger: KLogger,
-): KodexToolRuntime = KodexToolRuntime(
-    delegate = this,
-    tools = tools,
-    logger = logger,
-)
 
 private fun PendingInvalidToolCall.completedEvent(): StableInvalidToolCall =
     StableInvalidToolCall(

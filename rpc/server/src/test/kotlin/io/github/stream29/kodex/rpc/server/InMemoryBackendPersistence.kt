@@ -21,9 +21,12 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryScheduleRepository
-import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionGroupKey
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -31,6 +34,10 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -81,6 +88,34 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
 internal const val FixtureDaemonId = TestDaemonId
+internal val FixtureCwd = AgentCwd(FixtureDaemonId, "/home/fixture")
+internal val FixtureProvider = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))
+
+internal suspend fun testLlmProviderRepository(): ProviderRepository =
+    io.github.stream29.kodex.cli.auth.InMemoryProviderRepository().apply {
+        upsertCodexApi(io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest(
+            label = "Test Fixture Provider",
+            baseUrl = "https://fixture.invalid/v1",
+            apiKey = "sk-fixture-0000",
+            capabilities = setOf(io.github.stream29.kodex.app.settings.contract.ProviderCapability.Llm),
+        ), now = Clock.System.now())
+    }
+internal val FixtureAgentSettings = KodexAgentSettings(FixtureCwd, runner = AgentRunnerSettings.Responses(FixtureProvider))
+
+internal suspend fun KodexSessionRepository.seedTestAgent(cwd: AgentCwd = FixtureCwd, config: AgentProviderConfig = FixtureProvider) =
+    create(cwd, config)
+
+internal suspend fun InMemoryKodexSessionRepository.seedTestChild(parent: AgentId, cwd: AgentCwd = FixtureCwd) =
+    createChild(parent, cwd, FixtureProvider)
+
+internal suspend fun GlobalRpc.spawnTestSession(
+    cwd: String = "/home/fixture",
+    environmentId: String = FixtureDaemonId,
+): AgentId =
+    when (val result = spawnSession(SessionSpawnRequest(AgentCwd(environmentId, if (cwd == ".") "/home/fixture" else cwd)))) {
+        is SessionSpawnResult.Created -> result.rootAgentId
+        is SessionSpawnResult.Rejected -> error("Test session creation failed: ${result.reason}")
+    }
 
 internal class InMemoryBackendPersistence(
     owner: CoroutineScope,
@@ -104,7 +139,7 @@ internal class InMemoryBackendPersistence(
     override val runnerFailure: CompletableDeferred<Throwable> = CompletableDeferred()
 
     private val groupsNonceFlow = MutableStateFlow(1L)
-    private val perGroupNonces = MutableStateFlow<Map<InMemorySessionGroupKey, Long>>(emptyMap())
+    private val perGroupNonces = MutableStateFlow<Map<AgentCwd, Long>>(emptyMap())
     private val remoteEnvironments = MutableStateFlow(listOf(
         EnvironmentDescriptor(
             EnvironmentId(FixtureDaemonId), "Fixture daemon", OsPlatform.Linux, "fixture",
@@ -152,14 +187,9 @@ internal class InMemoryBackendPersistence(
             return sessions.openAgent(agentId)
         }
 
-        override suspend fun create(): AgentId {
+        override suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId {
             ensureAdmission()
-            return sessions.create()
-        }
-
-        override suspend fun create(environmentId: String?, clientConfigId: String?): AgentId {
-            ensureAdmission()
-            return sessions.create(environmentId, clientConfigId)
+            return sessions.create(cwd, providerConfig)
         }
 
         override suspend fun createAgentFork(
@@ -190,10 +220,12 @@ internal class InMemoryBackendPersistence(
 
     override suspend fun createChild(
         parentAgentId: AgentId,
+        cwd: AgentCwd,
+        providerConfig: AgentProviderConfig,
         expectedOwner: KodexAgentSession?,
     ): StoredAgent {
         ensureAdmission()
-        return sessions.createChild(parentAgentId, expectedOwner)
+        return sessions.createChild(parentAgentId, cwd, providerConfig, expectedOwner)
     }
 
     override suspend fun discardUninitializedChild(agentId: AgentId): Boolean =
@@ -209,12 +241,10 @@ internal class InMemoryBackendPersistence(
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = unifiedCatalog.tasks(query)
 
-    override fun sessionGroupNonce(cwd: String?, environmentId: String): Flow<Long> = flow {
-        val normalizedEnv = environmentId.trim()
-        val key = InMemorySessionGroupKey(normalizedEnv, cwd)
+    override fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = flow {
         var last: Long? = null
         combine(perGroupNonces, sessions.openSessions) { map, _ ->
-            map[key] ?: 0L
+            map[cwd] ?: 0L
         }.collect { value ->
             if (value != last) {
                 last = value
@@ -226,27 +256,18 @@ internal class InMemoryBackendPersistence(
     override suspend fun listSessionGroups(): List<BackendSessionGroupSummary> {
         ensureAdmission()
         val entries = sessions.listEntries(includeArchived = true)
-        val grouped = linkedMapOf<InMemorySessionGroupKey, MutableList<io.github.stream29.kodex.agentsession.contract.KodexSessionEntry>>()
-        for (entry in entries) {
-            val storage = sessions.storageOrNull(entry.rootAgentId)
-            val latest = storage?.latestIndex() ?: -1
-            val cwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
-            val envId = checkNotNull(entry.environmentId)
-            grouped.getOrPut(InMemorySessionGroupKey(envId, cwd)) { mutableListOf() }.add(entry)
-        }
+        val grouped = entries.groupBy { it.cwd }
         return grouped.entries.map { (groupKey, groupEntries) ->
             BackendSessionGroupSummary(
-                cwd = groupKey.cwd,
+                cwd = groupKey,
                 latestUpdatedAt = groupEntries.mapNotNull { it.lastActivityAt }.maxOrNull(),
                 hasRunning = groupEntries.any { it.running },
                 hasUnarchived = groupEntries.any { !it.archived },
-                environmentId = groupKey.environmentId,
             )
         }.sortedWith(
-            compareBy<BackendSessionGroupSummary> { it.cwd == null }
-                .thenByDescending { it.latestUpdatedAt }
-                .thenBy { it.environmentId }
-                .thenBy { it.cwd ?: "" },
+            compareByDescending<BackendSessionGroupSummary> { it.latestUpdatedAt }
+                .thenBy { it.cwd.environmentId }
+                .thenBy { it.cwd.path },
         )
     }
 
@@ -259,21 +280,12 @@ internal class InMemoryBackendPersistence(
     }
 
     override suspend fun listSessionsInGroup(
-        cwd: String?,
+        cwd: AgentCwd,
         includeArchived: Boolean,
         limit: Int?,
-        environmentId: String,
     ): BackendSessionGroupPage {
         ensureAdmission()
-        val normalizedEnv = environmentId.trim()
-        val entries = sessions.listEntries(includeArchived = includeArchived).filter { entry ->
-            val entryEnv = entry.environmentId
-            if (entryEnv != normalizedEnv) return@filter false
-            val storage = sessions.storageOrNull(entry.rootAgentId)
-            val latest = storage?.latestIndex() ?: -1
-            val entryCwd = if (latest >= 0) storage?.getSettingsAtOrNull(latest)?.cwd else null
-            entryCwd == cwd
-        }.sortedWith(
+        val entries = sessions.listEntries(includeArchived = includeArchived).filter { it.cwd == cwd }.sortedWith(
             compareByDescending<io.github.stream29.kodex.agentsession.contract.KodexSessionEntry> { it.lastActivityAt }
                 .thenByDescending { it.rootAgentId },
         )
@@ -282,7 +294,6 @@ internal class InMemoryBackendPersistence(
         return BackendSessionGroupPage(
             entries = shown,
             hiddenCount = hidden,
-            environmentId = normalizedEnv,
         )
     }
 
@@ -351,7 +362,8 @@ internal class InMemoryBackendPersistence(
             raw.startsWith("~/") -> "/home/${desc.hostname}/${raw.removePrefix("~/")}"
             raw == "." -> base.ifEmpty { "/home/${desc.hostname}" }
             raw == "not-a-directory" -> return DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory)
-            else -> raw
+            raw.startsWith('/') || base.isEmpty() -> raw
+            else -> "${base.trimEnd('/')}/$raw"
         }
         return DirectoryValidationResult.Directory(resolved)
     }

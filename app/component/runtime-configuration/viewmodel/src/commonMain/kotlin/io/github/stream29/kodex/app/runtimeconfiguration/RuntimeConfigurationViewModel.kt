@@ -31,7 +31,9 @@ private class DefaultRuntimeConfigurationViewModel(
 ) : RuntimeConfigurationViewModel {
     private val owner = Job(ownerScope.coroutineContext[Job])
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
-    private val initial = project(dependencies.runner.value, dependencies.providerCatalog.value)
+    private val initial = project(
+        dependencies.runner.value, dependencies.providerCatalog.value, dependencies.executionConfigurationQueued.value,
+    )
     private val mutableState = MutableStateFlow(initial)
     private val mutableControls = MutableStateFlow(projectRuntimeMenuControls(initial))
     override val state: StateFlow<RuntimeConfigurationState> = mutableState.asStateFlow()
@@ -41,7 +43,12 @@ private class DefaultRuntimeConfigurationViewModel(
 
     init {
         scope.launch {
-            combine(dependencies.runner, dependencies.providerCatalog, ::project)
+            combine(
+                dependencies.runner,
+                dependencies.providerCatalog,
+                dependencies.executionConfigurationQueued,
+                ::project,
+            )
                 .collect { projected ->
                     if (active) {
                         mutableState.value = projected
@@ -115,11 +122,13 @@ private class DefaultRuntimeConfigurationViewModel(
 private fun project(
     runner: RuntimeRunnerConfiguration,
     providerCatalog: List<ProviderCatalogEntry>,
+    executionConfigurationQueued: Boolean,
 ): RuntimeConfigurationState = when (runner) {
     is RuntimeRunnerConfiguration.Acp -> RuntimeConfigurationState(
         runner = runner,
         providerOptions = emptyList(),
         modelOptions = emptyList(),
+        executionConfigurationQueued = executionConfigurationQueued,
     )
     is RuntimeRunnerConfiguration.Responses -> {
         val llmProviders = providerCatalog
@@ -141,26 +150,16 @@ private fun project(
             )
         }
         val activeModelOptions = providerOptions.firstOrNull { it.providerId == runner.providerId }?.models
-            ?: if (runner.providerId == null && llmProviders.isNotEmpty()) {
-                projectModelOptions(
-                    models = llmProviders.first().models,
-                    currentModel = runner.model,
-                    currentReasoning = runner.reasoning,
-                    includeCurrentModel = true,
-                )
-            } else {
-                listOf(
-                    RuntimeConfigurationModelOption(
-                        model = runner.model,
-                        efforts = listOf(runner.reasoning),
-                        tiers = listOf(ServiceTier.Default),
-                    ),
-                )
-            }
+            ?: listOf(RuntimeConfigurationModelOption(
+                model = runner.model,
+                efforts = listOf(runner.reasoning),
+                tiers = listOf(runner.tier),
+            ))
         RuntimeConfigurationState(
             runner = runner,
             providerOptions = providerOptions,
             modelOptions = activeModelOptions,
+            executionConfigurationQueued = executionConfigurationQueued,
         )
     }
 }
