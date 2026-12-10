@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
@@ -98,7 +97,6 @@ import kotlin.time.Instant
 
 val oauthDomainTest by testSuite(
     compartment = { TestCompartment.RealTime },
-    testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
     test("device code commit before observe, multiple observers, zero secrets in Redis, CreateNew auto-binds defaults, and operator-only enforcement") {
         withTimeout(60.seconds) {

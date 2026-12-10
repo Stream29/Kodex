@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -117,7 +116,6 @@ private val activeTextModel = OpenAiModelId("fhp-07-model")
 
 val activeTextDomainTest by testSuite(
     compartment = { TestCompartment.RealTime },
-    testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
     test("TEXT-01 multi-field non-empty init prefix replacement placeholders tools and unknown") {
         val gate = CompletableDeferred<Unit>()

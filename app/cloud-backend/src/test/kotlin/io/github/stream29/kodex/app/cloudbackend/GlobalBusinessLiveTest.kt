@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -90,7 +89,6 @@ private const val sql = "select cast(9007199254740997 as bigint) as exact_number
 
 val globalBusinessLiveTest by testSuite(
     compartment = { TestCompartment.RealTime },
-    testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
     test("subagents G106 shares Tasks statuses and refreshes through multiplexed G87 without opening agents") {
         withTimeout(60.seconds) {
@@ -665,7 +663,7 @@ val globalBusinessLiveTest by testSuite(
     }
 
     test("native CLI exercises environment list, session and agent spawn, event await, and root-only schedules") {
-        val cliBinary = System.getenv("KODEX_TEST_CLOUD_CLI")?.takeIf(String::isNotBlank) ?: return@test
+        val cliBinary = requireCloudTestCli()
         val executable = File(cliBinary).canonicalFile
         check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
         withTimeout(90.seconds) {

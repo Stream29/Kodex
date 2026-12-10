@@ -2,6 +2,8 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.openai.OpenAiModelId
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.insert
 import kotlin.random.Random
@@ -63,63 +65,25 @@ internal fun readPgTestEnv(): PgTestEnv {
     )
 }
 
-internal fun <T> withIsolatedPostgresDatabase(
+internal inline fun <T> withIsolatedPostgresDatabase(
     initializeSchema: Boolean = true,
     withReadOnlyPool: Boolean = false,
     maxPoolSize: Int = 6,
     block: (PostgresDatabase) -> T,
-): T {
-    val env = readPgTestEnv()
-    val schemaName = "test_${Random.nextLong().toULong().toString(16)}"
-    val adminConfig = PostgresConfig(
-        host = env.host,
-        port = env.port,
-        database = env.database,
-        schema = "public",
-        sslMode = PostgresSslMode.Disable,
-        channelBinding = PostgresChannelBinding.Disable,
-        appPool = PostgresPoolConfig(poolName = "admin-$schemaName", maximumPoolSize = 2, minimumIdle = 0),
-    )
-    PostgresDatabase.open(adminConfig, env.appCredentials).use { admin ->
-        admin.transaction { exec("CREATE SCHEMA \"$schemaName\"") }
-        val testConfig = PostgresConfig(
-            host = env.host,
-            port = env.port,
-            database = env.database,
-            schema = schemaName,
-            sslMode = PostgresSslMode.Disable,
-            channelBinding = PostgresChannelBinding.Disable,
-            appPool = PostgresPoolConfig(poolName = "app-$schemaName", maximumPoolSize = maxPoolSize, minimumIdle = 1),
-            readOnlyPool = PostgresPoolConfig(poolName = "ro-$schemaName", maximumPoolSize = 2, minimumIdle = 0),
-        )
-        try {
-            PostgresDatabase.open(
-                config = testConfig,
-                appCredentials = env.appCredentials,
-                readOnlyCredentials = if (withReadOnlyPool) env.roCredentials else null,
-            ).use { db ->
-                if (initializeSchema) {
-                    initializeKodexPostgresSchema(db)
-                    if (withReadOnlyPool) {
-                        grantReadOnlySqlRole(db, env.roCredentials.username, enforceReadOnlyRole = false)
-                    }
-                }
-                return block(db)
-            }
-        } finally {
-            runCatching {
-                admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
-            }
-        }
-    }
-}
+): T = openPostgresTestDatabase(initializeSchema, withReadOnlyPool, maxPoolSize).use { block(it.database) }
 
-internal suspend fun <T> withIsolatedPostgresDatabaseSuspend(
+internal suspend inline fun <T> withIsolatedPostgresDatabaseSuspend(
     initializeSchema: Boolean = true,
     withReadOnlyPool: Boolean = false,
     maxPoolSize: Int = 6,
     block: suspend (PostgresDatabase) -> T,
-): T {
+): T = withIsolatedPostgresDatabase(initializeSchema, withReadOnlyPool, maxPoolSize) { block(it) }
+
+internal fun openPostgresTestDatabase(
+    initializeSchema: Boolean = true,
+    withReadOnlyPool: Boolean = false,
+    maxPoolSize: Int = 6,
+): PostgresTestDatabase {
     val env = readPgTestEnv()
     val schemaName = "test_${Random.nextLong().toULong().toString(16)}"
     val adminConfig = PostgresConfig(
@@ -131,36 +95,60 @@ internal suspend fun <T> withIsolatedPostgresDatabaseSuspend(
         channelBinding = PostgresChannelBinding.Disable,
         appPool = PostgresPoolConfig(poolName = "admin-$schemaName", maximumPoolSize = 2, minimumIdle = 0),
     )
-    PostgresDatabase.open(adminConfig, env.appCredentials).use { admin ->
+    val admin = PostgresDatabase.open(adminConfig, env.appCredentials)
+    try {
         admin.transaction { exec("CREATE SCHEMA \"$schemaName\"") }
-        val testConfig = PostgresConfig(
-            host = env.host,
-            port = env.port,
-            database = env.database,
+        val testConfig = adminConfig.copy(
             schema = schemaName,
-            sslMode = PostgresSslMode.Disable,
-            channelBinding = PostgresChannelBinding.Disable,
             appPool = PostgresPoolConfig(poolName = "app-$schemaName", maximumPoolSize = maxPoolSize, minimumIdle = 1),
             readOnlyPool = PostgresPoolConfig(poolName = "ro-$schemaName", maximumPoolSize = 2, minimumIdle = 0),
         )
-        try {
-            PostgresDatabase.open(
+        val db = PostgresDatabase.open(
                 config = testConfig,
                 appCredentials = env.appCredentials,
                 readOnlyCredentials = if (withReadOnlyPool) env.roCredentials else null,
-            ).use { db ->
-                if (initializeSchema) {
-                    initializeKodexPostgresSchema(db)
-                    if (withReadOnlyPool) {
-                        grantReadOnlySqlRole(db, env.roCredentials.username, enforceReadOnlyRole = false)
-                    }
+        )
+        try {
+            if (initializeSchema) {
+                initializeKodexPostgresSchema(db)
+                if (withReadOnlyPool) {
+                    grantReadOnlySqlRole(db, env.roCredentials.username, enforceReadOnlyRole = false)
                 }
-                return block(db)
             }
+            return PostgresTestDatabase(admin, schemaName, db)
+        } catch (failure: Throwable) {
+            runCatching { db.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+    } catch (failure: Throwable) {
+        runCatching { dropTestSchema(admin, schemaName) }.exceptionOrNull()?.let(failure::addSuppressed)
+        runCatching { admin.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+        throw failure
+    }
+}
+
+internal class PostgresTestDatabase(
+    private val admin: PostgresDatabase,
+    private val schema: String,
+    val database: PostgresDatabase,
+) : AutoCloseable {
+    private val useLock = Mutex()
+
+    // These ordinary cases seed fixed IDs; reset rows, not the initialized schema or its pools.
+    suspend fun <T> withCleanAgentData(block: suspend (PostgresDatabase) -> T): T = useLock.withLock {
+        database.transaction { exec("TRUNCATE agents, sessions RESTART IDENTITY CASCADE") }
+        block(database)
+    }
+
+    override fun close() = admin.use {
+        try {
+            database.close()
         } finally {
-            runCatching {
-                admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
-            }
+            dropTestSchema(admin, schema)
         }
     }
+}
+
+private fun dropTestSchema(admin: PostgresDatabase, schema: String) {
+    admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schema\" CASCADE") }
 }

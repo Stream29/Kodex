@@ -87,8 +87,8 @@ private const val ToolPrompt = "turn-shutdown-waiting-for-tool"
 private const val ToolCallId = "unknown-result-call"
 private const val LeaseTtlMs = 4_000L
 
-val cloudTurnShutdownEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    val stackFixture = testFixture { ManagedTwoPieceStack.start() } closeWith { stop() }
+val cloudTurnControlEndToEndTestShutdown by testSuite(compartment = { TestCompartment.RealTime }) {
+    val stackFixture = testFixture { ManagedTwoPieceStack.fromEnvironment() }
     for (signal in listOf("TERM", "KILL")) {
         test("SIG$signal: unfinished native turns recover without replaying an unknown tool or reviving stopped work") {
             val stack = stackFixture()

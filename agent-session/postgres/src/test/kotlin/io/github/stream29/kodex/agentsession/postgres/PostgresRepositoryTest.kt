@@ -73,20 +73,28 @@ private fun settings(name: String, cwd: AgentCwd = AgentCwd(TestDaemonId, ".")) 
 
 private suspend fun PostgresKodexSessionRepository.createFixture(env: String = TestDaemonId) = create(AgentCwd(env, "."), Provider)
 
-private suspend fun pgFixture(block: suspend CoroutineScope.(PostgresDatabase) -> Unit) {
-    withIsolatedSessionPostgres { db ->
-        val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
-        try {
-            scope.block(db)
-        } finally {
-            scope.coroutineContext[Job]?.cancelAndJoin()
-        }
+private suspend fun PostgresDatabase.pgFixture(block: suspend CoroutineScope.(PostgresDatabase) -> Unit) {
+    val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
+    try {
+        scope.block(this)
+    } finally {
+        scope.coroutineContext[Job]?.cancelAndJoin()
     }
 }
 
+private suspend fun SessionTestDatabase.pgFixture(block: suspend CoroutineScope.(PostgresDatabase) -> Unit) {
+    withCleanAgentData { it.pgFixture(block) }
+}
+
+private suspend fun isolatedPgFixture(block: suspend CoroutineScope.(PostgresDatabase) -> Unit) {
+    withIsolatedSessionPostgres { it.pgFixture(block) }
+}
+
 val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val shared = testFixture { openSessionTestDatabase() } closeWith { close() }
+
     test("subagent neighborhood reads direct Responses and ACP children and immediate parent without opening") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repo ->
                     val cwd = AgentCwd(TestDaemonId, "/parent")
@@ -123,7 +131,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("workspace switch commits settings, binding and both group invalidations without replacing the owner") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repo ->
                     val id = repo.createFixture("daemon-a")
@@ -174,7 +182,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("catalog writes explicitly invalidate only affected groups after commit") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repo ->
                     assertEquals(0L, repo.sessionGroupsNonce.first())
@@ -231,7 +239,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("PostgreSQL catalog, fork, revert, archive, and persistence across reopen") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repository ->
                     assertTrue(repository.listEntries().isEmpty())
@@ -302,7 +310,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("rollback leaves cache flows and catalog untouched") {
-        pgFixture { db ->
+        isolatedPgFixture { db ->
             db.transaction {
                 AgentsTable.insert {
                     it[agentId] = 0
@@ -393,7 +401,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("fork inside runtime modify and concurrent repository writes succeed cleanly") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repository ->
                     val sourceId = repository.createFixture()
@@ -426,7 +434,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("scope cancellation closes storage owners cleanly") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 val owner = SupervisorJob()
                 val scope = CoroutineScope(coroutineContext + owner)
@@ -444,7 +452,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
 
     test("idle TTL eviction drains session without self-deadlocking and allows clean reopen") {
         withContext(Dispatchers.Default) {
-            pgFixture { db ->
+            shared().pgFixture { db ->
                 testKodexAgentDependencies().use { dependencies ->
                     val repository = PostgresKodexSessionRepository(
                         database = db,
@@ -476,7 +484,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("create persists each Agent's cwd and provider; fork uses the child binding") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repo ->
                     val rootCwd = AgentCwd("env-macbook-arm64", "/root")
@@ -505,7 +513,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("identical cwd on distinct environments produces separate StoredSessionGroup rows and isolated pages") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 PostgresKodexSessionRepository(db, dependencies).use { repo ->
                     val sharedPath = "/workspace/repo"
@@ -538,7 +546,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("createAgentFork syncs pending_ask_user_deliveries and agent_await_deadlines projections across startup reload") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 val q1 = RequestUserInputArgs(
                     questions = listOf(RequestUserInputQuestion(id = "q1", header = "H1", question = "Fork ok?")),
@@ -595,7 +603,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("root manually_renamed flag persists across reopen and stays root-scoped") {
-        pgFixture { db ->
+        shared().pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->
                 var rootId = AgentId(0)
                 var childId = AgentId(0)

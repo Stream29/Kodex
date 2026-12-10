@@ -4,10 +4,7 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
@@ -500,18 +497,14 @@ internal suspend fun <R> withFrontendHttpFixture(
     clock: Clock = Clock.System,
     block: suspend (FrontendHttpFixture) -> R,
 ): R = coroutineScope {
-    val host = checkNotNull(System.getenv("KODEX_TEST_CLOUD_PG_HOST")) { "Set isolated KODEX_TEST_CLOUD_PG_HOST=127.0.0.1" }
+    val storage = CloudTestServices.fromEnvironment()
+    val host = storage.pgHost
     require(host == "127.0.0.1") { "The fixture requires a separate loopback PostgreSQL instance" }
-    val config = PostgresConfig(
-        host = host, port = checkNotNull(System.getenv("KODEX_TEST_CLOUD_PG_PORT")).toInt(),
-        database = System.getenv("KODEX_TEST_CLOUD_PG_DB") ?: "kodex_test", sslMode = PostgresSslMode.Disable,
-    )
-    val pg = PostgresCredentials(System.getenv("KODEX_TEST_CLOUD_PG_USER") ?: "postgres",
-        checkNotNull(System.getenv("KODEX_TEST_CLOUD_PG_PASSWORD")))
-    val readOnly = PostgresCredentials(System.getenv("KODEX_TEST_CLOUD_PG_RO_USER") ?: "kodex_sql_ro",
-        checkNotNull(System.getenv("KODEX_TEST_CLOUD_PG_RO_PASSWORD")))
+    val config = storage.postgres.config
+    val pg = storage.postgres.credentials
+    val readOnly = storage.postgres.readOnlyCredentials
     val schema = "fhp_fixture_" + UUID.randomUUID().toString().replace("-", "")
-    val redisUri = checkNotNull(System.getenv("KODEX_TEST_CLOUD_REDIS_URI")) { "Set isolated KODEX_TEST_CLOUD_REDIS_URI" }
+    val redisUri = storage.redisUri
     require(URI(redisUri).host == "127.0.0.1") { "The fixture requires a separate loopback Redis instance" }
     val redis = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
     var subscriptionMultiplexerClose: (() -> Unit)? = null

@@ -3,11 +3,8 @@ package io.github.stream29.kodex.app.cloudbackend
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -31,7 +28,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-val cloudPasswordAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val passwordAuthUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("the Argon2id PHC format is salted and rejects wrong passwords") {
         val password = "unique correct password 🔑".toCharArray()
         val hash = AdminPasswordHash.hash(password)
@@ -57,6 +54,9 @@ val cloudPasswordAuthTest by testSuite(compartment = { TestCompartment.RealTime 
         assertTrue(limiter.tryAcquire("one"))
     }
 
+}
+
+val cloudPasswordAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("bootstrap, password cookies, scoped CLI issuance, reset, 429, and AgentCli 403 against PostgreSQL") {
         withCloudAuthTestDatabase { db ->
             val store = CloudAdminStore(db)
@@ -134,27 +134,46 @@ val cloudPasswordAuthTest by testSuite(compartment = { TestCompartment.RealTime 
 }
 
 internal fun withCloudAuthTestDatabase(block: (PostgresDatabase) -> Unit) {
-    val host = System.getenv("KODEX_TEST_CLOUD_PG_HOST") ?: return
+    openCloudAuthTestDatabase().use { block(it.database) }
+}
+
+internal fun openCloudAuthTestDatabase(): CloudAuthTestDatabase {
+    val postgres = requireCloudTestPostgres()
     val schema = "auth_test_${UUID.randomUUID().toString().replace("-", "")}"
-    val config = PostgresConfig(
-        host = host,
-        port = System.getenv("KODEX_TEST_CLOUD_PG_PORT")?.toIntOrNull() ?: 5432,
-        database = System.getenv("KODEX_TEST_CLOUD_PG_DB") ?: "kodex_test",
-        sslMode = PostgresSslMode.Disable,
-    )
-    val credentials = PostgresCredentials(
-        System.getenv("KODEX_TEST_CLOUD_PG_USER") ?: "postgres",
-        System.getenv("KODEX_TEST_CLOUD_PG_PASSWORD") ?: "postgres",
-    )
-    PostgresDatabase.open(config, credentials).use { admin ->
+    val admin = PostgresDatabase.open(postgres.config, postgres.credentials)
+    try {
         admin.transaction { exec("CREATE SCHEMA \"$schema\"") }
+        val fixture = CloudAuthTestDatabase(admin, schema, PostgresDatabase.open(
+            postgres.config.copy(schema = schema), postgres.credentials,
+        ))
         try {
-            PostgresDatabase.open(config.copy(schema = schema), credentials).use { database ->
-                ensureCloudAuthSchema(database)
-                block(database)
-            }
+            ensureCloudAuthSchema(fixture.database)
+            return fixture
+        } catch (failure: Throwable) {
+            kotlin.runCatching { fixture.database.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+    } catch (failure: Throwable) {
+        kotlin.runCatching { dropCloudAuthTestSchema(admin, schema) }.exceptionOrNull()?.let(failure::addSuppressed)
+        kotlin.runCatching { admin.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+        throw failure
+    }
+}
+
+internal class CloudAuthTestDatabase(
+    private val admin: PostgresDatabase,
+    private val schema: String,
+    val database: PostgresDatabase,
+) : AutoCloseable {
+    override fun close() = admin.use {
+        try {
+            database.close()
         } finally {
-            admin.transaction { exec("DROP SCHEMA \"$schema\" CASCADE") }
+            dropCloudAuthTestSchema(admin, schema)
         }
     }
+}
+
+private fun dropCloudAuthTestSchema(admin: PostgresDatabase, schema: String) {
+    admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schema\" CASCADE") }
 }

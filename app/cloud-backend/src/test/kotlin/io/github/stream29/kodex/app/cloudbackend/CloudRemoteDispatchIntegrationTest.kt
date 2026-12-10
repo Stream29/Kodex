@@ -146,38 +146,7 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Clock
 
-internal data class Stage404PgEnv(
-    val host: String,
-    val port: Int,
-    val db: String,
-    val user: String,
-    val password: String,
-    val roUser: String,
-    val roPassword: String,
-)
-
-internal fun loadStage404PgEnvOrNull(): Stage404PgEnv? {
-    val cloudHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST")?.takeIf { it.isNotBlank() }
-    val pgHost = System.getenv("KODEX_TEST_PG_HOST")?.takeIf { it.isNotBlank() }
-    val host = cloudHost ?: pgHost ?: return null
-    val useCloud = cloudHost != null
-    fun env(cloudName: String, pgName: String, default: String): String {
-        val primary = if (useCloud) System.getenv(cloudName) else System.getenv(pgName)
-        val fallback = if (useCloud) System.getenv(pgName) else System.getenv(cloudName)
-        return primary?.takeIf { it.isNotBlank() }
-            ?: fallback?.takeIf { it.isNotBlank() }
-            ?: default
-    }
-    return Stage404PgEnv(
-        host = host,
-        port = env("KODEX_TEST_CLOUD_PG_PORT", "KODEX_TEST_PG_PORT", "5432").toInt(),
-        db = env("KODEX_TEST_CLOUD_PG_DB", "KODEX_TEST_PG_DB", "kodex_test"),
-        user = env("KODEX_TEST_CLOUD_PG_USER", "KODEX_TEST_PG_USER", "postgres"),
-        password = env("KODEX_TEST_CLOUD_PG_PASSWORD", "KODEX_TEST_PG_PASSWORD", "postgres"),
-        roUser = env("KODEX_TEST_CLOUD_PG_RO_USER", "KODEX_TEST_PG_RO_USER", "kodex_sql_ro"),
-        roPassword = env("KODEX_TEST_CLOUD_PG_RO_PASSWORD", "KODEX_TEST_PG_RO_PASSWORD", "kodex_ro_pass"),
-    )
-}
+internal typealias Stage404PgEnv = CloudTestPostgres
 
 private val Stage404Json = Json { ignoreUnknownKeys = true }
 
@@ -245,14 +214,13 @@ internal suspend fun withStage404LiveServer(
         baseWs: String,
     ) -> Unit,
 ) {
+    val redisUri = requireCloudTestRedis()
     val tempRoot = Files.createTempDirectory("kodex-stage404-").toFile()
     try {
         withIsolatedStage404Schema(env) { database, _ ->
             val tokenStore = PostgresDeviceTokenStore(database)
             val oauthHub = CloudOAuthCallbackHub()
-            val sharedRedis = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")?.takeIf { it.isNotBlank() }?.let {
-                SharedRedisClient.open(RedisConnectionConfig(uri = it))
-            }
+            val sharedRedis = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
             val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedis)
             val turnPrefix = if (useRedisTurns) "kodex:catalog-test:${UUID.randomUUID()}"
                 else CloudBackendServerConfig.DefaultTurnKeyPrefix
@@ -260,14 +228,14 @@ internal suspend fun withStage404LiveServer(
             val wakeups = Channel<AgentId>(Channel.UNLIMITED)
             val turnStore = if (useRedisTurns) {
                 RedisTurnStore(
-                    client = checkNotNull(sharedRedis),
+                    client = sharedRedis,
                     keyPrefix = turnPrefix,
                     wakeupStreamKey = wakeupStreamKey,
                     leaseTtlMs = 60_000,
                 )
             } else InMemoryTurnStore(onWakeup = { wakeups.trySend(it) })
             val redisWakeups = if (useRedisTurns) {
-                RedisTurnWakeups(checkNotNull(sharedRedis), wakeupStreamKey)
+                RedisTurnWakeups(sharedRedis, wakeupStreamKey)
             } else null
             try {
             withBackendServicesWithPersistence(
@@ -324,7 +292,7 @@ internal suspend fun withStage404LiveServer(
                     tokenStore = tokenStore,
                     services = services,
                     oauthCallbackHub = oauthHub,
-                    checkRedisReady = { sharedRedis?.ping() ?: true },
+                    checkRedisReady = { sharedRedis.ping() },
                     checkTurnWakeupWorkerReady = { true },
                     turnStore = turnStore,
                     turnWakeupSource = redisWakeups?.asTurnWakeupSource() ?: if (enableTurnWakeups) object : TurnWakeupSource {
@@ -358,7 +326,7 @@ internal suspend fun withStage404LiveServer(
             } finally {
                 redisWakeups?.close()
                 wakeups.close()
-                sharedRedis?.close()
+                sharedRedis.close()
                 turnStore.close()
             }
         }
@@ -526,7 +494,7 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
 
 val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("a connected daemon's invalid context root and 2 MiB cap remain explicit failures") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(30.seconds) {
             withStage404LiveServer(env) { _, tokens, _, handle, http, baseHttp, _ ->
                 val id = EnvironmentId("context-error-daemon")
@@ -556,7 +524,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("set_cwd validates on the chosen daemon, commits canonical paths and retires old managed terminals") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(40.seconds) {
             withStage404LiveServer(env) { _, tokens, services, handle, http, baseHttp, _ ->
                 val a = EnvironmentId("set-cwd-a")
@@ -667,7 +635,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("workspace change rejects a stale captured workspace without retiring terminals") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(30.seconds) {
             withStage404LiveServer(env) { _, tokens, services, handle, http, baseHttp, _ ->
                 val a = EnvironmentId("workspace-race-a")
@@ -720,7 +688,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("set_cwd omits the previous display name when the previous environment has no descriptor") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(30.seconds) {
             withStage404LiveServer(env) { _, tokens, services, handle, http, baseHttp, _ ->
                 val target = EnvironmentId("workspace-known-daemon")
@@ -751,7 +719,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("root and child switch independently through A36, set_cwd and A38; only root moves sidebar groups") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
             withStage404LiveServer(env, enableTurnWakeups = true) { _, tokens, services, handle, http, baseHttp, _ ->
                 val a = EnvironmentId("ws-http-a")
@@ -901,7 +869,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("PG identity, schema upgrade idempotency, role-scoped token constraints, and environment revocation cascade") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
             withIsolatedStage404Schema(env) { database, _ ->
                 val store = PostgresDeviceTokenStore(database)
@@ -1037,7 +1005,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Role & handshake security matrix enforces /agent/v1/connect, retired /rpc/v1 426, /api/v1/auth/login, and browser cookie SQL restriction") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
             withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 val envId = EnvironmentId("env-sec-matrix")
@@ -1232,7 +1200,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("cloud MCP config, push, tool call, reconnect and revoke round-trip over the environment socket") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(45.seconds) {
             withStage404LiveServer(env = env) { _, tokenStore, services, handle, httpClient, _, baseWs ->
                 val id = EnvironmentId("mcp-workstation")
@@ -1336,7 +1304,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Remote dispatch enforces offline immediate failure, capability/concurrency gates, streaming chunks, AgentCliToken injection, and TerminalExitedPush") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         val receivedTerminalExits = mutableListOf<EnvironmentTerminalExitedEvent>()
         val terminalExitSignal = CompletableDeferred<EnvironmentTerminalExitedEvent>()
         withTimeout(90.seconds) {
@@ -1560,7 +1528,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Socket drop, AgentDraining, and heartbeat timeout mid-call terminate with FAILED_DISCONNECTED_UNKNOWN_OUTCOME and zero replay") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
             withStage404LiveServer(
                 env = env,
@@ -1663,7 +1631,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Generation preemption closes G=1, terminates G=1 calls with GenerationSuperseded, and drops forged/late G=1 frames") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
             withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, _, baseWs ->
                 val envId = EnvironmentId("env-preempt")
@@ -1772,7 +1740,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Cancelling backend caller coroutine propagates CancelCall(callId, G) to connected Agent") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
             withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, _, baseWs ->
                 val envId = EnvironmentId("env-cancel")
@@ -1834,7 +1802,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("GlobalBusiness revocation disconnects the active daemon, fails in-flight calls, and rejects reconnect") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
             withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 val envId = EnvironmentId("env-revoke-live")
@@ -1915,7 +1883,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Frontend HTTP/SSE disconnect does not stop Agent or in-flight calls, and single-session routing never fails over to another environment") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(60.seconds) {
             withStage404LiveServer(env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 val envA = EnvironmentId("env-session-a")
@@ -2042,7 +2010,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("GlobalBusiness starts with no environments, routes to registered daemons, and isolates same-cwd session groups through revocation") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
             withStage404LiveServer(env = env) { _, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 // The former reserved ID is now just another daemon ID, not a default or a fallback.
@@ -2210,7 +2178,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     }
 
     test("Ephemeral AgentCli tokens are excluded from listTokens and deleted after ExecCommand finishes, and token/session touches throttle + prune") {
-        val env = loadStage404PgEnvOrNull() ?: return@test
+        val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
             withStage404LiveServer(env) { database, tokenStore, _, handle, httpClient, _, baseWs ->
                 val envId = EnvironmentId("env-ephemeral-cleanup")

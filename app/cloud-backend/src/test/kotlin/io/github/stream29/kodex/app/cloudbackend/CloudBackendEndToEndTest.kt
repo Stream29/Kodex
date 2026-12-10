@@ -85,37 +85,13 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
-private data class CloudE2eEnv(
-    val pgHost: String,
-    val pgPort: Int,
-    val pgDb: String,
-    val pgUser: String,
-    val pgPassword: String,
-    val pgRoUser: String,
-    val pgRoPassword: String,
-    val redisUri: String,
-)
-
-private fun loadCloudE2eEnvOrNull(): CloudE2eEnv? {
-    val pgHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST")?.takeIf { it.isNotBlank() } ?: return null
-    val redisUri = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")?.takeIf { it.isNotBlank() } ?: return null
-    return CloudE2eEnv(
-        pgHost = pgHost,
-        pgPort = System.getenv("KODEX_TEST_CLOUD_PG_PORT")?.toIntOrNull() ?: 5432,
-        pgDb = System.getenv("KODEX_TEST_CLOUD_PG_DB")?.takeIf { it.isNotBlank() } ?: "kodex_test",
-        pgUser = System.getenv("KODEX_TEST_CLOUD_PG_USER")?.takeIf { it.isNotBlank() } ?: "postgres",
-        pgPassword = System.getenv("KODEX_TEST_CLOUD_PG_PASSWORD") ?: "postgres",
-        pgRoUser = System.getenv("KODEX_TEST_CLOUD_PG_RO_USER")?.takeIf { it.isNotBlank() } ?: "kodex_sql_ro",
-        pgRoPassword = System.getenv("KODEX_TEST_CLOUD_PG_RO_PASSWORD") ?: "kodex_ro_pass",
-        redisUri = redisUri,
-    )
-}
+private typealias CloudE2eEnv = CloudTestServices
 
 private val E2eJson = Json { ignoreUnknownKeys = true }
 
 val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("Direct TLS HTTPS/WSS serves pre-compressed Wasm, cookie auth, CSWSH gate, full kRPC + PG kodex_sql_ro, and token revocation") {
-        val env = loadCloudE2eEnvOrNull() ?: return@test
+        val env = CloudTestServices.fromEnvironment()
         withTimeout(90.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-cloud-e2e-tls-").toFile()
             val daemonCwd = "/fixture/tls-workspace"
@@ -558,7 +534,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
     }
 
     test("Reverse proxy mode honors trusted X-Forwarded headers and ignores spoofed headers from untrusted peers") {
-        val env = loadCloudE2eEnvOrNull() ?: return@test
+        val env = CloudTestServices.fromEnvironment()
         withTimeout(60.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-cloud-e2e-proxy-").toFile()
             val schemaName = "cloud_proxy_${System.nanoTime()}"
@@ -656,7 +632,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
     }
 
     test("Cloud OAuth endpoints deliver MCP HTTPS callback atomically and serve OpenAI probe + device code flow over HTTPS") {
-        val env = loadCloudE2eEnvOrNull() ?: return@test
+        val env = CloudTestServices.fromEnvironment()
         withTimeout(60.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-cloud-e2e-oauth-").toFile()
             val certFile = File(tempRoot, "server.crt")

@@ -44,7 +44,7 @@ private class DeviceTestClock {
     }
 }
 
-val cloudDeviceAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val deviceAuthUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("enforce initial and subsequent polling cadence and the fixed five-minute expiry") {
         val clock = DeviceTestClock()
         val auth = CloudDeviceAuth(clock::nanoTime)
@@ -109,8 +109,13 @@ val cloudDeviceAuthTest by testSuite(compartment = { TestCompartment.RealTime })
         assertEquals(CloudDeviceAuth.Poll.Expired, auth.poll(abandoned.deviceCode))
     }
 
+}
+
+val cloudDeviceAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
     test("authorize from a browser session, enforce role and Origin, and persist only a claimed scoped token") {
-        withCloudAuthTestDatabase { database ->
+        with(auth().database) {
+            val database = this
             val clock = DeviceTestClock()
             val config = CloudBackendServerConfig(publicBaseUrl = DeviceTestOrigin, insecureHttp = true)
             val proxies = TrustedProxyAllowlist(emptyList())

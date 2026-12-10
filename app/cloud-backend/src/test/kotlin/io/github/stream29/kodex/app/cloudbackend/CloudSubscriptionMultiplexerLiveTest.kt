@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -636,10 +635,9 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
 
 val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
     compartment = { TestCompartment.RealTime },
-    testConfig = if (System.getenv("KODEX_TEST_CLOUD_REDIS_URI") == null) TestConfig.disable() else TestConfig,
 ) {
     test("two Netty nodes synchronize G82/G83 over real Redis Lua and PubSub, survive busy TTL > 2x, and enforce credential isolation") {
-        val redisUri = checkNotNull(System.getenv("KODEX_TEST_CLOUD_REDIS_URI"))
+        val redisUri = requireCloudTestRedis()
         val namespace = "muxtest-" + UUID.randomUUID().toString().replace("-", "").take(12)
         val redisNodeA = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
         val redisNodeB = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))

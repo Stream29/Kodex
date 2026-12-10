@@ -6,13 +6,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
-import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
@@ -302,36 +298,28 @@ private fun testAssetSha256(bytes: ByteArray): String = MessageDigest.getInstanc
 
 val cloudEnvironmentConnectIntegrationTest by testSuite(
     compartment = { TestCompartment.RealTime },
-    testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
     test("issues connect command, redeems single-use token via Redis GETDEL, enforces replay/AgentCli limits, and connects daemon") {
-        val pgHost = checkNotNull(System.getenv("KODEX_TEST_CLOUD_PG_HOST"))
-        val pgPort = System.getenv("KODEX_TEST_CLOUD_PG_PORT")?.toIntOrNull() ?: 5432
-        val pgDb = System.getenv("KODEX_TEST_CLOUD_PG_DB") ?: "kodex_test"
-        val pgUser = System.getenv("KODEX_TEST_CLOUD_PG_USER") ?: "postgres"
-        val pgPassword = System.getenv("KODEX_TEST_CLOUD_PG_PASSWORD") ?: "postgres"
-        val pgRoUser = System.getenv("KODEX_TEST_CLOUD_PG_RO_USER") ?: "kodex_sql_ro"
-        val pgRoPassword = System.getenv("KODEX_TEST_CLOUD_PG_RO_PASSWORD") ?: "kodex_ro_pass"
-        val redisUri = checkNotNull(System.getenv("KODEX_TEST_CLOUD_REDIS_URI"))
+        val services = CloudTestServices.fromEnvironment()
 
         withTimeout(90.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-connect-e2e-").toFile()
             val schemaName = "cloud_connect_${System.nanoTime()}"
-            val adminConfig = PostgresConfig(host = pgHost, port = pgPort, database = pgDb, schema = "public", sslMode = PostgresSslMode.Disable)
-            val appCreds = PostgresCredentials(pgUser, pgPassword)
-            val roCreds = PostgresCredentials(pgRoUser, pgRoPassword)
+            val adminConfig = services.postgres.config
+            val appCreds = services.postgres.credentials
+            val roCreds = services.postgres.readOnlyCredentials
             PostgresDatabase.open(adminConfig, appCreds).use { adminDb ->
                 adminDb.transaction { exec("""CREATE SCHEMA "$schemaName"""") }
             }
             try {
                 PostgresDatabase.open(adminConfig.copy(schema = schemaName), appCreds, roCreds).use { database ->
                     ensureKodexCloudPostgresSchema(database)
-                    grantReadOnlySqlRole(database, pgRoUser, enforceReadOnlyRole = false)
+                    grantReadOnlySqlRole(database, roCreds.username, enforceReadOnlyRole = false)
                     val tokenStore = PostgresDeviceTokenStore(database)
                     val registry = AgentCliCredentialRegistry()
                     val oauthHub = CloudOAuthCallbackHub()
                     val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
-                    SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { sharedRedis ->
+                    SharedRedisClient.open(RedisConnectionConfig(uri = services.redisUri)).use { sharedRedis ->
                         withBackendServicesWithPersistence(
                             home = Path(File(tempRoot, "home").absolutePath),
                             codexHome = Path(File(tempRoot, "codex").absolutePath),

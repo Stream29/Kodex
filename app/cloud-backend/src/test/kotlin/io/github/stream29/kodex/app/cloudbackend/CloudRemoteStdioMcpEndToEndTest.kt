@@ -78,7 +78,7 @@ private val Pixel = Base64.getDecoder().decode(
 
 val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("AgentCli on A routes stdio to B and HTTP to cloud across cancellation, disconnect and reconnect") {
-        val pg = loadStage404PgEnvOrNull() ?: return@test
+        val pg = requireCloudTestPostgres()
         withMcpFixture(pg) { fixture ->
             val cli = fixture.cli
             cli.awaitMcpState(StdioServer, StdioEnvironmentOffline)
@@ -141,9 +141,9 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
     }
 
     test("native AgentCli invoked by A materializes B's image under the caller's Home") {
-        val pg = loadStage404PgEnvOrNull() ?: return@test
+        val pg = requireCloudTestPostgres()
         // :app-cli is a Native executable, not on the backend's JVM test classpath.
-        val cliBinary = System.getenv("KODEX_TEST_CLOUD_CLI")?.takeIf(String::isNotBlank) ?: return@test
+        val cliBinary = requireCloudTestCli()
         val executable = File(cliBinary).canonicalFile
         check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
         withMcpFixture(pg) { fixture ->

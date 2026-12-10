@@ -7,13 +7,20 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.random.Random
 
 internal suspend fun <T> withIsolatedSessionPostgres(
     initializeSchema: Boolean = true,
     maxPoolSize: Int = 8,
     block: suspend (PostgresDatabase) -> T,
-): T {
+): T = openSessionTestDatabase(initializeSchema, maxPoolSize).use { block(it.database) }
+
+internal fun openSessionTestDatabase(
+    initializeSchema: Boolean = true,
+    maxPoolSize: Int = 8,
+): SessionTestDatabase {
     val host = System.getenv("KODEX_TEST_PG_HOST")?.takeIf(String::isNotBlank) ?: "127.0.0.1"
     val port = System.getenv("KODEX_TEST_PG_PORT")?.toIntOrNull()
         ?: error("KODEX_TEST_PG_PORT must be set to run PostgreSQL session tests.")
@@ -32,26 +39,49 @@ internal suspend fun <T> withIsolatedSessionPostgres(
         channelBinding = PostgresChannelBinding.Disable,
         appPool = PostgresPoolConfig(poolName = "admin-$schemaName", maximumPoolSize = 2, minimumIdle = 0),
     )
-    PostgresDatabase.open(adminConfig, creds).use { admin ->
+    val admin = PostgresDatabase.open(adminConfig, creds)
+    try {
         admin.transaction { exec("CREATE SCHEMA \"$schemaName\"") }
-        val testConfig = PostgresConfig(
-            host = host,
-            port = port,
-            database = database,
+        val testConfig = adminConfig.copy(
             schema = schemaName,
-            sslMode = PostgresSslMode.Disable,
-            channelBinding = PostgresChannelBinding.Disable,
             appPool = PostgresPoolConfig(poolName = "sess-$schemaName", maximumPoolSize = maxPoolSize, minimumIdle = 1),
         )
+        val db = PostgresDatabase.open(testConfig, creds)
         try {
-            PostgresDatabase.open(testConfig, creds).use { db ->
-                if (initializeSchema) initializeKodexPostgresSchema(db)
-                return block(db)
-            }
+            if (initializeSchema) initializeKodexPostgresSchema(db)
+            return SessionTestDatabase(admin, schemaName, db)
+        } catch (failure: Throwable) {
+            runCatching { db.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+    } catch (failure: Throwable) {
+        runCatching { dropSessionTestSchema(admin, schemaName) }.exceptionOrNull()?.let(failure::addSuppressed)
+        runCatching { admin.close() }.exceptionOrNull()?.let(failure::addSuppressed)
+        throw failure
+    }
+}
+
+internal class SessionTestDatabase(
+    private val admin: PostgresDatabase,
+    private val schema: String,
+    val database: PostgresDatabase,
+) : AutoCloseable {
+    private val useLock = Mutex()
+
+    suspend fun <T> withCleanAgentData(block: suspend (PostgresDatabase) -> T): T = useLock.withLock {
+        database.transaction { exec("TRUNCATE agents, sessions RESTART IDENTITY CASCADE") }
+        block(database)
+    }
+
+    override fun close() = admin.use {
+        try {
+            database.close()
         } finally {
-            runCatching {
-                admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schemaName\" CASCADE") }
-            }
+            dropSessionTestSchema(admin, schema)
         }
     }
+}
+
+private fun dropSessionTestSchema(admin: PostgresDatabase, schema: String) {
+    admin.transaction { exec("DROP SCHEMA IF EXISTS \"$schema\" CASCADE") }
 }

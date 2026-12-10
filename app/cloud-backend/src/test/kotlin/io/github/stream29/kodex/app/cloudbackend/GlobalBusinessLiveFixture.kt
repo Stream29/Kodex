@@ -73,9 +73,10 @@ import kotlin.time.TimeSource
  * The test's only shortcuts are the external provider and explicitly named socket fault points.
  */
 internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = false, block: suspend GlobalLiveFixture.() -> Unit) {
-    val env = checkNotNull(loadStage404PgEnvOrNull()) { "Run with a dedicated loopback test PostgreSQL" }
+    val storage = CloudTestServices.fromEnvironment()
+    val env = storage.postgres
     require(env.host == "127.0.0.1")
-    val redisUri = checkNotNull(System.getenv("KODEX_TEST_CLOUD_REDIS_URI"))
+    val redisUri = storage.redisUri
     require(URI(redisUri).host == "127.0.0.1")
     SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { redis ->
         withStage404LiveServer(env, useRedisTurns = useRedisTurns) { database, tokens, services, cloud, client, oldHttp, oldWs ->

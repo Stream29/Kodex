@@ -402,7 +402,8 @@ private suspend fun KodexAgentState.appendUserMessage(content: List<ContentItem>
     it.commit(StableUserMessage(content))
 }
 
-val agentBusinessDomainTest by testSuite(compartment = { TestCompartment.RealTime }) {
+// Match Q01's storage selection: these HTTP fixtures all use real PG and Redis.
+val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCompartment.RealTime }) {
     test("message authors come from the verified CLI invocation, not the steer payload") {
         withRealAgentHttp { f ->
             val caller = f.root()

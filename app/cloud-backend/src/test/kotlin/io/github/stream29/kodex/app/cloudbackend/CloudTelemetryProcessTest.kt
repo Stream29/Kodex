@@ -4,7 +4,6 @@ import com.github.ajalt.clikt.core.main as cliktMain
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -120,8 +119,6 @@ internal object CloudTelemetryTestProcess {
 
 val cloudTelemetryProcessTest by testSuite(
     compartment = { TestCompartment.RealTime },
-    testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_PORT") == null ||
-        System.getenv("KODEX_TEST_CLOUD_REDIS_URI") == null) TestConfig.disable() else TestConfig,
 ) {
     test("dual OS processes export causal attempts, survive exporter failures, and keep private inputs local") {
         withTimeout(150.seconds) { withTelemetryStack { fixture -> fixture.verify() } }
@@ -129,7 +126,7 @@ val cloudTelemetryProcessTest by testSuite(
 }
 
 private suspend fun withTelemetryStack(block: suspend (TelemetryFixture) -> Unit) {
-    val stack = ManagedTwoPieceStack.start()
+    val stack = ManagedTwoPieceStack.fromEnvironment()
     val schema = "otel_${UUID.randomUUID().toString().replace("-", "")}"
     val prefix = "kodex:test:$schema"
     val scratch = Files.createTempDirectory(schema).toFile()
@@ -175,7 +172,6 @@ private suspend fun withTelemetryStack(block: suspend (TelemetryFixture) -> Unit
         throw AssertionError("Telemetry integration failed:\n$logs", failure)
     } finally {
         scratch.deleteRecursively()
-        stack.stop()
     }
 }
 

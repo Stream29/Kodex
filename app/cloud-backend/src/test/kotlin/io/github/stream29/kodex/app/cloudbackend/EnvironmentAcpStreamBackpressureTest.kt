@@ -5,9 +5,9 @@ import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.classic.spi.ThrowableProxyUtil
 import ch.qos.logback.core.AppenderBase
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.AcpBridgeState
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
@@ -73,12 +73,13 @@ private const val AuthMarker = "fixture-only-ACP-auth-token-marker"
 private const val StderrMarker = "fixture-only-ACP-stderr-marker"
 private const val PayloadMarker = "fixture-only-ACP-payload-marker"
 private val FixtureEnv = EnvironmentId("acp-backpressure-fixture")
-private val pgConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig
 
-val environmentAcpBurstTest by testSuite(compartment = { TestCompartment.RealTime }, testConfig = pgConfig) {
+val environmentAcpBurstTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
+
     for (chunkSize in listOf(1, 16 * KiB, MaxChunk)) {
         test("paused reader accepts a 256-chunk burst of $chunkSize byte chunks in order") {
-            withBridgePeer {
+            withBridgePeer(auth().database) {
                 val bridge = openBridge()
                 // Four unequal JSON-RPC lines, split at arbitrary chunk boundaries (including within UTF-8).
                 val expected = List(4) { i -> rpcLine(i, 64 * chunkSize + if (i % 2 == 0) 1 else -1) }
@@ -107,9 +108,11 @@ val environmentAcpBurstTest by testSuite(compartment = { TestCompartment.RealTim
     }
 }
 
-val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.RealTime }, testConfig = pgConfig) {
+val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
+
     test("a stalled bridge does not block another bridge, terminal events or heartbeats") {
-        withBridgePeer {
+        withBridgePeer(auth().database) {
             val stalled = openBridge()
             val progressing = openBridge()
             val filler = encode(ByteArray(MaxChunk) { 'a'.code.toByte() })
@@ -147,8 +150,9 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
     }
 
     test("cancelling a stalled collector releases three batches of queued payload") {
+        val database = auth().database
         captureBridgeLogs { logs ->
-            withBridgePeer {
+            withBridgePeer(database) {
                 val bridge = openBridge()
                 val enteredCollector = CompletableDeferred<Unit>()
                 coroutineScope {
@@ -188,8 +192,9 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
     }
 
     test("remote exits report the exit code during startup and suppress the daemon message") {
+        val database = auth().database
         captureBridgeLogs { logs ->
-            withBridgePeer {
+            withBridgePeer(database) {
                 coroutineScope {
                     val opening = async { runCatching { provider.openTransport(FixtureEnv.value, "fixture", emptyList(), null) } }
                     val open = receive<EnvironmentControlFrame.AcpBridgeOpen>()
@@ -212,8 +217,9 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
     }
 
     test("socket disconnect closes bridges with an environment reason and discards their queues") {
+        val database = auth().database
         captureBridgeLogs { logs ->
-            withBridgePeer {
+            withBridgePeer(database) {
                 val bridges = List(2) { openBridge() }
                 for (bridge in bridges) chunk(bridge, "$PayloadMarker\n".encodeToByteArray())
                 barrier()
@@ -229,8 +235,9 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
     }
 
     test("invalid Base64 and oversized chunks close only the offending bridge without logging frame bodies") {
+        val database = auth().database
         captureBridgeLogs { logs ->
-            withBridgePeer {
+            withBridgePeer(database) {
                 val healthy = openBridge()
                 val cases = listOf(
                     "$AuthMarker!$PayloadMarker" to "Invalid ACP chunk Base64",
@@ -260,8 +267,9 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
     }
 
     test("a JSON-RPC line can be exactly 32 MiB but not one byte longer") {
+        val database = auth().database
         captureBridgeLogs { logs ->
-            withBridgePeer {
+            withBridgePeer(database) {
                 val bridge = openBridge()
                 coroutineScope {
                     val atLimit = CompletableDeferred<Int>()
@@ -298,40 +306,41 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
 }
 
 /** In-memory WebSocket peer with real frame serialization, hub admission/routing and ACP transport. */
-private fun withBridgePeer(block: suspend BridgePeer.() -> Unit) {
-    withCloudAuthTestDatabase { database ->
-        val clock = FixtureClock()
-        val auth = AuthenticatedTokenContext(AuthMarker, TokenRole.EnvironmentAgent, FixtureEnv)
-        val hub = EnvironmentConnectionHub(
-            PostgresDeviceTokenStore(database, clock = clock),
-            config = EnvironmentHubConfig(heartbeatIntervalMillis = 50, deadTimeoutMillis = 10_000),
-            clock = clock,
-        )
-        testApplication {
-            application {
-                install(ServerWebSockets)
-                routing {
-                    webSocket(AgentConnectWebSocketPath) { hub.handleAgentWebSocket(this, auth) }
-                }
+private fun withBridgePeer(
+    database: PostgresDatabase,
+    block: suspend BridgePeer.() -> Unit,
+) {
+    val clock = FixtureClock()
+    val auth = AuthenticatedTokenContext(AuthMarker, TokenRole.EnvironmentAgent, FixtureEnv)
+    val hub = EnvironmentConnectionHub(
+        PostgresDeviceTokenStore(database, clock = clock),
+        config = EnvironmentHubConfig(heartbeatIntervalMillis = 50, deadTimeoutMillis = 10_000),
+        clock = clock,
+    )
+    testApplication {
+        application {
+            install(ServerWebSockets)
+            routing {
+                webSocket(AgentConnectWebSocketPath) { hub.handleAgentWebSocket(this, auth) }
             }
-            createClient { install(ClientWebSockets) }.webSocket(
-                urlString = "ws://localhost$AgentConnectWebSocketPath",
-                request = {
-                    header(EnvironmentAcpClientProfilesHeader, "1")
-                    header(EnvironmentAcpBridgeEnvironmentHeader, "1")
-                },
-            ) {
-                withTimeout(30.seconds) {
-                    send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(
-                        EnvironmentControlFrame.AgentHello(
-                            EnvironmentControlProtocolVersion, hub.backendInstanceId, FixtureEnv,
-                            "ACP fixture", OsPlatform.Linux, "fixture-host", EnvironmentCapabilities(agyAcp = true),
-                        ),
-                    )))
-                    val welcome = receiveControl<EnvironmentControlFrame.BackendWelcome>()
-                    hub.environments.first { it.singleOrNull()?.status == EnvironmentStatus.Online }
-                    BridgePeer(this@webSocket, hub, welcome.connectionGeneration, clock).block()
-                }
+        }
+        createClient { install(ClientWebSockets) }.webSocket(
+            urlString = "ws://localhost$AgentConnectWebSocketPath",
+            request = {
+                header(EnvironmentAcpClientProfilesHeader, "1")
+                header(EnvironmentAcpBridgeEnvironmentHeader, "1")
+            },
+        ) {
+            withTimeout(30.seconds) {
+                send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(
+                    EnvironmentControlFrame.AgentHello(
+                        EnvironmentControlProtocolVersion, hub.backendInstanceId, FixtureEnv,
+                        "ACP fixture", OsPlatform.Linux, "fixture-host", EnvironmentCapabilities(agyAcp = true),
+                    ),
+                )))
+                val welcome = receiveControl<EnvironmentControlFrame.BackendWelcome>()
+                hub.environments.first { it.singleOrNull()?.status == EnvironmentStatus.Online }
+                BridgePeer(this@webSocket, hub, welcome.connectionGeneration, clock).block()
             }
         }
     }

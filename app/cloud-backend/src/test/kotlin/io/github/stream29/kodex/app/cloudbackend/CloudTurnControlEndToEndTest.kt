@@ -143,144 +143,8 @@ import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
-internal class ManagedTwoPieceStack(
-    val pgHost: String,
-    val pgPort: Int,
-    val pgDb: String,
-    val pgUser: String,
-    val pgPassword: String,
-    val redisUri: String,
-    private val managedContainers: List<String>,
-) {
-    private val shutdownHook: Thread? = if (managedContainers.isNotEmpty()) {
-        Thread { removeContainersQuietly(managedContainers) }.also {
-            Runtime.getRuntime().addShutdownHook(it)
-        }
-    } else {
-        null
-    }
-
-    fun stop() {
-        shutdownHook?.let { runCatching { Runtime.getRuntime().removeShutdownHook(it) } }
-        if (managedContainers.isNotEmpty()) {
-            removeContainersQuietly(managedContainers)
-        }
-    }
-
-    companion object {
-        fun start(): ManagedTwoPieceStack {
-            val pgPortFromEnv = System.getenv("KODEX_TEST_CLOUD_PG_PORT")?.toIntOrNull()
-            val redisUriFromEnv = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")
-            if (pgPortFromEnv != null && !redisUriFromEnv.isNullOrBlank()) {
-                return ManagedTwoPieceStack(
-                    pgHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST") ?: "127.0.0.1",
-                    pgPort = pgPortFromEnv,
-                    pgDb = System.getenv("KODEX_TEST_CLOUD_PG_DB") ?: "kodex_test",
-                    pgUser = System.getenv("KODEX_TEST_CLOUD_PG_USER") ?: "postgres",
-                    pgPassword = System.getenv("KODEX_TEST_CLOUD_PG_PASSWORD") ?: "postgres",
-                    redisUri = redisUriFromEnv,
-                    managedContainers = emptyList(),
-                )
-            }
-            val suffix = UUID.randomUUID().toString().take(8)
-            val pgContainer = "kodex-test-pg-turn-$suffix"
-            val redisContainer = "kodex-test-redis-turn-$suffix"
-            val allContainers = listOf(pgContainer, redisContainer)
-
-            try {
-                // 1. PostgreSQL 17
-                val pgRun = execCommand(
-                    "docker", "run", "-d",
-                    "--name", pgContainer,
-                    "-e", "POSTGRES_USER=postgres",
-                    "-e", "POSTGRES_PASSWORD=postgres",
-                    "-e", "POSTGRES_DB=kodex_test",
-                    "-p", "127.0.0.1:0:5432",
-                    "postgres:17-alpine",
-                )
-                check(pgRun.exitCode == 0) { "Failed to start PostgreSQL 17 container: ${pgRun.output}" }
-
-                // 2. Redis 7 with AOF enabled + noeviction
-                val redisRun = execCommand(
-                    "docker", "run", "-d",
-                    "--name", redisContainer,
-                    "-p", "127.0.0.1:0:6379",
-                    "redis:7-alpine",
-                    "redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction",
-                )
-                check(redisRun.exitCode == 0) { "Failed to start Redis 7 container: ${redisRun.output}" }
-
-                val pgPort = mappedHostPort(pgContainer, "5432/tcp")
-                val redisPort = mappedHostPort(redisContainer, "6379/tcp")
-
-                waitUntilReady("PostgreSQL 17", maxAttempts = 60, sleepMs = 250L) {
-                    val res = execCommand(
-                        "docker", "exec", pgContainer,
-                        "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "kodex_test", "-c", "SELECT 1",
-                    )
-                    res.exitCode == 0
-                }
-                waitUntilReady("Redis 7 (AOF)", maxAttempts = 60, sleepMs = 150L) {
-                    val ping = execCommand("docker", "exec", redisContainer, "redis-cli", "ping")
-                    if (ping.exitCode != 0 || ping.output.trim() != "PONG") return@waitUntilReady false
-                    val aof = execCommand("docker", "exec", redisContainer, "redis-cli", "config", "get", "appendonly")
-                    aof.exitCode == 0 && aof.output.lines().any { it.trim().equals("yes", ignoreCase = true) }
-                }
-
-                return ManagedTwoPieceStack(
-                    pgHost = "127.0.0.1",
-                    pgPort = pgPort,
-                    pgDb = "kodex_test",
-                    pgUser = "postgres",
-                    pgPassword = "postgres",
-                    redisUri = "redis://127.0.0.1:$redisPort",
-                    managedContainers = allContainers,
-                )
-            } catch (e: Throwable) {
-                removeContainersQuietly(allContainers)
-                throw e
-            }
-        }
-
-        private fun mappedHostPort(container: String, containerPort: String): Int {
-            val res = execCommand("docker", "port", container, containerPort)
-            check(res.exitCode == 0) { "Failed to inspect port $containerPort for $container: ${res.output}" }
-            return res.output.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.isNotEmpty() }
-                ?.substringAfterLast(':')
-                ?.toIntOrNull()
-                ?: error("Unexpected docker port output for $container: ${res.output}")
-        }
-
-        private fun waitUntilReady(label: String, maxAttempts: Int, sleepMs: Long, check: () -> Boolean) {
-            repeat(maxAttempts) {
-                if (check()) return
-                Thread.sleep(sleepMs)
-            }
-            error("$label container did not become ready within ${maxAttempts * sleepMs}ms")
-        }
-
-        private fun removeContainersQuietly(names: List<String>) {
-            for (name in names) {
-                runCatching { execCommand("docker", "rm", "-f", "-v", name) }
-            }
-        }
-
-        private data class CmdOutput(val exitCode: Int, val output: String)
-
-        private fun execCommand(vararg cmd: String): CmdOutput {
-            val process = ProcessBuilder(*cmd)
-                .redirectErrorStream(true)
-                .start()
-            val output = process.inputStream.bufferedReader().readText()
-            check(process.waitFor(30, TimeUnit.SECONDS)) {
-                "Command timed out: ${cmd.joinToString(" ")}"
-            }
-            return CmdOutput(process.exitValue(), output)
-        }
-    }
-}
+// The caller owns both services; tests own only their schemas and key namespaces.
+internal typealias ManagedTwoPieceStack = CloudTestServices
 
 private object TurnTestLoginClient : OpenAiLoginClient {
     override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused")
@@ -632,7 +496,7 @@ internal suspend fun PostgresAgentStorage.acpHistory() =
     getFirstCommitsIn(0..latestIndex(), AgentCommitType.All, limit = 100)
 
 val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    val stackFixture = testFixture { ManagedTwoPieceStack.start() } closeWith { stop() }
+    val stackFixture = testFixture { ManagedTwoPieceStack.fromEnvironment() }
 
     test("A15 cancels the in-flight ACP prompt before handoff on the same bridge and lease") {
         val peer = ControlledAcpPeer()
@@ -832,10 +696,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
     }
 
     test("an unanswered ask and native ask create --wait do not shield ACP from steer") {
-        val executable = System.getenv("KODEX_TEST_CLOUD_CLI")
-            ?: java.nio.file.Path.of(
-                System.getProperty("user.dir"), "../../app/cli/build/bin/macosArm64/debugExecutable/kodex-cli.kexe",
-            ).normalize().toString()
+        val executable = requireCloudTestCli()
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
             withDualCloudBackend(stackFixture(), acpPeer = peer) { ctx ->
@@ -981,11 +842,7 @@ private suspend fun DualCloudContext.awaitWakeupPendingCount(stack: ManagedTwoPi
 }
 
 val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    val stackFixture = testFixture {
-        ManagedTwoPieceStack.start()
-    } closeWith {
-        stop()
-    }
+    val stackFixture = testFixture { ManagedTwoPieceStack.fromEnvironment() }
 
     test("completed child wakeup discards Redis controls without opening a session or revoking a live lease") {
         withDualCloudBackend(stackFixture()) { ctx ->

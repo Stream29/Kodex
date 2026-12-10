@@ -148,8 +148,8 @@ private suspend fun PostgresAgentStorage.assertSwitchIndex(
     return checkpoint
 }
 
-val switchLlmEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    val stack = testFixture { ManagedTwoPieceStack.start() } closeWith { stop() }
+val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompartment.RealTime }) {
+    val stack = testFixture { ManagedTwoPieceStack.fromEnvironment() }
 
     test("same ACP binding reuses its external continuation; another client replays losslessly") {
         val peer = ControlledAcpPeer()

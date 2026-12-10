@@ -133,39 +133,6 @@ private class PipeShellFixtureExecutor(
     )
 }
 
-private data class RemoteToolPgEnv(
-    val host: String,
-    val port: Int,
-    val db: String,
-    val user: String,
-    val password: String,
-    val roUser: String,
-    val roPassword: String,
-)
-
-private fun loadRemoteToolPgEnvOrNull(): RemoteToolPgEnv? {
-    val cloudHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST")?.takeIf { it.isNotBlank() }
-    val pgHost = System.getenv("KODEX_TEST_PG_HOST")?.takeIf { it.isNotBlank() }
-    val host = cloudHost ?: pgHost ?: return null
-    val useCloud = cloudHost != null
-    fun env(cloudName: String, pgName: String, default: String): String {
-        val primary = if (useCloud) System.getenv(cloudName) else System.getenv(pgName)
-        val fallback = if (useCloud) System.getenv(pgName) else System.getenv(cloudName)
-        return primary?.takeIf { it.isNotBlank() }
-            ?: fallback?.takeIf { it.isNotBlank() }
-            ?: default
-    }
-    return RemoteToolPgEnv(
-        host = host,
-        port = env("KODEX_TEST_CLOUD_PG_PORT", "KODEX_TEST_PG_PORT", "5432").toInt(),
-        db = env("KODEX_TEST_CLOUD_PG_DB", "KODEX_TEST_PG_DB", "kodex_test"),
-        user = env("KODEX_TEST_CLOUD_PG_USER", "KODEX_TEST_PG_USER", "postgres"),
-        password = env("KODEX_TEST_CLOUD_PG_PASSWORD", "KODEX_TEST_PG_PASSWORD", "postgres"),
-        roUser = env("KODEX_TEST_CLOUD_PG_RO_USER", "KODEX_TEST_PG_RO_USER", "kodex_sql_ro"),
-        roPassword = env("KODEX_TEST_CLOUD_PG_RO_PASSWORD", "KODEX_TEST_PG_RO_PASSWORD", "kodex_ro_pass"),
-    )
-}
-
 private object RemoteToolStubLoginClient : OpenAiLoginClient {
     override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused")
     override suspend fun exchangeAuthorizationCode(
@@ -194,7 +161,8 @@ private fun scriptedToolCall(step: Int, callId: String, name: String, arguments:
 
 val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("A running Turn applies a user-authorized daemon switch and executes on the new host over private-CA WSS") {
-        val pgEnv = loadRemoteToolPgEnvOrNull() ?: return@test
+        val services = CloudTestServices.fromEnvironment()
+        val pgEnv = services.postgres
         withTimeout(120.seconds) {
             val tempRoot = Files.createTempDirectory("kodex-remote-tools-e2e-").toFile()
             val serverWorkspace = File(tempRoot, "cloud-host-workspace").apply { mkdirs() }
@@ -527,9 +495,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         }
                     }
 
-                    val sharedRedis = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")?.takeIf { it.isNotBlank() }?.let {
-                        SharedRedisClient.open(RedisConnectionConfig(uri = it))
-                    }
+                    val sharedRedis = SharedRedisClient.open(RedisConnectionConfig(uri = services.redisUri))
                     val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedis)
                     val localTurns = InMemoryTurnStore()
                     try {
@@ -917,7 +883,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         }
                     }
                     } finally {
-                        sharedRedis?.close()
+                        sharedRedis.close()
                         localTurns.close()
                     }
                 }

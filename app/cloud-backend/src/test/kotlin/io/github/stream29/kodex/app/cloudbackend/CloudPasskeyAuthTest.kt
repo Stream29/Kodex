@@ -36,7 +36,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 
-val cloudPasskeyAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val passkeyAuthUnitTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("challenge expiry, cross-origin and registration owner separation, and single-use consumption") {
         val rp = PasskeyRelyingParty("https://macbook-pro:8443", "macbook-pro")
         val elsewhere = rp.copy(origin = "https://macbook-pro:9000")
@@ -55,8 +55,13 @@ val cloudPasskeyAuthTest by testSuite(compartment = { TestCompartment.RealTime }
         assertNotNull(challenges.issue(challenge))
     }
 
+}
+
+val cloudPasskeyAuthTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
     test("HTTP WebAuthn registers a public key, verifies real assertions, and rejects replay, cross-origin and counter rollback") {
-        withCloudAuthTestDatabase { db ->
+        with(auth().database) {
+            val db = this
             val rp = PasskeyRelyingParty("https://macbook-pro:8443", "macbook-pro")
             val admin = CloudAdminStore(db)
             assertTrue(admin.initialize("admin", AdminPasswordHash.hash("realistic admin password".toCharArray())))

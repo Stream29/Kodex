@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.openai.RequestUserInputMode
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
@@ -132,31 +131,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
-private data class OrchestrationCloudEnv(
-    val pgHost: String,
-    val pgPort: Int,
-    val pgDb: String,
-    val pgUser: String,
-    val pgPassword: String,
-    val pgRoUser: String,
-    val pgRoPassword: String,
-    val redisUri: String,
-)
-
-private fun loadOrchestrationCloudEnvOrNull(): OrchestrationCloudEnv? {
-    val pgHost = System.getenv("KODEX_TEST_CLOUD_PG_HOST")?.takeIf { it.isNotBlank() } ?: return null
-    val redisUri = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")?.takeIf { it.isNotBlank() } ?: return null
-    return OrchestrationCloudEnv(
-        pgHost = pgHost,
-        pgPort = System.getenv("KODEX_TEST_CLOUD_PG_PORT")?.toIntOrNull() ?: 5432,
-        pgDb = System.getenv("KODEX_TEST_CLOUD_PG_DB")?.takeIf { it.isNotBlank() } ?: "kodex_test",
-        pgUser = System.getenv("KODEX_TEST_CLOUD_PG_USER")?.takeIf { it.isNotBlank() } ?: "postgres",
-        pgPassword = System.getenv("KODEX_TEST_CLOUD_PG_PASSWORD") ?: "postgres",
-        pgRoUser = System.getenv("KODEX_TEST_CLOUD_PG_RO_USER")?.takeIf { it.isNotBlank() } ?: "kodex_sql_ro",
-        pgRoPassword = System.getenv("KODEX_TEST_CLOUD_PG_RO_PASSWORD") ?: "kodex_ro_pass",
-        redisUri = redisUri,
-    )
-}
+private typealias OrchestrationCloudEnv = CloudTestServices
 
 private val OrchestrationJson: Json = Json { ignoreUnknownKeys = true }
 
@@ -398,7 +373,6 @@ private fun minimalJpegBytes(): ByteArray = byteArrayOf(
     0xFF.toByte(), 0xD9.toByte(),
 )
 
-private val acpSessionCloudEnv = loadOrchestrationCloudEnvOrNull()
 
 private suspend fun LiveTlsCloudContext.readRunner(agentId: AgentId): AgentRunnerSettings {
     val storage = assertNotNull(services.sessionRepository.openSessions.value[agentId]).storage
@@ -447,11 +421,11 @@ private suspend fun <R> LiveTlsCloudContext.withBridgeBusiness(
 
 val cloudAcpNewSessionTest by testSuite(
     compartment = { TestCompartment.RealTime },
-    testConfig = if (acpSessionCloudEnv == null) TestConfig.disable() else TestConfig,
 ) {
+    val services = testFixture { CloudTestServices.fromEnvironment() }
     test("cross-environment ACP bridge credentials follow the child host and completion wakes the parent") {
         withTimeout(60.seconds) {
-            withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
+            withLiveTlsCloudBackend(services()) { ctx ->
                 val environment = EnvironmentId("acp-delegation")
                 val childEnvironment = EnvironmentId("acp-delegation-child")
                 val daemon = ctx.tokenStore.createToken("ACP daemon", TokenRole.EnvironmentAgent, environment)
@@ -589,7 +563,7 @@ val cloudAcpNewSessionTest by testSuite(
         withTimeout(60.seconds) {
             lateinit var cloud: LiveTlsCloudContext
             val environmentId = EnvironmentId("new-session-acp")
-            withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
+            withLiveTlsCloudBackend(services()) { ctx ->
                 cloud = ctx
                 val daemon = ctx.tokenStore.createToken("acp-daemon", TokenRole.EnvironmentAgent, environmentId)
                 val operator = ctx.tokenStore.createToken("acp-operator", TokenRole.FrontendClient).plaintextToken
@@ -695,7 +669,7 @@ val cloudAcpNewSessionTest by testSuite(
 
     test("disconnecting an ACP child's environment leaves the other environment's active parent bridge intact") {
         withTimeout(60.seconds) {
-            withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
+            withLiveTlsCloudBackend(services()) { ctx ->
                 val alpha = EnvironmentId("isolation-parent")
                 val beta = EnvironmentId("isolation-child")
                 val alphaToken = ctx.tokenStore.createToken("parent daemon", TokenRole.EnvironmentAgent, alpha).plaintextToken
@@ -744,7 +718,7 @@ val cloudAcpNewSessionTest by testSuite(
 
     test("G45 A01 and A38 validate the registered ACP binding before writing") {
         withTimeout(60.seconds) {
-            withLiveTlsCloudBackend(checkNotNull(acpSessionCloudEnv)) { ctx ->
+            withLiveTlsCloudBackend(services()) { ctx ->
                 val environment = EnvironmentId("acp-binding")
                 val other = EnvironmentId("acp-binding-other")
                 val daemon = ctx.tokenStore.createToken("binding daemon", TokenRole.EnvironmentAgent, environment)
@@ -827,7 +801,7 @@ val cloudAcpNewSessionTest by testSuite(
 
 val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("Dual real ClientAgentDaemons over Direct TLS WSS isolate tools, context, patch, media, dirs, hooks, AgentCliToken PG SQL, and Browser Cookie SQL gate") {
-        val env = loadOrchestrationCloudEnvOrNull() ?: return@test
+        val env = CloudTestServices.fromEnvironment()
         withTimeout(120.seconds) {
             withLiveTlsCloudBackend(env) { ctx ->
                 val envAlphaId = EnvironmentId("env-alpha")
@@ -1238,7 +1212,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
     }
 
     test("Multi-frontend persistence continuity and independence keep frontend-2 and both ClientAgentDaemons operational after frontend-1 drops abruptly") {
-        val env = loadOrchestrationCloudEnvOrNull() ?: return@test
+        val env = CloudTestServices.fromEnvironment()
         withTimeout(120.seconds) {
             withLiveTlsCloudBackend(env) { ctx ->
                 val envAlphaId = EnvironmentId("env-alpha")
@@ -1406,7 +1380,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
     }
 
     test("CancelCall terminates real shell process, abrupt daemon drop fails with FailedDisconnectedUnknownOutcome without failover or replay, and revoke permanently rejects env-beta") {
-        val env = loadOrchestrationCloudEnvOrNull() ?: return@test
+        val env = CloudTestServices.fromEnvironment()
         withTimeout(120.seconds) {
             withLiveTlsCloudBackend(env) { ctx ->
                 val envAlphaId = EnvironmentId("env-alpha")

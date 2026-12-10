@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -40,10 +39,9 @@ import kotlin.time.Duration.Companion.seconds
 
 val environmentTerminalStoreUnitTest by testSuite(
     compartment = { TestCompartment.RealTime },
-    testConfig = if (System.getenv("KODEX_TEST_CLOUD_REDIS_URI") == null) TestConfig.disable() else TestConfig,
 ) {
     test("EnvironmentTerminalStore handles staged UTF-8 output, follow, observation, quota, and disconnect in Redis") {
-        val redisUri = checkNotNull(System.getenv("KODEX_TEST_CLOUD_REDIS_URI"))
+        val redisUri = requireCloudTestRedis()
         SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { redis ->
             EnvironmentTerminalStore(redis, keyPrefix = "env-term-unit:${UUID.randomUUID()}", maxRetainedBytes = 32).use { store ->
                 val envId = EnvironmentId("env-unit")
@@ -97,11 +95,6 @@ val environmentTerminalStoreUnitTest by testSuite(
 
 val environmentTerminalEndToEndTest by testSuite(
     compartment = { TestCompartment.RealTime },
-    testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null || System.getenv("KODEX_TEST_CLOUD_REDIS_URI") == null) {
-        TestConfig.disable()
-    } else {
-        TestConfig
-    },
 ) {
     test("cross-device spawn/list/details/read/follow/write via Redis, Auth, Disconnect, and --ttl") {
         withTimeout(90.seconds) {
