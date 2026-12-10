@@ -12,6 +12,14 @@ private val FIND_COMMAND = """
     end
 """.trimIndent()
 
+private val QUEUE_WAKEUP = """
+    local function queueWakeup(streamKey, queuedKey, ttlMs, maxStreamLen, member)
+      if streamKey ~= '' and redis.call('SET', queuedKey, '1', 'NX', 'PX', ttlMs) then
+        redis.call('XADD', streamKey, 'MAXLEN', '~', maxStreamLen, '*', 'agent_id', member)
+      end
+    end
+""".trimIndent()
+
 internal val LUA_START_TURN = RedisLuaScript(
     """
     local turnKey = KEYS[1]
@@ -29,6 +37,7 @@ internal val LUA_START_TURN = RedisLuaScript(
 
     redis.call('HSET', turnKey, 'turn_id', turnId, 'cancelling', '0')
     redis.call('HDEL', KEYS[3], member)
+    redis.call('DEL', KEYS[4])
     redis.call('ZADD', watchdogKey, deadlineMs, member)
     redis.call('PUBLISH', turnPubChannel, stateJson)
     redis.call('PUBLISH', activeLeasesChannel, 'changed')
@@ -48,6 +57,7 @@ internal val LUA_HEARTBEAT_TURN = RedisLuaScript(
 internal val LUA_ENQUEUE_CONTROL = RedisLuaScript(
     """
     $FIND_COMMAND
+    $QUEUE_WAKEUP
     local turnKey = KEYS[1]
     local controlsKey = KEYS[2]
     local watchdogKey = KEYS[3]
@@ -70,9 +80,7 @@ internal val LUA_ENQUEUE_CONTROL = RedisLuaScript(
 
     if redis.call('EXISTS', turnKey) == 0 then
       redis.call('ZADD', watchdogKey, 'NX', rearmDeadlineMs, member)
-    end
-    if wakeupStreamKey ~= '' then
-      redis.call('XADD', wakeupStreamKey, 'MAXLEN', '~', maxStreamLen, '*', 'agent_id', member)
+      queueWakeup(wakeupStreamKey, KEYS[6], ARGV[7], maxStreamLen, member)
     end
     return resultRaw
     """.trimIndent(),
@@ -81,6 +89,7 @@ internal val LUA_ENQUEUE_CONTROL = RedisLuaScript(
 internal val LUA_ENQUEUE_CONTROL_IF_IDLE = RedisLuaScript(
     """
     $FIND_COMMAND
+    $QUEUE_WAKEUP
     local turnKey = KEYS[1]
     local controlsKey = KEYS[2]
     local watchdogKey = KEYS[3]
@@ -104,9 +113,7 @@ internal val LUA_ENQUEUE_CONTROL_IF_IDLE = RedisLuaScript(
       redis.call('PUBLISH', controlsPubChannel, 'changed')
     end
     redis.call('ZADD', watchdogKey, 'NX', rearmDeadlineMs, member)
-    if wakeupStreamKey ~= '' then
-      redis.call('XADD', wakeupStreamKey, 'MAXLEN', '~', maxStreamLen, '*', 'agent_id', member)
-    end
+    queueWakeup(wakeupStreamKey, KEYS[6], ARGV[7], maxStreamLen, member)
     return 1
     """.trimIndent(),
 )
@@ -135,6 +142,7 @@ internal val LUA_SIGNAL_CANCEL = RedisLuaScript(
 
 internal val LUA_FINISH_TURN = RedisLuaScript(
     """
+    $QUEUE_WAKEUP
     local turnKey, controlsKey, watchdogKey, wakeupStreamKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
     local member, turnId, turnPubChannel, activeLeasesChannel = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
     local mode, rearmDeadlineMs, maxStreamLen = ARGV[5], tonumber(ARGV[6]), tonumber(ARGV[7])
@@ -159,9 +167,7 @@ internal val LUA_FINISH_TURN = RedisLuaScript(
       redis.call('ZADD', watchdogKey, rearmDeadlineMs, member)
     elseif pendingCount > 0 then
       redis.call('ZADD', watchdogKey, rearmDeadlineMs, member)
-      if wakeupStreamKey ~= '' then
-        redis.call('XADD', wakeupStreamKey, 'MAXLEN', '~', maxStreamLen, '*', 'agent_id', member)
-      end
+      queueWakeup(wakeupStreamKey, KEYS[6], ARGV[8], maxStreamLen, member)
     else
       redis.call('ZREM', watchdogKey, member)
     end
@@ -336,6 +342,7 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript(
 
 internal val LUA_WAKE_WATCHDOG_WORK_IF_CLAIMED = RedisLuaScript(
     """
+    $QUEUE_WAKEUP
     local member, expectedScore, recovery, epoch = ARGV[1], tonumber(ARGV[2]), ARGV[3], ARGV[4]
     if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
     if redis.call('HGET', KEYS[6], member) ~= ARGV[7] then return 0 end
@@ -363,9 +370,7 @@ internal val LUA_WAKE_WATCHDOG_WORK_IF_CLAIMED = RedisLuaScript(
       end
     end
     if not pendingStop and redis.call('LLEN', controls) == 0 then return 0 end
-    if KEYS[4] ~= '' then
-      redis.call('XADD', KEYS[4], 'MAXLEN', '~', ARGV[6], '*', 'agent_id', member)
-    end
+    queueWakeup(KEYS[4], KEYS[7], ARGV[8], ARGV[6], member)
     return 1
     """.trimIndent(),
 )
@@ -391,6 +396,7 @@ internal val LUA_RESOLVE_WATCHDOG_WORK = RedisLuaScript(
     end
     redis.call('HDEL', KEYS[5], member)
     redis.call('ZREM', watchdogKey, member)
+    redis.call('DEL', KEYS[6])
     return 1
     """.trimIndent(),
 )
@@ -398,6 +404,7 @@ internal val LUA_RESOLVE_WATCHDOG_WORK = RedisLuaScript(
 internal val LUA_ENQUEUE_SCHEDULE_TRIGGER = RedisLuaScript(
     """
     $FIND_COMMAND
+    $QUEUE_WAKEUP
     local turnKey = KEYS[1]
     local controlsKey = KEYS[2]
     local watchdogKey = KEYS[3]
@@ -421,9 +428,7 @@ internal val LUA_ENQUEUE_SCHEDULE_TRIGGER = RedisLuaScript(
     end
     if redis.call('EXISTS', turnKey) == 0 then
       redis.call('ZADD', watchdogKey, 'NX', rearmDeadlineMs, member)
-    end
-    if wakeupStreamKey ~= '' then
-      redis.call('XADD', wakeupStreamKey, 'MAXLEN', '~', maxStreamLen, '*', 'agent_id', member)
+      queueWakeup(wakeupStreamKey, KEYS[7], ARGV[8], maxStreamLen, member)
     end
     return 1
     """.trimIndent(),
@@ -444,6 +449,7 @@ internal val LUA_DELETE_AGENT_STATE = RedisLuaScript(
     if receiptsKey and receiptsKey ~= '' then redis.call('DEL', receiptsKey) end
     redis.call('ZREM', watchdogKey, member)
     redis.call('HDEL', KEYS[6], member)
+    redis.call('DEL', KEYS[7])
     if hadTurn == 1 then
       redis.call('PUBLISH', turnPubChannel, '')
       redis.call('PUBLISH', activeLeasesChannel, 'changed')

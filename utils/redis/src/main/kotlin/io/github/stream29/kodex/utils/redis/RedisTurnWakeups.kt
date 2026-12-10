@@ -3,6 +3,7 @@ package io.github.stream29.kodex.utils.redis
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.lettuce.core.Consumer
 import io.lettuce.core.RedisCommandExecutionException
+import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.StreamMessage
 import io.lettuce.core.XAddArgs
 import io.lettuce.core.XAutoClaimArgs
@@ -10,7 +11,9 @@ import io.lettuce.core.XGroupCreateArgs
 import io.lettuce.core.XReadArgs
 import io.lettuce.core.XReadArgs.StreamOffset
 import io.lettuce.core.api.StatefulRedisConnection
+import io.lettuce.core.models.stream.ClaimedMessages
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -22,8 +25,12 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 private val wakeupLogger = KotlinLogging.logger {}
 
@@ -45,6 +52,8 @@ public class RedisTurnWakeups(
     private val minIdleTimeForClaimMs: Long = DEFAULT_MIN_IDLE_CLAIM_MS,
     private val autoclaimIntervalMs: Long = DEFAULT_AUTOCLAIM_INTERVAL_MS,
     private val maxStreamLength: Long = DEFAULT_MAX_STREAM_LENGTH,
+    private val staleConsumerIdleMs: Long = DEFAULT_STALE_CONSUMER_IDLE_MS,
+    private val staleConsumerSweepIntervalMs: Long = DEFAULT_STALE_CONSUMER_SWEEP_INTERVAL_MS,
 ) : AutoCloseable {
     init {
         require(streamKey.isNotBlank()) { "streamKey must not be blank." }
@@ -53,11 +62,18 @@ public class RedisTurnWakeups(
         require(blockTimeoutMs > 0L) { "blockTimeoutMs must be positive, got $blockTimeoutMs." }
         require(minIdleTimeForClaimMs > 0L) { "minIdleTimeForClaimMs must be positive, got $minIdleTimeForClaimMs." }
         require(autoclaimIntervalMs > 0L) { "autoclaimIntervalMs must be positive, got $autoclaimIntervalMs." }
+        require(staleConsumerIdleMs > 0L) { "staleConsumerIdleMs must be positive, got $staleConsumerIdleMs." }
+        require(staleConsumerSweepIntervalMs > 0L) {
+            "staleConsumerSweepIntervalMs must be positive, got $staleConsumerSweepIntervalMs."
+        }
     }
 
     private val closed = AtomicBoolean(false)
     private val readyFlag = AtomicBoolean(false)
     private val commandConnMutex = Mutex()
+    private val lifecycleLock = Any()
+    private var consumerRunning = false
+    private val inFlightMessageIds = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var commandConnection: StatefulRedisConnection<String, String>? = null
@@ -109,62 +125,102 @@ public class RedisTurnWakeups(
         onWakeup: suspend (agentIdValue: String) -> Boolean,
     ) {
         require(prefetch >= 0) { "prefetch must be non-negative, got $prefetch." }
-        checkNotClosed()
+        synchronized(lifecycleLock) {
+            checkNotClosed()
+            check(!consumerRunning) { "RedisTurnWakeups consumer is already running." }
+            consumerRunning = true
+        }
 
         val semaphore = if (prefetch > 0) Semaphore(prefetch) else null
         val consumer = Consumer.from(consumerGroup, consumerName)
-        var lastAutoclaimMs = 0L
 
         try {
             coroutineScope {
-                while (currentCoroutineContext().isActive && !closed.get()) {
-                    try {
-                        ensureGroup()
-                        val reader = getOrOpenBlockingReader()
-                        readyFlag.set(true)
-
-                        // Periodic XAUTOCLAIM recovery for pending unacknowledged entries.
-                        val nowMs = System.currentTimeMillis()
-                        if (nowMs - lastAutoclaimMs >= autoclaimIntervalMs) {
-                            lastAutoclaimMs = nowMs
-                            val reclaimed = reclaimPending(consumer, count = maxOf(1, prefetch))
-                            for (msg in reclaimed) {
-                                dispatchMessage(msg, semaphore, onWakeup)
-                            }
-                        }
-
-                        val readCount = maxOf(1, prefetch).toLong()
-                        val messages = reader.async().xreadgroup(
-                            consumer,
-                            XReadArgs.Builder.block(blockTimeoutMs).count(readCount),
-                            StreamOffset.lastConsumed(streamKey),
-                        ).awaitRedisCancellable(
-                            onCancel = { closeBlockingReader(reader) },
-                        )
-
-                        if (!messages.isNullOrEmpty()) {
-                            for (msg in messages) {
-                                dispatchMessage(msg, semaphore, onWakeup)
-                            }
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Throwable) {
-                        readyFlag.set(false)
+                val staleConsumerSweep = launch {
+                    while (isActive) {
+                        delay(staleConsumerSweepIntervalMs)
                         if (closed.get()) break
-                        wakeupLogger.warn(e) { "RedisTurnWakeups loop error on $streamKey; retrying after backoff" }
-                        blockingReaderConnection?.let { closeBlockingReader(it) }
-                        delay(RETRY_BACKOFF_MS)
+                        if (isReady) cleanupConsumers(currentOnly = false)
                     }
+                }
+                try {
+                    readLoop(consumer, semaphore, onWakeup)
+                } finally {
+                    staleConsumerSweep.cancel()
                 }
             }
         } finally {
             readyFlag.set(false)
-            blockingReaderConnection?.let { closeBlockingReader(it) }
+            try {
+                blockingReaderConnection?.let(::closeBlockingReader)
+                withContext(NonCancellable) { cleanupConsumers(currentOnly = true) }
+            } finally {
+                synchronized(lifecycleLock) {
+                    consumerRunning = false
+                    if (closed.get()) closeCommandConnection()
+                }
+            }
         }
     }
 
-    private suspend fun kotlinx.coroutines.CoroutineScope.dispatchMessage(
+    private suspend fun CoroutineScope.readLoop(
+        consumer: Consumer<String>,
+        semaphore: Semaphore?,
+        onWakeup: suspend (agentIdValue: String) -> Boolean,
+    ) {
+        var nextAutoclaim = TimeSource.Monotonic.markNow()
+        var claimCursor = "0-0"
+        while (currentCoroutineContext().isActive && !closed.get()) {
+            try {
+                ensureGroup()
+                val reader = getOrOpenBlockingReader()
+                readyFlag.set(true)
+
+                val readCapacity = awaitReadCapacity(semaphore)
+                if (closed.get()) break
+                if (nextAutoclaim.hasPassedNow()) {
+                    nextAutoclaim = TimeSource.Monotonic.markNow() + autoclaimIntervalMs.milliseconds
+                    // A handler may finish between the Redis claim and receipt of its reply.
+                    val alreadyInFlight = HashSet(inFlightMessageIds)
+                    reclaimPending(consumer, claimCursor, count = readCapacity)?.let { claimed ->
+                        claimCursor = claimed.id
+                        for (message in claimed.messages) {
+                            if (message.id !in alreadyInFlight) dispatchMessage(message, semaphore, onWakeup)
+                        }
+                    }
+                }
+
+                val readCount = awaitReadCapacity(semaphore).toLong()
+                if (closed.get()) break
+                val messages = reader.async().xreadgroup(
+                    consumer,
+                    XReadArgs.Builder.block(blockTimeoutMs).count(readCount),
+                    StreamOffset.lastConsumed(streamKey),
+                ).awaitRedisCancellable(onCancel = { closeBlockingReader(reader) })
+                for (message in messages.orEmpty()) {
+                    dispatchMessage(message, semaphore, onWakeup)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                readyFlag.set(false)
+                if (closed.get()) break
+                wakeupLogger.warn(e) { "RedisTurnWakeups loop error on $streamKey; retrying after backoff" }
+                blockingReaderConnection?.let(::closeBlockingReader)
+                delay(RETRY_BACKOFF_MS)
+            }
+        }
+    }
+
+    private suspend fun awaitReadCapacity(semaphore: Semaphore?): Int {
+        if (semaphore == null) return 1
+        // This loop is the only permit acquirer. Handlers can only increase capacity during the fetch.
+        semaphore.acquire()
+        semaphore.release()
+        return maxOf(1, semaphore.availablePermits)
+    }
+
+    private suspend fun CoroutineScope.dispatchMessage(
         message: StreamMessage<String, String>,
         semaphore: Semaphore?,
         onWakeup: suspend (agentIdValue: String) -> Boolean,
@@ -174,48 +230,69 @@ public class RedisTurnWakeups(
             ackSafely(message.id)
             return
         }
-        semaphore?.acquire()
+        check(semaphore == null || semaphore.tryAcquire()) { "Wakeup fetch exceeded available permits." }
+        if (!inFlightMessageIds.add(message.id)) {
+            semaphore?.release()
+            return
+        }
         launch {
-            try {
-                val shouldAck = try {
-                    onWakeup(agentIdValue)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    wakeupLogger.warn(e) {
-                        "Turn wakeup handler failed for agent=$agentIdValue (msg=${message.id}); leaving pending for XAUTOCLAIM"
-                    }
-                    false
+            val shouldAck = try {
+                onWakeup(agentIdValue)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                wakeupLogger.warn(e) {
+                    "Turn wakeup handler failed for agent=$agentIdValue (msg=${message.id}); leaving pending for XAUTOCLAIM"
                 }
-                if (shouldAck) {
-                    ackSafely(message.id)
-                }
-            } finally {
-                semaphore?.release()
+                false
             }
+            if (shouldAck) ackSafely(message.id)
+        }.invokeOnCompletion {
+            // Also runs if cancellation prevents the launched coroutine from starting.
+            inFlightMessageIds.remove(message.id)
+            semaphore?.release()
         }
     }
 
     private suspend fun reclaimPending(
         consumer: Consumer<String>,
+        cursor: String,
         count: Int,
-    ): List<StreamMessage<String, String>> {
+    ): ClaimedMessages<String, String>? {
         val conn = getCommandConnection()
-        val args = XAutoClaimArgs.Builder.xautoclaim(consumer, minIdleTimeForClaimMs, "0-0")
+        val args = XAutoClaimArgs.Builder.xautoclaim(consumer, minIdleTimeForClaimMs, cursor)
             .count(count.toLong())
-        val claimed = conn.async().xautoclaim(streamKey, args).awaitRedisCancellable()
-        return claimed?.messages.orEmpty()
+        return conn.async().xautoclaim(streamKey, args).awaitRedisCancellable()
     }
 
     private suspend fun ackSafely(messageId: String) {
         withContext(NonCancellable) {
             try {
-                getCommandConnection().async().xack(streamKey, consumerGroup, messageId).awaitRedisCancellable()
+                val conn = commandConnection?.takeIf { it.isOpen } ?: getCommandConnection()
+                conn.async().xack(streamKey, consumerGroup, messageId).awaitRedisCancellable()
             } catch (e: Throwable) {
                 if (!closed.get()) {
                     wakeupLogger.warn(e) { "Failed to XACK wakeup message $messageId on $streamKey" }
                 }
             }
+        }
+    }
+
+    private suspend fun cleanupConsumers(currentOnly: Boolean) {
+        val conn = commandConnection?.takeIf { it.isOpen } ?: return
+        try {
+            withTimeoutOrNull(CONSUMER_CLEANUP_TIMEOUT_MS) {
+                conn.evalLuaScript<String, String, Long>(
+                    DELETE_EMPTY_CONSUMERS,
+                    ScriptOutputType.INTEGER,
+                    arrayOf(streamKey),
+                    arrayOf(consumerGroup, consumerName, if (currentOnly) "" else staleConsumerIdleMs.toString()),
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            wakeupLogger.warn(e) { "Failed to clean up Redis consumers in $consumerGroup on $streamKey" }
         }
     }
 
@@ -226,11 +303,13 @@ public class RedisTurnWakeups(
             checkNotClosed()
             commandConnection?.takeIf { it.isOpen }?.let { return@withLock it }
             val conn = sharedClient.connectStrings()
-            if (closed.get()) {
-                conn.closeAsync()
-                throw IllegalStateException("RedisTurnWakeups is closed.")
+            synchronized(lifecycleLock) {
+                if (closed.get()) {
+                    conn.closeAsync()
+                    throw IllegalStateException("RedisTurnWakeups is closed.")
+                }
+                commandConnection = conn
             }
-            commandConnection = conn
             conn
         }
     }
@@ -239,11 +318,13 @@ public class RedisTurnWakeups(
         checkNotClosed()
         blockingReaderConnection?.takeIf { it.isOpen }?.let { return it }
         val conn = sharedClient.connectStrings()
-        if (closed.get()) {
-            conn.closeAsync()
-            throw IllegalStateException("RedisTurnWakeups is closed.")
+        synchronized(lifecycleLock) {
+            if (closed.get()) {
+                conn.closeAsync()
+                throw IllegalStateException("RedisTurnWakeups is closed.")
+            }
+            blockingReaderConnection = conn
         }
-        blockingReaderConnection = conn
         return conn
     }
 
@@ -257,9 +338,16 @@ public class RedisTurnWakeups(
     }
 
     public override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        readyFlag.set(false)
-        blockingReaderConnection?.let { closeBlockingReader(it) }
+        synchronized(lifecycleLock) {
+            if (!closed.compareAndSet(false, true)) return
+            readyFlag.set(false)
+            blockingReaderConnection?.let(::closeBlockingReader)
+            // The consumer retains its command connection until handlers finish acking and cleanup runs.
+            if (!consumerRunning) closeCommandConnection()
+        }
+    }
+
+    private fun closeCommandConnection() {
         commandConnection?.let { conn ->
             commandConnection = null
             if (conn.isOpen) runCatching { conn.closeAsync() }
@@ -278,6 +366,29 @@ public class RedisTurnWakeups(
         public const val DEFAULT_MIN_IDLE_CLAIM_MS: Long = 10_000L
         public const val DEFAULT_AUTOCLAIM_INTERVAL_MS: Long = 5_000L
         public const val DEFAULT_MAX_STREAM_LENGTH: Long = 10_000L
+        public const val DEFAULT_STALE_CONSUMER_IDLE_MS: Long = 3_600_000L
+        public const val DEFAULT_STALE_CONSUMER_SWEEP_INTERVAL_MS: Long = 60_000L
         private const val RETRY_BACKOFF_MS: Long = 500L
+        private const val CONSUMER_CLEANUP_TIMEOUT_MS: Long = 1_000L
+
+        // DELCONSUMER discards pending entries. Check and delete atomically so a concurrent
+        // XREADGROUP or XAUTOCLAIM cannot assign entries to the consumer between the two commands.
+        private val DELETE_EMPTY_CONSUMERS = RedisLuaScript(
+            """
+            local group, current, minIdleMs = ARGV[1], ARGV[2], tonumber(ARGV[3])
+            local removed = 0
+            for _, info in ipairs(redis.call('XINFO', 'CONSUMERS', KEYS[1], group)) do
+              local consumer = {}
+              for i = 1, #info, 2 do consumer[info[i]] = info[i + 1] end
+              if consumer.pending == 0 and (
+                  (not minIdleMs and consumer.name == current) or
+                  (minIdleMs and consumer.name ~= current and consumer.idle >= minIdleMs)) then
+                redis.call('XGROUP', 'DELCONSUMER', KEYS[1], group, consumer.name)
+                removed = removed + 1
+              end
+            end
+            return removed
+            """.trimIndent(),
+        )
     }
 }

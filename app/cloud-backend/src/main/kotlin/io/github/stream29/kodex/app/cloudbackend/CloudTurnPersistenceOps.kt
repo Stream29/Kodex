@@ -161,6 +161,7 @@ private suspend fun prepareCloudTurnWakeup(
         turnStore.discardTerminalWorkIfIdle(agentId)
         return null
     }
+    turnStore.clearPendingWakeup(agentId)
     if (turnStore.getTurnState(agentId) != null) return null
 
     // Wakeups are notifications, not commands; Stop's settlement queue may be the only work.

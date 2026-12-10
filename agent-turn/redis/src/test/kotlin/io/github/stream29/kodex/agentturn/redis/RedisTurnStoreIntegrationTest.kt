@@ -13,7 +13,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
+import io.github.stream29.kodex.agentturn.contract.TurnReleaseResult
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
@@ -321,7 +323,7 @@ val redisTurnStoreIntegrationTest by testSuite(
                         assertEquals(2L, commands.llen(keys.controlsKey(child)))
                         assertNotNull(commands.zscore(watchdogKey, member))
                         val wakeups = commands.xlen(keys.wakeupStreamKey)
-                        assertEquals(2L, wakeups)
+                        assertEquals(1L, wakeups)
                         now.addAndGet(claimTtlMs + 1)
                         val watchdog = TurnWatchdog(store) {
                             assertEquals(child, it)
@@ -376,6 +378,103 @@ val redisTurnStoreIntegrationTest by testSuite(
             assertFalse(store.wakeWatchdogWorkIfClaimed(claim, recovery), "The same score cannot revive an invalidated claim")
             store.clearControls(agentId)
             assertTrue(store.listControls(agentId).isEmpty())
+        }
+    }
+
+    test("idle enqueues and watchdog retries share one queued wakeup per agent") {
+        val keys = RedisTurnKeys(uniquePrefix())
+        val now = AtomicLong(1_000_000L)
+        SharedRedisClient.open(RedisConnectionConfig(redisFixture().uri)).use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.sync()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, nowMs = now::get).use { store ->
+                    val agentId = AgentId(78)
+                    val first = TurnControl.Resume("first", targetEpoch = 1L)
+                    val second = TurnControl.Compact("second", targetEpoch = 1L)
+                    val scheduled = TurnControl.Steer(
+                        commandId = "scheduled",
+                        events = listOf(StableUserMessage(listOf(ContentItem.InputText("scheduled")))),
+                    )
+                    store.enqueueControl(agentId, first)
+                    assertTrue(store.enqueueControlIfIdle(agentId, second))
+                    assertTrue(store.enqueueScheduleTriggerIfNotRecorded(agentId, "receipt", scheduled))
+                    store.enqueueControl(agentId, first)
+                    now.addAndGet(10_001L)
+                    val claim = store.claimExpiredWatchdog().single()
+                    repeat(3) { assertTrue(store.wakeWatchdogWorkIfClaimed(claim)) }
+                    assertEquals(1L, commands.xlen(keys.wakeupStreamKey))
+                    assertEquals(listOf(first, second, scheduled), store.listControls(agentId).map { it.control })
+
+                    store.enqueueControl(AgentId(79), first)
+                    assertEquals(2L, commands.xlen(keys.wakeupStreamKey))
+                }
+            }
+        }
+    }
+
+    test("active leases suppress enqueue wakeups but release with pending work queues a fresh wakeup") {
+        val keys = RedisTurnKeys(uniquePrefix())
+        SharedRedisClient.open(RedisConnectionConfig(redisFixture().uri)).use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.sync()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
+                    val agentId = AgentId(78)
+                    val first = TurnControl.Resume("first", targetEpoch = 1L)
+                    val second = TurnControl.Compact("second", targetEpoch = 1L)
+                    store.enqueueControl(agentId, first)
+                    val lease = TurnLeaseId(store.startTurn(agentId, "owner").turnId)
+                    assertNull(commands.get(keys.wakeupQueuedKey(agentId)), "Lease acquisition clears the queued marker")
+
+                    store.enqueueControl(agentId, second)
+                    assertEquals(1L, commands.xlen(keys.wakeupStreamKey))
+                    assertEquals(TurnReleaseResult.PendingWork, store.releaseIfIdle(agentId, lease))
+                    assertNotNull(store.getTurnState(agentId))
+                    assertEquals(1L, commands.xlen(keys.wakeupStreamKey))
+
+                    assertEquals(TurnReleaseResult.ReleasedAndWoken, store.releaseAndWake(agentId, lease))
+                    assertNull(store.getTurnState(agentId))
+                    assertEquals(2L, commands.xlen(keys.wakeupStreamKey))
+                    store.enqueueControl(agentId, second)
+                    assertEquals(2L, commands.xlen(keys.wakeupStreamKey), "The release wakeup also coalesces")
+                    val next = TurnLeaseId(store.startTurn(agentId, "next").turnId)
+                    assertEquals(first, store.claimHead(agentId, next)?.control)
+                    assertTrue(store.ackHead(agentId, next, first.commandId))
+                    assertEquals(second, store.claimHead(agentId, next)?.control)
+                }
+            }
+        }
+    }
+
+    test("clearing allows a fresh wakeup immediately and a crash before clearing recovers after TTL") {
+        val keys = RedisTurnKeys(uniquePrefix())
+        val now = AtomicLong(1_000_000L)
+        val ttlMs = 1_000L
+        SharedRedisClient.open(RedisConnectionConfig(redisFixture().uri)).use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.sync()
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, claimTtlMs = ttlMs, nowMs = now::get).use { store ->
+                    val agentId = AgentId(78)
+                    val first = TurnControl.Resume("first", targetEpoch = 1L)
+                    val second = TurnControl.Compact("second", targetEpoch = 1L)
+                    store.enqueueControl(agentId, first)
+                    assertTrue(commands.pttl(keys.wakeupQueuedKey(agentId)) > 0)
+                    store.clearPendingWakeup(agentId)
+                    store.enqueueControl(agentId, second)
+                    assertEquals(2L, commands.xlen(keys.wakeupStreamKey))
+
+                    // No consumer clears the new marker; Watchdog can only re-wake after Redis expires it.
+                    now.addAndGet(ttlMs + 1)
+                    assertTrue(store.wakeWatchdogWorkIfClaimed(store.claimExpiredWatchdog().single()))
+                    assertEquals(2L, commands.xlen(keys.wakeupStreamKey))
+                    withTimeout(5_000L) {
+                        while (commands.exists(keys.wakeupQueuedKey(agentId)) != 0L) delay(10L)
+                    }
+                    now.addAndGet(ttlMs + 1)
+                    assertTrue(store.wakeWatchdogWorkIfClaimed(store.claimExpiredWatchdog().single()))
+                    assertEquals(3L, commands.xlen(keys.wakeupStreamKey))
+                    assertEquals(listOf(first, second), store.listControls(agentId).map { it.control })
+                }
+            }
         }
     }
 

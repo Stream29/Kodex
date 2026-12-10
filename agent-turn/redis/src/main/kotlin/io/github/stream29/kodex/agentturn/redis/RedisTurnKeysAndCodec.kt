@@ -22,6 +22,7 @@ internal class RedisTurnKeys(
 
     fun turnKey(agentId: AgentId): String = "${agentPrefix(agentId)}:turn"
     fun controlsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:controls"
+    fun wakeupQueuedKey(agentId: AgentId): String = "${agentPrefix(agentId)}:wakeup_queued"
     fun stoppedInputsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:stopped_inputs"
     fun scheduleReceiptsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:schedule_receipts"
     fun controlsPubSubChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:controls_events"

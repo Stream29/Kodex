@@ -53,13 +53,16 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Atomically validates and appends [control] to [agentId]'s persistent control queue
-     * (idempotent by [TurnControl.commandId]), arms the Watchdog ZSET when idle, publishes
-     * `controls_events`, and emits a wakeup entry. Returns the exact raw JSON string in the queue.
+     * (idempotent by [TurnControl.commandId]), publishes `controls_events`, and arms the Watchdog
+     * and ensures a wakeup is queued when idle. Returns the exact raw JSON string in the queue.
      */
     public suspend fun enqueueControl(
         agentId: AgentId,
         control: TurnControl,
     ): String
+
+    /** Clears the queued wakeup marker before inspecting the lease and queues for a received wakeup. */
+    public suspend fun clearPendingWakeup(agentId: AgentId) {}
 
     /** Admits a pending command or reports a conflicting identity. Check durable results before and after admission. */
     public suspend fun submitControl(agentId: AgentId, control: TurnControl): ControlAdmission {
@@ -110,7 +113,7 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Atomically appends [control] to [agentId]'s control queue ONLY if no active Turn exists
-     * (idempotent by [TurnControl.commandId]), arming Watchdog and emitting a wakeup.
+     * (idempotent by [TurnControl.commandId]), arming Watchdog and ensuring a wakeup is queued.
      * Returns `true` if enqueued (or already present by `commandId`), `false` if a Turn is active.
      */
     public suspend fun enqueueControlIfIdle(
@@ -120,8 +123,8 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Atomically records a non-FIFO schedule trigger receipt [receiptKey] (outside `:controls` so
-     * `consumeSteer` and `revert` never interact with it) and enqueues [control] with wakeup if
-     * [receiptKey] was not already recorded. Returns `true` if newly recorded and enqueued,
+     * `consumeSteer` and `revert` never interact with it) and enqueues [control] if [receiptKey]
+     * was not already recorded, ensuring a wakeup is queued when idle. Returns `true` if newly recorded and enqueued,
      * `false` if [receiptKey] was already recorded.
      */
     public suspend fun enqueueScheduleTriggerIfNotRecorded(

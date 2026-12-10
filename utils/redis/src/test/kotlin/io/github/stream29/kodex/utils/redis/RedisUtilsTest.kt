@@ -2,10 +2,19 @@ package io.github.stream29.kodex.utils.redis
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.lettuce.core.Consumer
+import io.lettuce.core.Limit
+import io.lettuce.core.Range
+import io.lettuce.core.ScriptOutputType
+import io.lettuce.core.XReadArgs.StreamOffset
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -215,6 +224,125 @@ val redisPubSubRecoveryTest by testSuite {
             }
         } finally {
             bus.close()
+        }
+    }
+}
+
+val redisTurnWakeupsTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    // The existing Redis integration harness supplies a disposable server via this environment variable.
+    val uri = System.getenv("KODEX_TEST_REDIS_URI")?.takeIf { it.isNotBlank() } ?: return@testSuite
+
+    test("a reclaimed in-flight wakeup is not dispatched again and prefetch bounds the PEL") {
+        SharedRedisClient.open(RedisConnectionConfig(uri)).use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                val stream = "kodex:turn:test:${UUID.randomUUID()}"
+                RedisTurnWakeups(
+                    sharedClient = client,
+                    streamKey = stream,
+                    blockTimeoutMs = 20L,
+                    minIdleTimeForClaimMs = 50L,
+                    autoclaimIntervalMs = 10L,
+                ).use { wakeups ->
+                    val finish = CompletableDeferred<Unit>()
+                    val entered = CompletableDeferred<Unit>()
+                    val secondEntered = CompletableDeferred<Unit>()
+                    val slowCalls = AtomicInteger()
+                    val group = wakeups.consumerGroup
+                    val messageId = wakeups.publish("slow")
+                    val job = launch {
+                        wakeups.runConsumer(prefetch = 2) { agent ->
+                            if (agent == "slow") {
+                                slowCalls.incrementAndGet()
+                                entered.complete(Unit)
+                            } else {
+                                secondEntered.complete(Unit)
+                            }
+                            finish.await()
+                            true
+                        }
+                    }
+                    try {
+                        withTimeout(5_000L) {
+                            entered.await()
+                            // Observe two actual reclaims while the first invocation is still suspended.
+                            val range = Range.create(messageId, messageId)
+                            while (commands.xpending(stream, group, range, Limit.from(1L)).awaitRedisCancellable()
+                                    .single().redeliveryCount < 3L
+                            ) delay(10L)
+                        }
+                        assertEquals(1, slowCalls.get())
+                        // Append two entries atomically so XREADGROUP sees both with only one free permit.
+                        commands.eval<Long>(
+                            """
+                            redis.call('XADD', KEYS[1], '*', 'agent_id', 'next')
+                            redis.call('XADD', KEYS[1], '*', 'agent_id', 'later')
+                            return 1
+                            """.trimIndent(),
+                            ScriptOutputType.INTEGER,
+                            arrayOf(stream),
+                        ).awaitRedisCancellable()
+                        withTimeout(5_000L) { secondEntered.await() }
+                        assertEquals(2L, commands.xpending(stream, group).awaitRedisCancellable().count)
+
+                        wakeups.close()
+                        finish.complete(Unit)
+                        withTimeout(5_000L) { job.join() }
+                        assertEquals(0L, commands.xpending(stream, group).awaitRedisCancellable().count)
+                        assertTrue(commands.xinfoConsumers(stream, group).awaitRedisCancellable().isEmpty())
+                    } finally {
+                        job.cancelAndJoin()
+                        commands.del(stream).awaitRedisCancellable()
+                    }
+                }
+            }
+        }
+    }
+
+    test("the stale sweep deletes only inactive consumers with no pending entries") {
+        SharedRedisClient.open(RedisConnectionConfig(uri)).use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                val stream = "kodex:turn:test:${UUID.randomUUID()}"
+                RedisTurnWakeups(
+                    sharedClient = client,
+                    streamKey = stream,
+                    blockTimeoutMs = 20L,
+                    minIdleTimeForClaimMs = 60_000L,
+                    staleConsumerIdleMs = 1_000L,
+                    staleConsumerSweepIntervalMs = 20L,
+                ).use { wakeups ->
+                    val group = wakeups.consumerGroup
+                    val pending = Consumer.from(group, "pending")
+                    wakeups.ensureGroup()
+                    wakeups.publish("unacked")
+                    commands.xreadgroup(pending, StreamOffset.lastConsumed(stream)).awaitRedisCancellable()
+                    commands.xgroupCreateconsumer(stream, Consumer.from(group, "zombie")).awaitRedisCancellable()
+                    delay(1_050L)
+                    commands.xgroupCreateconsumer(stream, Consumer.from(group, "recent")).awaitRedisCancellable()
+
+                    suspend fun consumerNames(): Set<String> =
+                        commands.xinfoConsumers(stream, group).awaitRedisCancellable().map { info ->
+                            val fields = info as List<*>
+                            fields[fields.indexOf("name") + 1] as String
+                        }.toSet()
+
+                    val job = launch { wakeups.runConsumer { error("should not reclaim the parked message") } }
+                    try {
+                        withTimeout(5_000L) {
+                            while ("zombie" in consumerNames()) delay(10L)
+                        }
+                        val survivors = consumerNames()
+                        assertTrue("pending" in survivors)
+                        assertTrue("recent" in survivors)
+                        assertEquals(mapOf("pending" to 1L), commands.xpending(stream, group)
+                            .awaitRedisCancellable().consumerMessageCount)
+                    } finally {
+                        job.cancelAndJoin()
+                        commands.del(stream).awaitRedisCancellable()
+                    }
+                }
+            }
         }
     }
 }

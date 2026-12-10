@@ -246,6 +246,7 @@ public class RedisPubSubBus internal constructor(
         if (current != null && current.generation != failedGeneration) {
             return
         }
+        generationCounter.incrementAndGet() // Fence callbacks before closing the retired handle.
         activeConnection = null
         current?.handle?.let { old -> runCatching { old.closeAsync() } }
         if (subscribersByChannel.isEmpty()) return
@@ -270,10 +271,13 @@ public class RedisPubSubBus internal constructor(
             runCatching { handle.closeAsync() }
             throw IllegalStateException("RedisPubSubBus is closed.")
         }
+        // The new generation can receive messages while its subscriptions are being installed.
+        fun acceptsCallbacks(): Boolean = !closed.get() && handle.isOpen && generationCounter.get() == generation
+
         // Netty callbacks ONLY emit non-blocking signals; never block or suspend on event-loop threads.
         handle.setCallbacks(
             onMessage = { channel, message ->
-                val listeners = subscribersByChannel[channel]
+                val listeners = if (acceptsCallbacks()) subscribersByChannel[channel] else null
                 if (listeners != null) {
                     val event = RedisPubSubEvent.Message(message)
                     for (listener in listeners) {
@@ -282,7 +286,7 @@ public class RedisPubSubBus internal constructor(
                 }
             },
             onReconnected = {
-                if (!closed.get()) {
+                if (acceptsCallbacks()) {
                     reconnectSignals.trySend(generation)
                 }
             },

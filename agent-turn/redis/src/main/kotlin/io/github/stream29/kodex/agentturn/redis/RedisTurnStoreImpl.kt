@@ -71,7 +71,7 @@ internal class RedisTurnStoreImpl(
         val stateJson = encodeTurnLeaseState(TurnLeaseState(turnId = turnId, cancelling = false))
         val result = evalValue(
             LUA_START_TURN,
-            arrayOf(keys.turnKey(agentId), keys.watchdogZSetKey(), keys.watchdogClaimsKey()),
+            arrayOf(keys.turnKey(agentId), keys.watchdogZSetKey(), keys.watchdogClaimsKey(), keys.wakeupQueuedKey(agentId)),
             arrayOf(
                 keys.watchdogMember(agentId),
                 turnId,
@@ -189,6 +189,7 @@ internal class RedisTurnStoreImpl(
                 keys.watchdogZSetKey(),
                 keys.wakeupStreamKey,
                 keys.stoppedInputsKey(agentId),
+                keys.wakeupQueuedKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -197,9 +198,14 @@ internal class RedisTurnStoreImpl(
                 rearmDeadlineMs.toString(),
                 keys.controlsPubSubChannel(agentId),
                 RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(),
+                claimTtlMs.toString(),
             ),
         )
         return result ?: raw
+    }
+
+    override suspend fun clearPendingWakeup(agentId: AgentId) {
+        getSharedConnection().async().del(keys.wakeupQueuedKey(agentId)).awaitRedisCancellable()
     }
 
     override suspend fun enqueueControlIfIdle(agentId: AgentId, control: TurnControl): Boolean {
@@ -215,6 +221,7 @@ internal class RedisTurnStoreImpl(
                 keys.watchdogZSetKey(),
                 keys.wakeupStreamKey,
                 keys.stoppedInputsKey(agentId),
+                keys.wakeupQueuedKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -223,6 +230,7 @@ internal class RedisTurnStoreImpl(
                 rearmDeadlineMs.toString(),
                 keys.controlsPubSubChannel(agentId),
                 RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(),
+                claimTtlMs.toString(),
             ),
         ) == 1L
     }
@@ -246,6 +254,7 @@ internal class RedisTurnStoreImpl(
                 keys.wakeupStreamKey,
                 keys.scheduleReceiptsKey(agentId),
                 keys.stoppedInputsKey(agentId),
+                keys.wakeupQueuedKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -255,6 +264,7 @@ internal class RedisTurnStoreImpl(
                 keys.controlsPubSubChannel(agentId),
                 RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(),
                 receiptKey,
+                claimTtlMs.toString(),
             ),
         ) == 1L
     }
@@ -322,6 +332,7 @@ internal class RedisTurnStoreImpl(
                 keys.watchdogZSetKey(),
                 keys.wakeupStreamKey,
                 keys.stoppedInputsKey(agentId),
+                keys.wakeupQueuedKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -331,6 +342,7 @@ internal class RedisTurnStoreImpl(
                 mode,
                 deadlineMs.toString(),
                 RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(),
+                claimTtlMs.toString(),
             ),
         )
         return decodeFinishTurnResult(result, agentId, turnId)
@@ -488,6 +500,7 @@ internal class RedisTurnStoreImpl(
                 keys.wakeupStreamKey,
                 keys.stoppedInputsKey(agentId),
                 keys.watchdogClaimsKey(),
+                keys.wakeupQueuedKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -497,6 +510,7 @@ internal class RedisTurnStoreImpl(
                 keys.controlsPubSubChannel(agentId),
                 RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(),
                 entry.redisClaimIdentity(),
+                claimTtlMs.toString(),
             ),
         ) == 1L
     }
@@ -521,6 +535,7 @@ internal class RedisTurnStoreImpl(
                 keys.watchdogZSetKey(),
                 keys.stoppedInputsKey(agentId),
                 keys.watchdogClaimsKey(),
+                keys.wakeupQueuedKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
@@ -543,6 +558,7 @@ internal class RedisTurnStoreImpl(
                 keys.scheduleReceiptsKey(agentId),
                 keys.stoppedInputsKey(agentId),
                 keys.watchdogClaimsKey(),
+                keys.wakeupQueuedKey(agentId),
             ),
             arrayOf(
                 keys.watchdogMember(agentId),
