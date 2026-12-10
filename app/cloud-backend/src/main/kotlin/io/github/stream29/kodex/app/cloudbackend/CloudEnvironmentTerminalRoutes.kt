@@ -23,14 +23,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonElement
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
 
 private val terminalRoutesLogger = KotlinLogging.logger {}
 
-@OptIn(ExperimentalUuidApi::class)
 internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
     hub: EnvironmentConnectionHub,
     terminalStore: EnvironmentTerminalStore,
@@ -58,10 +56,12 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
             is RemoteExecutionResult.Failure -> throw mapShellFailure(result.state)
             is RemoteExecutionResult.Success -> result.value
         }
-        val initialBytes = out.output.encodeToByteArray()
-        val totalBytes = maxOf(out.totalBytes, initialBytes.size.toULong())
-        val isRunning = out.running && out.sessionId != null
+        val initialBytes = out.initialTerminalSourceBytes()
+        val totalBytes = out.totalBytes
+        val isRunning = out.running
         val generation = ownerSession?.generation ?: descriptor.connectionGeneration ?: hub.activeGeneration(descriptor.environmentId) ?: ConnectionGeneration(1L)
+        val sessionId = if (isRunning) out.sessionId ?: rejectBusiness(UNAVAILABLE) else 0
+        val nonce = if (isRunning) out.registrationNonce?.takeIf { it.isNotEmpty() } ?: rejectBusiness(UNAVAILABLE) else ""
         if (isRunning && ownerSession == null) rejectBusiness(UNAVAILABLE)
         val summary = terminalStore.register(
             EnvironmentTerminalRegistration(
@@ -69,8 +69,8 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
                 environmentName = hub.resolveEnvironmentName(descriptor.environmentId),
                 generation = generation,
                 agentId = identity.host?.agentId,
-                sessionId = if (isRunning) out.sessionId!! else 0,
-                registrationNonce = if (isRunning) out.registrationNonce ?: Uuid.random().toString() else "",
+                sessionId = sessionId,
+                registrationNonce = nonce,
                 name = body.name?.takeIf { it.isNotBlank() } ?: body.command,
                 command = body.command,
                 cwd = body.cwd,
@@ -80,8 +80,11 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
                 ttlSeconds = if (isRunning) body.ttlSeconds else null,
             ),
         )
-        val finalSummary = if (isRunning) summary else terminalStore.markExitedByRef(summary.ref, out.exitCode ?: 0) ?: summary
-        out.toTerminalResult(finalSummary, totalBytes, initialBytes.size)
+        val finalSummary = if (isRunning) summary else (
+            out.exitCode?.let { terminalStore.markExitedByRef(summary.ref, it) }
+                ?: terminalStore.markDisconnectedByRef(summary.ref)
+            ) ?: rejectBusiness(SHELL_NOT_REGISTERED)
+        out.toTerminalResult(finalSummary)
     }
 
     unary(G.listEnvironmentTerminals) { _, body ->
@@ -121,15 +124,16 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
         if (body.yieldTimeMs < 0L) rejectBusiness(INVALID_REQUEST)
         val summary = terminalStore.get(p.ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
         if (summary.status != EnvironmentTerminalStatus.Running) rejectBusiness(SHELL_STDIN_CLOSED)
-        val envId = EnvironmentId(summary.environmentId)
-        val live = synchronized(hub.stateLock) { hub.liveSessions[envId]?.takeIf { !it.closed } } ?: rejectBusiness(UNAVAILABLE)
+        val binding = terminalStore.runningBinding(p.ref) ?: rejectBusiness(SHELL_STDIN_CLOSED)
+        val envId = binding.environmentId
+        val live = hub.liveOwner(binding) ?: rejectBusiness(UNAVAILABLE)
         val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: identity.host?.agentId, identity.host?.invocationId)
         val result = daemon {
             gateway.writeStdinOnSession(
                 session = live,
                 operation = EnvironmentOperation.WriteStdin(
-                    sessionId = summary.sessionId,
-                    registrationNonce = summary.registrationNonce,
+                    sessionId = binding.sessionId,
+                    registrationNonce = binding.registrationNonce,
                     chars = body.chars,
                     yieldTimeMillis = body.yieldTimeMs.coerceIn(0L, UnifiedExecMaximumYieldTimeMillis),
                     maxOutputTokens = tokenBudget(body.maxOutputTokens),
@@ -147,25 +151,29 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
         } else {
             terminalStore.get(p.ref) ?: summary
         }
-        val nextOffset = maxOf(latest.totalByteCount, out.totalBytes)
-        out.toTerminalResult(latest, nextOffset, out.output.encodeToByteArray().size)
+        out.toTerminalResult(latest)
     }
 
     unary(G.killEnvironmentTerminal) { p, _ ->
         val summary = terminalStore.get(p.ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
         if (summary.status != EnvironmentTerminalStatus.Running) return@unary
-        val envId = EnvironmentId(summary.environmentId)
-        val live = synchronized(hub.stateLock) { hub.liveSessions[envId]?.takeIf { !it.closed } } ?: rejectBusiness(UNAVAILABLE)
+        val binding = terminalStore.runningBinding(p.ref) ?: return@unary
+        val envId = binding.environmentId
+        val live = hub.liveOwner(binding) ?: rejectBusiness(UNAVAILABLE)
         val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: identity.host?.agentId, identity.host?.invocationId)
         val result = daemon {
             gateway.closeShellSessionOnSession(
                 session = live,
-                operation = EnvironmentOperation.CloseShellSession(summary.sessionId, summary.registrationNonce),
+                operation = EnvironmentOperation.CloseShellSession(binding.sessionId, binding.registrationNonce),
             )
         }
         when (result) {
             is RemoteExecutionResult.Failure -> throw mapShellFailure(result.state)
-            is RemoteExecutionResult.Success -> terminalStore.markExitedByRef(p.ref, result.value.exitCode ?: -1)
+            is RemoteExecutionResult.Success -> {
+                val exitCode = result.value.exitCode
+                if (exitCode != null) terminalStore.markExitedByRef(p.ref, exitCode)
+                else terminalStore.markDisconnectedByRef(p.ref)
+            }
         }
         return@unary
     }
@@ -176,20 +184,23 @@ private fun tokenBudget(maxOutputTokens: UInt?): Int =
 
 private fun EnvironmentOperationResult.ShellOutput.toTerminalResult(
     summary: io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary,
-    nextOffset: ULong,
-    renderedSize: Int,
 ): EnvironmentTerminalOutputResult = EnvironmentTerminalOutputResult(
     ref = summary.ref,
     environmentId = summary.environmentId,
     environmentName = summary.environmentName,
     status = summary.status,
-    exitCode = summary.exitCode ?: exitCode,
+    exitCode = summary.exitCode,
     output = output,
-    nextOffset = nextOffset,
-    totalByteCount = nextOffset,
+    nextOffset = maxOf(summary.totalByteCount, totalBytes),
+    totalByteCount = maxOf(summary.totalByteCount, totalBytes),
     originalTokenCount = originalTokenCount?.toUInt(),
-    truncated = originalTokenCount != null && totalBytes > renderedSize.toULong(),
+    truncated = totalBytes != output.encodeToByteArray().size.toULong(),
 )
+
+private fun EnvironmentConnectionHub.liveOwner(binding: SessionLookupKey): LiveAgentSession? =
+    synchronized(stateLock) {
+        liveSessions[binding.environmentId]?.takeIf { !it.closed && it.generation == binding.generation }
+    }
 
 private fun resolveEnvironmentDescriptor(
     hub: EnvironmentConnectionHub,
@@ -236,24 +247,27 @@ internal fun startEnvironmentTerminalLeaseReaper(
     hub: EnvironmentConnectionHub,
     terminalStore: EnvironmentTerminalStore,
     clock: Clock = Clock.System,
+    emitTerminalEvent: (suspend (String, JsonElement) -> Unit)? = null,
 ) = scope.launch(CoroutineName("cloud-env-terminal-lease-reaper")) {
     while (isActive) {
         delay(1.seconds)
         try {
+            if (emitTerminalEvent != null) terminalStore.deliverPendingTerminalEvents(emitTerminalEvent)
             for (summary in terminalStore.dueExpiredLeases(clock.now())) {
-                val envId = EnvironmentId(summary.environmentId)
-                val live = synchronized(hub.stateLock) { hub.liveSessions[envId]?.takeIf { !it.closed } }
-                var exitCode = -1
-                if (live != null && summary.sessionId > 0 && summary.registrationNonce.isNotEmpty()) {
-                    val res = runCatching {
-                        RemoteEnvironmentExecutionGateway(hub, envId).closeShellSessionOnSession(
-                            live,
-                            EnvironmentOperation.CloseShellSession(summary.sessionId, summary.registrationNonce),
-                        )
-                    }.getOrNull()
-                    if (res is RemoteExecutionResult.Success && res.value.exitCode != null) exitCode = res.value.exitCode!!
+                val binding = terminalStore.runningBinding(summary.ref)
+                val live = binding?.let { hub.liveOwner(it) }
+                if (binding == null || live == null) {
+                    terminalStore.markDisconnectedByRef(summary.ref)
+                    continue
                 }
-                terminalStore.markExitedByRef(summary.ref, exitCode)
+                val result = RemoteEnvironmentExecutionGateway(hub, binding.environmentId).closeShellSessionOnSession(
+                    live,
+                    EnvironmentOperation.CloseShellSession(binding.sessionId, binding.registrationNonce),
+                )
+                if (result !is RemoteExecutionResult.Success) continue
+                val exitCode = result.value.exitCode
+                if (exitCode != null) terminalStore.markExitedByRef(summary.ref, exitCode)
+                else terminalStore.markDisconnectedByRef(summary.ref)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

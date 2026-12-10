@@ -22,14 +22,14 @@ private val AlwaysAvailableStateFlow: StateFlow<String?> = MutableStateFlow<Stri
  */
 public interface UnifiedExecClient : AutoCloseable {
     /**
-     * Managed terminal sessions keyed by their internal numeric session identifier,
+     * Managed terminal sessions keyed by their opaque terminal reference,
      * including running sessions and completed sessions within their retention window.
      *
      * This is a read-only view of the registry that owns session membership,
      * not a count of processes still running; inspect whether each
      * [UnifiedExecProcessSession.exitCode] is non-null to distinguish completed sessions.
      */
-    public val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>>
+    public val activeSessions: StateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>>
 
     /**
      * `true` when this client has an in-flight process start or at least one alive managed
@@ -64,15 +64,8 @@ public interface UnifiedExecClient : AutoCloseable {
  * during its post-exit retention window.
  */
 public interface UnifiedExecProcessSession : AutoCloseable {
-    /** Internal positive identifier; historical waits may also refer to it. */
-    public val sessionId: Int
-
-    /** Public handle, if this process was registered under the opaque terminal contract. */
-    public val terminalId: EnvironmentTerminalRef?
-        get() = null
-
-    /** Identifies this registration when the public numeric ID is reused. Not a process ID. */
-    public val registrationNonce: String
+    /** The sole public identity of this terminal. */
+    public val terminalId: EnvironmentTerminalRef
 
     /** Resolved working directory in which this session was started. */
     public val cwd: Path

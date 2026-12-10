@@ -1,7 +1,6 @@
 @file:OptIn(
     ExperimentalCoroutinesApi::class,
     kotlin.time.ExperimentalTime::class,
-    kotlin.uuid.ExperimentalUuidApi::class,
     kotlin.concurrent.atomics.ExperimentalAtomicApi::class,
 )
 
@@ -45,6 +44,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.typedTool
@@ -109,7 +109,6 @@ import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
-import kotlin.uuid.Uuid
 
 private const val CloseShellSessionTimeoutMillis: Long = 1_000L
 
@@ -471,11 +470,10 @@ internal class RemoteUnifiedExecClient(
 ) : UnifiedExecClient {
     private val clientScope: CoroutineScope = parentScope.supervisorChildScope()
     private val inFlightStarts: AtomicInt = AtomicInt(0)
-    private val mutableSessions: MutableStateFlow<Map<Int, RemoteUnifiedExecProcessSession>> =
+    private val mutableSessions: MutableStateFlow<Map<EnvironmentTerminalRef, RemoteUnifiedExecProcessSession>> =
         MutableStateFlow(emptyMap())
-    private val lastSessionId = AtomicInt(0)
 
-    override val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>> =
+    override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>> =
         mutableSessions.asStateFlow()
 
     override val hasActiveResidencyClaim: Boolean
@@ -525,13 +523,13 @@ internal class RemoteUnifiedExecClient(
                         }
                         (byteCount + 3L) / 4L
                     }
-                    if (shellOutput.running && shellOutput.sessionId != null) {
-                        val remoteSessionId = shellOutput.sessionId!!
-                        val sessionId = allocateSessionId()
-                        val nonce = shellOutput.registrationNonce ?: Uuid.random().toString()
-                        val live = requireNotNull(ownerSession) {
-                            "Missing LiveAgentSession for running remote terminal $sessionId"
-                        }
+                    if (shellOutput.running) {
+                        val remoteSessionId = shellOutput.sessionId
+                            ?: throw UnifiedExecToolException("The daemon did not register the running terminal.")
+                        val nonce = shellOutput.registrationNonce?.takeIf { it.isNotEmpty() }
+                            ?: throw UnifiedExecToolException("The daemon did not return a terminal registration nonce.")
+                        val live = ownerSession
+                            ?: throw UnifiedExecToolException("The running terminal has no owning connection.")
                         val store = terminalStoreProvider()
                         val registeredSummary = store?.register(
                             EnvironmentTerminalRegistration(
@@ -540,13 +538,12 @@ internal class RemoteUnifiedExecClient(
                                 generation = live.generation,
                                 agentId = gateway.agentId,
                                 sessionId = remoteSessionId,
-                                agentSessionId = sessionId,
                                 registrationNonce = nonce,
                                 name = arguments.name,
                                 command = arguments.command,
                                 cwd = effectiveWorkdir,
                                 shell = arguments.shell?.path?.toString(),
-                                initialBytes = shellOutput.output.encodeToByteArray(),
+                                initialBytes = shellOutput.initialTerminalSourceBytes(),
                                 initialTotalByteCount = shellOutput.totalBytes,
                             ),
                         )
@@ -555,32 +552,37 @@ internal class RemoteUnifiedExecClient(
                             environmentId = environmentId,
                             hub = gateway.hub,
                             ownerSession = live,
-                            sessionId = sessionId,
-                            remoteSessionId = remoteSessionId,
+                            sessionId = remoteSessionId,
                             registrationNonce = nonce,
                             cwd = Path(effectiveWorkdir),
                             arguments = arguments,
                             gateway = gateway,
                             terminalStore = store,
-                            terminalRef = registeredSummary?.ref,
+                            terminalId = registeredSummary?.ref ?: EnvironmentTerminalRef.random(),
                             onEvict = ::evictIfSame,
                         )
+                        mutableSessions.update { current -> current + (remoteSession.terminalId to remoteSession) }
                         val registeredLive = synchronized(gateway.hub.stateLock) {
                             if (!live.closed && gateway.hub.liveSessions[environmentId] === live) {
-                                live.terminals[remoteSessionId] = remoteSession
+                                if (registeredSummary == null || registeredSummary.status == EnvironmentTerminalStatus.Running) {
+                                    live.terminals[remoteSessionId] = remoteSession
+                                }
                                 true
                             } else {
                                 false
                             }
                         }
-                        mutableSessions.update { current -> current + (sessionId to remoteSession) }
-                        if (!registeredLive) {
+                        val earlyExit = registeredSummary?.exitCode
+                        if (earlyExit != null) {
+                            remoteSession.onRemoteExited(earlyExit)
+                        } else if (!registeredLive || registeredSummary?.status == EnvironmentTerminalStatus.Disconnected) {
                             remoteSession.onConnectionLost(DisconnectReason.SocketClosed)
+                            store?.markDisconnectedByRef(remoteSession.terminalId)
                         }
                         UnifiedExecOutput(
                             chunkId = nextRemoteChunkId(),
                             wallTimeSeconds = wallSeconds,
-                            exitCode = null,
+                            exitCode = earlyExit,
                             originalTokenCount = approxTokens,
                             output = shellOutput.output,
                             terminalId = remoteSession.terminalId,
@@ -589,7 +591,7 @@ internal class RemoteUnifiedExecClient(
                         UnifiedExecOutput(
                             chunkId = nextRemoteChunkId(),
                             wallTimeSeconds = wallSeconds,
-                            exitCode = shellOutput.exitCode ?: 0,
+                            exitCode = shellOutput.exitCode,
                             originalTokenCount = approxTokens,
                             output = shellOutput.output,
                         )
@@ -601,14 +603,6 @@ internal class RemoteUnifiedExecClient(
         }
     }
 
-    private fun allocateSessionId(): Int {
-        while (true) {
-            val before = lastSessionId.load()
-            check(before < Int.MAX_VALUE) { "Managed terminal IDs exhausted." }
-            if (lastSessionId.compareAndSet(before, before + 1)) return before + 1
-        }
-    }
-
     /** Retire handles immediately and close only on their original connection, never the new daemon. */
     fun retireEnvironment(environmentId: EnvironmentId) {
         mutableSessions.value.values.forEach { it.retireIfBoundTo(environmentId) }
@@ -616,7 +610,7 @@ internal class RemoteUnifiedExecClient(
 
     private fun evictIfSame(session: RemoteUnifiedExecProcessSession) {
         mutableSessions.update { current ->
-            if (current[session.sessionId] === session) current - session.sessionId else current
+            if (current[session.terminalId] === session) current - session.terminalId else current
         }
     }
 
@@ -647,19 +641,15 @@ internal class RemoteUnifiedExecProcessSession(
     private val hub: EnvironmentConnectionHub,
     private val ownerSession: LiveAgentSession,
     override val sessionId: Int,
-    private val remoteSessionId: Int,
     override val registrationNonce: String,
     override val cwd: Path,
     override val arguments: ExecCommandArguments,
     private val gateway: RemoteEnvironmentExecutionGateway,
     private val terminalStore: EnvironmentTerminalStore? = null,
-    private val terminalRef: EnvironmentTerminalRef? = null,
+    override val terminalId: EnvironmentTerminalRef,
     private val onEvict: (RemoteUnifiedExecProcessSession) -> Unit,
 ) : UnifiedExecProcessSession, RemoteTerminalHandle {
-    override val terminalId: EnvironmentTerminalRef = terminalRef ?: EnvironmentTerminalRef(
-        Base64.UrlSafe.encode(Uuid.random().toByteArray()).trimEnd('='),
-    )
-
+    private val terminalStateLock = Any()
     private val mutableExitCode: MutableStateFlow<Int?> = MutableStateFlow(null)
     override val exitCode: StateFlow<Int?> = mutableExitCode.asStateFlow()
 
@@ -670,19 +660,24 @@ internal class RemoteUnifiedExecProcessSession(
     private var retentionJob: Job? = null
 
     override fun onRemoteExited(exitCode: Int) {
-        if (mutableExitCode.compareAndSet(null, exitCode)) {
+        val changed = synchronized(terminalStateLock) {
+            mutableUnavailable.value == null && mutableExitCode.compareAndSet(null, exitCode)
+        }
+        if (changed) {
             unregisterFromOwnerSession()
             scheduleRetentionEviction()
         }
     }
 
     override fun onConnectionLost(reason: DisconnectReason) {
-        if (mutableExitCode.value != null) return
-        markUnavailable("Remote environment '${environmentId.value}' disconnected ($reason); terminal $sessionId is unavailable.")
+        markUnavailable("Remote environment '${environmentId.value}' disconnected ($reason); terminal ${terminalId.value} is unavailable.")
     }
 
     private fun markUnavailable(reasonText: String) {
-        if (mutableUnavailable.compareAndSet(null, reasonText)) {
+        val changed = synchronized(terminalStateLock) {
+            mutableExitCode.value == null && mutableUnavailable.compareAndSet(null, reasonText)
+        }
+        if (changed) {
             unregisterFromOwnerSession()
             scheduleRetentionEviction()
         }
@@ -691,14 +686,14 @@ internal class RemoteUnifiedExecProcessSession(
     fun retireIfBoundTo(previousEnvironment: EnvironmentId) {
         if (environmentId != previousEnvironment || unavailableReason != null) return
         val closeRemote = isAlive
-        markUnavailable("Agent changed environments; terminal $sessionId on '${environmentId.value}' is unavailable.")
+        markUnavailable("Agent changed environments; terminal ${terminalId.value} on '${environmentId.value}' is unavailable.")
         if (closeRemote) ownerScope.launch { requestRemoteClose() }
     }
 
     private fun unregisterFromOwnerSession() {
         synchronized(hub.stateLock) {
-            if (ownerSession.terminals[remoteSessionId] === this) {
-                ownerSession.terminals.remove(remoteSessionId)
+            if (ownerSession.terminals[sessionId] === this) {
+                ownerSession.terminals.remove(sessionId)
             }
         }
     }
@@ -717,9 +712,8 @@ internal class RemoteUnifiedExecProcessSession(
 
     override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice {
         val store = terminalStore
-        val ref = terminalRef
-        if (store != null && ref != null) {
-            when (val cached = store.readOutput(ref, offset, limit)) {
+        if (store != null) {
+            when (val cached = store.readOutput(terminalId, offset, limit)) {
                 is ReadTerminalResult.Chunk -> return cached.slice
                 is ReadTerminalResult.OffsetOutOfRange -> return StdoutSlice(
                     head = byteArrayOf(),
@@ -734,7 +728,7 @@ internal class RemoteUnifiedExecProcessSession(
             }
         }
         throw UnifiedExecToolException(
-            unavailableReason ?: "Terminal session $sessionId is no longer registered.",
+            unavailableReason ?: "Terminal ${terminalId.value} is no longer registered.",
         )
     }
 
@@ -745,7 +739,7 @@ internal class RemoteUnifiedExecProcessSession(
         val result = gateway.writeStdinOnSession(
             session = ownerSession,
             operation = EnvironmentOperation.WriteStdin(
-                sessionId = remoteSessionId,
+                sessionId = sessionId,
                 registrationNonce = registrationNonce,
                 chars = chars,
                 yieldTimeMillis = 0L,
@@ -756,14 +750,13 @@ internal class RemoteUnifiedExecProcessSession(
             is RemoteExecutionResult.Failure -> throw UnifiedExecToolException(result.agentFacingMessage)
             is RemoteExecutionResult.Success -> {
                 val out = result.value
-                val ref = terminalRef
                 val store = terminalStore
-                if (store != null && ref != null) {
+                if (store != null) {
                     if (closeInput) {
-                        store.markStdinClosed(ref)
+                        store.markStdinClosed(terminalId)
                     }
                     if (!out.running && out.exitCode != null) {
-                        store.markExitedByRef(ref, out.exitCode!!)
+                        store.markExitedByRef(terminalId, out.exitCode!!)
                     }
                 }
                 if (!out.running && out.exitCode != null) {
@@ -789,7 +782,7 @@ internal class RemoteUnifiedExecProcessSession(
                 gateway.closeShellSessionOnSession(
                     session = ownerSession,
                     operation = EnvironmentOperation.CloseShellSession(
-                        sessionId = remoteSessionId,
+                        sessionId = sessionId,
                         registrationNonce = registrationNonce,
                     ),
                 )
@@ -797,7 +790,7 @@ internal class RemoteUnifiedExecProcessSession(
         }
         val exitCode = (closed as? RemoteExecutionResult.Success)?.value?.exitCode
         if (exitCode != null) {
-            terminalRef?.let { ref -> runCatching { terminalStore?.markExitedByRef(ref, exitCode) } }
+            terminalStore?.markExitedByRef(terminalId, exitCode)
         }
         return exitCode
     }

@@ -235,7 +235,7 @@ private class VirtualWaitHarness(
     suspend fun startYieldedSession(
         command: String = "interactive-lock-holder",
         initialStdout: String = "",
-    ): Pair<Int, ControllableProcessSession> {
+    ): Pair<EnvironmentTerminalRef, ControllableProcessSession> {
         val initialYieldMillis = normalizedExecYieldTimeMillis(
             requestedMillis = UnifiedExecMinimumYieldTimeMillis,
             platform = execCommandHostPlatform,
@@ -257,7 +257,7 @@ private class VirtualWaitHarness(
         testScope.advanceTimeBy(initialYieldMillis)
         testScope.runCurrent()
         val initialOutput = execDeferred.await()
-        val sessionId = assertNotNull(initialOutput.sessionId)
+        val sessionId = assertNotNull(initialOutput.terminalId)
         assertNull(initialOutput.exitCode)
         assertFalse(session.isClosed)
         assertTrue(session.scope.isActive)
@@ -409,7 +409,6 @@ val unifiedExecVirtualWaitRegressionTest by testSuite(
                 runCurrent()
                 assertTrue(execDeferred.isCompleted, "exec_command must yield at 600000 ms.")
                 val output = execDeferred.await()
-                assertNull(output.sessionId)
                 val terminalId = assertNotNull(output.terminalId)
                 assertNull(output.exitCode)
                 assertEquals("waiting-for-lock\n", output.output)
@@ -481,7 +480,7 @@ val unifiedExecVirtualWaitRegressionTest by testSuite(
                 advanceTimeBy(1L)
                 runCurrent()
                 assertTrue(execDeferred.isCompleted)
-                assertNotNull(execDeferred.await().sessionId)
+                assertNotNull(execDeferred.await().terminalId)
             }
         }
     }
@@ -519,7 +518,7 @@ val unifiedExecVirtualWaitRegressionTest by testSuite(
                     assertEquals(earlyExitMillis, currentTime - startedAt)
                     val result = execDeferred.await()
                     assertEquals(0, result.exitCode)
-                    assertNull(result.sessionId)
+                    assertNull(result.terminalId)
                     assertEquals("done-at-$earlyExitMillis\n", result.output)
                     assertTrue(session.isClosed)
                     assertTrue(client.activeSessions.value.isEmpty())
@@ -557,7 +556,7 @@ val unifiedExecVirtualWaitRegressionTest by testSuite(
                 runCurrent()
                 assertTrue(execDeferred.isCompleted)
                 val firstResult = execDeferred.await()
-                val sessionId = assertNotNull(firstResult.sessionId)
+                val sessionId = assertNotNull(firstResult.terminalId)
                 assertNull(firstResult.exitCode)
                 assertEquals("chunk-1\nchunk-2\n", firstResult.output)
 
@@ -634,7 +633,7 @@ val unifiedExecRealTimeWaitSmokeTest by testSuite(
                     ),
                 )
                 assertEquals(0, result.exitCode)
-                assertNull(result.sessionId)
+                assertNull(result.terminalId)
                 assertTrue("kodex-ten-minute-fast-exit" in result.output, "Output: ${result.output}")
                 assertTrue(client.activeSessions.value.isEmpty())
             }
@@ -654,7 +653,7 @@ val unifiedExecRealTimeWaitSmokeTest by testSuite(
                     ),
                 )
                 assertEquals(0, result.exitCode)
-                assertNull(result.sessionId)
+                assertNull(result.terminalId)
                 assertTrue("burst-one" in result.output, "Output: ${result.output}")
                 assertTrue("burst-two" in result.output, "Output: ${result.output}")
                 assertTrue(client.activeSessions.value.isEmpty())
@@ -674,7 +673,7 @@ val unifiedExecRealTimeWaitSmokeTest by testSuite(
                         yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
                     ),
                 )
-                val sessionId = assertNotNull(initial.sessionId)
+                val sessionId = assertNotNull(initial.terminalId)
                 assertNull(initial.exitCode)
                 val session = assertNotNull(client.activeSessions.value[sessionId])
                 val cursorAfterInitial = session.readOutput(offset = 0uL).nextOffset
@@ -725,7 +724,7 @@ val unifiedExecRealTimeWaitSmokeTest by testSuite(
                             yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
                         ),
                     )
-                    val holderSessionId = assertNotNull(holderInitial.sessionId)
+                    val holderSessionId = assertNotNull(holderInitial.terminalId)
                     assertNull(holderInitial.exitCode)
                     val holderSession = assertNotNull(client.activeSessions.value[holderSessionId])
                     awaitFileExists(holderReadyFile)
@@ -763,7 +762,7 @@ val unifiedExecRealTimeWaitSmokeTest by testSuite(
 
                     val waiterResult = waiterDeferred.await()
                     assertEquals(0, waiterResult.exitCode)
-                    assertNull(waiterResult.sessionId)
+                    assertNull(waiterResult.terminalId)
                     assertTrue("waiter-acquired" in waiterResult.output, "Waiter output: ${waiterResult.output}")
                     assertTrue(SystemFileSystem.exists(waiterRanFile))
                     assertEquals(setOf(holderSessionId), client.activeSessions.value.keys)
@@ -804,7 +803,7 @@ val unifiedExecRealTimeWaitSmokeTest by testSuite(
                             yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
                         ),
                     )
-                    val holderSessionId = assertNotNull(holderInitial.sessionId)
+                    val holderSessionId = assertNotNull(holderInitial.terminalId)
                     assertNull(holderInitial.exitCode)
                     val holderSession = assertNotNull(client.activeSessions.value[holderSessionId])
                     awaitFileExists(holderReadyFile)

@@ -14,6 +14,7 @@ kotlin {
                 api(libs.kotlinx.coroutines.core)
                 api(libs.kotlinx.serialization.core)
                 implementation(project(":tool-intent-name"))
+                implementation(libs.kotlinx.serialization.json)
             }
         }
     }

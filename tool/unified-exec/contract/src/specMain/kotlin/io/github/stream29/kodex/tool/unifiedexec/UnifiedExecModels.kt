@@ -2,8 +2,10 @@ package io.github.stream29.kodex.tool.unifiedexec
 
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
 import io.github.stream29.kodex.utils.shellclient.Shell
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonIgnoreUnknownKeys
 
 /** Default approximate output-token budget for each returned chunk. */
 public const val UnifiedExecDefaultMaxOutputTokens: Long = 10_000L
@@ -66,7 +68,6 @@ public data class WriteStdinArguments(
  * @property exitCode Nullable while the process is still running; `null` means
  * the command moved to the background under [terminalId].
  * @property terminalId Address of a still-running command, if any.
- * @property sessionId Legacy identifier retained for reading historical tool results.
  * @property chunkId Identifier of this output chunk, not a process/session ID.
  * @property wallTimeSeconds Elapsed time spent in this client call.
  * @property originalTokenCount Approximate token count before truncation for
@@ -75,6 +76,8 @@ public data class WriteStdinArguments(
  * while [originalTokenCount] still describes the pre-truncation text.
  */
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
+@JsonIgnoreUnknownKeys
 public data class UnifiedExecOutput(
     @SerialName("chunk_id")
     public val chunkId: String,
@@ -82,8 +85,6 @@ public data class UnifiedExecOutput(
     public val wallTimeSeconds: Double,
     @SerialName("exit_code")
     public val exitCode: Int? = null,
-    @SerialName("session_id")
-    public val sessionId: Int? = null,
     @SerialName("original_token_count")
     public val originalTokenCount: Long,
     public val output: String,

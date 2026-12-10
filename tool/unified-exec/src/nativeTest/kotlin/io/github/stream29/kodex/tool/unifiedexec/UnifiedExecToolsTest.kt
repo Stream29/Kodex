@@ -377,7 +377,7 @@ val unifiedExecToolsTest by testSuite {
                 ),
             ).requireUnifiedExecOutput()
             assertEquals(0, result.exitCode)
-            assertEquals(null, result.sessionId)
+            assertNull(result.terminalId)
             assertTrue(result.output.contains("kodex-unified-exec"))
             assertTrue(result.originalTokenCount > 0)
         }
@@ -388,7 +388,7 @@ val unifiedExecToolsTest by testSuite {
             )
 
             assertEquals(0, result.exitCode)
-            assertEquals(null, result.sessionId)
+            assertNull(result.terminalId)
             assertTrue(result.output.contains("phase-one"))
             assertTrue(result.output.contains("phase-two"))
             assertTrue(client.activeSessions.value.isEmpty())
@@ -404,8 +404,8 @@ val unifiedExecToolsTest by testSuite {
                 ),
             )
 
-            val sessionId = assertNotNull(initial.sessionId)
-            assertTrue(sessionId > 0)
+            val sessionId = assertNotNull(initial.terminalId)
+            assertTrue(EnvironmentTerminalRef.isValid(sessionId.value))
             assertNull(initial.exitCode)
 
             val session = assertNotNull(client.activeSessions.value[sessionId])
@@ -471,7 +471,7 @@ val unifiedExecToolsTest by testSuite {
                 assertEquals(0, output.exitCode)
                 assertTrue(output.output.contains("kodex-unified-exec"))
             } else {
-                val session = assertNotNull(client.activeSessions.value[assertNotNull(output.sessionId)])
+                val session = assertNotNull(client.activeSessions.value[assertNotNull(output.terminalId)])
                 assertEquals(0, withTimeout(10.seconds) { session.exitCode.first { it != null } })
                 assertTrue(session.readOutput().renderedBytes().decodeToString().contains("kodex-unified-exec"))
             }
@@ -503,7 +503,7 @@ val unifiedExecToolsTest by testSuite {
                 ),
             )
             assertEquals(0, result.exitCode)
-            assertEquals(null, result.sessionId)
+            assertNull(result.terminalId)
             assertTrue(result.output.contains("cwd-written"), "Command output: ${result.output}")
             assertTrue(
                 SystemFileSystem.metadataOrNull(outputPath)?.isRegularFile == true,
@@ -530,7 +530,6 @@ val unifiedExecToolsTest by testSuite {
             ).requireUnifiedExecOutput()
 
             assertNull(output.exitCode)
-            assertNull(output.sessionId)
             val terminalId = assertNotNull(output.terminalId)
             val session = client.activeSessions.value.values.single { it.terminalId == terminalId }
             assertEquals(SystemTemporaryDirectory, session.cwd)
@@ -606,7 +605,7 @@ val unifiedExecSessionControlIoTest by testSuite(
                     yieldTimeMillis = 0,
                 ),
             )
-            val sessionId = assertNotNull(initial.sessionId)
+            val sessionId = assertNotNull(initial.terminalId)
             val session = assertNotNull(client.activeSessions.value[sessionId])
 
             session.close()
@@ -634,7 +633,7 @@ val unifiedExecSessionControlIoTest by testSuite(
                     yieldTimeMillis = 0,
                 ),
             )
-            val sessionId = assertNotNull(initial.sessionId)
+            val sessionId = assertNotNull(initial.terminalId)
             val session = assertNotNull(client.activeSessions.value[sessionId])
 
             session.writeStdin("complete\n", closeInput = true)

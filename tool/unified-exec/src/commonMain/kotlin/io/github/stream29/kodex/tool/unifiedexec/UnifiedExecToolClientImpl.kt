@@ -30,13 +30,10 @@ import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
-import kotlin.io.encoding.Base64
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
 
 @OptIn(ExperimentalAtomicApi::class)
 public actual class UnifiedExecToolClient internal constructor(
@@ -47,10 +44,10 @@ public actual class UnifiedExecToolClient internal constructor(
 ) : UnifiedExecClient {
     private val registryMutex: Mutex = Mutex()
     private val inFlightStarts: AtomicInt = AtomicInt(0)
-    private val mutableSessions: MutableStateFlow<Map<Int, ManagedProcessSession>> =
+    private val mutableSessions: MutableStateFlow<Map<EnvironmentTerminalRef, ManagedProcessSession>> =
         MutableStateFlow(emptyMap())
 
-    public actual override val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>> =
+    public actual override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>> =
         mutableSessions.asStateFlow()
 
     public actual override val hasActiveResidencyClaim: Boolean
@@ -74,17 +71,17 @@ public actual class UnifiedExecToolClient internal constructor(
             try {
                 registryMutex.withLock {
                     discardInactiveSessions()
-                    val sessions = mutableSessions.value
                     if (!session.scope.isActive && !session.exitCode.isCompleted) {
                         throw UnifiedExecToolException("Unified exec tool client is closed.")
                     }
                     ManagedProcessSession(
-                        sessionId = allocateSessionId(sessions),
+                        terminalId = generateSequence(EnvironmentTerminalRef::random)
+                            .first { it !in mutableSessions.value },
                         cwd = shellCommand.workingDirectory,
                         arguments = arguments,
                         session = session,
                     ).also { created ->
-                        mutableSessions.update { current -> current + (created.sessionId to created) }
+                        mutableSessions.update { current -> current + (created.terminalId to created) }
                         created.retentionJob = launchExitWatcher(created)
                     }
                 }
@@ -113,18 +110,14 @@ public actual class UnifiedExecToolClient internal constructor(
         wallTime: Duration,
         maxOutputTokens: Long,
     ): UnifiedExecOutput {
-        val sessionId = if (read.exitCode == null) {
-            managed.sessionId
-        } else {
+        if (read.exitCode != null) {
             removeAndClose(managed)
-            null
         }
         val truncated = read.output.truncateUnifiedExecOutputToTokenBudget(maxOutputTokens)
         return UnifiedExecOutput(
             chunkId = nextChunkId(),
             wallTimeSeconds = wallTime.inWholeNanoseconds / 1_000_000_000.0,
             exitCode = read.exitCode,
-            sessionId = sessionId,
             originalTokenCount = truncated.originalTokenCount,
             output = truncated.text,
             terminalId = managed.terminalId.takeIf { read.exitCode == null },
@@ -151,7 +144,7 @@ public actual class UnifiedExecToolClient internal constructor(
 
     private fun evictIfSame(managed: ManagedProcessSession) {
         mutableSessions.update { current ->
-            if (current[managed.sessionId] === managed) current - managed.sessionId else current
+            if (current[managed.terminalId] === managed) current - managed.terminalId else current
         }
     }
 
@@ -176,13 +169,6 @@ public actual class UnifiedExecToolClient internal constructor(
         }
     }
 
-    private fun allocateSessionId(sessions: Map<Int, ManagedProcessSession>): Int {
-        repeat(Int.MAX_VALUE) {
-            val candidate = Random.nextInt(Int.MAX_VALUE) + 1
-            if (candidate !in sessions) return candidate
-        }
-        throw UnifiedExecToolException("No process session identifiers are available.")
-    }
 }
 
 public actual fun CoroutineScope.UnifiedExecToolClient(
@@ -198,18 +184,12 @@ public actual fun CoroutineScope.UnifiedExecToolClient(
     )
 
 internal class ManagedProcessSession(
-    override val sessionId: Int,
+    override val terminalId: EnvironmentTerminalRef,
     override val cwd: Path,
     /** The original `exec_command` arguments that started this session. */
     override val arguments: ExecCommandArguments,
     internal val session: ProcessSession,
 ) : UnifiedExecProcessSession {
-    @OptIn(ExperimentalUuidApi::class)
-    override val registrationNonce: String = Uuid.random().toString()
-    @OptIn(ExperimentalUuidApi::class)
-    override val terminalId: EnvironmentTerminalRef = EnvironmentTerminalRef(
-        Base64.UrlSafe.encode(Uuid.random().toByteArray()).trimEnd('='),
-    )
     internal var retentionJob: Job? = null
     private val mutableExitCode: MutableStateFlow<Int?> = MutableStateFlow(null)
     override val exitCode: StateFlow<Int?> = mutableExitCode.asStateFlow()
