@@ -9,22 +9,25 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.*
 
 private object TestUnavailableSessionSettingsDataSource : SessionSettingsDataSource {
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Unavailable)
+    override val controlsSnapshot = MutableStateFlow<ControlsSnapshot?>(null)
+    override val turnErrors = emptyFlow<TurnError>()
     override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean = false
-    override suspend fun tryReconfigureExecution(
+    override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult =
-        ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.Unsupported)
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): Nothing? = null
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = false
     override fun close() = Unit
 }
@@ -46,16 +49,13 @@ val unavailableSessionSettingsTest by testSuite {
                 ),
                 requestUserInputMode = RequestUserInputMode.NoQuestion,
             )
-            val request = ReconfigureAgentExecutionRequest(
-                targetCwd = AgentCwd("env-unused", "/unused"),
-                targetProviderConfig = settings.runner.providerConfig,
-            )
+            val intent = ExecutionConfigurationIntent.Patch.WorkingDirectory("/unused")
             repeat(3) {
                 assertSame(state, source.state)
                 assertEquals(SessionSettingsDataState.Unavailable, state.value)
                 for (revision in listOf(-1L, 0L, Long.MAX_VALUE)) {
                     assertFalse(source.tryUpdateSettings(revision, settings))
-                    assertIs<ReconfigureAgentExecutionResult.Rejected>(source.tryReconfigureExecution(revision, request))
+                    assertNull(source.submitExecutionConfiguration(revision, "unused", intent))
                     assertFalse(source.tryRenameSession(revision, "unused"))
                     assertFalse(source.tryRenameSession(revision, ""))
                 }

@@ -32,10 +32,9 @@ public data class McpServerSettingsState(
 }
 
 /**
- * Runtime-only renderer branches: Initializing indicates that the backend is establishing or
- * syncing the client, distinct from Connecting. Blocked
- * shows its authentication label; Healthy shows tool count; Failed shows its bounded reason
- * and offers Reconnect in details. No branch grants permission to overwrite configuration.
+ * Initializing indicates that the backend is establishing or syncing the client, distinct from
+ * Connecting. Failed shows its reason and offers Reconnect and an optional diagnostic in details.
+ * No runtime status grants permission to overwrite configuration.
  */
 public sealed interface McpServerSettingsStatus {
     public data object Disabled : McpServerSettingsStatus
@@ -50,7 +49,11 @@ public sealed interface McpServerSettingsStatus {
             require(toolCount >= 0) { "An MCP Settings tool count must not be negative." }
         }
     }
-    public data class Failed(public val reason: McpClientFailureReason) : McpServerSettingsStatus
+    public data class Failed(
+        public val reason: McpClientFailureReason,
+        /** Optional credential-safe detail from the backend's runtime snapshot. */
+        public val diagnostic: String? = null,
+    ) : McpServerSettingsStatus
     public data object Closed : McpServerSettingsStatus
 }
 

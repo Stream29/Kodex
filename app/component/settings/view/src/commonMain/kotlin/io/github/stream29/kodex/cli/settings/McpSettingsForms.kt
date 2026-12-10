@@ -114,7 +114,8 @@ public actual fun McpDetailsContent(
     frame(server.serverName, onDismiss) {
         if (server.description.isNotBlank()) UiProse("Description: ${server.description}", UiTextRole.Supporting)
         Detail("Transport", server.transport.settingsLabel())
-        Detail("Status", server.status.settingsLabel())
+        val status = server.status
+        Detail("Status", status.settingsLabel())
         Detail("Authentication", server.authentication.settingsLabel())
         manualAuthorization?.takeIf { it.isActive() }?.let {
             UiText("Open this address in your browser:", UiTextRole.Supporting)
@@ -145,9 +146,13 @@ public actual fun McpDetailsContent(
                 McpAuthenticationState.Authorizing -> UiAction("Cancel login", onClick = onCancelLogin)
                 McpAuthenticationState.NotConfigured -> Unit
             }
-            if (server.status is McpServerSettingsStatus.Failed) UiAction("Reconnect", onClick = onReconnect)
+            if (status is McpServerSettingsStatus.Failed) UiAction("Reconnect", onClick = onReconnect)
         }
         if (!loginAvailable) UiText("Provider sign-in is unavailable in this host. Use the Native client.", UiTextRole.Supporting)
+        (status as? McpServerSettingsStatus.Failed)?.diagnostic?.takeIf(String::isNotBlank)?.let { diagnostic ->
+            val text = diagnostic.lineSequence().joinToString("\n") { it.filterNot(Char::isISOControl) }
+            UiText("Failure details: $text", UiTextRole.Error, maximumLines = 3)
+        }
     }
 }
 

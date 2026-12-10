@@ -37,6 +37,8 @@ public actual fun SessionSettingsContent(
                 }
                 val workspaceDisplayText = "$envLabel: ${cwd.path}"
 
+                current.pendingConfigurationLabel?.let { UiText(it, UiTextRole.Supporting) }
+                if (current.reconfigureConfirmed) UiText("Configuration applied.", UiTextRole.Supporting)
                 current.reconfigureError?.let { error ->
                     UiText(error, UiTextRole.Error)
                     UiAction("Dismiss", onClick = viewModel::dismissReconfigureError)
@@ -65,7 +67,6 @@ public actual fun SessionSettingsContent(
                     }
                 }
                 renderer.Section("Provider configuration") {
-                    current.pendingConfigurationLabel?.let { UiText(it, UiTextRole.Supporting) }
                     renderer.ProviderChoice(
                         fieldKey = SessionChoiceField.Provider.name,
                         providers = current.providerOptions,

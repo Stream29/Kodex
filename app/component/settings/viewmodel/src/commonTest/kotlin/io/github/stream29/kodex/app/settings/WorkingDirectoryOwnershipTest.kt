@@ -10,8 +10,11 @@ import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runCurrent
@@ -78,7 +81,7 @@ val workingDirectoryOwnershipTest by testSuite {
                 runCurrent()
                 assertEquals(
                     listOf(7L to "/selected"),
-                    source.reconfigures.map { it.first to it.second.targetCwd.path },
+                    source.reconfigures.map { it.first to assertIs<ExecutionConfigurationIntent.Patch.WorkingDirectory>(it.second).value },
                 )
             } finally {
                 editor.close()
@@ -212,7 +215,9 @@ private class DirectorySettingsSource : SessionSettingsDataSource {
         requestUserInputMode = RequestUserInputMode.AskUser,
     )
     override val state = MutableStateFlow<SessionSettingsDataState>(snapshot())
-    val reconfigures = mutableListOf<Pair<Long, ReconfigureAgentExecutionRequest>>()
+    override val controlsSnapshot = MutableStateFlow<ControlsSnapshot?>(ControlsSnapshot(0, emptyList()))
+    override val turnErrors = emptyFlow<TurnError>()
+    val reconfigures = mutableListOf<Pair<Long, ExecutionConfigurationIntent>>()
     var onWrite: () -> Unit = {}
     var closed = false
 
@@ -226,17 +231,14 @@ private class DirectorySettingsSource : SessionSettingsDataSource {
 
     override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean = false
 
-    override suspend fun tryReconfigureExecution(
+    override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult {
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted {
         onWrite()
-        reconfigures += expectedRevision to request
-        return ReconfigureAgentExecutionResult.Updated(
-            commitIndex = 1,
-            workspace = request.targetCwd,
-            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
-        )
+        reconfigures += expectedRevision to intent
+        return TurnControlAccepted(commandId)
     }
 
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String) = false

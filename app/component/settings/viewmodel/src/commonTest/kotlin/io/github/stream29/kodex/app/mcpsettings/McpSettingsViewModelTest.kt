@@ -606,4 +606,18 @@ val mcpServerSettingsProjectionTest by testSuite {
             assertEquals(McpServerSettingsStatus.Failed(reason), failed.status)
         }
     }
+
+    test("the current connection failure preserves the backend diagnostic") {
+        val reason = McpClientFailureReason.Transport
+        val diagnostic = "Process exited with code 127\nExecutable not found"
+        val failed = McpManagedServerState(
+            "stdio", McpTransportKind.Stdio, true, McpAuthenticationState.NotConfigured,
+            McpClientState.Failed(reason, diagnostic), 0, stdioEnvironmentId = "dev",
+        )
+        assertEquals(McpServerSettingsStatus.Failed(reason, diagnostic), failed.asMcpServerSettingsState().status)
+        assertEquals(
+            McpServerSettingsStatus.Healthy(0),
+            failed.copy(connection = McpClientState.Healthy).asMcpServerSettingsState().status,
+        )
+    }
 }

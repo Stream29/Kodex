@@ -1,7 +1,6 @@
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
-    id("kodex.krpc-utils-patch")
     id("kodex.kmp-frontend")
     id("kodex.kmp-jvm")
     id("kodex.kmp-tests")
@@ -11,6 +10,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":agent-context-settings"))
+            api(project(":agent-turn-contract"))
             api(project(":acp-contract"))
             api(project(":app-component-path-picker-viewmodel"))
             api(project(":app-component-runtime-configuration-viewmodel"))

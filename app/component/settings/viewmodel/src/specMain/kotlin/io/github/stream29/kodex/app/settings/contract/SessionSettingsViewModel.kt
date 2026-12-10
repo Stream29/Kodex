@@ -5,6 +5,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.configurationPendingLabel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
@@ -12,10 +15,9 @@ import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryVi
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -39,7 +41,7 @@ public data class SessionSettingsSnapshot(
     public val unavailableReason: ExecutionUnavailableReason? = null,
     /** Live config options observed from an active ACP bridge, if any; overrides cached client options. */
     public val liveAcpConfigOptions: List<AcpConfigOption> = emptyList(),
-    /** True while an execution-configuration command is still present in the turn-control queue. */
+    /** Display projection from the component's authoritative controls stream, not a source input. */
     public val executionConfigurationQueued: Boolean = false,
 ) {
     init {
@@ -66,9 +68,15 @@ public interface SessionSettingsDataSource : AutoCloseable {
     /** Current availability; observation itself does not initiate an edit. */
     public val state: StateFlow<SessionSettingsDataState>
 
+    /** Queue for this same binding; null before subscription and during a disconnect. */
+    public val controlsSnapshot: StateFlow<ControlsSnapshot?>
+
+    /** Live, non-replayed errors for this same binding. Keep collection alive across reconnects. */
+    public val turnErrors: Flow<TurnError>
+
     /**
      * Updates non-execution session fields (`autoCompactionTokenLimit`, `requestUserInputMode`) at [expectedRevision].
-     * Never used to switch `(environmentId, cwd, runner)`; use [tryReconfigureExecution] for execution changes.
+     * Never used to switch `(environmentId, cwd, runner)`; use [submitExecutionConfiguration] instead.
      *
      * @throws CancellationException if the caller/source/binding expires while waiting or retrying.
      * @throws Exception if the underlying read/CAS/update fails.
@@ -79,38 +87,18 @@ public interface SessionSettingsDataSource : AutoCloseable {
     ): Boolean
 
     /**
-     * Atomically reconfigures `(environmentId, cwd, runner)` at [expectedRevision], backed by
-     * `reconfigureAgentExecution`. Handles provider/model/reasoning/service-tier changes, ACP client
-     * switching, ACP config overrides, `Responses <-> Acp` switching, and workspace changes.
+     * Submit [intent] with the original [commandId] against the exact binding and revision. Return
+     * the HTTP 202 receipt without awaiting execution, or null if the local edit is no longer valid
+     * and was not sent. The adapter supplies the binding's current execution epoch.
      *
      * @throws CancellationException if the caller/source/binding expires while waiting or retrying.
      * @throws Exception if the underlying transport/backend operation fails unexpectedly.
      */
-    public suspend fun tryReconfigureExecution(
+    public suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult
-
-    /** Apply only [optionId] on this bound client. Hosts with a patch port should override this directly. */
-    public suspend fun tryUpdateAcpConfigOption(
-        expectedRevision: Long,
-        optionId: String,
-        value: String,
-    ): ReconfigureAgentExecutionResult {
-        val snapshot = (state.value as? SessionSettingsDataState.Available)?.snapshot
-            ?.takeIf { it.revision == expectedRevision && it.editable }
-        val current = snapshot?.settings?.runner?.providerConfig as? AgentProviderConfig.Acp
-        if (snapshot == null || current == null) {
-            return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch)
-        }
-        return tryReconfigureExecution(
-            expectedRevision,
-            ReconfigureAgentExecutionRequest(
-                targetCwd = snapshot.settings.cwd,
-                targetProviderConfig = current.copy(configOverrides = current.configOverrides + (optionId to value)),
-            ),
-        )
-    }
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted?
 
     /**
      * Attempts the already trimmed, nonblank name at the frozen revision.
@@ -141,7 +129,7 @@ public sealed interface SessionSettingsState {
      * For `Responses`, [modelOptions] reflects the bound provider's catalog plus the current model,
      * deduplicated; for `Acp`, [acpConfigOptions] reflects live or cached ACP client options.
      *
-     * @throws IllegalArgumentException if [modelOptions] repeats or omits the current `Responses` model.
+     * @throws IllegalArgumentException if [modelOptions] repeats or omits a visible current `Responses` model.
      */
     public data class Available(
         public val snapshot: SessionSettingsSnapshot,
@@ -155,6 +143,7 @@ public sealed interface SessionSettingsState {
         public val pendingCwd: AgentCwd? = null,
         public val pendingConfigurationLabel: String? = configurationPendingLabel(snapshot.executionConfigurationQueued, false),
         public val acpClientName: String? = null,
+        public val reconfigureConfirmed: Boolean = false,
     ) : SessionSettingsState {
         public val effectiveCwd: AgentCwd get() = pendingCwd ?: snapshot.settings.cwd
 
@@ -163,7 +152,7 @@ public sealed interface SessionSettingsState {
                 "Session Settings model options must be unique."
             }
             val runner = snapshot.settings.runner.providerConfig
-            if (runner is AgentProviderConfig.Responses) {
+            if (pendingCwd == null && runner is AgentProviderConfig.Responses) {
                 require(runner.model in modelOptions) {
                     "The current Session model must be selectable."
                 }
@@ -225,13 +214,13 @@ public interface SessionSettingsViewModel : AutoCloseable {
     /** Selects a Responses provider for the effective workspace, including from ACP or Unselected. */
     public fun updateProvider(expectedRevision: Long, providerId: String?): Unit
 
-    /** Updates `Responses.model` via `reconfigureAgentExecution`. */
+    /** Queues a patch to `Responses.model`. */
     public fun updateModel(expectedRevision: Long, model: OpenAiModelId): Unit
 
-    /** Updates `Responses.reasoning.effort` via `reconfigureAgentExecution`. */
+    /** Queues a patch to `Responses.reasoning.effort`. */
     public fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort): Unit
 
-    /** Updates `Responses.serviceTier` via `reconfigureAgentExecution`. */
+    /** Queues a patch to `Responses.serviceTier`. */
     public fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier): Unit
 
     /** Updates `autoCompactionTokenLimit` (`null` restores automatic default). */

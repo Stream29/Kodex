@@ -15,9 +15,8 @@ import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectory
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.agentturn.contract.*
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
@@ -76,21 +75,23 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 runCurrent()
 
                 assertEquals(4, source.reconfigures.size)
-                val provSwitch = assertIs<AgentProviderConfig.Responses>(source.reconfigures[0].second.targetProviderConfig)
+                val provSwitch = assertIs<ExecutionRunnerTarget.Responses>(
+                    assertIs<ExecutionConfigurationIntent.Target>(source.reconfigures[0].second).runner,
+                )
                 assertEquals("prov-2", provSwitch.providerId)
                 assertEquals(OpenAiModelId("p2-first"), provSwitch.model)
 
                 assertEquals(
-                    OpenAiModelId("next"),
-                    assertIs<AgentProviderConfig.Responses>(source.reconfigures[1].second.targetProviderConfig).model,
+                    ExecutionConfigurationIntent.Patch.Model(OpenAiModelId("next")),
+                    source.reconfigures[1].second,
                 )
                 assertEquals(
                     ReasoningEffort.Max,
-                    assertIs<AgentProviderConfig.Responses>(source.reconfigures[2].second.targetProviderConfig).reasoningEffort,
+                    assertIs<ExecutionConfigurationIntent.Patch.ReasoningOptions>(source.reconfigures[2].second).value.effort,
                 )
                 assertEquals(
-                    ServiceTier.Flex,
-                    assertIs<AgentProviderConfig.Responses>(source.reconfigures[3].second.targetProviderConfig).serviceTier,
+                    ExecutionConfigurationIntent.Patch.Tier(ServiceTier.Flex),
+                    source.reconfigures[3].second,
                 )
 
                 assertEquals(2, source.settingsWrites.size)
@@ -162,17 +163,15 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 runCurrent()
 
                 assertEquals(3, source.reconfigures.size)
-                val optReq = source.reconfigures[0].second
-                val optRunner = assertIs<AgentProviderConfig.Acp>(optReq.targetProviderConfig)
-                assertEquals("gemini-4-neon", optRunner.configOverrides["model"])
+                assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("model", "gemini-4-neon"), source.reconfigures[0].second)
 
-                val switchClientReq = source.reconfigures[1].second
-                assertEquals(AgentCwd("env-thinkpad", "/repo"), switchClientReq.targetCwd)
-                assertEquals("acp-claude", assertIs<AgentProviderConfig.Acp>(switchClientReq.targetProviderConfig).clientConfigId)
+                val switchClientReq = assertIs<ExecutionConfigurationIntent.Target>(source.reconfigures[1].second)
+                assertEquals(AgentCwd("env-thinkpad", "/repo"), switchClientReq.cwd)
+                assertEquals("acp-claude", assertIs<ExecutionRunnerTarget.Acp>(switchClientReq.runner).clientConfigId)
 
-                val toResponsesReq = source.reconfigures[2].second
-                assertEquals("env-thinkpad", toResponsesReq.targetCwd.environmentId)
-                val responsesRunner = assertIs<AgentProviderConfig.Responses>(toResponsesReq.targetProviderConfig)
+                val toResponsesReq = assertIs<ExecutionConfigurationIntent.Target>(source.reconfigures[2].second)
+                assertEquals("env-thinkpad", toResponsesReq.cwd.environmentId)
+                val responsesRunner = assertIs<ExecutionRunnerTarget.Responses>(toResponsesReq.runner)
                 assertEquals("prov-1", responsesRunner.providerId)
                 assertEquals(OpenAiModelId("gpt-5.6-sol"), responsesRunner.model)
             } finally {
@@ -225,9 +224,19 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 runCurrent()
                 val (revision, request) = source.reconfigures.single()
                 assertEquals(7L, revision)
-                assertEquals(staged.pendingCwd, request.targetCwd)
-                assertEquals(AgentProviderConfig.Acp("other", mapOf("mode" to "default")), request.targetProviderConfig)
+                val target = assertIs<ExecutionConfigurationIntent.Target>(request)
+                assertEquals(staged.pendingCwd, target.cwd)
+                assertEquals(ExecutionRunnerTarget.Acp("other", mapOf("mode" to "default")), target.runner)
+                val queued = assertIs<SessionSettingsState.Available>(vm.state.value)
+                assertEquals(staged.pendingCwd, queued.pendingCwd)
+                assertTrue(queued.snapshot.executionConfigurationQueued)
+                assertFalse(queued.reconfigureConfirmed)
+                source.dequeue()
+                runCurrent()
+                source.applyTarget(target)
+                runCurrent()
                 assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).pendingCwd)
+                assertTrue(assertIs<SessionSettingsState.Available>(vm.state.value).reconfigureConfirmed)
             } finally {
                 vm.close()
             }
@@ -262,18 +271,23 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 assertTrue(source.reconfigures.isEmpty())
                 assertEquals(AgentCwd("env-1", "/external"), assertIs<SessionSettingsState.Available>(vm.state.value).effectiveCwd)
                 vm.chooseWorkspace(8, "env-2", "/staged")
-                source.reconfigureResult = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy)
                 vm.updateProvider(8, "responses")
+                runCurrent()
+                source.dequeue()
+                runCurrent()
+                source.reject()
                 runCurrent()
                 val rejected = assertIs<SessionSettingsState.Available>(vm.state.value)
                 assertEquals(AgentCwd("env-2", "/staged"), rejected.pendingCwd)
                 assertNotNull(rejected.reconfigureError)
-                source.reconfigureResult = null
                 vm.updateProvider(8, "responses")
                 runCurrent()
-                val request = source.reconfigures.last().second
-                assertEquals(rejected.pendingCwd, request.targetCwd)
-                assertEquals(OpenAiModelId("target-model"), assertIs<AgentProviderConfig.Responses>(request.targetProviderConfig).model)
+                val request = assertIs<ExecutionConfigurationIntent.Target>(source.reconfigures.last().second)
+                assertEquals(rejected.pendingCwd, request.cwd)
+                assertEquals(OpenAiModelId("target-model"), assertIs<ExecutionRunnerTarget.Responses>(request.runner).model)
+                source.dequeue()
+                source.applyTarget(request)
+                runCurrent()
                 assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).pendingCwd)
             } finally {
                 vm.close()
@@ -293,9 +307,9 @@ val sessionSettingsComponentViewModelTest by testSuite {
             try {
                 vm.chooseWorkspace(7, "env-2", "/remote")
                 runCurrent()
-                val request = source.reconfigures.single().second
-                assertEquals(AgentCwd("env-2", "/remote"), request.targetCwd)
-                assertEquals(source.settings.runner.providerConfig, request.targetProviderConfig)
+                val request = assertIs<ExecutionConfigurationIntent.Target>(source.reconfigures.single().second)
+                assertEquals(AgentCwd("env-2", "/remote"), request.cwd)
+                assertEquals("prov-1", assertIs<ExecutionRunnerTarget.Responses>(request.runner).providerId)
                 assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).pendingCwd)
             } finally {
                 vm.close()
@@ -306,10 +320,6 @@ val sessionSettingsComponentViewModelTest by testSuite {
     test("reconfigure rejection surfaces user-facing error and can be dismissed") {
         runTest {
             val source = SettingsSource()
-            source.reconfigureResult = ReconfigureAgentExecutionResult.Rejected(
-                reason = ReconfigureAgentExecutionRejection.AgentBusy,
-                message = "Turn is currently running.",
-            )
             val vm = createSessionSettingsViewModel(
                 SessionSettingsDependencies(source, MutableStateFlow(emptyList())),
                 this,
@@ -317,11 +327,90 @@ val sessionSettingsComponentViewModelTest by testSuite {
             try {
                 vm.updateModel(7, OpenAiModelId("next"))
                 runCurrent()
+                source.reject(commandId = "unrelated")
+                runCurrent()
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).reconfigureError)
+                source.reject()
+                runCurrent()
                 val available = assertIs<SessionSettingsState.Available>(vm.state.value)
                 assertEquals("The current turn is still running. Try again after it finishes.", available.reconfigureError)
                 vm.dismissReconfigureError()
                 runCurrent()
                 assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).reconfigureError)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("dequeue without matching progress is unknown, and loss of the target resets tracking") {
+        runTest {
+            val source = SettingsSource()
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(source, MutableStateFlow(emptyList())),
+                this,
+            )
+            try {
+                vm.updateModel(7, OpenAiModelId("next"))
+                runCurrent()
+                assertTrue(assertIs<SessionSettingsState.Available>(vm.state.value).snapshot.executionConfigurationQueued)
+                source.dequeue()
+                runCurrent()
+
+                // A disconnect suspends the dequeue evidence window until there is a fresh queue.
+                source.controlsSnapshot.value = null
+                runCurrent()
+                advanceTimeBy(3_000)
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).reconfigureError)
+                source.controlsSnapshot.value = ControlsSnapshot(0, emptyList())
+                runCurrent()
+                advanceTimeBy(2_001)
+                val unknown = assertIs<SessionSettingsState.Available>(vm.state.value)
+                assertEquals("Configuration outcome unknown. Check the current configuration.", unknown.reconfigureError)
+                assertFalse(unknown.reconfigureConfirmed)
+                assertNull(unknown.pendingConfigurationLabel)
+
+                vm.updateModel(7, OpenAiModelId("another"))
+                runCurrent()
+                source.controlsSnapshot.value = null
+                source.state.value = SessionSettingsDataState.Unavailable
+                runCurrent()
+                assertEquals(SessionSettingsState.Unavailable, vm.state.value)
+                source.reject() // Not replayed onto a newly available target.
+                source.publish()
+                source.controlsSnapshot.value = ControlsSnapshot(0, emptyList())
+                advanceTimeBy(3_000)
+                val reset = assertIs<SessionSettingsState.Available>(vm.state.value)
+                assertNull(reset.pendingConfigurationLabel)
+                assertNull(reset.reconfigureError)
+                assertFalse(reset.reconfigureConfirmed)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("the active ACP options stream confirms a matching patch before persisted settings arrive") {
+        runTest {
+            val source = acpSource()
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(source, MutableStateFlow(emptyList())),
+                this,
+            )
+            try {
+                vm.updateAcpConfigOption(7, "mode", "new-mode")
+                runCurrent()
+                source.dequeue()
+                runCurrent()
+                val previous = assertIs<SessionSettingsDataState.Available>(source.state.value).snapshot
+                source.state.value = SessionSettingsDataState.Available(previous.copy(
+                    liveAcpConfigOptions = listOf(AcpConfigOption("mode", "Mode", currentValue = "new-mode")),
+                ))
+                runCurrent()
+                val confirmed = assertIs<SessionSettingsState.Available>(vm.state.value)
+                assertTrue(confirmed.reconfigureConfirmed)
+                assertNull(confirmed.reconfigureError)
+                assertNull(confirmed.pendingConfigurationLabel)
             } finally {
                 vm.close()
             }
@@ -458,7 +547,7 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 assertNull(vm.directoryPicker.value)
                 assertEquals(1, browsers[1].closes)
                 runCurrent()
-                assertEquals("/chosen", source.reconfigures.single().second.targetCwd.path)
+                assertEquals(ExecutionConfigurationIntent.Patch.WorkingDirectory("/chosen"), source.reconfigures.single().second)
             } finally {
                 vm.close()
             }
@@ -544,7 +633,6 @@ private class SettingsSource(
                 reasoningEffort = ReasoningEffort.Medium,
                 serviceTier = ServiceTier.Default,
             ),
-            turnState = "ts-1",
         ),
         requestUserInputMode = RequestUserInputMode.AskUser,
     ),
@@ -553,12 +641,38 @@ private class SettingsSource(
     private val initial = SessionSettingsSnapshot(7, initialSettings.name.ifBlank { "Original" }, settings, true)
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Available(initial))
     val settingsWrites = mutableListOf<Pair<Long, KodexAgentSettings>>()
-    val reconfigures = mutableListOf<Pair<Long, ReconfigureAgentExecutionRequest>>()
+    override val controlsSnapshot = MutableStateFlow<ControlsSnapshot?>(ControlsSnapshot(0, emptyList()))
+    override val turnErrors = MutableSharedFlow<TurnError>(extraBufferCapacity = 8)
+    val reconfigures = mutableListOf<Pair<Long, ExecutionConfigurationIntent>>()
+    private var lastId: String? = null
     val renames = mutableListOf<Pair<Long, String>>()
     var closes = 0
     var updateResult = true
-    var reconfigureResult: ReconfigureAgentExecutionResult? = null
     var onWrite: suspend () -> Unit = {}
+
+    fun dequeue() {
+        val controls = checkNotNull(controlsSnapshot.value)
+        controlsSnapshot.value = ControlsSnapshot(controls.version + 1, emptyList())
+    }
+
+    fun reject(commandId: String = checkNotNull(lastId)) {
+        check(turnErrors.tryEmit(TurnError(
+            commandId, "reconfigure_execution", "AGENT_BUSY", "The current turn is still running. Try again after it finishes.",
+        )))
+    }
+
+    fun applyTarget(target: ExecutionConfigurationIntent.Target) {
+        val provider = when (val runner = target.runner) {
+            is ExecutionRunnerTarget.Responses ->
+                AgentProviderConfig.Responses(checkNotNull(runner.providerId), runner.model, runner.reasoning.effort, runner.serviceTier)
+            is ExecutionRunnerTarget.Acp -> AgentProviderConfig.Acp(runner.clientConfigId, runner.configOverrides)
+        }
+        val current = assertIs<SessionSettingsDataState.Available>(state.value).snapshot
+        state.value = SessionSettingsDataState.Available(current.copy(
+            revision = current.revision + 1,
+            settings = current.settings.copy(cwd = target.cwd, runner = AgentRunnerSettings.fresh(provider)),
+        ))
+    }
 
     fun publish(revision: Long = 7, editable: Boolean = true, cwd: String = settings.cwd.path) {
         state.value = SessionSettingsDataState.Available(
@@ -572,17 +686,17 @@ private class SettingsSource(
         return updateResult
     }
 
-    override suspend fun tryReconfigureExecution(
+    override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult {
-        reconfigures += expectedRevision to request
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted {
+        reconfigures += expectedRevision to intent
+        lastId = commandId
         onWrite()
-        return reconfigureResult ?: ReconfigureAgentExecutionResult.Updated(
-            commitIndex = 1,
-            workspace = request.targetCwd,
-            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
-        )
+        val controls = checkNotNull(controlsSnapshot.value)
+        controlsSnapshot.value = ControlsSnapshot(controls.version + 1, controls.commands + TurnControl.ReconfigureExecution(commandId, null, intent))
+        return TurnControlAccepted(commandId)
     }
 
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean {

@@ -18,7 +18,7 @@ public actual fun McpManagedServerState.asMcpServerSettingsState(): McpServerSet
                 McpClientState.Initializing -> McpServerSettingsStatus.Initializing
                 null, McpClientState.Connecting -> McpServerSettingsStatus.Connecting
                 McpClientState.Healthy -> McpServerSettingsStatus.Healthy(toolCount)
-                is McpClientState.Failed -> McpServerSettingsStatus.Failed(clientState.reason)
+                is McpClientState.Failed -> McpServerSettingsStatus.Failed(clientState.reason, clientState.diagnostic)
                 McpClientState.Closed -> McpServerSettingsStatus.Closed
                 McpClientState.AuthenticationBlocked -> McpServerSettingsStatus.AuthenticationBlocked(authentication)
             }
