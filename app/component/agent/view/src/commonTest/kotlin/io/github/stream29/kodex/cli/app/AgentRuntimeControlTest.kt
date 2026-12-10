@@ -1,42 +1,56 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.cli.agent.*
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.cli.agent.AgentRuntimeControl.*
+import io.github.stream29.kodex.cli.agent.runtimeControls
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import kotlin.test.*
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+private val matrix = mapOf(
+    AgentStateSnapshot.Empty to emptyList(),
+    AgentStateSnapshot.UserMessage to listOf(Resume, Compact),
+    AgentStateSnapshot.AssistantCommentary to listOf(Resume, Compact),
+    AgentStateSnapshot.AssistantFinal to listOf(Compact),
+    AgentStateSnapshot.ToolCompleted to listOf(Resume, Compact),
+    AgentStateSnapshot.Compacted to listOf(Compact),
+    AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
+        "media-1", arguments = ReadMediaToolArguments(path = "/tmp/example.png"),
+    ))) to listOf(Resume, ClearPending),
+    AgentStateSnapshot.AwaitPending(listOf(PendingAwait(
+        "await-1", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "wait"),
+    ))) to listOf(ClearPending),
+)
 
 val agentRuntimeControlTest by testSuite {
-    test("ACP history editing requires ready sync and an editable idle state") {
-        val runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client"))
-        val idle = AgentStateValue.AssistantMessage
-        assertTrue(canEditHistory(AgentCoreSyncState.Ready, runner, idle, running = false))
-        assertFalse(canEditHistory(AgentCoreSyncState.Ready, runner, idle, running = true))
-        assertFalse(canEditHistory(AgentCoreSyncState.Busy, runner, idle, running = false))
-        assertFalse(canEditHistory(AgentCoreSyncState.Reconnecting, runner, idle, running = false))
-        assertFalse(canEditHistory(AgentCoreSyncState.Ready, runner, AgentStateValue.ExternalWrite, running = false))
+    matrix.forEach { (state, expected) ->
+        test("idle ${state::class.simpleName} projects $expected") {
+            assertEquals(expected, state.runtimeControls(TurnState.NotActive))
+        }
     }
-    test("running including manual compact is stoppable") {
-        assertEquals(AgentRuntimeControl.Stop, AgentStateValue.Compacting.runtimeControl(true))
-        assertEquals(AgentRuntimeControl.Stop, AgentStateValue.UserMessage.runtimeControl(true))
-        assertFalse(AgentStateValue.AssistantMessage.canEditHistory(true))
+    test("every active turn phase overrides every durable phase with Stop") {
+        val phases = listOf(TurnPhase.Running, TurnPhase.RequestLlm(), TurnPhase.ExecuteTool,
+            TurnPhase.Compacting, TurnPhase.Cancelling)
+        for (phase in phases) {
+            val active = TurnState.Active(TurnLeaseId("test-lease"), TurnClock(1), phase)
+            for (state in matrix.keys) assertEquals(listOf(Stop), state.runtimeControls(active))
+        }
     }
-    test("idle pending input can be cleared") {
-        val pending = AgentStateValue.ToolPending(listOf(PendingReadMedia(
-            "media-1", arguments = ReadMediaToolArguments(path = "/tmp/example.png"),
-        )))
-        assertEquals(AgentRuntimeControl.ClearPending, pending.runtimeControl(false))
-        assertTrue(pending.canEditHistory(false))
-        assertFalse(pending.canCompact(false))
-    }
-    test("idle states derive controls without an execution aggregate") {
-        assertEquals(AgentRuntimeControl.Resume, AgentStateValue.AssistantMessage.runtimeControl(false))
-        assertTrue(AgentStateValue.AssistantMessage.canCompact(false))
-        assertFalse(AgentStateValue.ExternalWrite.canEditHistory(false))
-        assertFalse(AgentStateValue.RequestResponse.Started.canEditHistory(false))
+    test("history editing requires ready sync and no active turn") {
+        assertTrue(canEditHistory(AgentCoreSyncState.Ready, TurnState.NotActive))
+        assertFalse(canEditHistory(AgentCoreSyncState.Busy, TurnState.NotActive))
+        assertFalse(canEditHistory(AgentCoreSyncState.Reconnecting, TurnState.NotActive))
+        assertFalse(canEditHistory(AgentCoreSyncState.Ready, TurnState.Active(TurnLeaseId("test-lease"))))
     }
 }

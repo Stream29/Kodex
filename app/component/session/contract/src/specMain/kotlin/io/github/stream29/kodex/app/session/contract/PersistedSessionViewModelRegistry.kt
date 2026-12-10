@@ -7,8 +7,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
  *
  * This is an ownership port rather than a frontend state projection. It keeps
  * repository and concrete ViewModel-store details outside parent ViewModels
- * while centralizing stable-handle reuse and disposal. Tab handles and RPC
- * heartbeat/recovery views have distinct roles; neither is a backend repository.
+ * while centralizing stable-handle reuse and disposal. A local tab borrows its
+ * Agent from a v0.15 subscription binding; no backend keepalive is needed.
  * Management operations retain the original persisted-index RPC meaning.
  *
  * Caller cancellation cancels local waiting, not accepted backend work. Failures

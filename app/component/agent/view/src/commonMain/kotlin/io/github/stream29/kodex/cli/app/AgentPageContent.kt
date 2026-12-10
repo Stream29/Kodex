@@ -1,17 +1,15 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.cli.history.LocalHistoryCwd
-import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.cli.agent.canEditHistory
+import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
-@Suppress("UNUSED_PARAMETER")
 public actual fun canEditHistory(
-    coreSync: AgentCoreSyncState, runner: AgentRunnerSettings, state: AgentStateValue, running: Boolean,
-): Boolean = coreSync == AgentCoreSyncState.Ready && state.canEditHistory(running)
+    coreSync: AgentCoreSyncState, turnState: TurnState,
+): Boolean = coreSync == AgentCoreSyncState.Ready && turnState == TurnState.NotActive
 
 @Composable
 public actual fun AgentPageContent(
@@ -25,7 +23,9 @@ public actual fun AgentPageContent(
         val state = viewModel.state.collectAsState().value
         val coreSync = viewModel.coreSync.collectAsState().value
         val coreReady = coreSync == AgentCoreSyncState.Ready
-        val running = viewModel.running.collectAsState().value
+        val turnState = viewModel.turnState.collectAsState().value
+        val feedback = viewModel.timelineControlFeedback.collectAsState().value?.statusLabel()
+        val actions = state.runtimeControls(turnState)
         val pendingSteer = viewModel.pendingSteer.collectAsState().value
         val pendingRequest = viewModel.requestUserInput.state.collectAsState().value as? RequestUserInputState.Pending
         val settings = viewModel.settings.collectAsState().value
@@ -52,8 +52,7 @@ public actual fun AgentPageContent(
         val inputs = AgentPageMeasureInputs(
             composer = composer,
             pendingSteer = pendingSteer,
-            state = state,
-            running = running,
+            runtimeControls = actions,
             settings = effectiveSettings,
             statusMetrics = metrics,
             pendingToolPanelCount = if (coreReady && pendingRequest != null) 1 else 0,
@@ -61,9 +60,10 @@ public actual fun AgentPageContent(
             environment = environment,
             coreSync = coreSync,
             providerSelectionRequired = pendingWorkspace != null,
+            timelineControlFeedback = feedback,
         )
         renderer.Frame(inputs) { slots ->
-            val editable = canEditHistory(coreSync, settings.runner, state, running)
+            val editable = canEditHistory(coreSync, turnState)
             CompositionLocalProvider(LocalHistoryCwd provides settings.cwd.path) {
                 slots.History(viewModel.history, viewModel.shellSessions, editable)
             }
@@ -71,8 +71,8 @@ public actual fun AgentPageContent(
             if (pendingSteer.isNotEmpty()) slots.PendingSteer()
             AgentHistorySeparatorContent(duration.takeIf { coreReady }, !followsLatest, viewModel.history::requestScrollToLatest, renderer.separator)
             slots.Composer(viewModel.composer, newLineKey, autoFocus = !coreReady || pendingRequest == null)
-            AgentRuntimeStatusContent(
-                viewModel, state, running, effectiveSettings, metrics, renderer.status,
+            renderAgentRuntimeStatus(
+                viewModel, actions, feedback, effectiveSettings, metrics, renderer.status,
                 onBrowseWorkingDirectory, onOpenSettings,
                 environmentId = environmentId,
                 environment = environment,

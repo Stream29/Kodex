@@ -3,13 +3,13 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
-import io.github.stream29.kodex.rpc.models.AgentStateValue
-import kotlinx.io.files.Path
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlin.time.Duration
 
 /** Text shared by the rendered status and its precomputed terminal row count. */
@@ -48,8 +48,8 @@ public interface AgentStatusRenderer {
 @Composable
 public expect fun AgentRuntimeStatusContent(
     viewModel: AgentViewModel,
-    state: AgentStateValue,
-    running: Boolean,
+    state: AgentStateSnapshot,
+    turnState: TurnState,
     settings: KodexAgentSettings,
     metrics: AgentStatusMetrics?,
     renderer: AgentStatusRenderer,
@@ -59,8 +59,6 @@ public expect fun AgentRuntimeStatusContent(
     environment: EnvironmentDescriptor? = viewModel.environment.value,
     coreSync: AgentCoreSyncState? = null,
 ): Unit
-
-public expect fun compactVisible(running: Boolean): Boolean
 
 public interface AgentHistorySeparatorRenderer {
     @Composable

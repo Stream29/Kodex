@@ -15,7 +15,9 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -130,22 +132,17 @@ public interface AgentSettingsViewModel : ExecutionSettingsEditor {
  * Unmounting a page/sidebar/popup does not close them or cancel accepted work.
  * History Index's per-consumer read handles still require their own release.
  *
- * Render the independent [state]/[running] facts without deriving another execution
- * aggregate. Show one pending-steer preview and the exact [requestUserInput] child.
+ * Render [state] from the backend's position query at [head], and [turnState] from
+ * its independent runtime stream. Show one pending-steer preview and the exact [requestUserInput] child.
  * [tokenCount] null omits context usage. History context menus capture the real item,
  * index and generation. Ordinary asynchronous command failures use the Application
  * error reporter. Backend-notified run failures are not reported twice, and
  * cancellation is not an ordinary failure. Session inactivity restores observations,
  * never replays accepted writes or creates.
  *
- * Primary control is Stop whenever running (including manual compaction), otherwise
- * Clear pending for ToolPending and Resume for all other states. Hide Compact while
- * running; when idle it is enabled only for UserMessage, AssistantMessage and
- * ToolCompleted. History editing is unavailable while running or in RequestResponse,
- * ExternalWrite or Compacting. These are visual predicates, not substitutes for
- * backend admission. [requestUserInput] borrows its existing child renderer and
- * disables ordinary Composer editing while host interaction is pending; never clone
- * answers/configuration into this parent.
+ * Runtime activity is exactly `turnState != TurnState.NotActive`. It is not inferred
+ * from the durable phase, queued controls, or stream content. Visual predicates do
+ * not substitute for backend admission.
  */
 public interface AgentViewModel :
     AgentSettingsViewModel,
@@ -158,10 +155,11 @@ public interface AgentViewModel :
     public val requestUserInput: RequestUserInputViewModel
     public val shellSessions: AgentShellSessionRegistry
 
-    /** Independent backend facts; controls derive their own presentation predicates. */
-    public val state: StateFlow<AgentStateValue>
-    public val running: StateFlow<Boolean>
-    public val latestIndex: StateFlow<Int>
+    /** The backend's eight-state projection, not a phase inferred from frontend history or streaming. */
+    public val state: StateFlow<AgentStateSnapshot>
+    public val turnState: StateFlow<TurnState>
+    /** The same atomic head drives history and index invalidation at a RevertClock change. */
+    public val head: StateFlow<TimelineHead>
     public val tokenCount: StateFlow<Long?>
     /** Latest persisted [LlmRequestMeta], preserving context window size for both Responses and ACP. */
     public val llmRequestMeta: StateFlow<LlmRequestMeta?>
@@ -176,6 +174,8 @@ public interface AgentViewModel :
     public val latestResponseTpsSample: StateFlow<ResponseTpsSample?> get() = noResponseTpsSample
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val historyAction: StateFlow<AgentHistoryActionState>
+    /** Borrow the feedback of the binding's [AgentTimelineControls], not another renderer-owned tracker. */
+    public val timelineControlFeedback: StateFlow<AgentTimelineControlFeedback?>
     public val lifecycle: StateFlow<AgentLifecycleState>
     /** Non-ready values retain the last view and draft, but cannot authorize core commands. */
     public val coreSync: StateFlow<AgentCoreSyncState> get() = defaultAgentCoreSyncState()
@@ -272,14 +272,14 @@ public interface AgentViewModel :
     public fun cancel(): Unit
 
     /**
-     * Clears pending input for this Agent, subject to backend admission; reports ordinary failures.
+     * Enqueues ClearPending via [AgentTimelineControls]; 202 does not establish an effect.
      * Closed owners ignore the intent.
      * @throws CancellationException when the captured binding is already closed at admission.
      */
     public fun clearPending(): Unit
 
     /**
-     * Starts waiting for backend-owned compaction; reports ordinary failures, not cancellation.
+     * Enqueues Compact via [AgentTimelineControls]; 202 does not establish an effect.
      * Closed owners ignore the intent.
      * @throws CancellationException when the captured binding is already closed at admission.
      */
@@ -314,12 +314,15 @@ public interface AgentViewModel :
     public suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): AgentId
 
     /**
-     * Removes records at or after [untilExclusive], without requesting confirmation.
+     * Requests removal of records at or after [untilExclusive], without asking for confirmation.
      * The boundary must preserve initialization (index zero), but need not name a history row.
      * Rejects a stale [expectedGeneration], an unavailable Agent, or an out-of-range boundary.
      *
-     * Returns on success and throws on failure. An accepted operation belongs to this Agent's
-     * lifetime, so cancelling the caller stops waiting without cancelling the owned revert.
+     * Returns only after [AgentTimelineControls] observes the new RevertClock, not on HTTP 202.
+     * Revert and edit can refill the captured draft only after this returns. History and the
+     * index discard the old generation from [head], not in response to command admission.
+     * A matching TurnError or an unknown outcome throws; neither should change the draft.
+     * Cancelling the caller stops its wait, not the Agent-owned reconciliation or backend revert.
      *
      * @throws CancellationException when this owner/binding is closed or the caller stops waiting.
      * @throws CacheNonceMismatch when [expectedGeneration] no longer matches the stored history.

@@ -10,8 +10,9 @@ import kotlin.time.Instant
  * Frontend contract for one persisted root Session surface.
  *
  * The factory returns after the first root Agent is available. This tab handle
- * stays stable across read-binding recovery, but its borrowed [rootAgent] does
- * not. It owns local read projections, not the remote repository/resource graph.
+ * stays stable across subscription recovery. Its borrowed [rootAgent] may change
+ * if the local binding is replaced. The binding owns [AgentSessionSubscriptions],
+ * not the renderer or a resident backend Session.
  * Settings/model inputs come through the original typed creation/registry seam.
  *
  * The renderer reads each exact Agent child directly and must not independently

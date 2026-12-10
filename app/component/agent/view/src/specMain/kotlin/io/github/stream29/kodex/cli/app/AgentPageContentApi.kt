@@ -3,24 +3,23 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
+import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 
 /** History editing uses the same sync and runtime checks for every runner. */
 public expect fun canEditHistory(
-    coreSync: AgentCoreSyncState, runner: AgentRunnerSettings, state: AgentStateValue, running: Boolean,
+    coreSync: AgentCoreSyncState, turnState: TurnState,
 ): Boolean
 
 /** Frozen inputs for this frame's measurement, not a retained execution or editable state owner. */
 public data class AgentPageMeasureInputs(
     public val composer: ComposerState,
     public val pendingSteer: List<AgentCommit.Steerable>,
-    public val state: AgentStateValue,
-    public val running: Boolean,
+    public val runtimeControls: List<AgentRuntimeControl>,
     public val settings: KodexAgentSettings,
     public val statusMetrics: AgentStatusMetrics?,
     /** Number of pending panels mounted by this shared frame, used only for height allocation. */
@@ -29,6 +28,7 @@ public data class AgentPageMeasureInputs(
     public val environment: EnvironmentDescriptor? = null,
     public val coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
     public val providerSelectionRequired: Boolean = false,
+    public val timelineControlFeedback: String? = null,
 ) {
     init {
         require(pendingToolPanelCount >= 0)
