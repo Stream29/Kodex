@@ -16,7 +16,7 @@ private val StaticToolSpecs: List<ToolSpec> = listOf(
 )
 
 /**
- * Returns the static 5 direct tool definitions visible in every Responses API request:
- * `exec_command`, `apply_patch`, `read_media`, `update_plan`, and `await_event`.
+ * Built-in direct tools for Responses. The provider composes these with tools configured for
+ * the request; this list is independent of both durable AgentState and the active turn.
  */
 public fun visibleToolSpecs(): List<ToolSpec> = StaticToolSpecs

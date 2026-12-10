@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstate.impl
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -29,6 +30,8 @@ public abstract class TurnExecutionObservation : AbstractCoroutineContextElement
 }
 
 public suspend fun <T> observeTurnWork(block: suspend () -> T): T {
-    val context = currentCoroutineContext()[TurnExecutionObservation]?.workContext() ?: EmptyCoroutineContext
+    // Instrumentation may add context, but must not transfer work to a different turn's Job.
+    val context = currentCoroutineContext()[TurnExecutionObservation]?.workContext()?.minusKey(Job)
+        ?: EmptyCoroutineContext
     return if (context === EmptyCoroutineContext) block() else withContext(context) { block() }
 }

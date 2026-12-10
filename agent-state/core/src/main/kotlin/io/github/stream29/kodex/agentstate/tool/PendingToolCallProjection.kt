@@ -17,6 +17,7 @@ import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventTools
 import io.github.stream29.kodex.tool.awaitevent.decodeAwaitEventArguments
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
+import io.github.stream29.kodex.tool.plan.PlanTools
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
@@ -28,7 +29,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Instant
 
-/** Converts one provider-issued local tool call at the AgentState boundary. */
+/** Projects one Responses tool call into a pending record for the provider's P-track batch. */
 public fun ResponseItem.ToolCall.toPendingToolEvent(timestamp: Instant): PendingToolCall =
     when (this) {
         is ResponseItem.FunctionCall -> toPendingToolEvent(timestamp)
@@ -69,7 +70,7 @@ private fun ResponseItem.FunctionCall.toPendingToolEvent(timestamp: Instant): Pe
                 )
             }
 
-        namespace == null && name == "update_plan" ->
+        namespace == null && name == PlanTools.Name ->
             typed(UpdatePlanArgs.serializer()) { arguments ->
                 PendingPlanUpdate(
                     callId = callId,

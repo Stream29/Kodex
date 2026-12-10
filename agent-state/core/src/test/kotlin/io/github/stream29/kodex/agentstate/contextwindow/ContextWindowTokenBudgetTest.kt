@@ -2,7 +2,7 @@ package io.github.stream29.kodex.agentstate.contextwindow
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
-import io.github.stream29.kodex.agentstate.impl.TestAgentContextSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -32,12 +32,13 @@ private fun CoroutineScope.testCatalog(): OpenAiModelCatalogStore =
         },
     )
 
-private suspend fun CoroutineScope.testState(storage: MutableKodexAgentStorage) =
-    KodexAgentState(
-        client = mockOpenAiClient(),
-        storage = storage,
-        contextSettings = TestAgentContextSettings,
-    )
+private fun testState(storage: MutableKodexAgentStorage) =
+    KodexAgentState(storage, { id, answer -> storage.answerAskUser(id, answer) })
+
+private suspend fun MutableKodexAgentStorage.append(commit: AgentCommit): Int {
+    val frontier = currentMainTrackFrontier()
+    return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(commit))
+}
 
 val contextWindowTokenBudgetTest by testSuite {
     testFixture {
@@ -53,7 +54,7 @@ val contextWindowTokenBudgetTest by testSuite {
                     autoCompactionTokenLimit = 800L,
                 ),
             )
-            storage.commit(LlmRequestMeta.Response(760L, elapsedNanoseconds = 1_000_000L, outputTokens = 0))
+            storage.append(LlmRequestMeta.Response(760L, elapsedNanoseconds = 1_000_000L, outputTokens = 0))
 
             assertEquals(40L, testState(storage).tokensUntilCompaction(testCatalog()))
         }
@@ -66,14 +67,13 @@ val contextWindowTokenBudgetTest by testSuite {
                     autoCompactionTokenLimit = 800L,
                 ),
             )
-            storage.commit(LlmRequestMeta.Compaction(0L))
+            storage.append(LlmRequestMeta.Compaction(0L))
 
             assertEquals(800L, testState(storage).tokensUntilCompaction(testCatalog()))
         }
 
         test("reports an unknown budget before OpenAI reports token usage") {
-            val storage = InMemoryKodexAgentStorage.empty()
-            storage.commit(
+            val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
                     cwd = AgentCwd("test-env", "."),
                     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
@@ -91,7 +91,7 @@ val contextWindowTokenBudgetTest by testSuite {
                     autoCompactionTokenLimit = null,
                 ),
             )
-            storage.commit(LlmRequestMeta.Usage(totalTokens = 600L, contextWindowTokens = 2_000L))
+            storage.append(LlmRequestMeta.Usage(totalTokens = 600L, contextWindowTokens = 2_000L))
             val state = testState(storage)
             val catalog = testCatalog()
 
@@ -109,7 +109,7 @@ val contextWindowTokenBudgetTest by testSuite {
                     autoCompactionTokenLimit = 1_000L,
                 ),
             )
-            explicitLimitStorage.commit(LlmRequestMeta.Usage(totalTokens = 600L, contextWindowTokens = 2_000L))
+            explicitLimitStorage.append(LlmRequestMeta.Usage(totalTokens = 600L, contextWindowTokens = 2_000L))
             val explicitStatus = assertNotNull(testState(explicitLimitStorage).contextWindowTokenStatus(catalog))
             assertNull(explicitStatus.autoCompactionTokenLimit)
             assertNull(explicitStatus.tokensUntilCompaction)
@@ -131,7 +131,7 @@ val contextWindowTokenBudgetTest by testSuite {
                 ),
             )
             // Simulates ACP usage_update where size=0 was normalized to contextWindowTokens=null.
-            storage.commit(LlmRequestMeta.Usage(totalTokens = 250L, contextWindowTokens = null))
+            storage.append(LlmRequestMeta.Usage(totalTokens = 250L, contextWindowTokens = null))
             val status = assertNotNull(testState(storage).contextWindowTokenStatus(testCatalog()))
             assertEquals(250L, status.activeContextTokens)
             assertNull(status.effectiveContextWindow)

@@ -1,169 +1,242 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstate.contract.forcedCompact
-import io.github.stream29.kodex.agentstate.contract.installControlOwner
-import io.github.stream29.kodex.agentstate.contract.submitControl
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.KodexAgentState
+import io.github.stream29.kodex.agentstate.contract.ProviderHost
+import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
+import io.github.stream29.kodex.agentstate.contract.ProviderTurn
+import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.SwitchCodec
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
+import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.contract.ControlSettlementWrite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlResult
-import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
+import io.github.stream29.kodex.openai.CompactionPhase
+import io.github.stream29.kodex.openai.CompactionReason
+import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.RemoteCompactionV2Response
 import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.job
+import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.coroutines.flow.emptyFlow
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val agentStateHardCutoverTest by testSuite {
-    testFixture {
-        testSuiteCoroutineScope.supervisorChildScope()
-    } closeWith {
-        cancelAndJoin()
-    } asContextForEach {
-        test("factory loading failure cancels its child and preserves borrowed resources") {
-            val backing = InMemoryKodexAgentStorage(
-                testResponsesSettings(model = OpenAiModelId("test")),
-            )
-            val failure = IllegalStateException("injected latest read failure")
-            val storage = object : MutableKodexAgentStorage by backing {
-                override suspend fun latestIndex(): Int = throw failure
-            }
-            var clientClosed = false
-            val client = object : OpenAiClient by mockOpenAiClient() {
-                override fun close() { clientClosed = true }
-            }
-            val owner = supervisorChildScope()
-            try {
-                assertSame(failure, assertFailsWith<IllegalStateException> {
-                    owner.KodexAgentState(
-                        client, storage, TestAgentContextSettings,
-                    )
-                })
-                assertTrue(owner.coroutineContext.job.isActive)
-                assertTrue(owner.coroutineContext.job.children.none { it.isActive })
-                assertFalse(clientClosed)
-                // Reuse the same owner and borrowed resources after failed construction.
-                val agent = owner.KodexAgentState(
-                    client, backing, TestAgentContextSettings,
-                )
-                agent.cancelAndJoin()
-                assertFalse(clientClosed)
-            } finally {
-                owner.cancelAndJoin()
-            }
-        }
+    test("projects all eight phases at a bounded index; A and O never change the phase") {
+        val storage = InMemoryKodexAgentStorage(settings)
+        val initial = storage.currentHead()
+        val clock = initial.revertClock
+        val ask = storage.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
+        val answer = storage.answerAskUser(ask.askId, response)
+        val wake = StableAskUserEvent(ask.askId, questions, response)
+        val awakenAt = storage.append(wake)
+        val commentaryAt = storage.append(assistant(MessagePhase.Commentary))
+        val finalAt = storage.append(assistant(MessagePhase.FinalAnswer))
+        val tool = PendingPlanUpdate("plan", arguments = plan)
+        val await = PendingAwait("wait", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "wait"))
+        val mixedAt = storage.append(UnstableSnapshot(listOf(await, tool)))
+        val awaitingAt = storage.append(UnstableSnapshot(listOf(await)), StablePlanUpdate(tool.callId, arguments = plan))
+        val completedAt = storage.append(UnstableSnapshot(emptyList()))
+        val compactedAt = storage.append(StableSummaryCompaction("summary"))
+        val observedAt = storage.append(AskUserSnapshot(listOf(answer)), StableRetry(1, "retry"), StableError("error"))
 
-        test("control admission, lease installation and state projection honor durable settlement") {
-            val agentId = AgentId(19)
-            val storage = InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("test")), agentId)
-            val agent = KodexAgentState(mockOpenAiClient(), storage)
-            val initial = storage.currentFrontier()
-            val event = StableUserMessage(listOf(ContentItem.InputText("queued")))
-            val command = TurnControl.Steer("steer", initial.epoch, listOf(event))
-            val store = agent.turnStore
-            assertEquals(ControlAdmission.Accepted, agent.submitControl(command))
-            val leaseId = store.startTurn(agentId, "owner").leaseId
-            val fence = agent.installControlOwner(leaseId)
-            assertEquals(fence, agent.installControlOwner(leaseId))
-            val result = ControlResult.Applied(initial.epoch, initial.latestIndex + 1)
-            assertEquals(ControlSettlementWrite.Recorded(result), agent.modifyControl {
-                it.commitIfAt(initial, fence, command, listOf(listOf(event)))
-            })
-            assertTrue(store.ackHead(agentId, leaseId, command.commandId))
-            assertEquals(ControlAdmission.AlreadySettled(result), agent.submitControl(command))
-            assertEquals(result.commitIndex, agent.latestIndex.value)
-            assertEquals(KodexAgentStateValue.UserMessage, agent.state.value)
-            store.releaseIfIdle(agentId, leaseId)
-            assertFailsWith<TurnInvalidException> { agent.installControlOwner(leaseId) }
+        for ((index, state) in listOf(
+            -1 to AgentState.Empty,
+            initial.headIndex to AgentState.Empty,
+            (awakenAt - 1) to AgentState.Empty,
+            awakenAt to AgentState.UserMessage,
+            commentaryAt to AgentState.AssistantCommentary,
+            finalAt to AgentState.AssistantFinal,
+            mixedAt to AgentState.ToolPending(listOf(await, tool)),
+            awaitingAt to AgentState.AwaitPending(listOf(await)),
+            completedAt to AgentState.ToolCompleted,
+            compactedAt to AgentState.Compacted,
+            observedAt to AgentState.Compacted,
+        )) {
+            assertEquals(state, storage.getStateAt(clock, index), "at history index $index")
         }
-
-        test("appended user messages use final versus commentary turn boundaries") {
-            for (phase in listOf(MessagePhase.FinalAnswer, MessagePhase.Commentary)) {
-                val storage = InMemoryKodexAgentStorage(
-                    testResponsesSettings(model = OpenAiModelId("test")),
-                )
-                val agent = KodexAgentState(mockOpenAiClient(), storage)
-                agent.appendUserMessage(listOf(ContentItem.InputText("first")))
-                val initialTurn = storage.getSettingsAt(agent.latestIndex.value).turnId
-                agent.modify {
-                    it.commit(
-                        StableAssistantMessage(
-                            content = listOf(ContentItem.OutputText("answer")),
-                            phase = phase,
-                        ),
-                    )
-                }
-                agent.appendUserMessage(listOf(ContentItem.InputText("second")))
-                agent.appendUserMessage(listOf(ContentItem.InputText("third")))
-                val nextTurn = storage.getSettingsAt(3).turnId
-                if (phase == MessagePhase.FinalAnswer) assertNotEquals(initialTurn, nextTurn)
-                else assertEquals(initialTurn, nextTurn)
-                assertEquals(nextTurn, storage.getSettingsAt(4).turnId)
-                assertEquals(KodexAgentStateValue.UserMessage, agent.state.value)
-            }
-        }
-
-        test("compaction checkpoint preserves settings accepted during its wait") {
-            val storage = InMemoryKodexAgentStorage(
-                testResponsesSettings(model = OpenAiModelId("test"), name = "before"),
-            )
-            val entered = CompletableDeferred<Unit>()
-            val release = CompletableDeferred<Unit>()
-            val agent = KodexAgentState(
-                mockOpenAiClient {
-                    createRemoteCompactionV2Response {
-                        entered.complete(Unit)
-                        release.await()
-                        RemoteCompactionV2Response(
-                            ResponseItem.Compaction(encryptedContent = "checkpoint"), null,
-                        )
-                    }
-                },
-                storage,
-            )
-            agent.appendUserMessage(listOf(ContentItem.InputText("compact")))
-            val compaction = async(start = CoroutineStart.UNDISPATCHED) {
-                agent.forcedCompact()
-            }
-            try {
-                entered.await()
-                val current = storage.getSettingsAt(agent.latestIndex.value)
-                assertTrue(agent.compareAndSetSettings(current, current.copy(name = "during")))
-                val acceptedIndex = agent.latestIndex.value
-                assertEquals("during", storage.getSettingsAt(acceptedIndex).name)
-                release.complete(Unit)
-                val checkpointIndex = compaction.await()
-                assertTrue(checkpointIndex > acceptedIndex)
-                assertEquals("during", storage.getSettingsAt(checkpointIndex).name)
-                assertEquals(KodexAgentStateValue.UserMessage, agent.state.value)
-            } finally {
-                release.complete(Unit)
-                compaction.cancelAndJoin()
-            }
-        }
+        val frontier = storage.currentMainTrackFrontier()
+        storage.revertTo(clock, frontier.turnClock, finalAt)
+        assertFailsWith<RevertClockMismatchException> { storage.getStateAt(clock, -1) }
+        assertEquals(AgentState.AssistantFinal, storage.getStateAt(storage.currentHead().revertClock, finalAt))
     }
+
+    test("steer appends claimed events once in ordinal order and rotates only request turn identity") {
+        val storage = InMemoryKodexAgentStorage(settings)
+        storage.append(assistant(MessagePhase.FinalAnswer))
+        val (_, initial) = storage.beginTurn()
+        val host = TestStateHost(storage, initial)
+        val first = StableUserMessage(listOf(ContentItem.InputText("one")))
+        val second = StableUserMessage(listOf(ContentItem.InputText("two")))
+        val agent = state(storage, host)
+        val previous = storage.getSettingsAt(initial.mainTrackIndex)
+
+        assertFalse(agent is AgentLlmProvider)
+        val index = agent.consumeSteer(listOf(first, second))
+        val next = storage.getSettingsAt(index)
+        assertEquals(listOf(next, first, second), storage.getCommitExact(index).map { it.commit })
+        assertNotEquals(previous.turnId, next.turnId)
+        assertEquals(previous.copy(turnId = next.turnId), next)
+        assertEquals(initial.turnClock, storage.currentMainTrackFrontier().turnClock)
+        assertEquals(index, agent.consumeSteer(emptyList()))
+
+        storage.beginTurn()
+        assertFailsWith<IllegalStateException> { agent.consumeSteer(listOf(second)) }
+        assertEquals(index, storage.latestIndex())
+    }
+
+    test("direct switch surfaces the typed replay rejection with no settings or compaction writes") {
+        val storage = InMemoryKodexAgentStorage(settings)
+        val user = StableUserMessage(listOf(ContentItem.InputText("replay")))
+        storage.append(user)
+        val (before, frontier) = storage.beginTurn()
+        val request = SwitchLlmRequest(settings.cwd, responses.copy(providerId = "target"), before.revertClock)
+        val agent = state(storage, TestStateHost(storage, frontier))
+        val rejection = SwitchReplayRejection(SwitchReplayFailure.ContextBudgetExceeded, "target context is too small")
+        val codec = object : SwitchCodec by AcceptReplay {
+            override suspend fun validateReplay(
+                window: List<AgentCommit>,
+                target: SwitchLlmRequest,
+                targetSettings: KodexAgentSettings,
+                nativeCheckpointProviderId: String?,
+            ): SwitchReplayRejection {
+                assertEquals(listOf(user), window)
+                assertEquals(request, target)
+                return rejection
+            }
+        }
+        assertEquals(
+            SwitchLlmResult.Rejected(SwitchLlmRejection.MigrationFailed, rejection.detail, rejection.reason),
+            agent.switchLlm(request, codec),
+        )
+        assertEquals(before, storage.currentHead())
+        val applied = agent.switchLlm(request, AcceptReplay)
+        assertEquals(SwitchLlmResult.Applied(before.headIndex + 1, false, false), applied)
+        val saved = storage.getSettingsAt(storage.latestIndex())
+        assertEquals(request.providerConfig, saved.runner.providerConfig)
+        assertEquals(storage.getSettingsAt(before.headIndex).copy(runner = saved.runner), saved)
+    }
+
+    test("settings CAS uses durable value and rejects binding changes") {
+        val storage = InMemoryKodexAgentStorage(settings)
+        val agent = state(storage)
+        val current = storage.getSettingsAt(storage.latestIndex())
+        assertTrue(agent.compareAndSetSettings(current.copy(), current.copy(name = "updated")))
+        assertFalse(agent.compareAndSetSettings(current, current.copy(name = "stale")))
+        val latest = storage.currentHead()
+        val updated = storage.getSettingsAt(latest.headIndex)
+        assertTrue(agent.compareAndSetSettings(updated, updated))
+        assertFailsWith<IllegalArgumentException> {
+            agent.compareAndSetSettings(updated, updated.copy(cwd = AgentCwd("local", "/elsewhere")))
+        }
+        assertEquals(latest, storage.currentHead())
+    }
+}
+
+private val responses = AgentProviderConfig.Responses("source", OpenAiModelId("test"))
+private val settings = KodexAgentSettings(
+    cwd = AgentCwd("local", "/project"),
+    runner = AgentRunnerSettings.Responses(responses),
+    threadId = "thread",
+    windowNumber = 2,
+)
+private val plan = UpdatePlanArgs(plan = emptyList())
+private val questions = RequestUserInputArgs(emptyList())
+private val response = RequestUserInputResponse(emptyMap())
+private fun assistant(phase: MessagePhase) = StableAssistantMessage(listOf(ContentItem.OutputText("answer")), phase = phase)
+
+private suspend fun MutableKodexAgentStorage.append(vararg commits: AgentCommit): Int {
+    val frontier = currentMainTrackFrontier()
+    return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits.toList())
+}
+
+private fun state(storage: MutableKodexAgentStorage, host: ProviderHost? = null): KodexAgentState =
+    KodexAgentState(storage, { id, answer -> storage.answerAskUser(id, answer) }, host?.let { AgentStateExecution(NoProviderWork, it) })
+
+private object AcceptReplay : SwitchCodec {
+    override suspend fun canReuseContinuation(
+        source: KodexAgentSettings, continuation: ContinuationCursor, target: SwitchLlmRequest,
+    ): Boolean = false
+
+    override suspend fun validateReplay(
+        window: List<AgentCommit>, target: SwitchLlmRequest, targetSettings: KodexAgentSettings,
+        nativeCheckpointProviderId: String?,
+    ): SwitchReplayRejection? = null
+}
+
+private object NoProviderWork : AgentLlmProvider {
+    override val switchCodec: SwitchCodec get() = AcceptReplay
+    override suspend fun requestLlm(
+        host: ProviderHost, turn: ProviderTurn, prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+    ): RequestFinish = error("Unexpected request")
+    override suspend fun compact(
+        host: ProviderHost, turn: ProviderTurn, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+    ): Int = error("Unexpected compaction")
+    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Int =
+        error("Unexpected tool completion")
+    override suspend fun clearPending(
+        host: ProviderHost, message: String, includeAwaits: Boolean, onCommitted: (Int) -> Unit,
+    ): Int = error("Unexpected pending cleanup")
+}
+
+private class TestStateHost(
+    override val storage: MutableKodexAgentStorage,
+    private val owned: MainTrackFrontier,
+) : ProviderHost {
+    override suspend fun currentFrontier() = storage.currentMainTrackFrontier()
+    override suspend fun requireActiveTurn() {
+        val current = currentFrontier()
+        check(current.revertClock == owned.revertClock && current.turnClock == owned.turnClock)
+    }
+    override fun observeLeadingSteer() = emptyFlow<Unit>()
+    override suspend fun hasValidLeadingSteer() = false
+    override suspend fun <T> withStreamingOutput(
+        expected: MainTrackFrontier, block: suspend ProviderStreamSink.() -> T,
+    ): T = error("Unexpected output streaming")
+    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int {
+        requireActiveTurn()
+        return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits)
+    }
+    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
+        error("Unexpected pending settlement")
+    override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
+        storage.createAskUser(questions, deliveryMode = deliveryMode)
 }
