@@ -50,7 +50,11 @@ internal suspend fun resolveCloudBackendConfig(
     val explicitToken = target?.token?.trim()?.takeIf { it.isNotEmpty() }
     val envToken = env(KodexBackendTokenEnvironmentVariable)?.trim()?.takeIf { it.isNotEmpty() }
 
-    val savedConfig = if (explicitUrl == null && envUrl == null || explicitToken == null) {
+    val envEndpoint = envUrl?.let { runCatching { parseNormalizedBackendEndpoint(it) }.getOrNull() }
+    val selectedUrl = explicitUrl ?: envUrl
+    val selectedEndpoint = selectedUrl?.let { parseNormalizedBackendEndpoint(parseCloudBackendUrl(it)) }
+    val envCredentialMatches = envToken != null && envEndpoint != null && envEndpoint == selectedEndpoint
+    val savedConfig = if (selectedEndpoint == null || (explicitToken == null && !envCredentialMatches)) {
         val configPath = resolveClientConfigPath(explicitPath = null, env = env, defaultHome = defaultHome)
         if (fileSystem.exists(configPath)) {
             ClientConfigStore.load(configPath, fileSystem)
@@ -61,32 +65,17 @@ internal suspend fun resolveCloudBackendConfig(
         null
     }
 
-    val rawUrl = explicitUrl
-        ?: envUrl
-        ?: savedConfig?.backendUrl
+    val resolvedEndpoint = selectedEndpoint
+        ?: savedConfig?.backendUrl?.let { parseNormalizedBackendEndpoint(it) }
         ?: throw MissingCloudBackendConfigurationException(
             "Missing cloud backend URL: run 'kodex config login --backend-url <url>', " +
                 "pass --backend-url <url>, or set $KodexBackendUrlEnvironmentVariable.",
         )
-    val url = parseCloudBackendUrl(rawUrl)
-    val resolvedEndpoint = parseNormalizedBackendEndpoint(url)
-
-    // Match implicit KODEX_BACKEND_TOKEN ONLY when normalized (origin, basePath) matches.
-    val matchedEnvToken = if (envToken != null) {
-        val envEndpoint = envUrl?.let { runCatching { parseNormalizedBackendEndpoint(it) }.getOrNull() }
-        if (envEndpoint == null || envEndpoint == resolvedEndpoint) {
-            envToken
-        } else {
-            null
-        }
-    } else {
-        null
-    }
-
-    val matchedSavedToken = savedConfig?.let { saved ->
-        val savedEndpoint = saved.backendUrl?.let { runCatching { parseNormalizedBackendEndpoint(it) }.getOrNull() }
-        if (savedEndpoint == resolvedEndpoint) saved.token else null
-    }
+    val url = resolvedEndpoint.httpBaseUrl
+    val savedEndpoint = savedConfig?.backendUrl?.let { parseNormalizedBackendEndpoint(it) }
+    // With no env URL, the saved URL is the only configured scope for an implicit env token.
+    val matchedEnvToken = envToken.takeIf { (if (envUrl != null) envEndpoint else savedEndpoint) == resolvedEndpoint }
+    val matchedSavedToken = savedConfig?.token.takeIf { savedEndpoint == resolvedEndpoint }
 
     val rawToken = explicitToken
         ?: matchedEnvToken

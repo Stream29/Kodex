@@ -64,7 +64,7 @@ public class ConfigCommand : KodexGroupCommand(
 public sealed class ConfigLeafCommand(
     name: String,
     summary: String,
-) : KodexLeafCommand(name, summary, isToolCommand = false) {
+) : KodexLeafCommand(name, summary) {
     public val configPath: String? by option(
         "--config",
         metavar = "PATH",
@@ -214,7 +214,7 @@ public class DaemonCliOptions : OptionGroup() {
 public sealed class DaemonLeafCommand(
     name: String,
     summary: String,
-) : KodexLeafCommand(name, summary, isToolCommand = false) {
+) : KodexLeafCommand(name, summary) {
     public val daemon: DaemonCliOptions by DaemonCliOptions()
 }
 
@@ -235,7 +235,6 @@ public class DaemonRunCommand : DaemonLeafCommand(
 public class DaemonEnrollCommand : KodexLeafCommand(
     "enroll",
     "Redeem a single-use connect token, save ~/.kodex/auth.yml, and start the daemon service.",
-    isToolCommand = false,
 ) {
     public val backendUrl: String by option(
         "--backend-url",

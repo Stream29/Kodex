@@ -281,7 +281,7 @@ private suspend fun parseLoginCommand(args: List<String>, execute: suspend (Kode
     dispatchCli(
         arguments = args,
         output = { message, _ -> fail("Unexpected parser output: $message") },
-        withMcpDomains = { _, _ -> fail("Unexpected MCP lookup") },
+        forward = { fail("Unexpected business dispatch") },
         execute = execute,
     )
 

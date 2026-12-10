@@ -14,6 +14,23 @@ static inline int kodex_login_is_terminal(void) {
     return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
 }
 
+static volatile LONG kodex_cli_interrupted;
+static BOOL WINAPI kodex_cli_control_handler(DWORD event) {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    InterlockedExchange(&kodex_cli_interrupted, 1);
+    return TRUE;
+}
+static inline int kodex_cli_interrupt_begin(void) {
+    InterlockedExchange(&kodex_cli_interrupted, 0);
+    return SetConsoleCtrlHandler(kodex_cli_control_handler, TRUE) != 0;
+}
+static inline int kodex_cli_interrupt_requested(void) {
+    return InterlockedCompareExchange(&kodex_cli_interrupted, 0, 0) != 0;
+}
+static inline void kodex_cli_interrupt_end(void) {
+    SetConsoleCtrlHandler(kodex_cli_control_handler, FALSE);
+}
+
 static int kodex_password_restore_mode(void) {
     if (!kodex_password_active) return 1;
     FlushConsoleInputBuffer(kodex_password_input);
@@ -79,6 +96,26 @@ static size_t kodex_password_handlers;
 
 static inline int kodex_login_is_terminal(void) {
     return isatty(fileno(stdin));
+}
+
+static volatile sig_atomic_t kodex_cli_interrupted;
+static struct sigaction kodex_cli_previous_sigint;
+static void kodex_cli_signal_handler(int sig) {
+    (void)sig;
+    kodex_cli_interrupted = 1;
+}
+static inline int kodex_cli_interrupt_begin(void) {
+    kodex_cli_interrupted = 0;
+    struct sigaction action = { 0 };
+    action.sa_handler = kodex_cli_signal_handler;
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGINT, &action, &kodex_cli_previous_sigint) == 0;
+}
+static inline int kodex_cli_interrupt_requested(void) {
+    return kodex_cli_interrupted != 0;
+}
+static inline void kodex_cli_interrupt_end(void) {
+    sigaction(SIGINT, &kodex_cli_previous_sigint, NULL);
 }
 
 static int kodex_password_set_mode(const struct termios *mode) {

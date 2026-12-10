@@ -4,6 +4,8 @@ import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.backend.http.CliWireProtocol
+import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.processId
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
@@ -13,11 +15,23 @@ public actual fun main(args: Array<String>) {
     initializeCliLogging()
     val result = runBlocking(CliCoroutineExceptionLogger + CliLauncherRecovery(args.asList())) {
         val home = KodexHome
-        dispatchCliWithToolRpc(
+        dispatchCli(
             arguments = args.asList(),
             output = ::printCliMessage,
-        ) { command, invokeTool ->
-            runLeafCommand(command, home, invokeTool)
+            forward = { arguments ->
+                runCliSafely(reportFailure = { logCliFailure(it, home) }, output = { printCliMessage(it, true) }) {
+                    forwardCli(
+                        arguments = arguments,
+                        env = ::environmentVariable,
+                        tty = cliStdinIsTerminal(),
+                        readStdin = { readCliStdinTextStrict(CliWireProtocol.MaxStdinBytes).ifEmpty { null } },
+                        output = ::writeCliText,
+                        withHttp = { block -> withCliInterrupt { withCliHttpClient(block) } },
+                    )
+                }
+            },
+        ) { command ->
+            runLeafCommand(command, home)
         }
     }
     if (result != 0) exitProcess(result)
@@ -33,10 +47,9 @@ internal fun initializeCliLogging() {
 private suspend fun runLeafCommand(
     command: KodexLeafCommand,
     home: Path,
-    invokeTool: suspend (KodexToolLeafCommand) -> Int,
 ): Int {
     var result = 0
-    val errorToStderr = command.isToolCommand || command is ConfigLeafCommand ||
+    val errorToStderr = command is ConfigLeafCommand ||
         command is DaemonLeafCommand || command is DaemonEnrollCommand
     val outputHandler: (String) -> Unit = if (errorToStderr) {
         { message -> printCliMessage(message, true) }
@@ -84,9 +97,6 @@ private suspend fun runLeafCommand(
             }
             is DaemonEnrollCommand -> {
                 result = executeCliDaemonEnrollCommand(command, output = ::printCliMessage)
-            }
-            is KodexToolLeafCommand -> {
-                result = invokeTool(command)
             }
         }
         result

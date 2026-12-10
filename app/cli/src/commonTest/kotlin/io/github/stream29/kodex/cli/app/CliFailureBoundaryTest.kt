@@ -67,14 +67,13 @@ val cliFailureBoundaryTest by testSuite {
         val cases = listOf(
             listOf("tui"),
             listOf("tui", "--backend-url", "https://kodex.example.com", "--token", "test-token"),
-            listOf("session", "list"),
         )
         for (arguments in cases) {
             val failure = IllegalStateException("branch failure")
             val parserOutput = mutableListOf<Pair<String, Boolean>>()
             val output = mutableListOf<String>()
             var reported: Throwable? = null
-            val code = dispatchCli(arguments, { msg, err -> parserOutput += msg to err }) { _ ->
+            val code = dispatchCli(arguments, { msg, err -> parserOutput += msg to err }, forward = { error("Not local") }) {
                 runCliSafely({ reported = it }, { output += it }) {
                     throw failure
                 }

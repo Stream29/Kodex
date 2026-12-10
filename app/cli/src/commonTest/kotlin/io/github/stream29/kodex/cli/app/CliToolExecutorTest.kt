@@ -1,0 +1,342 @@
+package io.github.stream29.kodex.cli.app
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.CliStreamFrame
+import io.github.stream29.kodex.backend.http.CliWireProtocol
+import io.github.stream29.kodex.clientagent.KodexAuthConfigEnvironmentVariable
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.client.request.HttpRequestData
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
+import io.ktor.http.headersOf
+import kotlinx.coroutines.Job
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemTemporaryDirectory
+import kotlin.io.encoding.Base64
+import kotlin.random.Random
+import kotlin.test.assertContains
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
+import kotlin.test.fail
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
+
+private val mockBackend = CloudBackendConfig("https://example.test/edge", "mock-secret")
+private val fs = SystemCoroutineFileSystem
+
+val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("short commands and help pass through POST /cli with exact text and authoritative exits") {
+        val commands = listOf(
+            listOf("tool", "list"),
+            listOf("schedule", "list", "--agent", "42"),
+            listOf("dynamic-server", "<tool>", "--json", """{"data":"--token"}""", "--", "--token"),
+            listOf("-h"), listOf("--help"), listOf("config", "--help"), listOf("daemon", "other"),
+        )
+        var requests = 0
+        withMockClient(MockEngine { request ->
+            assertEquals(HttpMethod.Post, request.method)
+            assertEquals("${mockBackend.backendUrl}/cli", request.url.toString())
+            val index = requests++
+            assertEquals(CliRequest(commands[index], tty = false, stdin = "piped\n"), request.decodeCli())
+            val success = index % 2 == 0
+            respond(
+                if (success) "{\"two\":2}\n" else "failing command\n",
+                headers = headersOf(
+                    HttpHeaders.ContentType to listOf(if (success) "application/json" else CliWireProtocol.TextContentType),
+                    CliWireProtocol.ExitCodeHeader to listOf(if (success) "0" else "43"),
+                ),
+            )
+        }) { client ->
+            commands.forEachIndexed { index, args ->
+                val collector = mutableListOf<Pair<String, Boolean>>()
+                val exit = dispatchCli(args, { text, _ -> fail(text) }, forward = {
+                    mockForward(client, it, output = { text, error -> collector += text to error })
+                }) { fail("Forwarded command dispatched locally") }
+                if (index % 2 == 0) {
+                    assertEquals(0, exit)
+                    assertEquals(listOf("{\"two\":2}\n" to false), collector)
+                } else {
+                    assertEquals(43, exit)
+                    assertEquals(listOf("failing command\n" to true), collector)
+                }
+            }
+        }
+        assertEquals(commands.size, requests)
+    }
+
+    test("event await resumes the existing select group") {
+        assertResumes(
+            listOf("event", "await", "--stdin"),
+            listOf("event", "await", "--resume-group", "group-7"),
+            remainingMs = 400,
+        )
+    }
+    test("terminal read --follow resumes at the server's byte offset") {
+        assertResumes(
+            listOf("terminal", "read", "--follow", "term-ref"),
+            listOf("terminal", "read", "--follow", "--offset", "4096", "term-ref"),
+            remainingMs = null,
+        )
+    }
+    test("ask create --wait resumes an existing ask without creating again") {
+        assertResumes(
+            listOf("ask", "create", "--wait", "--stdin"),
+            listOf("ask", "wait", "--agent", "42", "--ask", "ask-7"),
+            remainingMs = 0,
+        )
+    }
+    test("both OAuth entry points resume the issued attempt instead of starting again") {
+        for (args in listOf(listOf("provider", "login", "provider-7"), listOf("mcp", "add", "my-server"))) {
+            assertResumes(args, args.take(1) + listOf("oauth-resume", "--attempt", "a-7"), remainingMs = 400)
+        }
+    }
+
+    test("later reconnect frames cannot extend an existing wait deadline") {
+        val clock = TestTimeSource()
+        var calls = 0
+        withMockClient(MockEngine {
+            when (calls++) {
+                0 -> respond(sse(CliStreamFrame.Reconnect(listOf("resume-1"), 500)), headers = sseHeaders)
+                1 -> {
+                    // Includes time that could be spent in transit or processing resume.
+                    clock += 6.seconds
+                    respond(sse(CliStreamFrame.Reconnect(listOf("resume-2"), 50_000)), headers = sseHeaders)
+                }
+                else -> fail("An expired wait was sent again")
+            }
+        }) { client ->
+            assertFailsWith<CliOutcomeUnknown> {
+                postCli(client, mockBackend, CliRequest(listOf("event", "await"), tty = true), CliContextHeaders { null },
+                    output = { _, _ -> }, writeFile = { fail("Unexpected output file") }, clock = clock)
+            }
+        }
+        assertEquals(2, calls)
+    }
+
+    test("stream EOF without a complete exit frame is nonzero and never replays argv") {
+        val cases = listOf("", "event: exit\ndata: {\"code\":0}\n", "event: reconnect\ndata: {}")
+        for (tail in cases) {
+            var calls = 0
+            val lines = mutableListOf<Pair<String, Boolean>>()
+            withMockClient(MockEngine {
+                calls++
+                respond(sse(CliStreamFrame.Stdout("partial")) + tail, headers = sseHeaders)
+            }) { client ->
+                val exit = runCliSafely(reportFailure = { assertIsUnknown(it) }, output = { lines += it to true }) {
+                    mockForward(client, listOf("ask", "create", "--wait"), output = { text, error -> lines += text to error })
+                }
+                assertNotEquals(0, exit)
+            }
+            assertEquals(1, calls)
+            assertEquals("partial" to false, lines.first())
+            assertTrue(lines.last().second)
+            assertContains(lines.last().first, "outcome is unknown")
+        }
+    }
+
+    test("image uploads ordered local bytes and writes returned files below the local output directory") {
+        withCliSandbox { root ->
+            val one = Path(root, "first.png")
+            val two = Path(root, "second.png")
+            val out = Path(root, "out")
+            val originals = listOf(byteArrayOf(0, 1, 2), byteArrayOf(3, 4))
+            fs.writeBytes(one, originals[0])
+            fs.writeBytes(two, originals[1])
+            val args = listOf("image", "-p", "a prompt", "-i", one.toString(), "--image=$two")
+            val generated = byteArrayOf(11, 12, 13)
+            val text = StringBuilder()
+            withMockClient(MockEngine { request ->
+                assertEquals(args, request.decodeCli().args)
+                assertEquals(originals.map { Base64.encode(it) }, request.decodeCli().inputFiles.map { it.dataBase64 })
+                respond(
+                    sse(
+                        CliStreamFrame.FileOutput("../../escape.png", "image/png", Base64.encode(generated)),
+                        CliStreamFrame.Exit(0),
+                    ), headers = sseHeaders,
+                )
+            }) { client ->
+                assertEquals(0, mockForward(client, args, output = { chunk, error ->
+                    assertFalse(error)
+                    text.append(chunk)
+                }, files = CliFileBridge { out }))
+            }
+            val local = Path(text.toString().trimEnd())
+            assertEquals(out, local.parent)
+            assertTrue(local.name.endsWith(".png"))
+            assertContentEquals(generated, fs.readBytes(local))
+        }
+    }
+
+    test("image upload count and aggregate byte limits fail before opening HTTP") {
+        withCliSandbox { root ->
+            val file = Path(root, "too-much.png")
+            // Each file alone fits, but both cannot fit in the same request.
+            fs.writeBytes(file, ByteArray((CliWireProtocol.MaxInputFilesBase64Bytes / 4) * 3 / 2 + 1))
+            val args = listOf("image", "-p", "p")
+            suspend fun run(count: Int) = forwardCli(
+                args + List(count) { listOf("-i", file.toString()) }.flatten(),
+                env = { null }, tty = true, readStdin = { fail("TTY stdin read") },
+                output = { _, _ -> fail("Unexpected output") }, resolveBackend = { mockBackend },
+                withHttp = { fail("Opened HTTP despite rejected files") },
+            )
+            assertContains(assertFailsWith<IllegalArgumentException> { run(2) }.message.orEmpty(), "Base64")
+            assertContains(assertFailsWith<IllegalArgumentException> { run(17) }.message.orEmpty(), "Too many")
+        }
+    }
+
+    test("oversized UTF-8 stdin never reaches POST /cli") {
+        withMockClient(MockEngine { fail("POST sent oversize stdin") }) { client ->
+            assertFailsWith<IllegalArgumentException> {
+                mockForward(client, listOf("dynamic", "tool"), readStdin = { "é".repeat(CliWireProtocol.MaxStdinBytes / 2 + 1) })
+            }
+        }
+    }
+
+    test("transport flags, environment and auth.yml resolve privately before the scoped request") {
+        withCliSandbox { root ->
+            val auth = Path(root, "auth.yml")
+            ClientConfigStore.save(auth, "https://example.test/edge", "file-secret")
+            val originalEnv = mapOf(
+                KodexAuthConfigEnvironmentVariable to auth.toString(),
+                CliWireProtocol.AgentIdHeader to "42",
+                CliWireProtocol.InvocationIdHeader to "inv-x",
+                "UNRELATED_SECRET" to "unrelated",
+            )
+            val env = originalEnv + mapOf(
+                KodexBackendUrlEnvironmentVariable to "HTTPS://EXAMPLE.TEST:443/edge/",
+                KodexBackendTokenEnvironmentVariable to "env-secret",
+            )
+            var calls = 0
+            withMockClient(MockEngine { request ->
+                val expected = listOf("file-secret", "env-secret", "explicit-secret", "env-secret")[calls++]
+                assertEquals("https://example.test/edge/cli", request.url.toString())
+                assertEquals("Bearer $expected", request.headers[HttpHeaders.Authorization])
+                assertEquals("42", request.headers[CliWireProtocol.AgentIdHeader])
+                assertEquals("inv-x", request.headers[CliWireProtocol.InvocationIdHeader])
+                assertFalse("UNRELATED_SECRET" in request.headers.names())
+                assertEquals(CliRequest(listOf("tool", "list"), tty = true), request.decodeCli())
+                respond("", headers = headersOf(CliWireProtocol.ExitCodeHeader, "0"))
+            }) { client ->
+                suspend fun invoke(runEnv: Map<String, String>, extra: List<String> = emptyList()) = forwardCli(
+                    listOf("tool", "list") + extra, runEnv::get, tty = true,
+                    readStdin = { fail("Read terminal stdin") }, output = { _, _ -> fail("Unexpected text") },
+                    withHttp = { block -> block(client) },
+                )
+                assertEquals(0, invoke(originalEnv))
+                assertEquals(0, invoke(env))
+                assertEquals(0, invoke(env, listOf("--backend-url", "https://example.test/edge", "--token=explicit-secret")))
+                assertEquals(0, invoke(env - KodexBackendUrlEnvironmentVariable))
+                for (scopedEnv in listOf(originalEnv, env, env - KodexBackendUrlEnvironmentVariable)) {
+                    for (outsideScope in listOf("https://other.test/edge", "https://example.test/edge/child", "http://example.test/edge")) {
+                        assertFailsWith<MissingCloudBackendConfigurationException> {
+                            invoke(scopedEnv, listOf("--backend-url=$outsideScope"))
+                        }
+                    }
+                }
+            }
+            assertEquals(4, calls)
+        }
+    }
+
+    test("redirects and missing short-command exit headers do not indicate business success") {
+        var calls = 0
+        withMockClient(MockEngine {
+            when (calls++) {
+                0 -> respond("", HttpStatusCode.TemporaryRedirect, headersOf(HttpHeaders.Location, "/wrong-base/cli"))
+                1 -> respond("success-looking text", headers = headersOf(HttpHeaders.ContentType, "text/plain"))
+                else -> fail("Unexpected additional request")
+            }
+        }) { client ->
+            assertContains(
+                assertFailsWith<IllegalStateException> { mockForward(client, listOf("tool", "list")) }.message.orEmpty(), "redirected",
+            )
+            assertFailsWith<CliOutcomeUnknown> { mockForward(client, listOf("tool", "list")) }
+        }
+        assertEquals(2, calls)
+    }
+}
+
+private fun assertIsUnknown(failure: Throwable) {
+    assertTrue(failure is CliOutcomeUnknown, failure.toString())
+}
+
+private fun HttpRequestData.decodeCli(): CliRequest = CliWireProtocol.decodeRequest(
+    (body as OutgoingContent.ByteArrayContent).bytes(),
+)
+
+private val sseHeaders = headersOf(HttpHeaders.ContentType, CliWireProtocol.SseContentType)
+
+private fun sse(vararg frames: CliStreamFrame): String = frames.joinToString("", transform = CliWireProtocol::encodeSseFrame)
+
+private suspend fun <T> withMockClient(engine: MockEngine, block: suspend (HttpClient) -> T): T {
+    val client = HttpClient(engine) { followRedirects = false }
+    try {
+        return block(client)
+    } finally {
+        client.close()
+        engine.close()
+        engine.coroutineContext[Job]?.join()
+    }
+}
+
+private suspend fun mockForward(
+    client: HttpClient,
+    args: List<String>,
+    output: (String, Boolean) -> Unit = { _, _ -> },
+    readStdin: () -> String = { "piped\n" },
+    files: CliFileBridge = CliFileBridge { fail("Unexpected file output") },
+): Int = forwardCli(
+    args, env = { null }, tty = false, readStdin = readStdin, output = output,
+    resolveBackend = { mockBackend }, files = files, withHttp = { block -> block(client) },
+)
+
+private suspend fun assertResumes(original: List<String>, resume: List<String>, remainingMs: Long?) {
+    val received = mutableListOf<CliRequest>()
+    val chunks = mutableListOf<Pair<String, Boolean>>()
+    withMockClient(MockEngine { request ->
+        received += request.decodeCli()
+        val body = when (received.size) {
+            1 -> ": keep-alive\r\n\r\n" + sse(
+                CliStreamFrame.Stdout("first"),
+                CliStreamFrame.Stderr("stderr\n"),
+                CliStreamFrame.Reconnect(resume, remainingMs),
+            ).replace("\n", "\r\n")
+            2 -> sse(CliStreamFrame.Stdout("second\n"), CliStreamFrame.Exit(27))
+            else -> fail("Unexpected replay: $received")
+        }
+        respond(body, headers = sseHeaders)
+    }) { client ->
+        assertEquals(27, mockForward(client, original, output = { text, error -> chunks += text to error }))
+    }
+    assertEquals(
+        listOf(CliRequest(original, tty = false, stdin = "piped\n"), CliRequest(resume, tty = false)),
+        received,
+    )
+    assertEquals(listOf("first" to false, "stderr\n" to true, "second\n" to false), chunks)
+}
+
+internal suspend fun withCliSandbox(block: suspend (Path) -> Unit) {
+    val root = Path(SystemTemporaryDirectory, "kodex-cli-wire-${Random.nextLong().toULong()}")
+    fs.createDirectories(root)
+    suspend fun delete(path: Path) {
+        val meta = fs.metadataOrNull(path) ?: return
+        if (meta.isDirectory) fs.list(path).forEach { delete(it) }
+        fs.delete(path)
+    }
+    try {
+        block(root)
+    } finally {
+        delete(root)
+    }
+}
