@@ -20,6 +20,7 @@ import org.gradle.api.tasks.bundling.AbstractArchiveTask
 import org.gradle.api.tasks.bundling.Compression
 import org.gradle.api.tasks.bundling.Tar
 import org.gradle.api.tasks.bundling.Zip
+import org.gradle.api.tasks.testing.Test
 import org.gradle.process.ExecOperations
 import org.gradle.process.CommandLineArgumentProvider
 
@@ -228,10 +229,48 @@ sourceSets {
     main {
         resources.srcDir(generateCloudVersion)
     }
-    test {
-        resources.srcDir(precompressWebResources)
-    }
 }
+
+val staticAssets = precompressWebResources.flatMap { it.outputDirectory }
+val staticFontCase = "*packaged TrueType font is precompressed*"
+val staticStorageCase = "*serves pre-compressed Wasm*"
+val cloudStorageSuites = listOf(
+    "*activeTextDomainTest*",
+    "*cloudAcpNewSessionTest*",
+    "*cloudBackendEndToEndTest*",
+    "*cloudDeviceAuthTest*",
+    "*cloudEnvironmentConnectIntegrationTest*",
+    "*cloudOrchestrationEndToEndTest*",
+    "*cloudPasskeyAuthTest*",
+    "*cloudPasswordAuthTest*",
+    "*cloudRemoteDispatchIntegrationTest*",
+    "*cloudRemoteStdioMcpEndToEndTest*",
+    "*cloudRemoteToolExecutionEndToEndTest*",
+    "*cloudSubscriptionMultiplexerRedisLiveTest*",
+    "*cloudTelemetryProcessTest*",
+    "*cloudTurnControlEndToEndTest*",
+    "*acpSteerHandoffEndToEndTest*",
+    "*environmentAcpBurstTest*",
+    "*environmentAcpLifecycleTest*",
+    "*environmentTerminalEndToEndTest*",
+    "*environmentTerminalStoreUnitTest*",
+    "*frontendHttpFoundationTest*",
+    "*globalBusinessLiveTest*",
+    "*oauthDomainTest*",
+    "*postgresProviderRepositoryTest*",
+    "*postgresUnifiedSettingsPersistenceTest*",
+)
+
+tasks.named<Test>("test") {
+    selectTestBalloonCases(exclude = cloudStorageSuites + staticFontCase)
+}
+
+registerJvmTestSlice("storageIntegrationTest", "Runs cloud tests that require PostgreSQL or Redis.")
+    .configure { selectTestBalloonCases(include = cloudStorageSuites, exclude = listOf(staticStorageCase)) }
+registerJvmTestSlice("staticWebTest", "Verifies the packaged precompressed font and its HTTP response.", files(staticAssets))
+    .configure { selectTestBalloonCases(include = listOf(staticFontCase)) }
+registerJvmTestSlice("staticWebStorageTest", "Verifies packaged Wasm over HTTPS using real cloud storage.", files(staticAssets))
+    .configure { selectTestBalloonCases(include = listOf(staticStorageCase)) }
 
 private class CleanPackagedStaticAssetsAction(
     private val targetDirs: List<Provider<Directory>>,
@@ -372,9 +411,10 @@ abstract class BackendProcessClasspath : CommandLineArgumentProvider {
         listOf("-Dkodex.test.backend-classpath=${classpath.asPath}")
 }
 
-tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+tasks.withType<Test>().configureEach {
     jvmArgumentProviders.add(objects.newInstance<BackendProcessClasspath>().also {
-        it.classpath.from(classpath)
+        it.classpath.from(sourceSets.test.get().runtimeClasspath)
+        if (name == "staticWebTest" || name == "staticWebStorageTest") it.classpath.from(staticAssets)
     })
     for (envName in cloudE2eEnvNames) {
         providers.environmentVariable(envName).orNull?.let { value ->

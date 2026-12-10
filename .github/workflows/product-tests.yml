@@ -1,0 +1,179 @@
+name: Product tests
+
+"on":
+  pull_request:
+  push:
+  schedule:
+    - cron: "20 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  fast-jvm:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run and audit JVM, Spec API, and lint gates
+        run: ./gradlew --no-configuration-cache testFastJvm checkSpecApiModule :lint:test -PauditProductTests
+
+  storage:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: kodex_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: kodex_ci_postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kodex_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+      redis:
+        image: redis:7
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      KODEX_TEST_PG_HOST: 127.0.0.1
+      KODEX_TEST_PG_DB: kodex_test
+      KODEX_TEST_PG_USER: postgres
+      KODEX_TEST_PG_PASSWORD: kodex_ci_postgres
+      KODEX_TEST_PG_RO_USER: kodex_sql_ro
+      KODEX_TEST_PG_RO_PASSWORD: kodex_ci_readonly
+      KODEX_TEST_CLOUD_PG_HOST: 127.0.0.1
+      KODEX_TEST_CLOUD_PG_DB: kodex_test
+      KODEX_TEST_CLOUD_PG_USER: postgres
+      KODEX_TEST_CLOUD_PG_PASSWORD: kodex_ci_postgres
+      KODEX_TEST_CLOUD_PG_RO_USER: kodex_sql_ro
+      KODEX_TEST_CLOUD_PG_RO_PASSWORD: kodex_ci_readonly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Configure test PostgreSQL TLS and Redis durability
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          REDIS_CONTAINER: ${{ job.services.redis.id }}
+          POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+          REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: |
+          # GitHub Actions services do not accept image command arguments. Set the
+          # equivalent of redis-server --appendonly yes --maxmemory-policy noeviction.
+          for setting in 'appendonly yes' 'maxmemory-policy noeviction'; do
+            read -r key value <<< "$setting"
+            test "$(docker exec "$REDIS_CONTAINER" redis-cli CONFIG SET "$key" "$value")" = OK
+            test "$(docker exec "$REDIS_CONTAINER" redis-cli --raw CONFIG GET "$key" | tail -1)" = "$value"
+          done
+
+          tls="$RUNNER_TEMP/kodex-postgres-tls"
+          mkdir -p "$tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost -keyout "$tls/server.key" -out "$tls/server.crt"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=wrong-ca \
+            -keyout "$tls/wrong.key" -out "$tls/wrong.crt"
+          rm "$tls/wrong.key"
+          docker cp "$tls/server.crt" "$POSTGRES_CONTAINER:/tmp/kodex-server.crt"
+          docker cp "$tls/server.key" "$POSTGRES_CONTAINER:/tmp/kodex-server.key"
+          docker exec "$POSTGRES_CONTAINER" sh -ec '
+            install -o postgres -g postgres -m 600 /tmp/kodex-server.key "$PGDATA/server.key"
+            install -o postgres -g postgres -m 644 /tmp/kodex-server.crt "$PGDATA/server.crt"
+            rm /tmp/kodex-server.key /tmp/kodex-server.crt
+          '
+          docker exec -i "$POSTGRES_CONTAINER" psql -v ON_ERROR_STOP=1 -U postgres -d kodex_test <<'SQL'
+          CREATE ROLE kodex_sql_ro LOGIN PASSWORD 'kodex_ci_readonly';
+          ALTER SYSTEM SET ssl = on;
+          SELECT pg_reload_conf();
+          SQL
+          for attempt in {1..12}; do
+            if test "$(docker exec "$POSTGRES_CONTAINER" psql -At -U postgres -d kodex_test -c 'SHOW ssl;')" = on; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(docker exec "$POSTGRES_CONTAINER" psql -At -U postgres -d kodex_test -c 'SHOW ssl;')" = on
+          {
+            echo "KODEX_TEST_PG_PORT=$POSTGRES_PORT"
+            echo "KODEX_TEST_PG_TLS_PORT=$POSTGRES_PORT"
+            echo "KODEX_TEST_CLOUD_PG_PORT=$POSTGRES_PORT"
+            echo "KODEX_TEST_REDIS_URI=redis://127.0.0.1:$REDIS_PORT"
+            echo "KODEX_TEST_CLOUD_REDIS_URI=redis://127.0.0.1:$REDIS_PORT"
+            echo "KODEX_TEST_PG_TLS_CA=$tls/server.crt"
+            echo "KODEX_TEST_PG_TLS_WRONG_CA=$tls/wrong.crt"
+          } >> "$GITHUB_ENV"
+      - name: Build native CLI fixture
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+          ./gradlew --no-configuration-cache :app-cli:linkDebugExecutableLinuxX64
+          cli="$GITHUB_WORKSPACE/app/cli/build/bin/linuxX64/debugExecutable/kodex-cli.kexe"
+          test -x "$cli"
+          echo "KODEX_TEST_CLOUD_CLI=$cli" >> "$GITHUB_ENV"
+      - name: Run and audit real-service suites
+        run: ./gradlew --no-configuration-cache --no-build-cache testStorageIntegration -PauditProductTests
+
+  platform:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            tasks: testNativeHost testWebWasm
+          - runner: ubuntu-24.04-arm
+            tasks: testNativeHost
+          - runner: macos-15
+            tasks: testNativeHost
+          - runner: windows-2025
+            tasks: testNativeHost
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Linux Native libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Locate Chrome Headless
+        if: contains(matrix.tasks, 'testWebWasm')
+        run: |
+          command -v google-chrome
+          echo "CHROME_BIN=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Run and audit platform tests
+        run: ./gradlew --no-configuration-cache ${{ matrix.tasks }} -PauditProductTests -PproductTestPython=python
