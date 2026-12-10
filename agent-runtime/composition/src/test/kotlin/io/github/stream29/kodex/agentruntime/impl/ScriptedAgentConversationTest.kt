@@ -1,8 +1,7 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -17,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuati
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
@@ -26,7 +26,6 @@ import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.flowOf
@@ -47,9 +46,11 @@ val scriptedAgentConversationTest by testSuite {
                 cwd = cwd,
                 runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(provider, model)),
             ),
+            testAgent,
         )
         val user = ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("Answer with a short greeting.")))
-        val first = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("Preparing the greeting.")))
+        val first = ResponseItem.Message(role = MessageRole.Assistant, phase = MessagePhase.Commentary,
+            content = listOf(ContentItem.OutputText("Preparing the greeting.")))
         val lastText = "Hello from the storage-backed loop."
         val last = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText(lastText)))
         val requests = mutableListOf<ResponsesApiRequest>()
@@ -66,18 +67,18 @@ val scriptedAgentConversationTest by testSuite {
             }
         }.use { client ->
             scope.ownedOpenAiModelCatalog(client).use { catalog ->
-                val agent = scope.KodexAgentState(client, storage, TestAgentContextSettings)
-                try {
-                    val runtime = agent.composeTestRuntime(catalog, KotlinLogging.logger {})
-                    agent.modify { it.commit(StableUserMessage(user.content)) }
-                    runtime.resume()
+                InMemoryTurnStore().use { store ->
+                    val runtime = runtimeForTest(storage, store, RecordingEventRouter(), catalog, client)
+                    store.enqueueControl(testAgent, steer("greeting").copy(events = listOf(StableUserMessage(user.content))))
+                    runtime.drainControls()
 
                     assertEquals(2, requests.size)
                     assertEquals(user, requests[0].input.last())
                     assertEquals("response_1", requests[1].previousResponseId)
-                    assertEquals(listOf(user, first), requests[1].input.takeLast(2))
                     val latest = storage.latestIndex()
-                    val history = storage.getCommitsIn(0..latest, AgentCommitType.IndexTypes)
+                    val history = storage.getCommitsIn(0..latest, setOf(
+                        AgentCommitType.UserMessage, AgentCommitType.AssistantMessageCommentary, AgentCommitType.AssistantMessageFinal,
+                    ))
                     assertEquals(3, history.size)
                     assertIs<StableUserMessage>(history[0].commit)
                     assertIs<StableAssistantMessage>(history[1].commit)
@@ -90,8 +91,6 @@ val scriptedAgentConversationTest by testSuite {
                     assertEquals(provider, cursor.providerId)
                     assertEquals(cwd, cursor.cwd)
                     assertTrue(history.last().createdAt > Instant.fromEpochSeconds(0))
-                } finally {
-                    agent.cancelAndJoin()
                 }
             }
         }

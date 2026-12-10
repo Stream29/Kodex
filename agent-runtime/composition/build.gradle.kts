@@ -3,11 +3,16 @@ plugins {
     id("kodex.jvm-tests")
 }
 
+extensions.configure<dev.detekt.gradle.extensions.DetektExtension> {
+    config.from(layout.projectDirectory.file("spec-api.yml"))
+}
+
 dependencies {
     api(project(":agent-runtime-contract"))
     api(project(":agent-session-contract"))
     api(project(":agent-state-contract"))
     api(project(":agent-turn-contract"))
+    implementation(project(":agent-context"))
     implementation(project(":agent-state-core"))
     implementation(project(":agent-storage-core"))
     implementation(project(":openai-model-catalog"))
@@ -20,6 +25,7 @@ dependencies {
     implementation(libs.kotlin.logging)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.io.core)
+    implementation(libs.kotlinx.serialization.json)
     testImplementation(project(":agent-state-test"))
     testImplementation(project(":agent-turn-in-memory"))
     testImplementation(project(":agent-storage-core"))

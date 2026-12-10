@@ -1,0 +1,9 @@
+spec-api:
+  CrossModuleImplImport:
+    compositionRootImports:
+      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver'
+      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.AgentStateExecution'
+      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.KodexAgentState'
+      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider'
+      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation'
+      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver'

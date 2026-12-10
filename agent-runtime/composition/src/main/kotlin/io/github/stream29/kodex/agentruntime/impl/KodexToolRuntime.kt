@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.oshai.kotlinlogging.KLogger
-import io.github.stream29.kodex.agentstate.contract.KodexAgentState
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
@@ -10,7 +10,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.ToolName
 import io.github.stream29.kodex.utils.logging.tool
@@ -22,33 +24,39 @@ import kotlinx.coroutines.ensureActive
  * Dispatches pending local tools against a static borrowed [tools] catalog.
  */
 internal class KodexToolRuntime(
-    private val state: KodexAgentState,
+    private val storage: KodexAgentStorage,
     tools: List<Tool>,
     private val logger: KLogger,
     private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Int,
 ) {
     private val toolsByName: Map<ToolName, Tool> = ToolRouting.index(tools)
 
-    suspend fun handlePendingTools(pending: KodexAgentStateValue.ToolPending) {
+    suspend fun handlePendingTools(pending: AgentState.ToolPending, requireActiveTurn: suspend () -> Unit) {
         for (pendingEvent in pending.events) {
+            requireActiveTurn()
             when (pendingEvent) {
+                is PendingAwait -> Unit
                 is PendingInvalidToolCall -> {
                     logger
-                        .tool(pendingEvent.loggingToolName() ?: "unknown_tool", pendingEvent.callId)
+                        .tool(pendingEvent.toolName, pendingEvent.callId)
                         .runToolCall {
                             warn { "Tool call input is invalid." }
                             completeToolCall(pendingEvent.completedEvent())
                         }
                 }
 
-                else -> {
+                is PendingToolCall -> {
                     val toolName = ToolRouting.requireName(pendingEvent)
-                    val tool = toolsByName[toolName] ?: continue
+                    val tool = toolsByName[toolName]
                     val toolLogger = logger.tool(toolName.toString(), pendingEvent.callId)
                     toolLogger.runToolCall {
-                        handleToolCall(pendingEvent) { tool.handle(pendingEvent) }
+                        handleToolCall(pendingEvent) {
+                            tool?.handle(pendingEvent)
+                                ?: pendingEvent.toFailedToolEvent("Unsupported tool call: $toolName")
+                        }
                     }
                 }
+                else -> Unit
             }
         }
     }
@@ -75,10 +83,8 @@ internal class KodexToolRuntime(
             pending.toFailedToolEvent("Tool execution failed.")
         }
         // State-bound tools may atomically persist their own specialized output.
-        val remainsPending = (state.state.value as? KodexAgentStateValue.ToolPending)
-            ?.events
-            ?.any { event -> event.callId == pending.callId }
-            ?: false
+        val remainsPending = storage.getUnstableAtOrNull(storage.currentMainTrackFrontier().mainTrackIndex)
+            ?.contains(pending) == true
         if (remainsPending) {
             try {
                 completeToolCall(completed)

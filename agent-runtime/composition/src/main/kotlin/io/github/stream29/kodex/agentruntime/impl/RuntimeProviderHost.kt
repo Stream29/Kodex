@@ -1,155 +1,241 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentruntime.contract.EventRouter
+import io.github.stream29.kodex.agentruntime.contract.AwaitTarget
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstate.contract.AgentStreamKind
-import io.github.stream29.kodex.agentstate.contract.KodexAgentState
-import io.github.stream29.kodex.agentstate.contract.ProviderCompaction
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
-import io.github.stream29.kodex.agentstate.contract.StreamingTurnScope
-import io.github.stream29.kodex.agentstate.contract.commitControlEffect
-import io.github.stream29.kodex.agentstate.contract.requireControlCommandStorage
+import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
-import io.github.stream29.kodex.agentstorage.contract.StorageOwnerFence
-import io.github.stream29.kodex.agentstorage.contract.requireOwner
-import io.github.stream29.kodex.agentstorage.contract.withOwnerFence
-import io.github.stream29.kodex.agentturn.contract.ResumeReason
-import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentturn.contract.ControlClaim
+import io.github.stream29.kodex.agentturn.contract.ControlSelection
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
+import kotlin.uuid.Uuid
 
-internal class RuntimeProviderHost(
-    private val state: KodexAgentState,
-    private val turnStore: TurnStore,
+/** The host owns each stream's offsets; publication/storage of frames belongs to its consumer. */
+public fun interface TurnStreamPublisher {
+    public suspend fun publish(agentId: AgentId, stream: TurnStream, offset: Long, event: AgentStreamEvent)
+}
+
+internal class ControlsMirror(
+    private val store: TurnStore,
     private val agentId: AgentId,
-    private val owner: StorageOwnerFence,
-    private val turn: Job,
+    private val leaseId: TurnLeaseId,
+) {
+    val snapshots = MutableStateFlow<ControlsSnapshot?>(null)
+
+    private fun merge(snapshot: ControlsSnapshot) {
+        snapshots.update { current -> if (current == null || snapshot.version >= current.version) snapshot else current }
+    }
+
+    suspend fun refresh(): ControlsSnapshot {
+        merge(store.listControlsWithVersion(agentId))
+        return checkNotNull(snapshots.value)
+    }
+
+    suspend fun observe() {
+        store.subscribeControls(agentId).collect { next ->
+            val version = snapshots.value?.version
+            if (version != null && next.version > version + 1) refresh()
+            merge(next)
+        }
+    }
+
+    fun current(): ControlsSnapshot = checkNotNull(snapshots.value)
+
+    suspend fun dequeue(snapshot: ControlsSnapshot, command: TurnControl, selection: ControlSelection): Boolean {
+        val claimed = store.dequeueHead(agentId, leaseId, ControlClaim(command, snapshot.version, selection))
+        if (claimed) {
+            merge(ControlsSnapshot(snapshot.version + 1, snapshot.commands.filterNot { it.commandId == command.commandId }))
+        } else {
+            refresh()
+        }
+        return claimed
+    }
+}
+
+internal class TurnOwnershipLost : CancellationException("Turn no longer owns its lease.")
+internal class TurnStopRequested : CancellationException("Turn is cancelling.")
+
+@OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+internal class RuntimeProviderHost(
+    private val mutableStorage: MutableKodexAgentStorage,
+    private val store: TurnStore,
+    private val agentId: AgentId,
+    private val leaseId: TurnLeaseId,
+    initial: MainTrackFrontier,
+    private val job: Job,
+    private val controls: ControlsMirror,
+    private val eventRouter: EventRouter,
     private val clock: Clock,
-    override val resumeReason: ResumeReason? = null,
-    private val settleControlOnCommit: Boolean = true,
+    private val streamPublisher: TurnStreamPublisher?,
 ) : ProviderHost {
-    override val storage get() = state.storage
-    private val commands = storage.requireControlCommandStorage()
+    override val storage: KodexAgentStorage get() = mutableStorage
+    private val writes = Mutex()
+    private var revertClock = initial.revertClock
+    private var activeOutput: OutputScope? = null
+    val turnClock = initial.turnClock
 
-    fun forSampling(reason: ResumeReason?): RuntimeProviderHost =
-        if (reason == resumeReason) this else RuntimeProviderHost(state, turnStore, agentId, owner, turn, clock, reason, settleControlOnCommit)
-
-    fun forIntermediateWrites(): RuntimeProviderHost =
-        RuntimeProviderHost(state, turnStore, agentId, owner, turn, clock, resumeReason, settleControlOnCommit = false)
+    private suspend fun ownState(): TurnState.Active {
+        currentCoroutineContext().ensureActive()
+        job.ensureActive()
+        val active = (store.getTurnState(agentId) as? TurnState.Active)
+            ?.takeIf { it.leaseId == leaseId && it.turnClock == turnClock }
+            ?: throw TurnOwnershipLost()
+        if (active.phase == TurnPhase.Cancelling) throw TurnStopRequested()
+        return active
+    }
 
     override suspend fun requireActiveTurn() {
-        currentCoroutineContext().ensureActive()
-        turn.ensureActive()
-        val lease = turnStore.getTurnState(agentId)
-        if (lease == null || lease.leaseId != owner.leaseId) {
-            throw CancellationException("Provider turn lease ended.", TurnInvalidException())
-        }
-        if (lease.cancelling) throw CancellationException("Provider turn is stopping.", TurnCancellingException())
-        commands.currentOwnerFence().requireOwner(owner)
+        ownState()
     }
 
-    override fun observeLeadingSteer(): Flow<Unit> =
-        turnStore.subscribeControls(agentId).filter { hasValidLeadingSteer() }.map {}
+    override suspend fun currentFrontier(): MainTrackFrontier = writes.withLock { ownedFrontier() }
+
+    private suspend fun ownedFrontier(): MainTrackFrontier {
+        ownState()
+        return mutableStorage.currentMainTrackFrontier().also {
+            if (it.revertClock != revertClock) throw RevertClockMismatchException(revertClock, it.revertClock)
+            if (it.turnClock != turnClock) throw MainTrackFrontierMismatchException(turnClock, null, it)
+        }
+    }
+
+    override fun observeLeadingSteer() = controls.snapshots.filterNotNull().filter { hasValidLeadingSteer() }.map {}
 
     override suspend fun hasValidLeadingSteer(): Boolean {
-        val head = turnStore.peekHead(agentId)?.control as? TurnControl.Steer ?: return false
-        return head.events.isNotEmpty() &&
-            (head.expectedEpoch == null || head.expectedEpoch == commands.currentFrontier().epoch) &&
-            commands.getControlResult(head.commandId) == null
+        val frontier = currentFrontier()
+        val head = controls.current().commands.firstOrNull() as? TurnControl.Steer ?: return false
+        return head.events.isNotEmpty() && (head.targetEpoch == null || head.targetEpoch == frontier.revertClock)
     }
 
-    override suspend fun <T> withStreamingTurn(
-        allowEmpty: Boolean,
-        block: suspend StreamingTurnScope.() -> T,
-    ): T = owned {
-        state.withStreamingTurn(allowEmpty) {
-            val scope = FencedStreamingScope(this)
-            try {
-                scope.block()
-            } finally {
-                withContext(NonCancellable) { scope.seal() }
+    suspend fun phase(phase: TurnPhase) {
+        val active = ownState()
+        if (!store.transitionTurnState(agentId, active, active.copy(phase = phase))) {
+            ownState()
+            throw TurnOwnershipLost()
+        }
+    }
+
+    override suspend fun <T> withStreamingOutput(
+        expected: MainTrackFrontier,
+        block: suspend ProviderStreamSink.() -> T,
+    ): T {
+        val output = OutputScope()
+        writes.withLock {
+            val current = ownedFrontier()
+            if (expected != current) throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, current)
+            check(activeOutput == null) { "A provider output scope is already open." }
+            output.open(current)
+            activeOutput = output
+        }
+        try {
+            return ProviderStreamSink { event ->
+                writes.withLock {
+                    val current = ownedFrontier()
+                    if (activeOutput !== output) throw TurnOwnershipLost()
+                    // ACP commits stable parts before continuing to stream. Only this same
+                    // structured output scope may publish the next display generation.
+                    val stream = output.stream ?: output.open(current)
+                    if ((ownState().phase as? TurnPhase.RequestLlm)?.stream != stream) throw TurnOwnershipLost()
+                    streamPublisher?.publish(agentId, stream, output.offset, event)
+                    output.offset++
+                }
+            }.block()
+        } finally {
+            withContext(NonCancellable) {
+                writes.withLock {
+                    activeOutput = null
+                    output.retire()
+                }
             }
         }
     }
 
-    override suspend fun withCompactingTurn(
-        produce: suspend (snapshotIndex: Int, settings: KodexAgentSettings) -> ProviderCompaction,
-    ): Int = owned {
-        state.withProviderCompaction { index, settings ->
-            produce(index, settings).also { requireActiveTurn() }
-        }
-    }
+    private inner class OutputScope {
+        var stream: TurnStream? = null
+        var offset = 0L
 
-    override suspend fun commit(expected: StorageFrontier, commits: List<AgentCommit>): Int = owned {
-        state.modify {
-            if (settleControlOnCommit) commands.commitControlEffect(commits, clock.now(), expected)
-            else commands.commitIfAt(expected, commits, clock.now())
-        }
-    }
-
-    override suspend fun createAskUser(
-        questions: RequestUserInputArgs,
-        deliveryMode: AskUserDeliveryMode,
-    ): AskUserEntry = owned { state.createAskUser(questions, deliveryMode) }
-
-    private suspend fun <T> owned(block: suspend () -> T): T {
-        requireActiveTurn()
-        return commands.withOwnerFence(owner, block)
-    }
-
-    private inner class FencedStreamingScope(
-        private val delegate: StreamingTurnScope,
-    ) : StreamingTurnScope by delegate {
-        private val writes = Mutex()
-        private val output = Any()
-        private var active = true
-
-        override fun startOutput(kind: AgentStreamKind): MutableSharedFlow<AgentStreamEvent> =
-            synchronized(output) {
-                check(active) { "Streaming provider scope has ended." }
-                delegate.startOutput(kind)
+        suspend fun open(frontier: MainTrackFrontier): TurnStream =
+            TurnStream(frontier.revertClock, frontier.turnClock, Uuid.random().toString(), frontier.mainTrackIndex).also {
+                phase(TurnPhase.RequestLlm(it))
+                stream = it
+                offset = 0
             }
 
-        override fun finishOutput() {
-            synchronized(output) {
-                check(active) { "Streaming provider scope has ended." }
-                delegate.finishOutput()
+        suspend fun retire() {
+            val retired = stream ?: return
+            stream = null
+            val live = store.getTurnState(agentId) as? TurnState.Active
+            if (live?.leaseId == leaseId && (live.phase as? TurnPhase.RequestLlm)?.stream == retired) {
+                store.transitionTurnState(agentId, live, live.copy(phase = TurnPhase.RequestLlm()))
+            }
+        }
+    }
+
+    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int = writes.withLock {
+        val actual = ownedFrontier()
+        if (expected.revertClock != actual.revertClock) throw RevertClockMismatchException(expected.revertClock, actual.revertClock)
+        if (expected != actual) throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
+        mutableStorage.commitIfAt(
+            expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(),
+        ).also {
+            if (commits.any { commit -> commit.commitType.track.invalidatesDisplayStream }) activeOutput?.retire()
+            publishHead()
+        }
+    }
+
+    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
+        writes.withLock {
+            val current = ownedFrontier()
+            mutableStorage.settlePendingIfAt(current.revertClock, turnClock, pending, completed, clock.now()).also {
+                if (pending is PendingAwait) {
+                    eventRouter.cancelWaitersForAgent(agentId, AwaitTarget(agentId, current.revertClock, pending.callId))
+                }
+                publishHead()
             }
         }
 
-        override suspend fun commitInFlight(commits: List<AgentCommit>): Int =
-            write { delegate.commitInFlight(commits) }
-
-        override suspend fun updateSettingsInFlight(
-            transform: (KodexAgentSettings) -> KodexAgentSettings,
-        ): Int? = write { delegate.updateSettingsInFlight(transform) }
-
-        private suspend fun <T> write(block: suspend () -> T): T = writes.withLock {
-            check(active) { "Streaming provider scope has ended." }
-            owned(block)
-        }
-
-        suspend fun seal() = writes.withLock {
-            synchronized(output) { active = false }
+    suspend fun revert(untilExclusive: Int) = writes.withLock {
+        val current = ownedFrontier()
+        mutableStorage.revertTo(current.revertClock, turnClock, untilExclusive - 1).also {
+            revertClock = it.revertClock
         }
     }
+
+    override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
+        writes.withLock {
+            val current = ownedFrontier()
+            mutableStorage.createAskUser(questions, clock.now(), deliveryMode, current.revertClock).also { publishHead() }
+        }
+
+    private suspend fun publishHead() = store.publishHead(agentId, mutableStorage.currentHead())
 }
