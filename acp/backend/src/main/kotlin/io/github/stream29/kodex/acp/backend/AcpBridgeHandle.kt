@@ -3,6 +3,7 @@ package io.github.stream29.kodex.acp.backend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -26,9 +28,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import java.util.UUID
 
 private val AcpHandleLogger = KotlinLogging.logger {}
 private const val CancelWriteTimeoutMs = 3_000L
+private const val MaxNormalizedAskCalls = 256
 
 /** Thrown when the configured ACP client profile was deleted or cannot be resolved. */
 public class AcpClientUnavailableException(
@@ -89,13 +93,7 @@ public sealed interface AcpAttachResult {
     }
 }
 
-/**
- * 1:1 session-scoped ACP bridge handle attached to a single resident `KodexAgentSession` /
- * `AgentRuntime`.
- *
- * Lifecycle follows `SessionResidencyTable` eviction, `reconfigureAgentExecution`, `compact()`,
- * and remote environment daemon disconnect notifications.
- */
+/** A single reusable ACP binding; the registry owns its lifetime independently of Agent residency. */
 public class AcpBridgeHandle(
     private val scope: CoroutineScope,
     private val agentId: AgentId?,
@@ -103,11 +101,34 @@ public class AcpBridgeHandle(
     private val envProvider: AcpEnvironmentBridgeProvider,
     private val injectKodexSystemPrompt: Boolean = true,
     private val loadAgentPath: suspend () -> List<Int> = { listOfNotNull(agentId?.value) },
+    private val registryManaged: Boolean = false,
+    private val expectedGeneration: Long? = null,
 ) : AutoCloseable {
     private val mutex = Mutex()
     private val configMutex = Mutex()
     // The RPC reader must never wait for configMutex: it delivers the responses its owner awaits.
     private val attachmentStateLock = Any()
+
+    // Kept independently of the attached external session: a launched process can call the
+    // backend while initialize/session-resume is still in flight.
+    private class Process(
+        val environmentId: String,
+        var generation: Long?,
+        val invocationId: String?,
+        var attachJob: Job?,
+    ) {
+        var transport: AcpTransport? = null
+        val disconnectedDuringOpen = mutableSetOf<Long>()
+    }
+
+    private class AttachRetired(val interruption: RecoverableTurnInterruptionException) :
+        CancellationException(interruption.message) {
+        init { initCause(interruption) }
+    }
+
+    private var process: Process? = null
+    private var retired = false
+    private val normalizedAskCalls = LinkedHashSet<Pair<String, String>>()
 
     private class LiveAttachment(
         val client: AcpClientConfig,
@@ -119,6 +140,9 @@ public class AcpBridgeHandle(
     ) {
         @Volatile
         var awaitingPromptResponse: (() -> Boolean)? = null
+
+        @Volatile
+        var configInventoryRevision: Long = 0
     }
 
     @Volatile
@@ -130,6 +154,16 @@ public class AcpBridgeHandle(
     private val mutableSessionConfig = MutableStateFlow<AcpSessionConfigSnapshot?>(null)
     public val sessionConfig: StateFlow<AcpSessionConfigSnapshot?> = mutableSessionConfig.asStateFlow()
 
+    internal fun hasNormalizedAskCall(externalSessionId: String, callId: String): Boolean =
+        synchronized(attachmentStateLock) { (externalSessionId to callId) in normalizedAskCalls }
+
+    internal fun markNormalizedAskCall(externalSessionId: String, callId: String) {
+        synchronized(attachmentStateLock) {
+            normalizedAskCalls.add(externalSessionId to callId)
+            if (normalizedAskCalls.size > MaxNormalizedAskCalls) normalizedAskCalls.remove(normalizedAskCalls.first())
+        }
+    }
+
     public fun setUpdateHandler(handler: (suspend (AcpV1SessionUpdate) -> Unit)?) {
         updateHandler = handler
     }
@@ -139,19 +173,27 @@ public class AcpBridgeHandle(
             active.client.id, active.cwd, active.externalSessionId,
             filterVisibleAcpConfigOptions(options, isAgyCommand(active.client.command)),
         )
+        active.configInventoryRevision++
     }
 
     public val isAttached: Boolean
         get() = attachment?.let { isAttachmentCurrent(it) } == true
 
-    internal fun currentSessionConfig(clientConfigId: String, cwd: AgentCwd): AcpSessionConfigSnapshot? =
-        synchronized(attachmentStateLock) {
-            val active = attachment ?: return@synchronized null
-            mutableSessionConfig.value?.takeIf {
-                active.client.id == clientConfigId && active.client.environmentId == cwd.environmentId &&
-                    active.cwd == cwd.path && isAttachmentCurrent(active)
-            }
+    internal fun isAttachedTo(clientConfigId: String, cwd: AgentCwd, externalSessionId: String): Boolean =
+        attachment?.let {
+            it.client.id == clientConfigId && it.client.environmentId == cwd.environmentId &&
+                it.cwd == cwd.path && it.externalSessionId == externalSessionId && isAttachmentCurrent(it)
+        } == true
+
+    internal fun currentSessionConfig(clientConfigId: String, cwd: AgentCwd): AcpSessionConfigSnapshot? {
+        val (active, snapshot) = synchronized(attachmentStateLock) {
+            (attachment ?: return null) to mutableSessionConfig.value
         }
+        return snapshot?.takeIf {
+            active.client.id == clientConfigId && active.client.environmentId == cwd.environmentId &&
+                active.cwd == cwd.path && isAttachmentCurrent(active)
+        }
+    }
 
     /** Whether the attached ACP session advertised the standard native `/compact` command. */
     public val supportsNativeCompact: Boolean
@@ -160,14 +202,8 @@ public class AcpBridgeHandle(
             ?.bridge
             ?.supportsSlashCommand("compact") == true
 
-    public fun ensureEnvironmentOnline(clientConfig: AcpClientConfig) {
-        val env = envProvider.resolveEnvironmentById(clientConfig.environmentId)
-        if (env?.online != true) {
-            throw AcpEnvironmentOfflineException(
-                environmentId = clientConfig.environmentId,
-                message = "Environment '${env?.displayName ?: clientConfig.environmentId}' is offline.",
-            )
-        }
+    public fun ensureEnvironmentOnline(clientConfig: AcpClientConfig): Unit {
+        envProvider.requireOnlineEnvironment(clientConfig.environmentId)
     }
 
     public suspend fun ensureAttached(
@@ -176,8 +212,28 @@ public class AcpBridgeHandle(
         expectedExternalSessionId: String?,
         configOverrides: Map<String, String>,
         newSessionHistoryPrompt: String? = null,
-    ): AcpAttachResult = mutex.withLock {
-        ensureEnvironmentOnline(clientConfig)
+    ): AcpAttachResult = try {
+        mutex.withLock {
+            coroutineScope {
+                attach(clientConfig, cwd, expectedExternalSessionId, configOverrides, newSessionHistoryPrompt)
+            }
+        }
+    } catch (retired: AttachRetired) {
+        currentCoroutineContext().ensureActive()
+        throw retired.interruption
+    }
+
+    private suspend fun attach(
+        clientConfig: AcpClientConfig,
+        cwd: String,
+        expectedExternalSessionId: String?,
+        configOverrides: Map<String, String>,
+        newSessionHistoryPrompt: String?,
+    ): AcpAttachResult {
+        val env = envProvider.requireOnlineEnvironment(clientConfig.environmentId)
+        if (expectedGeneration != null && env.generation != expectedGeneration) {
+            throw AcpEnvironmentOfflineException(clientConfig.environmentId, "The ACP environment connection changed.")
+        }
         val current = attachment
         if (current != null &&
             isAttachmentCurrent(current) &&
@@ -187,22 +243,35 @@ public class AcpBridgeHandle(
             expectedExternalSessionId != null &&
             current.externalSessionId == expectedExternalSessionId
         ) {
-            return@withLock AcpAttachResult.Reused(current.externalSessionId, sessionConfig.value?.options.orEmpty())
+            return AcpAttachResult.Reused(current.externalSessionId, sessionConfig.value?.options.orEmpty())
         }
 
         closeAttachmentLocked()
 
-        val systemPromptAppend = if (injectKodexSystemPrompt) renderAcpSystemPromptAppend(loadAgentPath()) else null
+        val attempt = Process(
+            environmentId = clientConfig.environmentId,
+            generation = env.generation,
+            invocationId = if (registryManaged && agentId != null) UUID.randomUUID().toString() else null,
+            attachJob = currentCoroutineContext()[Job],
+        )
+        synchronized(attachmentStateLock) {
+            if (retired) throw RecoverableTurnInterruptionException("ACP bridge has been retired.")
+            process = attempt
+        }
+        val systemPromptAppend: String?
         val (generation, transport) = try {
-            envProvider.openTransport(
-                environmentId = clientConfig.environmentId,
-                command = clientConfig.command,
-                args = clientConfig.args,
-                agentId = agentId,
-            )
+            systemPromptAppend = if (injectKodexSystemPrompt) renderAcpSystemPromptAppend(loadAgentPath()) else null
+            val invocationId = attempt.invocationId
+            if (agentId != null && invocationId != null) {
+                envProvider.openTransport(clientConfig.environmentId, clientConfig.command, clientConfig.args, agentId, invocationId)
+            } else {
+                envProvider.openTransport(clientConfig.environmentId, clientConfig.command, clientConfig.args, agentId)
+            }
         } catch (cancelled: CancellationException) {
+            closeAttachmentLocked(expectedProcess = attempt)
             throw cancelled
         } catch (failure: Throwable) {
+            closeAttachmentLocked(expectedProcess = attempt)
             if (isRecoverableConnectionFailure(clientConfig.environmentId, failure, transportOpen = false)) {
                 throw AcpEnvironmentOfflineException(
                     environmentId = clientConfig.environmentId,
@@ -212,10 +281,30 @@ public class AcpBridgeHandle(
             }
             throw failure
         }
+        val accepted = synchronized(attachmentStateLock) {
+            if (process !== attempt || generation in attempt.disconnectedDuringOpen ||
+                (attempt.generation != null && attempt.generation != generation)
+            ) false else {
+                attempt.generation = generation
+                attempt.transport = transport
+                true
+            }
+        }
+        if (!accepted) {
+            runCatching { transport.close() }
+            closeAttachmentLocked(expectedProcess = attempt)
+            currentCoroutineContext().ensureActive()
+            throw AcpEnvironmentOfflineException(clientConfig.environmentId, "The ACP environment connection changed.")
+        }
         val identity = Any()
+        val ownedTransport = object : AcpTransport by transport {
+            override val incomingLines = transport.incomingLines.onCompletion {
+                closeAttachmentLocked(expectedProcess = attempt)
+            }
+        }
         val bridge = AcpV1Bridge(
             scope = scope,
-            transport = transport,
+            transport = ownedTransport,
             onConfigOptions = { sid, options ->
                 synchronized(attachmentStateLock) {
                     val active = attachment
@@ -248,8 +337,9 @@ public class AcpBridgeHandle(
                     bridge.resumeSession(expectedExternalSessionId, cwd, systemPromptAppend)
                 } catch (ex: Exception) {
                     if (ex !is CancellationException && isExternalMissingError(ex)) {
+                        closeAttachmentLocked(expectedProcess = attempt)
                         bridge.close()
-                        return@withLock AcpAttachResult.ExternalMissing
+                        return AcpAttachResult.ExternalMissing
                     }
                     throw ex
                 }
@@ -287,22 +377,29 @@ public class AcpBridgeHandle(
                 clientConfig, generation, cwd, opened.externalSessionId, bridge, identity,
             )
             val visible = synchronized(attachmentStateLock) {
+                if (process !== attempt) {
+                    throw AcpEnvironmentOfflineException(clientConfig.environmentId, "ACP bridge disconnected while attaching.")
+                }
                 attachment = active
                 bridge.observedConfigOptions(active.externalSessionId)?.let { publishConfig(active, it) }
                 sessionConfig.value?.options.orEmpty()
             }
             cacheOptions(clientConfig, visible)
-            if (expectedExternalSessionId == null) {
+            if (!isAttachmentCurrent(active)) {
+                throw AcpEnvironmentOfflineException(clientConfig.environmentId, "ACP bridge disconnected while attaching.")
+            }
+            synchronized(attachmentStateLock) { attempt.attachJob = null }
+            return if (expectedExternalSessionId == null) {
                 AcpAttachResult.Created(active.externalSessionId, visible, opened.systemPromptAppendApplied)
             }
             else AcpAttachResult.Resumed(active.externalSessionId, visible)
         } catch (cancelled: CancellationException) {
-            if (attachment?.identity === identity) closeAttachmentLocked()
+            closeAttachmentLocked(expectedProcess = attempt)
             runCatching { bridge.close() }
             throw cancelled
         } catch (failure: Throwable) {
             val transportOpen = transport.isOpen
-            if (attachment?.identity === identity) closeAttachmentLocked()
+            closeAttachmentLocked(expectedProcess = attempt)
             runCatching { bridge.close() }
             if (failure !is RecoverableTurnInterruptionException &&
                 isRecoverableConnectionFailure(clientConfig.environmentId, failure, transportOpen = transportOpen)
@@ -458,17 +555,19 @@ public class AcpBridgeHandle(
         cwd: String,
         externalSessionId: String,
         overrides: Map<String, String>,
+        requireConfirmation: Boolean = false,
         beforeWrite: suspend () -> Unit,
     ): List<AcpConfigOption> {
         val active = attachment?.takeIf {
             it.externalSessionId == externalSessionId && it.client.id == clientConfigId && it.cwd == cwd
         } ?: error("ACP session is no longer attached to the expected binding.")
-        return writeConfigOptions(active, overrides, beforeWrite)
+        return writeConfigOptions(active, overrides, requireConfirmation, beforeWrite)
     }
 
     private suspend fun writeConfigOptions(
         active: LiveAttachment,
         overrides: Map<String, String>,
+        requireConfirmation: Boolean,
         beforeWrite: suspend () -> Unit,
     ): List<AcpConfigOption> = configMutex.withLock {
         val isAgy = isAgyCommand(active.client.command)
@@ -477,12 +576,14 @@ public class AcpBridgeHandle(
             "ACP bridge disconnected while updating config options."
         }
         requireCurrent()
+        var confirmedInventory: List<AcpConfigOption>? = null
         for ((id, value) in overrides) {
             beforeWrite()
             currentCoroutineContext().ensureActive()
             requireCurrent()
             val duringPrompt = active.awaitingPromptResponse?.invoke() == true
-            try {
+            val previousRevision = active.configInventoryRevision
+            val observed = try {
                 // Do not admit a second config request while the first is still pending remotely.
                 withContext(NonCancellable) { active.bridge.setConfigOption(active.externalSessionId, id, value) }
             } catch (failure: AcpRpcException) {
@@ -496,8 +597,17 @@ public class AcpBridgeHandle(
                 throw RecoverableTurnInterruptionException("ACP config write timed out.", timeout)
             }
             requireCurrent()
+            if (requireConfirmation) {
+                val confirmedValue = observed.firstOrNull { it.id == id }?.currentValue
+                // An inventory supplied by the peer can normalize the requested value. An
+                // unchanged cached inventory only confirms an already-observed desired value.
+                check(confirmedValue != null &&
+                    (active.configInventoryRevision != previousRevision || confirmedValue == value)
+                ) { "The ACP client did not confirm option '$id'." }
+                confirmedInventory = filterVisibleAcpConfigOptions(observed, isAgy)
+            }
         }
-        sessionConfig.value?.options.orEmpty().also { cacheOptions(active.client, it) }
+        (confirmedInventory ?: sessionConfig.value?.options.orEmpty()).also { cacheOptions(active.client, it) }
     }
 
     private suspend fun cacheOptions(client: AcpClientConfig, options: List<AcpConfigOption>) {
@@ -518,28 +628,56 @@ public class AcpBridgeHandle(
     }
 
     public suspend fun onEnvironmentDisconnected(environmentId: String, generation: Long) {
-        mutex.withLock {
-            val current = attachment ?: return@withLock
-            if (current.client.environmentId == environmentId && current.generation == generation) {
-                closeAttachmentLocked()
-            }
-        }
+        val matching = matchingProcess(environmentId, generation) ?: return
+        closeAttachmentLocked(
+            expectedProcess = matching,
+            interruption = AcpEnvironmentOfflineException(environmentId),
+        )
     }
 
-    override fun close(): Unit = closeAttachmentLocked()
+    internal fun matchesGeneration(environmentId: String, generation: Long): Boolean =
+        matchingProcess(environmentId, generation) != null || expectedGeneration == generation
 
-    private fun closeAttachmentLocked() {
-        val current = synchronized(attachmentStateLock) {
-            attachment.also {
-                attachment = null
-                mutableSessionConfig.value = null
-            }
+    private fun matchingProcess(environmentId: String, generation: Long): Process? = synchronized(attachmentStateLock) {
+        val launched = process ?: return@synchronized null
+        if (launched.environmentId != environmentId) return@synchronized null
+        if (launched.generation == null) launched.disconnectedDuringOpen.add(generation)
+        launched.takeIf { it.generation == generation }
+    }
+
+    internal fun hasLiveProcess(invocationId: String, environmentId: String, generation: Long): Boolean =
+        synchronized(attachmentStateLock) {
+            val launched = process ?: return@synchronized false
+            !retired && launched.invocationId == invocationId && launched.environmentId == environmentId &&
+                launched.generation == generation && (attachment?.bridge?.isOpen ?: launched.transport?.isOpen ?: true)
         }
-        runCatching { current?.bridge?.close() }
+
+    internal fun retire(interruption: RecoverableTurnInterruptionException) {
+        closeAttachmentLocked(interruption = interruption, permanently = true)
+    }
+
+    override fun close(): Unit = retire(RecoverableTurnInterruptionException("ACP bridge has been retired."))
+
+    private fun closeAttachmentLocked(
+        expectedProcess: Process? = null,
+        interruption: RecoverableTurnInterruptionException? = null,
+        permanently: Boolean = false,
+    ) {
+        val (current, launched) = synchronized(attachmentStateLock) {
+            if (expectedProcess != null && process !== expectedProcess) return
+            if (permanently) retired = true
+            val owned = attachment to process
+            attachment = null
+            process = null
+            mutableSessionConfig.value = null
+            owned
+        }
+        if (interruption != null) launched?.attachJob?.cancel(AttachRetired(interruption))
+        runCatching { if (current != null) current.bridge.close() else launched?.transport?.close() }
     }
 
     private fun isAttachmentCurrent(current: LiveAttachment): Boolean {
-        if (!current.bridge.isOpen) return false
+        if (attachment !== current || !current.bridge.isOpen) return false
         val env = envProvider.resolveEnvironmentById(current.client.environmentId) ?: return false
         return env.online && (env.generation == null || env.generation == current.generation)
     }

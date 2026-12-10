@@ -25,6 +25,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Duration.Companion.hours
 
 private val acpTransportLogger = KotlinLogging.logger {}
 private const val MaxAcpChunkBytes = 64 * 1024
@@ -83,6 +84,26 @@ internal class HubAcpEnvironmentBridgeProvider(
         command: String,
         args: List<String>,
         agentId: AgentId?,
+    ): Pair<Long, AcpTransport> =
+        open(environmentId, command, args, agentId, agentId?.let(invocationIdForAgent))
+
+    override suspend fun openTransport(
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        agentId: AgentId,
+        invocationId: String,
+    ): Pair<Long, AcpTransport> {
+        require(invocationId.isNotBlank()) { "An agent-bound ACP bridge needs an invocation ID." }
+        return open(environmentId, command, args, agentId, invocationId)
+    }
+
+    private suspend fun open(
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        agentId: AgentId?,
+        invocationId: String?,
     ): Pair<Long, AcpTransport> {
         require(command.isNotBlank()) { "ACP bridge command must not be blank." }
         val mount = runtimeBridge.currentMount() ?: error("The ACP environment is no longer available.")
@@ -103,17 +124,18 @@ internal class HubAcpEnvironmentBridgeProvider(
             val environment = agentId?.let { id ->
                 val backendUrl = mount.backendUrl().trim()
                 check(backendUrl.isNotEmpty()) { "The ACP backend URL is not available." }
-                val invocationId = invocationIdForAgent(id)
                 val scopedToken = if (invocationId != null) {
-                    hub.agentCliRegistry.issue(
+                    val credential = hub.agentCliRegistry.issue(
                         hostKey = AgentCliHostKey(
                             agentId = id,
                             invocationId = invocationId,
                             environmentId = live.environmentId,
                             connectionGeneration = live.generation,
                         ),
-                        ttl = kotlin.time.Duration.Companion.run { kotlin.time.Duration.parse("12h") },
-                    ).plaintextToken
+                        ttl = 12.hours,
+                    )
+                    transport.bindCredential { hub.agentCliRegistry.revokeByCredentialId(credential.credentialId) }
+                    credential.plaintextToken
                 } else {
                     ""
                 }
@@ -148,6 +170,7 @@ internal class EnvironmentAcpTransport(
 ) : AcpTransport {
     override val bridgeId: String = UUID.randomUUID().toString()
     private val closeCause = AtomicReference<AcpBridgeCloseCause?>(null)
+    private val revokeCredential = AtomicReference<(() -> Unit)?>(null)
     private val ready = CompletableDeferred<Unit>()
     // The shared WebSocket reader must never wait for an individual ACP consumer.
     private val bytes = Channel<ByteArray>(Channel.UNLIMITED)
@@ -181,6 +204,11 @@ internal class EnvironmentAcpTransport(
 
     fun markReady() { ready.complete(Unit) }
     suspend fun awaitReady() { ready.await() }
+
+    fun bindCredential(revoke: () -> Unit) {
+        check(revokeCredential.compareAndSet(null, revoke))
+        if (closeCause.get() != null) revokeCredential.getAndSet(null)?.invoke()
+    }
 
     /** Returns a protocol error, not a close racing with an otherwise valid chunk. */
     fun acceptChunk(encoded: String): AcpBridgeCloseCause? {
@@ -217,6 +245,7 @@ internal class EnvironmentAcpTransport(
         // cancel, rather than close, drops all queued chunks even if no collector ever starts.
         bytes.cancel(CancellationException(diagnostic))
         ready.completeExceptionally(IllegalStateException(diagnostic))
+        revokeCredential.getAndSet(null)?.invoke()
         acpTransportLogger.info { diagnostic }
         if (cause.notifyDaemon && !live.closed) {
             val frame = EnvironmentControlFrame.AcpBridgeClose(live.generation, bridgeId)

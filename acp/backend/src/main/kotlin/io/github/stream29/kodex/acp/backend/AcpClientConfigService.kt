@@ -31,6 +31,24 @@ public interface AcpEnvironmentBridgeProvider {
         args: List<String>,
         agentId: AgentId? = null,
     ): Pair<Long, AcpTransport>
+
+    /** An agent-bound launch can supply the exact invocation that owns the new process. */
+    public suspend fun openTransport(
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        agentId: AgentId,
+        invocationId: String,
+    ): Pair<Long, AcpTransport> = openTransport(environmentId, command, args, agentId)
+}
+
+internal fun AcpEnvironmentBridgeProvider.requireOnlineEnvironment(environmentId: String): AcpEnvironmentDescriptor {
+    val env = resolveEnvironmentById(environmentId)
+    if (env?.online == true) return env
+    throw AcpEnvironmentOfflineException(
+        environmentId,
+        "Environment '${env?.displayName ?: environmentId}' is offline.",
+    )
 }
 
 /**

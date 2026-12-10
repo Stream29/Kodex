@@ -2,8 +2,11 @@ package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
+import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
@@ -29,22 +32,26 @@ public object AcpSwitchCodec : SwitchCodec {
         continuation: ContinuationCursor,
         target: SwitchLlmRequest,
     ): Boolean {
+        val sourceConfig = (source.runner as? AgentRunnerSettings.Acp)?.providerConfig ?: return false
         val targetConfig = target.providerConfig as? AgentProviderConfig.Acp ?: return false
         return continuation is ContinuationCursor.Acp &&
-            continuation.externalSessionId.isNotBlank() &&
+            continuation.clientConfigId == sourceConfig.clientConfigId &&
             continuation.clientConfigId == targetConfig.clientConfigId &&
-            continuation.cwd == target.cwd
+            continuation.cwd == source.cwd && continuation.cwd == target.cwd
     }
 
-    override suspend fun canReplayDirectly(window: List<AgentCommit>, target: SwitchLlmRequest): Boolean =
-        target.providerConfig is AgentProviderConfig.Acp
-
-    override suspend fun repairForReplay(
+    override suspend fun validateReplay(
         window: List<AgentCommit>,
         target: SwitchLlmRequest,
-    ): StableSummaryCompaction? = null
-
-    override suspend fun summarize(window: List<AgentCommit>, target: SwitchLlmRequest): StableSummaryCompaction? = null
+        targetSettings: KodexAgentSettings,
+        nativeCheckpointProviderId: String?,
+    ): SwitchReplayRejection? =
+        if (target.providerConfig is AgentProviderConfig.Acp) {
+            // ACP reads Kodex history through the host CLI; it does not replay opaque provider items.
+            null
+        } else {
+            SwitchReplayRejection(SwitchReplayFailure.IncompatibleHistory, "An ACP target binding is required.")
+        }
 
     internal fun summaryCheckpoint(
         window: List<AgentCommit>,
