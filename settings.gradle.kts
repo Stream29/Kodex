@@ -287,6 +287,7 @@ moduleTree("utils") {
     module("kotlinx-io-coroutines")
     module("kotlinx-io-serialization")
     module("ktor-client-ext")
+    module("local-storage")
     moduleTree("logging") {
         module("backend-scope")
     }

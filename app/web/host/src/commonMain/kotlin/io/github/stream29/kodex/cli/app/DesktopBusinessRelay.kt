@@ -89,7 +89,7 @@ internal fun Route.installDesktopBusinessRoutes(
             call.secureResponse()
             val uri = call.request.uri
             val path = uri.substringBefore('?')
-            if (path == "/api" || path == "/api/" || isDesktopAuthPath(path)) {
+            if (path == "/api" || path == "/api/" || isDesktopAuthPath(path) || isDesktopLocalStatePath(path)) {
                 call.respond(HttpStatusCode.NotFound)
                 return@handle
             }
@@ -193,7 +193,9 @@ internal fun isDesktopBusinessTarget(uri: String): Boolean {
     val segments = path.removePrefix("/api/").split('/')
     if (segments.any { it == "." || !PathSegment.matches(it) }) return false
     val decodedPath = path.decodeTargetComponent() ?: return false
-    if (isDesktopAuthPath(decodedPath) || decodedPath.any { it <= ' ' || it == '\u007f' || it in "\\#?;" }) {
+    if (isDesktopAuthPath(decodedPath) || isDesktopLocalStatePath(decodedPath) ||
+        decodedPath.any { it <= ' ' || it == '\u007f' || it in "\\#?;" }
+    ) {
         return false
     }
     return '?' !in uri || uri.substringAfter('?').split('&').all { field ->

@@ -10,18 +10,69 @@ import platform.WebKit.*
 import platform.WebKit.WKNavigationActionPolicy.WKNavigationActionPolicyAllow
 import platform.WebKit.WKNavigationActionPolicy.WKNavigationActionPolicyCancel
 import platform.darwin.NSObject
+import kotlin.math.roundToInt
 
 internal actual fun isWindowThread(): Boolean = NSThread.isMainThread
+
+private fun screens(): List<NSScreen> = NSScreen.screens.filterIsInstance<NSScreen>()
+
+private fun CValue<NSRect>.workArea(primaryHeight: Double): DisplayWorkArea? = useContents {
+    val width = size.width.roundToInt()
+    val height = size.height.roundToInt()
+    if (width <= 0 || height <= 0) null else DisplayWorkArea(
+        WindowPosition(origin.x.roundToInt(), flipMacWindowY(primaryHeight, origin.y, size.height).roundToInt()),
+        WindowSize(width, height),
+    )
+}
 
 private class WindowDelegate(
     private val input: WebViewWindow,
     private val application: NSApplication,
+    private val tracker: WindowGeometryTracker,
 ) : NSObject(), WKNavigationDelegateProtocol, WKUIDelegateProtocol, NSWindowDelegateProtocol {
     var finished = false
     var failure: Throwable? = null
     var running = false
     var loaded = false
     var nativeWindow: NSWindow? = null
+    private var fullscreenTransitioning = false
+
+    private fun readState(native: NSWindow) {
+        tracker.observeState(WindowGeometryState(
+            maximized = native.isZoomed(),
+            minimized = native.isMiniaturized(),
+            fullscreen = native.styleMask and NSWindowStyleMaskFullScreen != 0uL,
+            fullscreenTransitioning = fullscreenTransitioning,
+        ))
+    }
+
+    private fun observeFrame() {
+        val native = nativeWindow ?: return
+        readState(native)
+        if (!tracker.canRecordNormalBounds) return
+        val primaryHeight = screens().firstOrNull()?.frame?.useContents { size.height }
+        native.frame.useContents {
+            val width = size.width.roundToInt()
+            val height = size.height.roundToInt()
+            if (width > 0 && height > 0) tracker.observeNormalBounds(
+                WindowSize(width, height),
+                primaryHeight?.let {
+                    WindowPosition(origin.x.roundToInt(), flipMacWindowY(it, origin.y, size.height).roundToInt())
+                },
+            )
+        }
+    }
+
+    fun mapped() {
+        tracker.mapped()
+        nativeWindow?.let(::readState)
+    }
+
+    fun tick() {
+        nativeWindow?.let(::readState)
+        tracker.tick()
+        if (input.closing) finish()
+    }
 
     fun finish(error: Throwable? = null) {
         if (error != null && failure == null) failure = error
@@ -38,8 +89,39 @@ private class WindowDelegate(
     }
 
     override fun windowWillClose(notification: NSNotification) {
+        closeGeometry()
         nativeWindow = null
         finish()
+    }
+
+    fun closeGeometry() {
+        nativeWindow?.let(::readState)
+        tracker.close()
+    }
+
+    override fun windowDidMove(notification: NSNotification) = observeFrame()
+    override fun windowDidResize(notification: NSNotification) = observeFrame()
+    override fun windowDidEndLiveResize(notification: NSNotification) = observeFrame()
+    override fun windowDidMiniaturize(notification: NSNotification) {
+        nativeWindow?.let(::readState)
+    }
+    override fun windowDidDeminiaturize(notification: NSNotification) = observeFrame()
+
+    override fun windowWillEnterFullScreen(notification: NSNotification) = beginFullscreenTransition()
+    override fun windowWillExitFullScreen(notification: NSNotification) = beginFullscreenTransition()
+    override fun windowDidEnterFullScreen(notification: NSNotification) = endFullscreenTransition()
+    override fun windowDidExitFullScreen(notification: NSNotification) = endFullscreenTransition()
+    override fun windowDidFailToEnterFullScreen(window: NSWindow) = endFullscreenTransition()
+    override fun windowDidFailToExitFullScreen(window: NSWindow) = endFullscreenTransition()
+
+    private fun beginFullscreenTransition() {
+        fullscreenTransitioning = true
+        nativeWindow?.let(::readState)
+    }
+
+    private fun endFullscreenTransition() {
+        fullscreenTransitioning = false
+        observeFrame()
     }
 
     override fun webView(
@@ -88,7 +170,11 @@ private class WindowDelegate(
 internal actual fun runPlatformWindow(window: WebViewWindow) {
     val application = NSApplication.sharedApplication
     application.setActivationPolicy(NSApplicationActivationPolicyRegular)
-    val delegate = WindowDelegate(window, application)
+    val screens = screens()
+    val primaryHeight = screens.firstOrNull()?.frame?.useContents { size.height } ?: 0.0
+    val workAreas = screens.mapNotNull { it.visibleFrame.workArea(primaryHeight) }
+    val placement = resolveWindowPlacement(window.initialPlacement, workAreas, window.minSize)
+    val delegate = WindowDelegate(window, application, window.geometryTracker(placement))
     var nativeWindow: NSWindow? = null
     var webView: WKWebView? = null
     var timer: NSTimer? = null
@@ -96,10 +182,12 @@ internal actual fun runPlatformWindow(window: WebViewWindow) {
         val configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
-        val frame = NSMakeRect(100.0, 100.0, 1180.0, 860.0)
+        val width = placement.normalSize.width.toDouble()
+        val height = placement.normalSize.height.toDouble()
         val native = NSWindow(
-            contentRect = frame,
-            styleMask = NSWindowStyleMaskTitled or NSWindowStyleMaskClosable or NSWindowStyleMaskResizable,
+            contentRect = NSMakeRect(0.0, 0.0, width, height),
+            styleMask = NSWindowStyleMaskTitled or NSWindowStyleMaskClosable or
+                NSWindowStyleMaskMiniaturizable or NSWindowStyleMaskResizable,
             backing = NSBackingStoreBuffered,
             defer = false,
         )
@@ -108,27 +196,40 @@ internal actual fun runPlatformWindow(window: WebViewWindow) {
         native.title = window.title
         native.delegate = delegate
         delegate.nativeWindow = native
-        val view = WKWebView(NSMakeRect(0.0, 0.0, 1180.0, 860.0), configuration)
+        window.minimumFor(placement)?.let { native.minSize = NSMakeSize(it.width.toDouble(), it.height.toDouble()) }
+        val position = placement.normalPosition
+        native.setFrame(NSMakeRect(
+            position?.x?.toDouble() ?: 0.0,
+            position?.let { flipMacWindowY(primaryHeight, it.y.toDouble(), height) } ?: 0.0,
+            width, height,
+        ), display = false)
+        if (position == null) native.center()
+        val content = checkNotNull(native.contentView)
+        val view = WKWebView(content.bounds, configuration)
         webView = view
         view.autoresizingMask = NSViewWidthSizable or NSViewHeightSizable
         view.navigationDelegate = delegate
         view.UIDelegate = delegate
-        native.contentView = view
-        timer = NSTimer.scheduledTimerWithTimeInterval(0.03, true) {
-            if (window.closing) delegate.finish()
-        }
+        content.addSubview(view)
+        timer = NSTimer.timerWithTimeInterval(0.03, true) { delegate.tick() }
+        NSRunLoop.mainRunLoop.addTimer(timer, NSRunLoopCommonModes)
         val address = checkNotNull(NSURL.URLWithString(window.url)) { "Invalid initial WebView address" }
         view.loadRequest(NSURLRequest.requestWithURL(address))
-        native.makeKeyAndOrderFront(null)
-        application.activateIgnoringOtherApps(true)
         if (!window.closing && !delegate.finished) {
-            delegate.running = true
-            application.run()
+            native.makeKeyAndOrderFront(null)
+            if (placement.mode == WindowDisplayMode.Maximized) native.zoom(null)
+            if (!delegate.finished) {
+                delegate.mapped()
+                application.activateIgnoringOtherApps(true)
+                delegate.running = true
+                application.run()
+            }
         }
         delegate.failure?.let { throw it }
     } finally {
         delegate.running = false
         timer?.invalidate()
+        delegate.closeGeometry()
         webView?.stopLoading()
         webView?.navigationDelegate = null
         webView?.UIDelegate = null

@@ -7,17 +7,124 @@ import kotlinx.cinterop.*
 import platform.posix.*
 import kotlin.native.CpuArchitecture
 import kotlin.native.Platform
+import kotlin.time.TimeSource
+import kotlin.time.Duration.Companion.seconds
 
 internal actual fun isWindowThread(): Boolean =
     syscall(if (Platform.cpuArchitecture == CpuArchitecture.X64) 186L else 178L).toInt() == getpid()
 
+private const val GDK_WINDOW_STATE_WITHDRAWN = 0x01u
+private const val GDK_WINDOW_STATE_ICONIFIED = 0x02u
+private const val GDK_WINDOW_STATE_MAXIMIZED = 0x04u
+private const val GDK_WINDOW_STATE_FULLSCREEN = 0x10u
+// GDK_WINDOW_STATE_TILED and the four directional tiled flags (not the interleaved resizable flags).
+private const val GDK_WINDOW_STATE_TILED_MASK = 0xAB00u
+
+private fun gtkWorkAreas(display: CPointer<GdkDisplay>?): List<DisplayWorkArea> = memScoped {
+    if (display == null) return@memScoped emptyList()
+    val areas = mutableListOf<DisplayWorkArea>()
+    val rect = alloc<GdkRectangle>()
+    repeat(Gtk.gdk_display_get_n_monitors(display)) { index ->
+        val monitor = Gtk.gdk_display_get_monitor(display, index) ?: return@repeat
+        Gtk.gdk_monitor_get_workarea(monitor, rect.ptr)
+        if (rect.width > 0 && rect.height > 0) {
+            val area = DisplayWorkArea(WindowPosition(rect.x, rect.y), WindowSize(rect.width, rect.height))
+            if (Gtk.gdk_monitor_is_primary(monitor) != 0) areas.add(0, area) else areas.add(area)
+        }
+    }
+    areas
+}
+
 private class GtkWindow(val input: WebViewWindow) {
+    private val display = Gtk.gdk_display_get_default()
+    private val supportsGlobalPosition = when (display?.let { Gtk.g_type_name_from_instance(it)?.toKString() }) {
+        "GdkX11Display" -> true
+        "GdkWaylandDisplay" -> false
+        else -> false
+    }
+    val placement = resolveWindowPlacement(
+        if (supportsGlobalPosition) input.initialPlacement else input.initialPlacement.copy(normalPosition = null),
+        gtkWorkAreas(display), input.minSize,
+    )
+    private val tracker = input.geometryTracker(placement)
+    private var waitingForMaximize: TimeSource.Monotonic.ValueTimeMark? = null
+    private var sampleBounds = false
+
     var widget: CPointer<GtkWidget>? = null
     var view: CPointer<WebKitWebView>? = null
     var destroyed = false
     var loaded = false
     var failure: Throwable? = null
     val signals = mutableListOf<Pair<COpaquePointer, ULong>>()
+
+    fun restore(widget: CPointer<GtkWidget>) {
+        val size = placement.normalSize
+        Gtk.gtk_window_set_default_size(widget.reinterpret(), size.width, size.height)
+        input.minimumFor(placement)?.let { Gtk.gtk_widget_set_size_request(widget, it.width, it.height) }
+        placement.normalPosition?.let { Gtk.gtk_window_move(widget.reinterpret(), it.x, it.y) }
+        if (placement.mode == WindowDisplayMode.Maximized) Gtk.gtk_window_maximize(widget.reinterpret())
+    }
+
+    fun mapped() {
+        if (placement.mode == WindowDisplayMode.Maximized) waitingForMaximize = TimeSource.Monotonic.markNow()
+        tracker.mapped()
+    }
+
+    private fun refreshState(): Boolean {
+        val native = widget?.let { Gtk.gtk_widget_get_window(it) } ?: return false
+        val flags = Gtk.gdk_window_get_state(native)
+        val maximized = flags and GDK_WINDOW_STATE_MAXIMIZED != 0u
+        val mapped = flags and GDK_WINDOW_STATE_WITHDRAWN == 0u
+        // Mapping and maximizing are separate compositor operations. Ignore the initial normal
+        // configure until the maximize arrives, but allow a compositor that declines it.
+        waitingForMaximize?.let {
+            if (maximized || it.elapsedNow() >= 1.seconds) waitingForMaximize = null
+        }
+        tracker.observeState(WindowGeometryState(
+            maximized = maximized,
+            minimized = flags and GDK_WINDOW_STATE_ICONIFIED != 0u,
+            fullscreen = flags and GDK_WINDOW_STATE_FULLSCREEN != 0u,
+            fullscreenTransitioning = !mapped || waitingForMaximize != null,
+            tiled = !maximized && flags and GDK_WINDOW_STATE_TILED_MASK != 0u,
+        ))
+        return tracker.canRecordNormalBounds
+    }
+
+    fun geometryEvent(configure: Boolean) {
+        if (!refreshState()) sampleBounds = false
+        else if (configure) sampleBounds = true
+    }
+
+    private fun updateBounds() {
+        if (refreshState() && sampleBounds) {
+            val native = widget?.reinterpret<dev.kauri.gtk.GtkWindow>() ?: return
+            memScoped {
+                val width = alloc<IntVar>()
+                val height = alloc<IntVar>()
+                Gtk.gtk_window_get_size(native, width.ptr, height.ptr)
+                if (width.value > 0 && height.value > 0) {
+                    val position = if (!supportsGlobalPosition) null else {
+                        val x = alloc<IntVar>()
+                        val y = alloc<IntVar>()
+                        Gtk.gtk_window_get_position(native, x.ptr, y.ptr)
+                        WindowPosition(x.value, y.value)
+                    }
+                    tracker.observeNormalBounds(WindowSize(width.value, height.value), position)
+                }
+            }
+        }
+        sampleBounds = false
+    }
+
+    fun tickGeometry() {
+        updateBounds()
+        tracker.tick()
+    }
+
+    fun closeGeometry() {
+        if (!destroyed) updateBounds()
+        tracker.close()
+    }
 
     fun failed(error: Throwable) { if (failure == null) failure = error }
 
@@ -36,20 +143,41 @@ private fun state(data: COpaquePointer?) = checkNotNull(data).asStableRef<GtkWin
 private fun onDestroy(widget: CPointer<GtkWidget>?, data: COpaquePointer?) {
     val state = state(data)
     state.destroyed = true
+    state.closeGeometry()
     if (Gtk.gtk_main_level() > 0u) Gtk.gtk_main_quit()
 }
 
 private fun onTick(data: COpaquePointer?): Int {
     val state = state(data)
     try {
-        if (!state.destroyed && (state.input.closing || state.failure != null)) {
+        if (state.destroyed) return 1
+        if (state.input.closing || state.failure != null) {
+            state.closeGeometry()
             state.widget?.let { Gtk.gtk_widget_destroy(it) }
-        }
+        } else state.tickGeometry()
     } catch (error: Throwable) {
         state.failed(error)
         if (Gtk.gtk_main_level() > 0u) Gtk.gtk_main_quit()
     }
     return 1
+}
+
+private fun onConfigure(widget: CPointer<GtkWidget>?, event: CPointer<GdkEvent>?, data: COpaquePointer?): Int {
+    val state = state(data)
+    runCatching { state.geometryEvent(configure = true) }.onFailure(state::failed)
+    return 0
+}
+
+private fun onWindowState(widget: CPointer<GtkWidget>?, event: CPointer<GdkEvent>?, data: COpaquePointer?): Int {
+    val state = state(data)
+    runCatching { state.geometryEvent(configure = false) }.onFailure(state::failed)
+    return 0
+}
+
+private fun onDelete(widget: CPointer<GtkWidget>?, event: CPointer<GdkEvent>?, data: COpaquePointer?): Int {
+    val state = state(data)
+    runCatching { state.closeGeometry() }.onFailure(state::failed)
+    return 0
 }
 
 private fun onEditingKey(widget: CPointer<GtkWidget>?, event: CPointer<GdkEvent>?, data: COpaquePointer?): Int {
@@ -150,7 +278,7 @@ internal actual fun runPlatformWindow(window: WebViewWindow) {
         state.widget = widget
         Gtk.g_object_ref_sink(widget)
         memScoped { Gtk.gtk_window_set_title(widget.reinterpret(), window.title.cstr.ptr) }
-        Gtk.gtk_window_set_default_size(widget.reinterpret(), 1180, 860)
+        state.restore(widget)
         context = checkNotNull(Gtk.webkit_web_context_new_ephemeral())
         if (needsGtkLanguageFallback(Gtk.g_get_language_names()?.pointed?.value?.toKString())) {
             memScoped {
@@ -168,6 +296,9 @@ internal actual fun runPlatformWindow(window: WebViewWindow) {
         Gtk.webkit_settings_set_javascript_can_open_windows_automatically(Gtk.webkit_web_view_get_settings(view), 1)
         val data = reference.asCPointer()
         state.connect(widget, "destroy", staticCFunction(::onDestroy).reinterpret(), data)
+        state.connect(widget, "configure-event", staticCFunction(::onConfigure).reinterpret(), data)
+        state.connect(widget, "window-state-event", staticCFunction(::onWindowState).reinterpret(), data)
+        state.connect(widget, "delete-event", staticCFunction(::onDelete).reinterpret(), data)
         state.connect(view, "decide-policy", staticCFunction(::onPolicy).reinterpret(), data)
         state.connect(view, "create", staticCFunction(::onCreate).reinterpret(), data)
         state.connect(view, "load-changed", staticCFunction(::onLoadChanged).reinterpret(), data)
@@ -179,12 +310,16 @@ internal actual fun runPlatformWindow(window: WebViewWindow) {
         check(timer != 0u) { "Cannot schedule native close polling" }
         if (!window.closing) {
             Gtk.gtk_widget_show_all(widget)
-            memScoped { Gtk.webkit_web_view_load_uri(view, window.url.cstr.ptr) }
-            Gtk.gtk_main()
+            if (!state.destroyed) {
+                state.mapped()
+                memScoped { Gtk.webkit_web_view_load_uri(view, window.url.cstr.ptr) }
+                Gtk.gtk_main()
+            }
         }
         state.failure?.let { throw it }
     } finally {
         if (timer != 0u) Gtk.g_source_remove(timer)
+        state.closeGeometry()
         state.signals.asReversed().forEach { (instance, signal) ->
             if (Gtk.g_signal_handler_is_connected(instance, signal) != 0) {
                 Gtk.g_signal_handler_disconnect(instance, signal)

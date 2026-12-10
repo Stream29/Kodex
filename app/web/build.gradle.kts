@@ -20,9 +20,21 @@ plugins {
     alias(libs.plugins.compose.multiplatform)
 }
 
+val sqliteWebAssets = configurations.create("sqliteWebAssets") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+dependencies {
+    add(sqliteWebAssets.name, project(path = ":utils-local-storage", configuration = "sqliteWebAssetsElements"))
+}
+
 kotlin {
     wasmJs { browser { commonWebpackConfig { outputFileName = "kodex-web.js" } } }
     sourceSets {
+        wasmJsMain {
+            resources.srcDir(sqliteWebAssets)
+            dependencies { implementation(project(":utils-local-storage")) }
+        }
         commonMain.dependencies {
             implementation(libs.ktor.http)
             implementation(project(":app-component-application-viewmodel"))

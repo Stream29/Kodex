@@ -6,6 +6,13 @@
 - `openEmbeddedResource` reads the linked pack with independent, bounded `Source` readers. The final executable must link the object produced from its own frontend distribution; framework tests do not need application assets.
 - `WebViewWindow` constructs without native GUI resources. Its main-thread `run()` is single-use and returns after native cleanup; `requestClose()` does not stop a server or backend.
 
+## Window geometry
+
+- `WebViewWindow(url, title)` still works and starts with a `1180 × 860` normal frame. To restore a saved placement, pass `initialPlacement`, optionally `minSize`, and an `onPlacementChange` callback. The app owns storage; Kauri never reads or writes a placement file.
+- Placement keeps the normal frame and the restore mode (`Normal` or `Maximized`) separately. Sizes and positions are in logical desktop units. `(0, 0)` and negative coordinates are valid; `null` lets the platform choose the location. A saved frame is fitted to the surviving work area it overlaps most, or centered on the primary work area if its monitor is gone.
+- macOS measures the outer window frame, centers a first launch and supports the native minimize button and Zoom. Windows keeps system DPI virtualization and translates Win32 placement from workspace to screen coordinates. GTK3 uses its window geometry APIs without counting invisible CSD shadows; X11 can restore position, while Wayland restores size and mode and always reports a null position.
+- The main-thread callback reports stable normal geometry after a 250 ms debounce, with any pending change flushed before close. Minimized, fullscreen and GTK tiled frames do not replace normal bounds. Keep the callback nonblocking and perform any storage I/O outside it.
+
 ## Platform adaptations
 
 - Linux declarations retain only ABI types. GTK3/WebKitGTK4.1 function addresses are resolved at first actual window run, not linked as mandatory startup dependencies. Successful handles and initialization failure remain cached for process lifetime; callback code is never unloaded.
@@ -20,6 +27,7 @@
 - `node --test utils/kauri/scripts/test-embedding.mjs` checks deterministic packing, unsupported paths, symlinks, missing index and source-map exclusion.
 - `:utils-kauri:linuxX64Test` covers real linked fixture resources, parsing/readers and non-GUI window lifetime/thread guards. Set `-Pkodex.assetClang=/absolute/path/to/clang` when the verified compiler is not `/usr/bin/clang`; `kodex.nodeCommand` selects the NVM-managed Node. These are ordinary Native tests, not full browser sessions.
 - Inspect the final test/executable dependency table to verify absence of mandatory GTK/WebKit entries; merely having libraries installed locally is not a headless compatibility test.
+- `WindowGeometryTest` exercises work-area fitting, coordinate conversions, and the debounced placement lifecycle without opening a window. Cross-compilation and these tests do not verify compositor behavior.
 - Linux shortcut mapping tests cover lock modifiers, both redo chords and unrelated-key rejection without loading GTK. Owned WebKit execution separately checks native copy/paste, cut, undo/redo and read-only protection; a DOM editing command is not proof that an OS shortcut works.
 - Real window execution, callback cleanup and Wasm frontend integration need owned graphical runners. Record target results separately; no imported upstream GUI result counts as Kodex acceptance.
 
@@ -28,4 +36,4 @@
 - Original reference: [Kauri](https://github.com/Stream29/kauri-demo), with current-versus-historical validation maintained in that repository.
 - Microsoft WebView2 SDK `1.0.3650.58` declaration headers are preserved verbatim. The accompanying redistribution notice is [LICENSE-WebView2-SDK.txt](LICENSE-WebView2-SDK.txt); include it with final binary notices.
 - The Web distribution and embedded resource pack contain the stable [NOTICE.md](NOTICE.md) and SDK notice, rather than this development guide.
-- Local changes are spec/actual exports, Kodex build wiring, portable resource test placement, script path resolution, lazy Linux runtime binding and unhandled GTK editing shortcuts. No Kauri source repository, application service, frontend or release pipeline is modified.
+- Local changes include spec/actual exports, Kodex build wiring, portable resource tests, lazy Linux runtime binding, GTK editing shortcuts, and native window geometry. No Kauri source repository, application service, frontend or release pipeline is modified.

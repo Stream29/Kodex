@@ -8,6 +8,9 @@ import kotlin.concurrent.atomics.AtomicBoolean
 public actual class WebViewWindow public actual constructor(
     internal val url: String,
     internal val title: String,
+    internal val initialPlacement: WindowPlacement,
+    internal val minSize: WindowSize?,
+    private val onPlacementChange: ((WindowPlacement) -> Unit)?,
 ) {
     internal val origin = localOrigin(url)
         ?: throw IllegalArgumentException("Expected an explicit-port loopback HTTP URL")
@@ -17,6 +20,14 @@ public actual class WebViewWindow public actual constructor(
 
     init {
         require(title.isNotBlank() && '\u0000' !in title) { "Expected a nonblank window title" }
+    }
+
+    internal fun geometryTracker(placement: WindowPlacement): WindowGeometryTracker =
+        WindowGeometryTracker(placement, onPlacementChange)
+
+    // A display smaller than the requested minimum still needs a reachable initial frame.
+    internal fun minimumFor(placement: WindowPlacement): WindowSize? = minSize?.let {
+        WindowSize(minOf(it.width, placement.normalSize.width), minOf(it.height, placement.normalSize.height))
     }
 
     public actual fun run() {

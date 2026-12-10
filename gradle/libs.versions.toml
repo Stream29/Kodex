@@ -1,4 +1,8 @@
 [versions]
+sqliter-driver = "1.4.0"
+sqlite-jdbc = "3.54.1.0"
+sqlite-wasm = "3.54.1-build1"
+atomicfu = "0.33.0"
 kotlin = "2.4.20"
 kotlincrypto-sha2 = "0.8.0"
 compose-multiplatform = "1.11.1"
@@ -37,6 +41,9 @@ opentelemetry = "1.49.0"
 shadow = "9.6.1"
 
 [libraries]
+sqliter-driver = { module = "co.touchlab:sqliter-driver", version.ref = "sqliter-driver" }
+sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version.ref = "sqlite-jdbc" }
+atomicfu = { module = "org.jetbrains.kotlinx:atomicfu", version.ref = "atomicfu" }
 multiplatform-markdown-core = { module = "com.mikepenz:multiplatform-markdown-renderer", version.ref = "multiplatform-markdown" }
 multiplatform-markdown-m3 = { module = "com.mikepenz:multiplatform-markdown-renderer-m3", version.ref = "multiplatform-markdown" }
 detekt-api = { module = "dev.detekt:detekt-api", version.ref = "detekt" }

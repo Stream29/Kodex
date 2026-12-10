@@ -26,6 +26,7 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(libs.kotlinx.coroutines.core)
+            api(project(":utils-local-storage"))
         }
         commonMain.dependencies {
             implementation(project(":app-rpc-protocol"))

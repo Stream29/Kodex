@@ -37,7 +37,50 @@ internal actual fun isWindowThread(): Boolean = memScoped {
     first != 0u && first == GetCurrentThreadId()
 }
 
+private class WinDisplays {
+    val workAreas = mutableListOf<DisplayWorkArea>()
+    var primaryOffset = WindowPosition(0, 0)
+}
+
+private fun enumerateMonitor(monitor: HMONITOR?, dc: HDC?, rect: CPointer<RECT>?, data: Long): Int = memScoped {
+    val displays = data.toCPointer<COpaque>()!!.asStableRef<WinDisplays>().get()
+    val info = alloc<MONITORINFO> { cbSize = sizeOf<MONITORINFO>().toUInt() }
+    if (GetMonitorInfoW(monitor, info.ptr) != 0) {
+        val work = info.rcWork
+        val width = work.right - work.left
+        val height = work.bottom - work.top
+        if (width > 0 && height > 0) {
+            val area = DisplayWorkArea(WindowPosition(work.left, work.top), WindowSize(width, height))
+            if (info.dwFlags and MONITORINFOF_PRIMARY.toUInt() != 0u) {
+                displays.primaryOffset = WindowPosition(work.left - info.rcMonitor.left, work.top - info.rcMonitor.top)
+                displays.workAreas.add(0, area)
+            } else displays.workAreas.add(area)
+        }
+    }
+    1
+}
+
+private fun winDisplays(): WinDisplays {
+    val displays = WinDisplays()
+    val reference = StableRef.create(displays)
+    try {
+        EnumDisplayMonitors(null, null, staticCFunction(::enumerateMonitor), reference.asCPointer().rawValue.toLong())
+    } finally {
+        reference.dispose()
+    }
+    return displays
+}
+
+private fun MemScope.nativePlacement(): WINDOWPLACEMENT = alloc<WINDOWPLACEMENT>().also {
+    memset(it.ptr, 0, sizeOf<WINDOWPLACEMENT>().convert())
+    it.length = sizeOf<WINDOWPLACEMENT>().toUInt()
+}
+
 private class WinWindow(val input: WebViewWindow) {
+    private val displays = winDisplays()
+    val placement = resolveWindowPlacement(input.initialPlacement, displays.workAreas, input.minSize)
+    val minimum = input.minimumFor(placement)
+    val tracker = input.geometryTracker(placement)
     var hwnd: HWND? = null
     var environment: CPointer<ICoreWebView2Environment>? = null
     var controller: CPointer<ICoreWebView2Controller>? = null
@@ -47,6 +90,50 @@ private class WinWindow(val input: WebViewWindow) {
     var failure: Throwable? = null
     val handlers = AtomicInt(0)
     val unregister = mutableListOf<() -> Unit>()
+
+    fun show(handle: HWND) = memScoped {
+        val savedPosition = placement.normalPosition
+        if (savedPosition != null) {
+            val position = windowsScreenToWorkspace(savedPosition, displays.primaryOffset)
+            val frame = nativePlacement()
+            // Setting a visible showCmd here would show the window before its frame is installed.
+            frame.showCmd = SW_HIDE.toUInt()
+            frame.rcNormalPosition.left = position.x
+            frame.rcNormalPosition.top = position.y
+            frame.rcNormalPosition.right = position.x + placement.normalSize.width
+            frame.rcNormalPosition.bottom = position.y + placement.normalSize.height
+            check(SetWindowPlacement(handle, frame.ptr) != 0) { "Cannot restore native window placement" }
+        }
+        if (!input.closing) {
+            ShowWindow(handle, if (placement.mode == WindowDisplayMode.Maximized) SW_SHOWMAXIMIZED else SW_SHOWNORMAL)
+            tracker.mapped()
+        }
+    }
+
+    fun observePlacement(recordBounds: Boolean) = memScoped {
+        val handle = hwnd ?: return@memScoped
+        val frame = nativePlacement()
+        if (GetWindowPlacement(handle, frame.ptr) == 0) return@memScoped
+        val minimized = frame.showCmd == SW_SHOWMINIMIZED.toUInt()
+        tracker.observeState(WindowGeometryState(
+            maximized = frame.showCmd == SW_SHOWMAXIMIZED.toUInt() ||
+                (minimized && frame.flags and WPF_RESTORETOMAXIMIZED.toUInt() != 0u),
+            minimized = minimized,
+        ))
+        if (!recordBounds || !tracker.canRecordNormalBounds) return@memScoped
+        val rectangle = frame.rcNormalPosition
+        val width = rectangle.right - rectangle.left
+        val height = rectangle.bottom - rectangle.top
+        if (width <= 0 || height <= 0) return@memScoped
+        val workArea = alloc<RECT>()
+        val workOffset = if (SystemParametersInfoW(SPI_GETWORKAREA.toUInt(), 0u, workArea.ptr, 0u) != 0) {
+            WindowPosition(workArea.left, workArea.top)
+        } else displays.primaryOffset
+        tracker.observeNormalBounds(
+            WindowSize(width, height),
+            windowsWorkspaceToScreen(WindowPosition(rectangle.left, rectangle.top), workOffset),
+        )
+    }
 
     fun failed(error: Throwable) {
         if (failure == null) failure = error
@@ -308,9 +395,27 @@ private fun windowProcedure(hwnd: HWND?, message: UInt, w: ULong, l: Long): Long
         val pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA).toCPointer<COpaque>()
         state = pointer?.asStableRef<WinWindow>()?.get()
         when (message) {
-            WM_SIZE.toUInt() -> if (state != null && !state.stopping) state.resize()
-            WM_TIMER.toUInt() -> if (state?.input?.closing == true) PostMessageW(hwnd, WM_CLOSE.toUInt(), 0u, 0)
+            WM_GETMINMAXINFO.toUInt() -> state?.minimum?.let { size ->
+                l.toCPointer<MINMAXINFO>()?.pointed?.ptMinTrackSize?.let {
+                    it.x = maxOf(it.x, size.width)
+                    it.y = maxOf(it.y, size.height)
+                }
+                return 0
+            }
+            WM_SIZE.toUInt() -> if (state != null && !state.stopping) {
+                state.observePlacement(recordBounds = w == SIZE_RESTORED.toULong())
+                state.resize()
+            }
+            WM_EXITSIZEMOVE.toUInt() -> if (state != null && !state.stopping) {
+                state.observePlacement(recordBounds = true)
+            }
+            WM_TIMER.toUInt() -> if (state != null && !state.stopping) {
+                state.tracker.tick()
+                if (state.input.closing) PostMessageW(hwnd, WM_CLOSE.toUInt(), 0u, 0)
+            }
             WM_CLOSE.toUInt() -> {
+                state?.observePlacement(recordBounds = false)
+                state?.tracker?.close()
                 state?.stopping = true
                 if (DestroyWindow(hwnd) == 0) {
                     state?.failed(IllegalStateException("Cannot destroy native window"))
@@ -366,14 +471,16 @@ internal actual fun runPlatformWindow(window: WebViewWindow) {
             check(RegisterClassExW(type.ptr) != 0.toUShort()) { "Cannot register native window" }
         }
         registered = true
+        val position = owner.placement.normalPosition
+        val size = owner.placement.normalSize
         val handle = checkNotNull(CreateWindowExW(
             0u, className, window.title, WS_OVERLAPPEDWINDOW.toUInt(),
-            CW_USEDEFAULT, CW_USEDEFAULT,
-            1180, 860, null, null, GetModuleHandleW(null), reference.asCPointer(),
+            position?.x ?: CW_USEDEFAULT, position?.y ?: CW_USEDEFAULT,
+            size.width, size.height, null, null, GetModuleHandleW(null), reference.asCPointer(),
         )) { "Cannot create native window" }
         owner.hwnd = handle
         check(SetTimer(handle, 1u, 30u, null) != 0uL) { "Cannot schedule native close polling" }
-        ShowWindow(handle, SW_SHOW)
+        owner.show(handle)
         val complete = handler(owner, IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler.ptr, environmentTable)
         try { memScoped { hr(create(true, 0, directory.wcstr.ptr, null, complete.reinterpret())) } }
         finally { releaseHandler(complete) }
@@ -391,6 +498,7 @@ internal actual fun runPlatformWindow(window: WebViewWindow) {
         owner.failed(error)
     } finally {
         owner.stopping = true
+        owner.tracker.close()
         owner.hwnd?.let { KillTimer(it, 1u) }
         owner.releaseInterfaces()
         owner.hwnd?.let {

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import kotlinx.coroutines.CoroutineScope
 
 /**
@@ -12,7 +13,8 @@ import kotlinx.coroutines.CoroutineScope
  * exchanges a single-use launch ticket for an `HttpOnly; SameSite=Strict` session cookie, enforces
  * strict `Host`/`Origin` and CSP (`connect-src 'self' ws://127.0.0.1:<port>`), proxies
  * `GET /api/v1/auth/session` with `hostManagedAuth = true` and the public backend URL for onboarding,
- * and forwards `/api` business HTTP/SSE operations with the host credential.
+ * and forwards `/api` business HTTP/SSE operations with the host credential. `/api/v1/local-state`
+ * serves only the local store, never the upstream. An injected store is owned by the caller.
  * The retired `/rpc/v1` endpoint returns HTTP 426.
  */
 public expect suspend fun <R> withCloudDesktopFrontendHost(
@@ -20,6 +22,7 @@ public expect suspend fun <R> withCloudDesktopFrontendHost(
     token: String,
     backendLabel: String,
     newSecret: () -> String,
+    localStore: ClientLocalStore? = null,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
 ): R
 

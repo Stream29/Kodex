@@ -6,6 +6,8 @@ import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
+import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
+import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.header as clientHeader
@@ -183,20 +185,22 @@ public actual suspend fun <R> withCloudDesktopFrontendHost(
     token: String,
     backendLabel: String,
     newSecret: () -> String,
+    localStore: ClientLocalStore?,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
-): R = withDesktopRelay(RelayBackend(backendUrl, token, backendLabel), null, newSecret, block)
+): R = withDesktopRelay(RelayBackend(backendUrl, token, backendLabel), null, newSecret, localStore, block)
 
 public actual suspend fun <R> withCloudDesktopConnectHost(
     defaultBackendUrl: String?,
     login: DesktopConnectLogin,
     newSecret: () -> String,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
-): R = withDesktopRelay(null, DesktopConnectOptions(defaultBackendUrl, login), newSecret, block)
+): R = withDesktopRelay(null, DesktopConnectOptions(defaultBackendUrl, login), newSecret, null, block)
 
 private suspend fun <R> withDesktopRelay(
     configuredBackend: RelayBackend?,
     connectOptions: DesktopConnectOptions?,
     newSecret: () -> String,
+    injectedLocalStore: ClientLocalStore?,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
 ): R = coroutineScope {
     val ticket = newSecret()
@@ -251,6 +255,7 @@ private suspend fun <R> withDesktopRelay(
 
     val ticketMutex = Mutex()
     var ticketConsumed = false
+    val localStore = injectedLocalStore ?: openClientLocalStore()
 
     var resolvedPort = 0
     fun ApplicationCall.effectivePort(): Int = resolvedPort.takeIf { it > 0 } ?: request.local.localPort
@@ -258,6 +263,27 @@ private suspend fun <R> withDesktopRelay(
     val engine = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
         routing {
             connect?.installRoutes(this) { effectivePort() }
+            route("$DesktopLocalStatePath/{localState...}") {
+                handle {
+                    val port = call.effectivePort()
+                    call.desktopSecurityHeaders(port)
+                    val mutating = call.request.local.method != HttpMethod.Get
+                    val fetchSite = call.request.headers.getAll("Sec-Fetch-Site")
+                    if (!call.acceptsLoopbackRequest(port, originRequired = mutating) ||
+                        (fetchSite != null && fetchSite.singleOrNull() != "same-origin") ||
+                        (call.request.headers[HttpHeaders.Origin] == null && fetchSite == null)
+                    ) {
+                        call.respondDesktopJson(HttpStatusCode.Forbidden, desktopErrorJson("Loopback request rejected."))
+                        return@handle
+                    }
+                    val backend = relayBackend.value?.backend
+                    if (backend == null || !call.hasValidDesktopSession(sessionSecret)) {
+                        call.respondDesktopJson(HttpStatusCode.Unauthorized, desktopErrorJson("Desktop host session required."))
+                        return@handle
+                    }
+                    call.serveDesktopLocalState(localStore, backend.endpoint.httpBaseUrl)
+                }
+            }
             installDesktopBusinessRoutes(
                 businessHttp, ::newDesktopUpstreamHttpClient,
                 secureResponse = { desktopSecurityHeaders(effectivePort()) },
@@ -484,6 +510,7 @@ private suspend fun <R> withDesktopRelay(
             }
             cleanup { connectJob?.cancelAndJoin() }
             cleanup { engine.stopSuspend() }
+            cleanup { if (injectedLocalStore == null) localStore.close() }
             cleanup { staticProxy.closeAndJoin() }
             cleanup { businessHttp.close() }
             cleanup { staticHttp.close() }

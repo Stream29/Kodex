@@ -34,6 +34,9 @@ import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.fetchCloudSession
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
+import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
+import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
+import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
 import kotlinx.browser.document
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
@@ -49,6 +52,15 @@ private enum class CloudAuthPhase {
     BrowserSignIn,
     Unavailable,
 }
+
+/** Workspace descendants opt in to client-local preferences without coupling them to auth or RPC. */
+internal val LocalClientLocalStore = staticCompositionLocalOf<ClientLocalStore> {
+    error("Client local storage requires an authenticated Web workspace.")
+}
+
+internal fun openWebClientLocalStore(hostManagedAuth: Boolean): ClientLocalStore = openClientLocalStore(
+    if (hostManagedAuth) ClientLocalStoreLocation.Loopback else ClientLocalStoreLocation.Default,
+)
 
 public actual fun main(args: Array<String>) {
     val app = document.getElementById("kodex-app") as HTMLElement
@@ -290,23 +302,27 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
             val authenticatedApp = app
             when {
                 authenticatedApp != null -> {
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                        authenticatedApp.content(
-                            checkNotNull(connectionState).settingsCapabilities(),
-                            BrowserSessionDisplay(
-                                label = tokenLabel,
-                                signOut = if (hostManagedAuth) null else BrowserSignOutAction(
-                                    signingOut, signOutFailure, ::signOut,
+                    val localStore = remember(hostManagedAuth) { openWebClientLocalStore(hostManagedAuth) }
+                    DisposableEffect(localStore) { onDispose { localStore.close() } }
+                    CompositionLocalProvider(LocalClientLocalStore provides localStore) {
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            authenticatedApp.content(
+                                checkNotNull(connectionState).settingsCapabilities(),
+                                BrowserSessionDisplay(
+                                    label = tokenLabel,
+                                    signOut = if (hostManagedAuth) null else BrowserSignOutAction(
+                                        signingOut, signOutFailure, ::signOut,
+                                    ),
                                 ),
-                            ),
-                        )
-                        val toasts by authenticatedApp.toasts.collectAsState()
-                        FrontendToastOverlay(
-                            toasts, authenticatedApp.dismissToast,
-                            Modifier.align(Alignment.TopEnd)
-                                .padding(top = 52.dp, end = 52.dp, start = 12.dp, bottom = 12.dp)
-                                .heightIn(max = viewportHeight / 2),
-                        )
+                            )
+                            val toasts by authenticatedApp.toasts.collectAsState()
+                            FrontendToastOverlay(
+                                toasts, authenticatedApp.dismissToast,
+                                Modifier.align(Alignment.TopEnd)
+                                    .padding(top = 52.dp, end = 52.dp, start = 12.dp, bottom = 12.dp)
+                                    .heightIn(max = viewportHeight / 2),
+                            )
+                        }
                     }
                 }
                 phase == CloudAuthPhase.CheckingSession -> {

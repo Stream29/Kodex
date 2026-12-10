@@ -31,11 +31,25 @@ class AtomicApiTest {
 
     @Test fun constructionAndCancellationNeedNoAssetsOrServer() {
         val window = WebViewWindow("http://127.0.0.1:1/#private", "Independent")
+        assertEquals(WindowPlacement(WindowSize(1180, 860)), window.initialPlacement)
+        assertNull(window.minSize)
         window.requestClose()
         window.requestClose()
         window.run()
         window.requestClose()
         assertFailsWith<IllegalStateException> { window.run() }
+    }
+
+    @Test fun configuredPlacementDoesNotEmitWhenClosedBeforeRun() {
+        val initial = WindowPlacement(WindowSize(620, 440), WindowPosition(-920, 0), WindowDisplayMode.Maximized)
+        val minimum = WindowSize(640, 480)
+        val changes = mutableListOf<WindowPlacement>()
+        val window = WebViewWindow("http://127.0.0.1:1/", "Independent", initial, minimum, changes::add)
+        assertEquals(initial, window.initialPlacement)
+        assertEquals(minimum, window.minSize)
+        window.requestClose()
+        window.run()
+        assertTrue(changes.isEmpty())
     }
 
     @Test fun rejectsInvalidConfigurationWithoutLeakingCapability() {
