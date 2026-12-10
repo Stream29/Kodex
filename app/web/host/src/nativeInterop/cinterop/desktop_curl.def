@@ -1,6 +1,6 @@
 # Linux uses the libcurl bindings already supplied by utils-ktor-client-ext.
 package = libcurl
 headers = curl/curl.h
-headerFilter = curl/curl.h curl/easy.h
+headerFilter = curl/curl.h curl/easy.h curl/multi.h
 compilerOpts = -DCURL_DISABLE_TYPECHECK
 linkerOpts = -lcurl

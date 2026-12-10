@@ -9,9 +9,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration
 
-internal actual fun newDesktopStaticHttpClient(): DesktopStaticHttp = object : DesktopStaticHttp {
+internal actual fun newDesktopStaticHttpClient(stallTimeout: Duration): DesktopStaticHttp = object : DesktopStaticHttp {
     private val http = newDesktopUpstreamHttpClient()
 
     override suspend fun get(
@@ -31,7 +31,7 @@ internal actual fun newDesktopStaticHttpClient(): DesktopStaticHttp = object : D
                 val body = response.bodyAsChannel()
                 val chunk = ByteArray(DesktopAssetChunkBytes)
                 while (true) {
-                    val count = withTimeoutOrNull(DesktopAssetIdleSeconds.seconds) { body.readAvailable(chunk) }
+                    val count = withTimeoutOrNull(stallTimeout) { body.readAvailable(chunk) }
                         ?: error("Static transfer stalled.")
                     if (count < 0) break
                     if (count > 0) receiveBody(chunk, count)

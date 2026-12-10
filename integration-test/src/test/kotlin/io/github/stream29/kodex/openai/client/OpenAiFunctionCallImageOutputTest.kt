@@ -45,7 +45,7 @@ val openAiFunctionCallImageOutputTest by testSuite {
             authStore = kodexAuthStore(),
             config = OpenAiClientConfig(),
         )
-    } asParameterForEach {
+    } closeWith { close() } asParameterForEach {
         test(
             "responses accepts an image in function call output",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 180.seconds),

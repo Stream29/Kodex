@@ -15,24 +15,32 @@ import kotlinx.coroutines.withContext
 import libcurl.*
 import platform.posix.memcpy
 import platform.posix.size_t
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
-internal actual fun newDesktopStaticHttpClient(): DesktopStaticHttp = RawCurlStaticHttp
+internal actual fun newDesktopStaticHttpClient(stallTimeout: Duration): DesktopStaticHttp {
+    require(stallTimeout.isFinite() && stallTimeout.isPositive())
+    return RawCurlStaticHttp(stallTimeout)
+}
 
 /**
  * Only public GETs use this transport. Native HTTP engines can return a decoded body
  * even when the gzip trailer is incomplete; preserve the wire bytes for zlib.
  */
-private object RawCurlStaticHttp : DesktopStaticHttp {
-    private val initialized by lazy { curl_global_init(CURL_GLOBAL_ALL.convert()) == CURLE_OK }
+private val curlInitialized by lazy { curl_global_init(CURL_GLOBAL_ALL.convert()) == CURLE_OK }
 
+private class RawCurlStaticHttp(private val stallTimeout: Duration) : DesktopStaticHttp {
     override suspend fun get(
         url: String, etag: String?,
         receiveHeaders: (DesktopStaticHeaders) -> Unit,
         receiveBody: (ByteArray, Int) -> Unit,
     ): Unit = withContext(Dispatchers.IO) {
-        check(initialized) { "Could not initialize Curl." }
+        check(curlInitialized) { "Could not initialize Curl." }
         val handle = checkNotNull(curl_easy_init())
-        val transfer = StaticTransfer(coroutineContext.job, receiveHeaders, receiveBody)
+        val wholeSeconds = stallTimeout.inWholeSeconds
+        val useNativeLowSpeed = stallTimeout == wholeSeconds.seconds
+        val transfer = StaticTransfer(coroutineContext.job, receiveHeaders, receiveBody, trackProgress = !useNativeLowSpeed)
         val ref = StableRef.create(transfer)
         var headers: CPointer<curl_slist>? = null
         try {
@@ -47,8 +55,10 @@ private object RawCurlStaticHttp : DesktopStaticHttp {
             curl_easy_setopt(handle, CURLOPT_SSL_VERIFYHOST, 2L).checkOption()
             curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L).checkOption()
             curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, BusinessHttpConnectTimeout.inWholeMilliseconds).checkOption()
-            curl_easy_setopt(handle, CURLOPT_LOW_SPEED_LIMIT, 1L).checkOption()
-            curl_easy_setopt(handle, CURLOPT_LOW_SPEED_TIME, DesktopAssetIdleSeconds).checkOption()
+            if (useNativeLowSpeed) {
+                curl_easy_setopt(handle, CURLOPT_LOW_SPEED_LIMIT, 1L).checkOption()
+                curl_easy_setopt(handle, CURLOPT_LOW_SPEED_TIME, wholeSeconds).checkOption()
+            }
             curl_easy_setopt(handle, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L).checkOption()
             curl_easy_setopt(handle, CURLOPT_MAXFILESIZE_LARGE, DesktopAssetMaxWireBytes.toLong()).checkOption()
             curl_easy_setopt(handle, CURLOPT_HEADERDATA, ref.asCPointer()).checkOption()
@@ -58,7 +68,7 @@ private object RawCurlStaticHttp : DesktopStaticHttp {
             curl_easy_setopt(handle, CURLOPT_XFERINFODATA, ref.asCPointer()).checkOption()
             curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, staticCFunction(::checkStaticCancellation)).checkOption()
             curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L).checkOption()
-            val result = curl_easy_perform(handle)
+            val result = if (useNativeLowSpeed) curl_easy_perform(handle) else performWithIdleDeadline(handle, transfer, stallTimeout)
             ensureActive()
             transfer.failure?.let { throw it }
             check(transfer.finishedHeaders && (result == CURLE_OK ||
@@ -72,6 +82,33 @@ private object RawCurlStaticHttp : DesktopStaticHttp {
     }
 }
 
+/** libcurl's low-speed timer only accepts whole seconds; bound the socket poll for fractional budgets. */
+private fun performWithIdleDeadline(handle: COpaquePointer, transfer: StaticTransfer, timeout: Duration): CURLcode = memScoped {
+    val multi = checkNotNull(curl_multi_init())
+    try {
+        check(curl_multi_add_handle(multi, handle) == CURLM_OK)
+        try {
+            val running = alloc<IntVar>()
+            val queued = alloc<IntVar>()
+            do {
+                transfer.job.ensureActive()
+                check(curl_multi_perform(multi, running.ptr) == CURLM_OK)
+                if (running.value == 0) break
+                val remaining = timeout - checkNotNull(transfer.lastProgress).elapsedNow()
+                if (!remaining.isPositive()) return@memScoped CURLE_OPERATION_TIMEDOUT
+                check(curl_multi_poll(multi, null, 0u, remaining.inWholeMilliseconds.coerceIn(1, 100).toInt(), null) == CURLM_OK)
+            } while (true)
+            val message = checkNotNull(curl_multi_info_read(multi, queued.ptr)).pointed
+            check(message.msg == CURLMSG.CURLMSG_DONE)
+            message.data.result
+        } finally {
+            curl_multi_remove_handle(multi, handle)
+        }
+    } finally {
+        curl_multi_cleanup(multi)
+    }
+}
+
 private fun CURLcode.checkOption() {
     check(this == CURLE_OK) { "Could not configure static transfer." }
 }
@@ -80,13 +117,19 @@ private class StaticTransfer(
     val job: Job,
     val receiveHeaders: (DesktopStaticHeaders) -> Unit,
     val receiveBody: (ByteArray, Int) -> Unit,
+    trackProgress: Boolean,
 ) {
+    var lastProgress = if (trackProgress) TimeSource.Monotonic.markNow() else null
     val chunk = ByteArray(DesktopAssetChunkBytes)
     var headers = HeadersBuilder()
     var headerBytes = 0
     var status = 0
     var finishedHeaders = false
     var failure: Throwable? = null
+
+    fun noteProgress() {
+        if (lastProgress != null) lastProgress = TimeSource.Monotonic.markNow()
+    }
 }
 
 private val StaticHeaders = listOf(HttpHeaders.ETag, HttpHeaders.ContentType, HttpHeaders.ContentEncoding, HttpHeaders.ContentLength)
@@ -96,6 +139,7 @@ private fun captureStaticHeader(data: CPointer<ByteVar>?, size: size_t, count: s
     if (data == null || user == null || bytes !in 1..65_536) return 0.convert()
     val transfer = user.asStableRef<StaticTransfer>().get()
     return runCatching {
+        transfer.noteProgress()
         // Ignore trailers, and never allow them to change the representation we accepted.
         if (transfer.finishedHeaders) return size * count
         transfer.headerBytes += bytes
@@ -141,6 +185,7 @@ private fun captureStaticBytes(data: CPointer<ByteVar>?, size: size_t, count: si
             transfer.receiveBody(transfer.chunk, length)
             offset += length
         }
+        transfer.noteProgress()
         size * count
     }.getOrElse { transfer.failure = it; 0.convert() }
 }

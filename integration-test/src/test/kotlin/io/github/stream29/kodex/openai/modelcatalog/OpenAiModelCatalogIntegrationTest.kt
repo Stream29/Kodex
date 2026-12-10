@@ -8,31 +8,19 @@ import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
-import io.github.stream29.kodex.openai.codexclistorage.CodexAuthJson
-import io.github.stream29.kodex.openai.codexclistorage.CodexCliStorage
-import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
+import io.github.stream29.kodex.openai.client.requireCodexSubscriptionAuth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
-private fun testCodexDirectory(): Path =
-    environmentVariable("CODEX_HOME")
-        ?.takeIf(String::isNotBlank)
-        ?.let(::Path)
-        ?: userHomeDirectory()?.let { home -> Path(home, ".codex") }
-        ?: error("CODEX_HOME or a readable user home directory must be set for model-catalog tests.")
-
 private suspend fun liveCatalog(): LiveCatalogFixture {
-    val storage = CodexCliStorage(testCodexDirectory())
-    val credentials = storage.readAuthOrNull().toSubscriptionAuthStateOrThrow()
+    val credentials = requireCodexSubscriptionAuth()
     val authState = MutableStateFlow<OpenAiAuthState>(OpenAiAuthState.Unavailable.NotLoaded)
     val authStore = object : OpenAiAuthStore {
         override val state = authState
@@ -44,14 +32,6 @@ private suspend fun liveCatalog(): LiveCatalogFixture {
     val catalog = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         .ownedOpenAiModelCatalog(client, authStore)
     return LiveCatalogFixture(client, catalog, authState, credentials)
-}
-
-private fun CodexAuthJson?.toSubscriptionAuthStateOrThrow(): OpenAiSubscriptionAuthState {
-    val tokens = this?.tokens ?: error("Codex CLI auth tokens are required.")
-    return OpenAiSubscriptionAuthState(
-        accessToken = tokens.accessToken,
-        accountId = tokens.accountId?.takeIf(String::isNotBlank),
-    )
 }
 
 private class LiveCatalogFixture(

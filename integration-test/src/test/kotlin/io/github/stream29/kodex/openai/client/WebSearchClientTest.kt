@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 import kotlin.test.assertTrue
+import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds
 
 private fun testSearchSessionId(): String =
@@ -23,7 +24,7 @@ val openAiClientWebSearchTest by testSuite {
             authStore = kodexAuthStore(),
             config = OpenAiClientConfig(),
         )
-    } asParameterForEach {
+    } closeWith { close() } asParameterForEach {
         test(
             "search calls real endpoint with codex auth",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 120.seconds),
@@ -39,14 +40,16 @@ val openAiClientWebSearchTest by testSuite {
                     )
                 }
             } catch (error: NoTransformationFoundException) {
-                assertTrue(error.message.contains("text/html"), "Expected original non-JSON Ktor failure.")
-                null
+                fail("Web search did not return the expected JSON response.", error)
             }
 
-            if (result != null) {
-                val response = result.successOrFail()
-                assertTrue(response.output.isNotBlank(), "Expected web search output.")
-            }
+            val output = result.successOrFail().output.trimStart()
+            assertTrue(output.isNotBlank(), "Expected web search output.")
+            assertTrue(
+                !output.startsWith("<!doctype html", ignoreCase = true) &&
+                    !output.startsWith("<html", ignoreCase = true),
+                "Web search returned an HTML error page instead of search output.",
+            )
         }
     }
 }

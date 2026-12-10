@@ -20,7 +20,7 @@ val openAiClientImageGenerationTest by testSuite {
         OpenAiClient(
             authStore = kodexAuthStore(),
         )
-    } asParameterForEach {
+    } closeWith { close() } asParameterForEach {
         test(
             "generate calls real image generation endpoint with codex auth",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 300.seconds),

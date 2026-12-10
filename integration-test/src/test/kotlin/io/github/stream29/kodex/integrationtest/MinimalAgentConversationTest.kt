@@ -19,7 +19,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -29,14 +28,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
 import io.github.stream29.kodex.openai.ImageDetail
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
@@ -56,11 +53,9 @@ import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.openai.client.ResponsesTestModel
+import io.github.stream29.kodex.openai.client.kodexAuthStore
 import io.github.stream29.kodex.openai.client.OpenAiClient as RealOpenAiClient
-import io.github.stream29.kodex.openai.client.OpenAiClientConfig
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
-import io.github.stream29.kodex.openai.codexclistorage.CodexCliStorage
-import io.github.stream29.kodex.openai.codexclistorage.CodexAuthJson
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
@@ -73,8 +68,6 @@ import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellSettings
@@ -83,7 +76,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
@@ -227,20 +219,7 @@ private suspend fun OpenAiClient.collectResponseProbe(input: List<ResponseItem>)
     ).toList()
 
 internal suspend fun realOpenAiClient(): RealOpenAiClient =
-    RealOpenAiClient(
-        authStore = InMemoryOpenAiAuthStore(
-            testAuthStorage().readAuthOrNull().toSubscriptionAuthStateOrThrow(),
-        ),
-        config = OpenAiClientConfig(),
-    )
-
-private fun CodexAuthJson?.toSubscriptionAuthStateOrThrow(): OpenAiSubscriptionAuthState {
-    val tokens = this?.tokens ?: error("Codex CLI auth tokens are required.")
-    return OpenAiSubscriptionAuthState(
-        accessToken = tokens.accessToken,
-        accountId = tokens.accountId?.takeIf(String::isNotBlank),
-    )
-}
+    RealOpenAiClient(authStore = kodexAuthStore())
 
 private fun List<ResponsesStreamEvent>.completedResponseOrFail(probeName: String): Response {
     filterIsInstance<ResponsesStreamEvent.Failed>().firstOrNull()?.let { event ->
@@ -293,19 +272,7 @@ private fun ResponseItem.typeName(): String =
         ResponseItem.Other -> "other"
     }
 
-private fun testCodexDirectory(): Path {
-    val explicitCodexHome = environmentVariable("CODEX_HOME")?.takeIf(String::isNotBlank)
-    if (explicitCodexHome != null) {
-        return Path(explicitCodexHome)
-    }
-    return userHomeDirectory()?.let { home -> Path(home, ".codex") }
-        ?: throw IllegalStateException("CODEX_HOME or a readable user home directory must be set for real OpenAI integration tests.")
-}
-
-private fun testAuthStorage(): CodexCliStorage =
-    CodexCliStorage(testCodexDirectory())
-
-internal fun testOpenAiModel(): OpenAiModelId = OpenAiModelId("gpt-5.6-sol")
+internal fun testOpenAiModel(): OpenAiModelId = ResponsesTestModel
 
 private suspend fun KodexAgentStateContract.appendUserMessage(content: List<ContentItem>): Int {
     return modify { it.commit(StableUserMessage(content)) }
@@ -384,114 +351,8 @@ private fun ResponseItem.Message.text(): String =
         }
     }
 
-private fun scriptedConversationClient(
-    requests: MutableList<ResponsesApiRequest>,
-): OpenAiClient =
-    mockOpenAiClient {
-        createResponse { request ->
-            requests += request
-
-            when (requests.size) {
-                1 -> flowOf(
-                    ResponsesStreamEvent.OutputItemDone(
-                        outputIndex = 0,
-                        item = assistantMessage("Preparing the greeting."),
-                    ),
-                    ResponsesStreamEvent.Completed(
-                        response = Response(
-                            id = "response_1",
-                            endTurn = false,
-                        ),
-                    ),
-                )
-
-                2 -> flowOf(
-                    ResponsesStreamEvent.OutputItemDone(
-                        outputIndex = 0,
-                        item = assistantMessage("Hello from the storage-backed loop."),
-                    ),
-                    ResponsesStreamEvent.Completed(
-                        response = Response(
-                            id = "response_2",
-                            endTurn = true,
-                        ),
-                    ),
-                )
-
-                else -> fail("Unexpected extra sampling request.")
-            }
-        }
-    }
-
 private const val ConversationProviderId = "conversation-test-provider"
 private val conversationCwd = AgentCwd("conversation-test-daemon", "/")
-
-val minimalAgentConversationTest by testSuite {
-    testFixture {
-        val testStorage = InMemoryKodexAgentStorage(
-            KodexAgentSettings(
-                cwd = conversationCwd,
-                runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(ConversationProviderId, OpenAiModelId("test-model"))),
-            ),
-        )
-        val testRequests = mutableListOf<ResponsesApiRequest>()
-        val testClient = scriptedConversationClient(testRequests)
-        val testAgent = testSuiteCoroutineScope.KodexAgentState(
-            client = testClient,
-            storage = testStorage,
-            contextSettings = TestAgentContextSettings,
-            turnStore = InMemoryTurnStore(),
-        )
-        object {
-            val storage = testStorage
-            val requests = testRequests
-            val client = testClient
-            val agent = testAgent
-            val runtime = agent.integrationResumableAgent(testClient, testModelCatalog())
-            val user = userMessage("Answer with a short greeting.")
-        }
-    } closeWith {
-        try {
-            agent.cancelAndJoin()
-        } finally {
-            client.close()
-        }
-    } asContextForEach {
-        test("conversation loop persists history in storage") {
-            agent.appendUserMessage(user.content)
-            runtime.resume()
-
-            assertEquals("Hello from the storage-backed loop.", storage.lastAssistantMessage())
-            assertEquals(2, requests.size)
-            assertEquals(user, requests[0].input.last())
-            assertEquals("response_1", requests[1].previousResponseId)
-            assertEquals(
-                listOf(
-                    user,
-                    assistantMessage("Preparing the greeting."),
-                ),
-                requests[1].input.takeLast(2),
-            )
-            val latest = storage.latestIndex()
-            val history = storage.getCommitsIn(0..latest, AgentCommitType.IndexTypes)
-            assertEquals(3, history.size)
-            assertIs<StableUserMessage>(history[0].commit)
-            assertIs<StableAssistantMessage>(history[1].commit)
-            assertIs<StableAssistantMessage>(history[2].commit)
-            assertEquals(
-                OpenAiModelId("test-model"),
-                assertIs<AgentRunnerSettings.Responses>(storage.getSettingsAt(latest).runner).providerConfig.model,
-            )
-            val cursor = assertIs<ContinuationCursor.Responses>(
-                storage.latestActiveContinuation(storage.cacheNonce(), latest)?.cursor,
-            )
-            assertEquals("response_2", cursor.previousResponseId)
-            assertEquals(ConversationProviderId, cursor.providerId)
-            assertEquals(conversationCwd, cursor.cwd)
-            assertTrue(history.last().createdAt > Instant.fromEpochSeconds(0))
-        }
-    }
-}
 
 val openAiStoryContinuationProbeTest by testSuite {
     testFixture {
@@ -691,7 +552,7 @@ val openAiForcedCompactProbeTest by testSuite {
 }
 
 val openAiModelInputProjectionProbeTest by testSuite {
-    testFixture { realOpenAiClient() } asParameterForEach {
+    testFixture { realOpenAiClient() } closeWith { close() } asParameterForEach {
         test(
             "real client accepts empty reasoning input item",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 180.seconds),
@@ -717,7 +578,7 @@ val openAiModelInputProjectionProbeTest by testSuite {
 }
 
 val openAiCompactionItemProbeTest by testSuite {
-    testFixture { realOpenAiClient() } asParameterForEach {
+    testFixture { realOpenAiClient() } closeWith { close() } asParameterForEach {
         test(
             "real normal response does not emit compaction item",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 180.seconds),

@@ -5,6 +5,8 @@ import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.client.OpenAiClient as RealOpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.decodePng64x32
+import io.github.stream29.kodex.openai.client.kodexAuthStore
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.Dispatchers
@@ -40,15 +42,23 @@ private val png64x32: ByteArray
 
 val imageGenerationToolIntegrationTest by testSuite {
     testFixture {
-        val testRoot = temporaryRoot()
         val openAiClient = realOpenAiClient()
+        val testRoot = try {
+            temporaryRoot()
+        } catch (failure: Throwable) {
+            openAiClient.close()
+            throw failure
+        }
         object {
             val root = testRoot
             val client = openAiClient
         }
     } closeWith {
-        client.close()
-        deleteRecursively(root)
+        try {
+            client.close()
+        } finally {
+            deleteRecursively(root)
+        }
     } asContextForEach {
         test(
             "generateToFile generates image against real endpoint",

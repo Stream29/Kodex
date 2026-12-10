@@ -24,7 +24,7 @@ val openAiResponseStreamingTest by testSuite {
             authStore = kodexAuthStore(),
             config = OpenAiClientConfig(),
         )
-    } asParameterForEach {
+    } closeWith { close() } asParameterForEach {
         test(
             "response text deltas arrive over time",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 180.seconds),

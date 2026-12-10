@@ -4,6 +4,8 @@ package io.github.stream29.kodex.cli.notification
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.*
@@ -20,6 +22,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.ShellClient
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.github.stream29.kodex.utils.shellclient.default
 import kotlinx.coroutines.*
@@ -30,6 +33,7 @@ import kotlinx.rpc.withService
 import kotlinx.serialization.json.Json
 import kotlin.random.Random
 import kotlin.test.*
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /** Real backend composition, JSON RPC and public shell executor; no live API, Home or user script. */
@@ -71,12 +75,35 @@ val notificationHooksRpcTest by testSuite(compartment = { TestCompartment.RealTi
 
     test("a real notification command timeout cleans up before the next command without failing the Agent") {
         withNotificationRpc { root, _, runtime, index, notifications, awaitSubscription ->
-            val settings = MutableStateFlow(CliFrontendSettings(hooks = listOf(
-                NotificationHook("slow", setOf(NotificationHookType.StopAssistantMessage), slowCommand(), "env-1"),
+            val slow = slowCommand()
+            val hooks = listOf(
+                NotificationHook("slow", setOf(NotificationHookType.StopAssistantMessage), slow, "env-1"),
                 NotificationHook("capture", setOf(NotificationHookType.StopAssistantMessage), captureCommand(), "env-1"),
-            )))
+            )
+            val failures = mutableListOf<Pair<String, Throwable>>()
+            var exitedBeforeCapture = false
             val collected = async(start = CoroutineStart.UNDISPATCHED) {
-                collectNotificationHooks(notifications.take(1), { settings.value.hooks }, root)
+                val shell = ShellClient()
+                try {
+                    collectNotificationHooks(
+                        notifications.take(1), { hooks }, root,
+                        execute = { command, input ->
+                            if (command.command == slow) {
+                                // The common tests cover the production budget; exercise real process cleanup here.
+                                withTimeout(300.milliseconds) {
+                                    executeNotificationProcess(command, input, shell::start)
+                                }
+                            } else {
+                                val pid = SystemCoroutineFileSystem.readString(Path(root, "slow-pid")).trim().toLong()
+                                exitedBeforeCapture = ProcessHandle.of(pid).map { !it.isAlive }.orElse(true)
+                                executeNotificationProcess(command, input, shell::start)
+                            }
+                        },
+                        report = { name, failure -> failures.add(name to failure) },
+                    )
+                } finally {
+                    shell.close()
+                }
             }
             try {
                 awaitSubscription()
@@ -85,9 +112,11 @@ val notificationHooksRpcTest by testSuite(compartment = { TestCompartment.RealTi
                 runtime.getRunningTurnFlow(index).first { !it }
                 assertEquals(AgentStateValue.AssistantMessage, runtime.getState(index))
                 assertFalse(runtime.getRunningTurn(index))
-                collected.await() // includes the real ten-second timeout and process exit wait
-                assertTrue(SystemCoroutineFileSystem.exists(Path(root, "slow-started")))
-                assertFalse(SystemCoroutineFileSystem.exists(Path(root, "slow-finished")))
+                collected.await()
+                val (failedHook, failure) = failures.single()
+                assertEquals("slow", failedHook)
+                assertIs<TimeoutCancellationException>(failure)
+                assertTrue(exitedBeforeCapture, "Timed-out subprocess must exit before the next hook starts.")
                 val stop = Json.decodeFromString<Notification>(
                     SystemCoroutineFileSystem.readString(Path(root, "received.json")),
                 )
@@ -169,7 +198,9 @@ private suspend fun withNotificationRpc(
             home = Path(root, "home"), codexHome = Path(root, "codex"), agentsHome = Path(root, "agents"),
             defaults = defaultBackendSettings().copy(
                 sessionTitle = SessionTitleSettings(false),
-                newSession = KodexNewSessionSettings(model = OpenAiModelId("test-model")),
+                newSession = KodexNewSessionSettings(
+                    providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model")),
+                ),
             ),
             createClient = { api }, createLoginClient = { NoNetworkLogin },
         ) { backend ->
@@ -180,8 +211,9 @@ private suspend fun withNotificationRpc(
                 // The isolated Home has no account; the model catalog starts with built-ins
                 // and resolves the fake model through its normal fallback.
                 global.getModelsFlow().first()
-                val index = global.createSession(root.toString(), "test-daemon")
-                val probeIndex = global.createSession(root.toString(), "test-daemon")
+                val request = SessionSpawnRequest(cwd = AgentCwd("test-daemon", root.toString()))
+                val index = assertIs<SessionSpawnResult.Created>(global.spawnSession(request)).rootAgentId
+                val probeIndex = assertIs<SessionSpawnResult.Created>(global.spawnSession(request)).rootAgentId
                 runtime.keepAgentAlive(index)
                 runtime.keepAgentAlive(probeIndex)
                 val ready = CompletableDeferred<Unit>()
@@ -236,10 +268,9 @@ private fun captureCommand(append: Boolean = false): String = when (Shell.defaul
 
 private fun slowCommand(): String = when (Shell.default.type) {
     ShellType.Sh, ShellType.Bash, ShellType.Zsh ->
-        "printf started > slow-started; sleep 30; printf finished > slow-finished"
+        "printf '%s' \"\$\$\" > slow-pid; exec sleep 30"
     ShellType.PowerShell ->
-        "[IO.File]::WriteAllText('slow-started', 'started'); Start-Sleep -Seconds 30; " +
-            "[IO.File]::WriteAllText('slow-finished', 'finished')"
+        "[IO.File]::WriteAllText('slow-pid', [string]\$PID); Start-Sleep -Seconds 30"
     ShellType.Cmd -> error("The isolated timeout fixture requires POSIX shell or PowerShell")
 }
 

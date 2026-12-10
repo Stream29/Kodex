@@ -11,6 +11,7 @@ import io.github.stream29.kodex.openai.codexclistorage.CodexCliStorage
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import kotlinx.io.files.Path
+import kotlin.io.encoding.Base64
 import kotlin.test.fail
 
 internal val ImageGenerationTestModel: OpenAiModelId = OpenAiModelId("gpt-image-2")
@@ -23,19 +24,20 @@ internal fun <T> OpenAiResult<T, OpenAiErrorResponse>.successOrFail(): T =
     }
 
 internal suspend fun kodexAuthStore(): OpenAiAuthStore =
-    InMemoryOpenAiAuthStore(
-        testAuthStorage().readAuthOrNull().toSubscriptionAuthStateOrThrow(),
-    )
+    InMemoryOpenAiAuthStore(requireCodexSubscriptionAuth())
 
-private fun CodexAuthJson?.toSubscriptionAuthStateOrThrow(): OpenAiSubscriptionAuthState {
-    val tokens = this?.tokens ?: error("Codex CLI auth tokens are required.")
+internal suspend fun readTestCodexAuth(): CodexAuthJson? =
+    CodexCliStorage(testCodexDirectory()).readAuthOrNull()
+
+internal suspend fun requireCodexSubscriptionAuth(): OpenAiSubscriptionAuthState {
+    val tokens = readTestCodexAuth()?.tokens ?: error("Codex CLI auth tokens are required for live probes.")
     return OpenAiSubscriptionAuthState(
         accessToken = tokens.accessToken,
         accountId = tokens.accountId?.takeIf(String::isNotBlank),
     )
 }
 
-internal fun testCodexDirectory(): Path {
+private fun testCodexDirectory(): Path {
     val explicitCodexHome = environmentVariable("CODEX_HOME")?.takeIf(String::isNotBlank)
     if (explicitCodexHome != null) {
         return Path(explicitCodexHome)
@@ -44,8 +46,7 @@ internal fun testCodexDirectory(): Path {
         ?: throw IllegalStateException("CODEX_HOME or a readable user home directory must be set for real OpenAI client tests.")
 }
 
-private fun testAuthStorage(): CodexCliStorage =
-    CodexCliStorage(testCodexDirectory())
+internal fun decodePng64x32(): ByteArray = Base64.decode(png64x32Base64)
 
 internal val png64x32DataUrl: String
     get() = "data:image/png;base64,$png64x32Base64"

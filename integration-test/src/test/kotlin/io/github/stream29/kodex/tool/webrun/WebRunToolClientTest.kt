@@ -8,8 +8,6 @@ import io.github.stream29.kodex.openai.ClickOperation
 import io.github.stream29.kodex.openai.FindOperation
 import io.github.stream29.kodex.openai.FinanceAssetType
 import io.github.stream29.kodex.openai.FinanceOperation
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenOperation
 import io.github.stream29.kodex.openai.SearchCommands
@@ -21,16 +19,11 @@ import io.github.stream29.kodex.openai.SportsOperation
 import io.github.stream29.kodex.openai.SportsToolName
 import io.github.stream29.kodex.openai.TimeOperation
 import io.github.stream29.kodex.openai.WeatherOperation
-import io.github.stream29.kodex.openai.codexclistorage.CodexCliStorage
-import io.github.stream29.kodex.openai.codexclistorage.CodexAuthJson
 import io.github.stream29.kodex.openai.client.OpenAiClient
-import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
-import io.github.stream29.kodex.openai.client.OpenAiClientConfig
-import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
+import io.github.stream29.kodex.openai.client.ResponsesTestModel
+import io.github.stream29.kodex.openai.client.kodexAuthStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.io.files.Path
 import kotlin.random.Random
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -41,31 +34,6 @@ private const val OpenAiCodexPage: String = "https://openai.com/index/introducin
 private const val OpenAiCodexSystemCard: String =
     "https://cdn.openai.com/pdf/8df7697b-c1b2-4222-be00-1fd3298f351d/codex_system_card.pdf"
 
-private suspend fun realWebRunClient(): OpenAiClient {
-    val storage = CodexCliStorage(testCodexDirectory())
-    return OpenAiClient(
-        authStore = InMemoryOpenAiAuthStore(storage.readAuthOrNull().toSubscriptionAuthStateOrThrow()),
-        config = OpenAiClientConfig(),
-    )
-}
-
-private fun CodexAuthJson?.toSubscriptionAuthStateOrThrow(): OpenAiSubscriptionAuthState {
-    val tokens = this?.tokens ?: error("Codex CLI auth tokens are required.")
-    return OpenAiSubscriptionAuthState(
-        accessToken = tokens.accessToken,
-        accountId = tokens.accountId?.takeIf(String::isNotBlank),
-    )
-}
-
-private val TestModel: OpenAiModelId = OpenAiModelId("gpt-5.6-sol")
-
-private fun testCodexDirectory(): Path {
-    val explicitCodexHome = environmentVariable("CODEX_HOME")?.takeIf(String::isNotBlank)
-    if (explicitCodexHome != null) return Path(explicitCodexHome)
-    return userHomeDirectory()?.let { home -> Path(home, ".codex") }
-        ?: error("CODEX_HOME or a readable user home directory must be set for real web.run tests.")
-}
-
 private fun testSessionId(): String =
     "kodex-web-run-test-${Random.nextLong().toString().replace('-', '0')}"
 
@@ -73,7 +41,7 @@ private fun OpenAiClient.webRunClient(): WebRunToolClient =
     WebRunToolClient(
         client = this,
         sessionId = testSessionId(),
-        modelProvider = { TestModel },
+        modelProvider = { ResponsesTestModel },
     )
 
 private suspend fun WebRunToolClient.runOutputOrFail(commands: SearchCommands): String {
@@ -109,7 +77,7 @@ private fun String.firstNumberedLinkId(): Long =
         ?: fail("Expected a numbered link in web.run output: ${take(500)}")
 
 val webRunToolClientTest by testSuite {
-    testFixture { realWebRunClient() } closeWith { close() } asParameterForEach {
+    testFixture { OpenAiClient(authStore = kodexAuthStore()) } closeWith { close() } asParameterForEach {
         test(
             "run calls the real web search endpoint",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 120.seconds),

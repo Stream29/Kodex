@@ -34,10 +34,12 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import org.kotlincrypto.hash.sha2.SHA256
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 // A gzip payload can be slightly larger than the uncompressed asset.
 internal const val DesktopAssetMaxWireBytes = DesktopAssetMaxBytes + 1024 * 1024
-internal const val DesktopAssetIdleSeconds = 30L
+internal val DesktopAssetStallTimeout = 30.seconds
 
 internal expect class DesktopGzipInflater(limit: Int) : AutoCloseable {
     fun push(input: ByteArray, count: Int, emit: (ByteArray, Int) -> Unit)
@@ -80,7 +82,7 @@ internal interface DesktopStaticHttp : AutoCloseable {
     override fun close() {}
 }
 
-internal expect fun newDesktopStaticHttpClient(): DesktopStaticHttp
+internal expect fun newDesktopStaticHttpClient(stallTimeout: Duration = DesktopAssetStallTimeout): DesktopStaticHttp
 
 internal class DesktopStaticProxy(
     scope: CoroutineScope,

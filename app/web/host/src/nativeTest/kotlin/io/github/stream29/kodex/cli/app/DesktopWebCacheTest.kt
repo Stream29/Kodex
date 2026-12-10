@@ -37,6 +37,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.Buffer
@@ -53,6 +54,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 internal val GzipScript: ByteArray = Base64.decode("H4sIAAAAAAAC/0vOzyvOz0nVy8lP1zDUtAYAPe4jIA8AAAA=")
@@ -386,13 +388,15 @@ val desktopStaticStreamingTest by testSuite(compartment = { TestCompartment.Real
         }
     }
 
-    test("slow progress survives 60 seconds and no progress expires at the idle timeout") {
-        val chunk = ByteArray(DesktopAssetChunkBytes + 1)
-        withStreamingFixture({
+    test("continuous progress outlives the stall budget, but an unfinished idle response times out") {
+        val chunk = ByteArray(DesktopAssetChunkBytes + 1) { (it % 113).toByte() }
+        val stallTimeout = 250.milliseconds
+        val releaseIdle = CompletableDeferred<Unit>()
+        withDesktopTestBackend({
             get("/slow.ttf") {
                 call.respondBytesWriter {
                     repeat(4) { index ->
-                        if (index > 0) delay(21.seconds)
+                        if (index > 0) delay(100.milliseconds)
                         writeFully(chunk)
                         flush()
                     }
@@ -402,21 +406,41 @@ val desktopStaticStreamingTest by testSuite(compartment = { TestCompartment.Real
                 call.respondBytesWriter {
                     writeFully(byteArrayOf(1))
                     flush()
-                    delay(90.seconds)
+                    releaseIdle.await()
                 }
             }
-        }) { browser, origin, cookie, _ ->
-            withTimeout(80.seconds) {
+        }) { upstream ->
+            val scratch = Path(desktopWebCacheRoot(), "test-${newDesktopSecret().take(16)}")
+            try {
                 coroutineScope {
-                    val slow = async { browser.get("$origin/slow.ttf") { header(HttpHeaders.Cookie, cookie) }.bodyAsBytes() }
-                    val idle = async {
-                        withTimeout(45.seconds) {
-                            browser.get("$origin/idle.ttf") { header(HttpHeaders.Cookie, cookie) }.status
+                    newDesktopStaticHttpClient(stallTimeout).use { transport ->
+                        val proxy = DesktopStaticProxy(this, transport) { scratch }
+                        try {
+                            withDesktopTestBackend({
+                                get("/{asset}") {
+                                    proxy.serve(call, upstream, checkNotNull(call.parameters["asset"]))
+                                }
+                            }) { origin ->
+                                HttpClient(ClientCIO).use { browser ->
+                                    withTimeout(2.seconds) {
+                                        val slow = async { browser.get("$origin/slow.ttf") }
+                                        val idle = async { browser.get("$origin/idle.ttf") }
+                                        assertEquals(HttpStatusCode.BadGateway, idle.await().status)
+                                        val response = slow.await()
+                                        assertEquals(HttpStatusCode.OK, response.status)
+                                        assertContentEquals(chunk + chunk + chunk + chunk, response.bodyAsBytes())
+                                        assertNull(DesktopWebCache(scratch, upstream).lookup("idle.ttf"))
+                                    }
+                                }
+                            }
+                        } finally {
+                            withContext(NonCancellable) { proxy.closeAndJoin() }
                         }
                     }
-                    assertEquals(HttpStatusCode.BadGateway, idle.await())
-                    assertEquals(chunk.size * 4, slow.await().size)
                 }
+            } finally {
+                releaseIdle.complete(Unit)
+                if (SystemFileSystem.exists(scratch)) deleteDesktopTestTree(scratch)
             }
         }
     }
