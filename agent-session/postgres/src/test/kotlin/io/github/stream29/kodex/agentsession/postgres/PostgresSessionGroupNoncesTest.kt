@@ -2,109 +2,99 @@
 
 package io.github.stream29.kodex.agentsession.postgres
 
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentsession.test.TestDaemonId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.lettuce.core.KillArgs
+import io.lettuce.core.RedisURI
+import io.lettuce.core.api.async.RedisServerAsyncCommands
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import java.util.UUID
 import kotlin.test.assertEquals
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 
 val postgresSessionGroupNoncesTest by testSuite {
-    test("only affected (environmentId, cwd) group watchers change; identical cwd on another environment stays untouched") {
+    test("no Redis: initial refresh and publishes are delivered only within the same instance") {
         runTest {
-            val unset = AgentCwd(TestDaemonId, ".")
-            val groupA = AgentCwd(TestDaemonId, "/a")
             val notifier = SessionGroupNonces()
-            val groups = mutableListOf<Long>()
-            val unsetEvents = mutableListOf<Long>()
-            val folderEvents = mutableListOf<Long>()
-            val otherFolderEvents = mutableListOf<Long>()
-            val listWatch = launch { notifier.groups.collect { groups += it } }
-            val unsetWatch = launch { notifier.group(unset).collect { unsetEvents += it } }
-            val folderWatch = launch { notifier.group(groupA).collect { folderEvents += it } }
-            val otherWatch = launch { notifier.group(AgentCwd("env-b", "/a")).collect { otherFolderEvents += it } }
+            val unrelated = SessionGroupNonces()
+            var signals = 0
+            var unrelatedSignals = 0
+            backgroundScope.launch { notifier.subscribeChanges().collect { signals++ } }
+            backgroundScope.launch { unrelated.subscribeChanges().collect { unrelatedSignals++ } }
             runCurrent()
-            notifier.committed(setOf(groupA), emptyMap())
-            runCurrent()
-            assertEquals(listOf(0L, 1L), groups)
-            assertEquals(listOf(0L, 1L), folderEvents)
-            assertEquals(listOf(0L), otherFolderEvents)
-            assertEquals(listOf(0L), unsetEvents)
-            notifier.committed(setOf(unset), emptyMap())
-            runCurrent()
-            assertEquals(listOf(0L, 1L, 2L), groups)
-            assertEquals(listOf(0L, 2L), unsetEvents)
-            assertEquals(listOf(0L), otherFolderEvents)
-            assertEquals(2L, notifier.group(unset).first())
-            unsetWatch.cancelAndJoin()
-            // Re-subscribing after pruning never recycles below current epoch.
-            assertEquals(2L, notifier.group(unset).first())
-            folderWatch.cancelAndJoin()
-            otherWatch.cancelAndJoin()
-            listWatch.cancelAndJoin()
-        }
-    }
+            assertEquals(1, signals)
+            assertEquals(1, unrelatedSignals)
 
-    test("running rows always update; a second running root in the same group leaves the heads alone") {
-        runTest {
-            val unset = AgentCwd(TestDaemonId, ".")
-            val notifier = SessionGroupNonces()
-            val groups = mutableListOf<Long>()
-            val page = mutableListOf<Long>()
-            val listWatch = launch { notifier.groups.collect { groups += it } }
-            val pageWatch = launch { notifier.group(unset).collect { page += it } }
+            notifier.publishChange()
             runCurrent()
-            notifier.runningChanged(mapOf(AgentId(1) to unset))
-            runCurrent()
-            notifier.runningChanged(mapOf(AgentId(1) to unset, AgentId(2) to unset))
-            runCurrent()
-            notifier.runningChanged(mapOf(AgentId(2) to unset))
-            runCurrent()
-            notifier.runningChanged(emptyMap())
-            runCurrent()
-            assertEquals(listOf(0L, 1L, 4L), groups)
-            assertEquals(listOf(0L, 1L, 2L, 3L, 4L), page)
-            pageWatch.cancelAndJoin()
-            listWatch.cancelAndJoin()
-        }
-    }
-
-    test("resynced invalidates heads and ALL observed pages") {
-        runTest {
-            val groupB = AgentCwd(TestDaemonId, "/b")
-            val notifier = SessionGroupNonces()
-            val groups = mutableListOf<Long>()
-            val unsetPage = mutableListOf<Long>()
-            val pageA = mutableListOf<Long>()
-            val pageB = mutableListOf<Long>()
-            val listWatch = launch { notifier.groups.collect { groups += it } }
-            val unsetWatch = launch { notifier.group(AgentCwd(TestDaemonId, ".")).collect { unsetPage += it } }
-            val watchA = launch { notifier.group(AgentCwd(TestDaemonId, "/a")).collect { pageA += it } }
-            val watchB = launch { notifier.group(groupB).collect { pageB += it } }
-            runCurrent()
-
-            notifier.resynced(mapOf(AgentId(1) to groupB))
-            runCurrent()
-            assertEquals(listOf(0L, 1L), groups)
-            assertEquals(listOf(0L, 1L), unsetPage)
-            assertEquals(listOf(0L, 1L), pageA)
-            assertEquals(listOf(0L, 1L), pageB)
-
-            notifier.resynced(emptyMap())
-            runCurrent()
-            assertEquals(listOf(0L, 1L, 2L), groups)
-            assertEquals(listOf(0L, 1L, 2L), unsetPage)
-            assertEquals(listOf(0L, 1L, 2L), pageA)
-            assertEquals(listOf(0L, 1L, 2L), pageB)
-
-            unsetWatch.cancelAndJoin()
-            watchA.cancelAndJoin()
-            watchB.cancelAndJoin()
-            listWatch.cancelAndJoin()
+            assertEquals(2, signals)
+            assertEquals(1, unrelatedSignals)
         }
     }
 }
+
+val postgresSessionGroupNoncesRedisTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    val uri = System.getenv("KODEX_TEST_REDIS_URI")?.takeIf(String::isNotBlank) ?: return@testSuite
+    val config = RedisConnectionConfig(uri, password = System.getenv("KODEX_TEST_REDIS_PASSWORD"))
+
+    test("independent clients receive catalog invalidations and refresh on confirmed resubscribe") {
+        val subscriberName = "t12-catalog-${UUID.randomUUID()}"
+        val subscriberUri = RedisURI.create(uri).apply { clientName = subscriberName }.toURI().toString()
+        SharedRedisClient.open(config).use { publisher ->
+            SharedRedisClient.open(config.copy(uri = subscriberUri)).use { subscriber ->
+                publisher.connectStrings().use { admin ->
+                    val commands = admin.async()
+                    coroutineScope {
+                        val signals = Channel<Unit>(Channel.UNLIMITED)
+                        val publishingTransport = SessionGroupNonces(publisher)
+                        val subscribingTransport = SessionGroupNonces(subscriber)
+                        val watch = launch { subscribingTransport.subscribeChanges().collect { signals.send(Unit) } }
+                        try {
+                            withTimeout(10_000) {
+                                signals.receive()
+                                val initialId = assertNotNull(commands.catalogSubscriberId(subscriberName))
+
+                                publishingTransport.publishChange()
+                                signals.receive()
+
+                                // Drop only this subscription, without restarting Redis or touching other tests.
+                                assertEquals(1L, commands.clientKill(KillArgs.Builder.id(initialId)).awaitRedisCancellable())
+                                signals.receive() // No publish is needed to refresh after resubscribing.
+                                val reconnectedId = assertNotNull(commands.catalogSubscriberId(subscriberName))
+                                assertNotEquals(initialId, reconnectedId)
+
+                                publishingTransport.publishChange()
+                                signals.receive()
+                            }
+                        } finally {
+                            watch.cancelAndJoin()
+                            signals.cancel()
+                        }
+                        withTimeout(5_000) {
+                            while (commands.catalogSubscriberId(subscriberName) != null) delay(10)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private suspend fun RedisServerAsyncCommands<*, *>.catalogSubscriberId(name: String): Long? =
+    clientList().awaitRedisCancellable().lineSequence()
+        .map { it.split(' ') }
+        .firstOrNull { "name=$name" in it && "sub=1" in it }
+        ?.first { it.startsWith("id=") }
+        ?.substringAfter('=')
+        ?.toLong()

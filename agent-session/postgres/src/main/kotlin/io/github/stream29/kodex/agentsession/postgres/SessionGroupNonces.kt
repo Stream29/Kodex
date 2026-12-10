@@ -1,121 +1,87 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.lettuce.core.RedisCommandTimeoutException
+import io.lettuce.core.RedisConnectionException
+import io.lettuce.core.pubsub.RedisPubSubAdapter
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 
-/** Process-local monotonic invalidation counters for `(environmentId, cwd)` session group heads and observed pages. */
-internal class SessionGroupNonces {
-    private data class Snapshot(
-        val epoch: Long = 0,
-        val groupsEpoch: Long = 0,
-        val pages: Map<AgentCwd, PageToken> = emptyMap(),
-        val runningRows: Map<AgentId, AgentCwd> = emptyMap(),
-        val runningGroups: Set<AgentCwd> = emptySet(),
-    )
+/**
+ * Catalog invalidation signals, not catalog data. Production shares a Redis client across storage
+ * components. With no client, signals stay within this instance for legacy repository callers.
+ */
+public class SessionGroupNonces(private val redis: SharedRedisClient? = null) : SessionCatalogNotifier {
+    private val localRevision = if (redis == null) MutableStateFlow(0L) else null
 
-    private data class PageToken(val epoch: Long, val observers: Int)
-
-    private val state = MutableStateFlow(Snapshot())
-    val groups: Flow<Long> = state.map { it.groupsEpoch }.distinctUntilChanged()
-    // Unlike heads, this includes row-only running changes within an already running group.
-    val catalog: Flow<Long> = state.map { it.epoch }.distinctUntilChanged()
-
-    fun group(group: AgentCwd): Flow<Long> = flow {
-        state.update { snapshot ->
-            val old = snapshot.pages[group] ?: PageToken(snapshot.epoch, 0)
-            snapshot.copy(pages = snapshot.pages + (group to old.copy(observers = old.observers + 1)))
+    /** Call after the catalog mutation commits. Redis Pub/Sub does not persist the signal. */
+    public override suspend fun publishChange() {
+        if (redis == null) {
+            checkNotNull(localRevision).update { it + 1 }
+            return
         }
-        try {
-            emitAll(state.map { it.pages.getValue(group).epoch }.distinctUntilChanged())
-        } finally {
-            state.update { snapshot ->
-                val old = snapshot.pages.getValue(group)
-                val pages = if (old.observers <= 1) {
-                    snapshot.pages - group
-                } else {
-                    snapshot.pages + (group to old.copy(observers = old.observers - 1))
-                }
-                snapshot.copy(pages = pages)
+        withTimeoutOrNull(WIRE_CONFIRM_TIMEOUT_MS) {
+            val connection = redis.connectStrings()
+            try {
+                connection.async().publish(SessionCatalogNotifier.Channel, "").awaitRedisCancellable()
+            } finally {
+                connection.closeAsync()
             }
-        }
-    }
-
-    /** Called after a normal write commits; invalidates heads and every affected old/new group key. */
-    fun committed(affected: Set<AgentCwd>, running: Map<AgentId, AgentCwd>) {
-        if (affected.isEmpty()) return
-        state.update { before ->
-            before.advance(mutatedGroups = affected, running = running, invalidateAllObservedPages = false)
-        }
+        } ?: throw RedisCommandTimeoutException("Timed out publishing catalog invalidation.")
     }
 
     /**
-     * A root turn transition always invalidates its row's observed page. Heads only refresh
-     * when a group's aggregate running state changes.
+     * Reload the authoritative snapshot on each signal and suppress equal snapshots downstream.
+     * Each Redis collector gets an initial signal only after subscribing and another after
+     * resubscribing, so the reload also covers writes missed while disconnected.
      */
-    fun runningChanged(running: Map<AgentId, AgentCwd>, catalogRunningChanged: Boolean = false) {
-        state.update { before ->
-            val next = before.advance(mutatedGroups = emptySet(), running = running, invalidateAllObservedPages = false)
-            if (next === before && catalogRunningChanged) before.copy(epoch = before.epoch + 1) else next
-        }
-    }
+    public override fun subscribeChanges(): Flow<Unit> {
+        val client = redis ?: return checkNotNull(localRevision).transform { emit(Unit) }
+        return callbackFlow {
+            val connection = client.connectPubSubStrings()
+            val listener = object : RedisPubSubAdapter<String, String>() {
+                override fun subscribed(channel: String, count: Long) {
+                    // Lettuce automatically resubscribes; Redis's ACK is the read barrier both times.
+                    if (channel == SessionCatalogNotifier.Channel) trySend(Unit)
+                }
 
-    fun invalidateCatalog() {
-        state.update { it.copy(epoch = it.epoch + 1) }
-    }
-
-    /** Called after canonical reread during server `resync()`; invalidates heads and ALL observed pages. */
-    fun resynced(running: Map<AgentId, AgentCwd>) {
-        state.update { before ->
-            before.advance(mutatedGroups = emptySet(), running = running, invalidateAllObservedPages = true)
-        }
-    }
-
-    private fun Snapshot.advance(
-        mutatedGroups: Set<AgentCwd>,
-        running: Map<AgentId, AgentCwd>,
-        invalidateAllObservedPages: Boolean,
-    ): Snapshot {
-        val nextRunningGroups = running.values.toSet()
-        val runningHeadDelta = (runningGroups - nextRunningGroups) + (nextRunningGroups - runningGroups)
-        val headsChanged = invalidateAllObservedPages || mutatedGroups.isNotEmpty() || runningHeadDelta.isNotEmpty()
-        val changedRowGroups = buildSet {
-            addAll(mutatedGroups)
-            addAll(runningHeadDelta)
-            if (runningRows != running) {
-                for (root in runningRows.keys + running.keys) {
-                    if ((root in runningRows) == (root in running) && runningRows[root] == running[root]) continue
-                    runningRows[root]?.let(::add)
-                    running[root]?.let(::add)
+                override fun message(channel: String, message: String) {
+                    if (channel == SessionCatalogNotifier.Channel) trySend(Unit)
                 }
             }
-        }
-        val targetPages = if (invalidateAllObservedPages) pages.keys else changedRowGroups.filterTo(mutableSetOf()) { it in pages }
-        if (!headsChanged && targetPages.isEmpty() && runningRows == running && runningGroups == nextRunningGroups) {
-            return this
-        }
-        val next = epoch + 1
-        return copy(
-            epoch = next,
-            groupsEpoch = if (headsChanged) next else groupsEpoch,
-            pages = if (targetPages.isEmpty()) {
-                pages
+            try {
+                connection.addListener(listener)
+                withTimeoutOrNull(WIRE_CONFIRM_TIMEOUT_MS) {
+                    connection.async().subscribe(SessionCatalogNotifier.Channel).awaitRedisCancellable()
+                    true
+                } ?: throw RedisCommandTimeoutException("Timed out subscribing to catalog invalidations.")
+                awaitClose()
+            } finally {
+                connection.removeListener(listener)
+                connection.closeAsync()
+            }
+        }.buffer(Channel.CONFLATED).retryWhen { cause, attempt ->
+            // Lettuce handles an established subscription's reconnect; retry transient setup failures.
+            if (client.isClosed || (cause !is RedisConnectionException && cause !is RedisCommandTimeoutException)) {
+                false
             } else {
-                pages.toMutableMap().apply {
-                    for (group in targetPages) {
-                        val observers = get(group)?.observers ?: continue
-                        put(group, PageToken(next, observers))
-                    }
-                }
-            },
-            runningRows = running,
-            runningGroups = nextRunningGroups,
-        )
+                delay(minOf(attempt + 1, 5) * 1_000)
+                true
+            }
+        }
     }
+
 }
+
+private const val WIRE_CONFIRM_TIMEOUT_MS = 5_000L

@@ -26,6 +26,8 @@ import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 
 private val NextAgentIdExpr = CustomFunction(
     "nextval",
@@ -171,7 +173,10 @@ internal object PostgresAgentRecords {
         return if (deleted != 0) AgentId(locked[AgentsTable.rootAgentId]) else null
     }
 
-    fun JdbcTransaction.markChildCompleted(agentId: AgentId): AgentId? {
+    fun JdbcTransaction.markChildCompleted(
+        agentId: AgentId,
+        emitInTransaction: JdbcTransaction.(String, JsonElement) -> Unit = JdbcTransaction::emitCompletionEvent,
+    ): AgentId? {
         val locked = AgentsTable
             .select(AgentsTable.parentAgentId, AgentsTable.completed)
             .where { AgentsTable.agentId eq agentId.value }
@@ -186,7 +191,12 @@ internal object PostgresAgentRecords {
         }) {
             it[completed] = true
         }
-        return if (updated != 0) AgentId(parentId) else null
+        if (updated == 0) return null
+        val parent = AgentId(parentId)
+        val eventKey = "agent:${agentId.value}:completed"
+        emitInTransaction(eventKey, JsonPrimitive(agentId.value))
+        enqueueChildCompletion(parent, agentId, eventKey)
+        return parent
     }
 }
 

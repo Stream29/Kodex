@@ -76,7 +76,7 @@ internal class PostgresUnifiedSessionCatalog(
 ) {
     suspend fun groupHeads(): List<UnifiedSessionGroupSummary> {
         val rows = database.suspendTransaction(dispatcher) { readRows(Op.TRUE, limit = null).first }
-        val running = readRunningAgents(rows.map { it.rootAgentId })
+        val running = sessions.readRunningAgents(rows.map { it.rootAgentId })
         return rows.groupBy { it.environmentId to it.cwd }.map { (key, group) ->
             UnifiedSessionGroupSummary(
                 environmentId = key.first,
@@ -189,7 +189,7 @@ internal class PostgresUnifiedSessionCatalog(
 
     private suspend fun readActivity(agentIds: List<AgentId>): Activity {
         if (agentIds.isEmpty()) return Activity(emptySet(), emptySet(), emptySet(), emptySet())
-        val running = readRunningAgents(agentIds)
+        val running = sessions.readRunningAgents(agentIds)
         val online = bridge.currentHub()?.environments?.value.orEmpty()
             .filter { it.status == EnvironmentStatus.Online }
             .mapTo(hashSetOf()) { it.environmentId.value }
@@ -203,14 +203,6 @@ internal class PostgresUnifiedSessionCatalog(
         return Activity(running, asks, waits, online)
     }
 
-    private suspend fun readRunningAgents(agentIds: List<AgentId>): Set<AgentId> {
-        if (agentIds.isEmpty()) return emptySet()
-        val open = sessions.openSessions.value
-        val active = sessions.turnStore.listActiveAgentIds()
-        return agentIds.filterTo(hashSetOf()) { id ->
-            id in active || open[id]?.runtime?.runningTurn?.value != null
-        }
-    }
 }
 
 internal fun taskStatus(hasPendingAsk: Boolean, running: Boolean, awaitingEvent: Boolean): TaskSessionStatus = when {
@@ -267,7 +259,7 @@ private fun JdbcTransaction.readAgentFacts(
             SELECT DISTINCT ON (agent_id) agent_id, payload_json
             FROM agent_commits
             WHERE agent_id = ANY (?) AND type = ?
-            ORDER BY agent_id, commit_index DESC
+            ORDER BY agent_id, commit_index DESC, ordinal DESC
             """.trimIndent(),
         ).use { statement ->
             statement.setArray(1, ids)

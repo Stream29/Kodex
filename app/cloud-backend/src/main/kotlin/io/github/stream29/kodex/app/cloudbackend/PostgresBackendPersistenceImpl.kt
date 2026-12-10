@@ -19,13 +19,14 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
+import io.github.stream29.kodex.agentsession.postgres.SessionGroupNonces
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -53,14 +54,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -76,6 +76,7 @@ public suspend fun createPostgresBackendPersistence(
     environmentBridge: CloudEnvironmentRuntimeBridge? = null,
     acpConfigStore: AcpClientConfigStore = PostgresAcpClientConfigStore(database.jdbcDataSource),
     injectKodexSystemPromptForAcp: Boolean = true,
+    emitCompletionInTransaction: (org.jetbrains.exposed.v1.jdbc.JdbcTransaction.(String, kotlinx.serialization.json.JsonElement) -> Unit)? = null,
 ): BackendPersistence {
     val activeBridge = environmentBridge ?: CloudEnvironmentRuntimeBridge(
         dispatcher = dispatcher,
@@ -110,6 +111,8 @@ public suspend fun createPostgresBackendPersistence(
             database = database,
             dependencies = effectiveDependencies,
             dispatcher = dispatcher,
+            catalogNotifier = SessionGroupNonces(activeBridge.terminalRedis),
+            emitCompletionInTransaction = emitCompletionInTransaction,
             onDeleteInTransaction = { _, _ ->
                 { schedules.refreshNextTriggerAt() }
             },
@@ -150,7 +153,7 @@ public suspend fun createPostgresBackendPersistence(
 
 private class PostgresAwaitLifecycleObserver(
     private val terminals: () -> EnvironmentTerminalStore?,
-    private val repository: () -> KodexSessionRepository,
+    private val repository: () -> PostgresKodexSessionRepository,
     private val frontier: suspend (AgentId) -> StorageFrontier?,
 ) : AwaitLifecycleObserver {
     override suspend fun terminal(id: EnvironmentTerminalRef): AwaitLifecycleObserver.Terminal? =
@@ -161,11 +164,15 @@ private class PostgresAwaitLifecycleObserver(
 
     override suspend fun agent(id: AgentId): AwaitLifecycleObserver.Agent? {
         val nonce = frontier(id)?.epoch ?: return null
-        return AwaitLifecycleObserver.Agent(repository().isAwaitTargetRunning(id), nonce)
+        return AwaitLifecycleObserver.Agent(repository().turnStore.getTurnState(id) is TurnState.Active, nonce)
     }
 
     override fun observeAgent(id: AgentId): Flow<AwaitLifecycleObserver.Agent?> =
-        repository().observeAwaitAgentChanges(id)
+        merge(
+            repository().turnStore.subscribeTurnState(id).map { Unit },
+            repository().turnStore.subscribeHead(id).map { Unit },
+            repository().sessionCatalogNonce.map { Unit },
+        )
             .map { agent(id) }
             .distinctUntilChanged()
 }
@@ -221,7 +228,7 @@ internal class PostgresBackendPersistence(
 
     private val catalog = PostgresUnifiedSessionCatalog(database, dispatcher, sessions, environmentBridge)
 
-    override val unifiedSessionCatalogNonce = flow {
+    override val unifiedSessionCatalogNonce: Flow<Long> = flow {
         var nonce = 0L
         combine(
             sessions.sessionCatalogNonce,
@@ -236,7 +243,7 @@ internal class PostgresBackendPersistence(
                 emit(++nonce)
                 delay(25) // Bound refresh frequency but retain the last invalidation of a burst.
             }
-    }.stateIn(persistenceScope, SharingStarted.Eagerly, 0L)
+    }
 
     private fun ensureOpen() {
         persistenceScope.ensureActive()
@@ -335,11 +342,7 @@ internal class PostgresBackendPersistence(
 
     override suspend fun readAgentControlStorage(agentId: AgentId): KodexAgentStorage? {
         ensureAdmission()
-        return try {
-            PostgresAgentStorage.open(database, agentId, dispatcher, requireAccess = ::ensureAdmission)
-        } catch (_: NoSuchElementException) {
-            null
-        }
+        return sessions.openAgentStorage(agentId, ::ensureAdmission)
     }
 
     override suspend fun validateEnvironmentDirectory(

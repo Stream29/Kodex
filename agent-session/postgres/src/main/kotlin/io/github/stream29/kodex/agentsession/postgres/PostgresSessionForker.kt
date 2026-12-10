@@ -1,21 +1,22 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agentsession.contract.AgentForkCacheNonceMismatch
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
-import io.github.stream29.kodex.agentsession.contract.AgentForkSourceChanged
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgentCacheNonce
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
-import io.github.stream29.kodex.agentstorage.postgres.recomputeAwaitDeadline
 import io.github.stream29.kodex.agentstorage.postgres.recomputeAgentExecution
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -32,7 +33,6 @@ import org.jetbrains.exposed.v1.core.intLiteral
 import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.max
-import org.jetbrains.exposed.v1.core.neq
 import org.jetbrains.exposed.v1.core.not
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.stringLiteral
@@ -40,6 +40,16 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
+import kotlin.time.Instant
+
+private val forkSnapshotTypes = listOf(
+    AgentCommitType.SettingsSnapshot.wireName,
+    AgentCommitType.AskUserSnapshot.wireName,
+    AgentCommitType.UnstableSnapshot.wireName,
+)
+
+private val forkExcludedTypes =
+    (AgentCommitType.ContinuationTypes + AgentCommitType.EventSubagentCreated).map { it.wireName }
 
 internal data class AgentForkTxOutcome(
     val targetAgent: AgentId,
@@ -49,16 +59,15 @@ internal data class AgentForkTxOutcome(
 
 internal fun JdbcTransaction.executeAgentForkInTransaction(
     sourceAgentId: AgentId,
-    activeOwner: KodexAgentSession?,
-    expectedOwner: KodexAgentSession?,
     remoteRunning: Boolean,
     untilExclusive: Int?,
-    expectedCacheNonce: Long?,
+    expectedRevertClock: RevertClock?,
 ): AgentForkTxOutcome? {
-    val sourceCacheNonce = lockAgentCacheNonce(sourceAgentId) ?: return null
-    if (activeOwner !== expectedOwner) throw AgentForkSourceChanged()
-    if (expectedCacheNonce != null && sourceCacheNonce != expectedCacheNonce) throw AgentForkCacheNonceMismatch()
-    if (activeOwner?.runtime?.runningTurn?.value != null || remoteRunning) throw AgentForkRejected.Running()
+    val sourceRevertClock = RevertClock(lockAgentCacheNonce(sourceAgentId) ?: return null)
+    if (expectedRevertClock != null && sourceRevertClock != expectedRevertClock) {
+        throw RevertClockMismatchException(expectedRevertClock, sourceRevertClock)
+    }
+    if (remoteRunning) throw AgentForkRejected.Running()
 
     val maxIdxExpr = AgentCommitsTable.commitIndex.max()
     val source = sourceAgentId.value
@@ -68,8 +77,10 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         .singleOrNull()
         ?.get(maxIdxExpr)
     if (latest == null) throw AgentForkRejected.Uninitialized()
-    val last = if (untilExclusive == null) latest else untilExclusive - 1
-    if (last !in 0..latest) throw AgentForkRejected.Boundary()
+    if (untilExclusive != null && (untilExclusive <= 0 || untilExclusive - 1 > latest)) {
+        throw AgentForkRejected.Boundary()
+    }
+    val last = untilExclusive?.minus(1) ?: latest
 
     val settingsType = AgentCommitType.SettingsSnapshot.wireName
     val hasInitSettings = AgentCommitsTable
@@ -90,7 +101,7 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
                 (AgentCommitsTable.type eq settingsType) and
                 (AgentCommitsTable.commitIndex lessEq last)
         }
-        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.ordinal to SortOrder.DESC)
         .limit(1)
         .single()[AgentCommitsTable.payloadJson]
 
@@ -112,8 +123,8 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         ((AgentCommitsTable.commitIndex eq 0) or AgentCommitsTable.commitIndex.between(checkpoint, last))
     copyForkRangeLocked(target, rangeFilter)
     if (checkpoint > 0) carryForkSnapshotsLocked(source, target, checkpoint)
+    invalidateForkContinuationLocked(target, rangeFilter)
     recomputeAgentExecution(targetAgent, isRoot = true)
-    recomputeAwaitDeadline(targetAgent)
     return AgentForkTxOutcome(
         targetAgent = targetAgent,
         settings = settings,
@@ -122,52 +133,58 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
 }
 
 private fun JdbcTransaction.copyForkRangeLocked(target: Int, rangeCondition: Op<Boolean>) {
-    val subagentCreatedWire = AgentCommitType.EventSubagentCreated.wireName
-    val unstableWire = AgentCommitType.UnstableSnapshot.wireName
-    val armedPos = CustomFunction(
+    val awaitPos = CustomFunction(
         "strpos",
         IntegerColumnType(),
         AgentCommitsTable.payloadJson,
-        stringLiteral("\"armed_for_agent_id\""),
+        stringLiteral("\"await_event\""),
     )
-    val isArmedUnstable = (AgentCommitsTable.type eq unstableWire) and (armedPos greater 0)
+    val rewriteSnapshot = (AgentCommitsTable.type eq AgentCommitType.AskUserSnapshot.wireName) or
+        ((AgentCommitsTable.type eq AgentCommitType.UnstableSnapshot.wireName) and (awaitPos greater 0))
 
+    // PostgreSQL allocates a new surrogate id; the logical position and payload stay intact.
     AgentCommitsTable.insert(
         AgentCommitsTable.select(
             intLiteral(target),
             AgentCommitsTable.commitIndex,
+            AgentCommitsTable.ordinal,
             AgentCommitsTable.type,
             AgentCommitsTable.createdAt,
             AgentCommitsTable.payloadJson,
         ).where {
             rangeCondition and
-                (AgentCommitsTable.type neq subagentCreatedWire) and
-                not(isArmedUnstable)
+                not(AgentCommitsTable.type inList forkExcludedTypes) and
+                not(rewriteSnapshot)
         },
         columns = listOf(
             AgentCommitsTable.agentId,
             AgentCommitsTable.commitIndex,
+            AgentCommitsTable.ordinal,
             AgentCommitsTable.type,
             AgentCommitsTable.createdAt,
             AgentCommitsTable.payloadJson,
         ),
     )
 
-    val armedRows = AgentCommitsTable
+    val rewrittenRows = AgentCommitsTable
         .select(
             AgentCommitsTable.commitIndex,
+            AgentCommitsTable.ordinal,
+            AgentCommitsTable.type,
             AgentCommitsTable.createdAt,
             AgentCommitsTable.payloadJson,
         )
-        .where { rangeCondition and isArmedUnstable }
+        .where { rangeCondition and rewriteSnapshot }
         .toList()
-    if (armedRows.isNotEmpty()) {
-        AgentCommitsTable.batchInsert(armedRows, shouldReturnGeneratedValues = false) { row ->
+    if (rewrittenRows.isNotEmpty()) {
+        AgentCommitsTable.batchInsert(rewrittenRows, shouldReturnGeneratedValues = false) { row ->
+            val wireType = row[AgentCommitsTable.type]
             this[AgentCommitsTable.agentId] = target
             this[AgentCommitsTable.commitIndex] = row[AgentCommitsTable.commitIndex]
-            this[AgentCommitsTable.type] = unstableWire
+            this[AgentCommitsTable.ordinal] = row[AgentCommitsTable.ordinal]
+            this[AgentCommitsTable.type] = wireType
             this[AgentCommitsTable.createdAt] = row[AgentCommitsTable.createdAt]
-            this[AgentCommitsTable.payloadJson] = stripArmedAgentIds(row[AgentCommitsTable.payloadJson])
+            this[AgentCommitsTable.payloadJson] = isolateForkSnapshot(wireType, row[AgentCommitsTable.payloadJson])
         }
     }
 }
@@ -181,25 +198,21 @@ private fun JdbcTransaction.carryForkSnapshotsLocked(source: Int, target: Int, c
                 (AgentCommitsTable.type inList checkpointTypes) and
                 (AgentCommitsTable.commitIndex eq checkpoint)
         }
+        .orderBy(AgentCommitsTable.ordinal to SortOrder.DESC)
+        .limit(1)
         .singleOrNull()
-        ?.get(AgentCommitsTable.createdAt) ?: return
-
-    val snapshotTypes = listOf(
-        AgentCommitType.SettingsSnapshot.wireName,
-        AgentCommitType.AskUserSnapshot.wireName,
-        AgentCommitType.UnstableSnapshot.wireName,
-    )
+        ?.get(AgentCommitsTable.createdAt) ?: error("Missing fork checkpoint at $checkpoint.")
     val existingAtCheckpoint = AgentCommitsTable
         .select(AgentCommitsTable.type)
         .where {
             (AgentCommitsTable.agentId eq source) and
                 (AgentCommitsTable.commitIndex eq checkpoint) and
-                (AgentCommitsTable.type inList snapshotTypes)
+                (AgentCommitsTable.type inList forkSnapshotTypes)
         }
         .mapTo(HashSet()) { it[AgentCommitsTable.type] }
 
-    val unstableWire = AgentCommitType.UnstableSnapshot.wireName
-    for (wireType in snapshotTypes) {
+    var lastOrdinal = forkLastOrdinal(source, checkpoint)
+    for (wireType in forkSnapshotTypes) {
         if (wireType in existingAtCheckpoint) continue
         val priorPayload = AgentCommitsTable
             .select(AgentCommitsTable.payloadJson)
@@ -208,37 +221,67 @@ private fun JdbcTransaction.carryForkSnapshotsLocked(source: Int, target: Int, c
                     (AgentCommitsTable.type eq wireType) and
                     (AgentCommitsTable.commitIndex less checkpoint)
             }
-            .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+            .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.ordinal to SortOrder.DESC)
             .limit(1)
             .singleOrNull()
             ?.get(AgentCommitsTable.payloadJson) ?: continue
 
-        val payload = if (wireType == unstableWire && "\"armed_for_agent_id\"" in priorPayload) {
-            stripArmedAgentIds(priorPayload)
-        } else {
-            priorPayload
-        }
-        AgentCommitsTable.insert {
-            it[agentId] = target
-            it[commitIndex] = checkpoint
-            it[type] = wireType
-            it[createdAt] = checkpointCreatedAt
-            it[payloadJson] = payload
-        }
+        lastOrdinal = Math.incrementExact(lastOrdinal)
+        insertForkCommit(target, checkpoint, lastOrdinal, wireType, checkpointCreatedAt, isolateForkSnapshot(wireType, priorPayload))
     }
 }
 
-private fun stripArmedAgentIds(payloadJson: String): String {
-    val parsed = OpenAiJsonCodec.parseToJsonElement(payloadJson)
-    if (parsed !is JsonArray) return payloadJson
-    val updated = JsonArray(
-        parsed.map { item ->
-            if (item is JsonObject && (item["type"] as? JsonPrimitive)?.contentOrNull == "await_event") {
-                JsonObject(item.filterKeys { it != "armed_for_agent_id" })
-            } else {
-                item
-            }
-        },
+private fun invalidateForkContinuationLocked(target: Int, sourceRange: Op<Boolean>) {
+    // Use the last real source group, not the requested bound (which can fall in a hole).
+    // A new logical index would shift the target's next append and history boundaries.
+    val tail = AgentCommitsTable
+        .select(AgentCommitsTable.commitIndex, AgentCommitsTable.ordinal, AgentCommitsTable.createdAt)
+        .where { sourceRange }
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.ordinal to SortOrder.DESC)
+        .limit(1)
+        .single()
+    val index = tail[AgentCommitsTable.commitIndex]
+    val lastOrdinal = maxOf(tail[AgentCommitsTable.ordinal], forkLastOrdinal(target, index))
+    insertForkCommit(
+        target,
+        index,
+        Math.incrementExact(lastOrdinal),
+        AgentCommitType.ContinuationInvalid.wireName,
+        tail[AgentCommitsTable.createdAt],
+        StableContinuationInvalid(reason = "fork").encodePayloadJson(),
     )
-    return OpenAiJsonCodec.encodeToString(JsonArray.serializer(), updated)
+}
+
+private fun forkLastOrdinal(agent: Int, index: Int): Int {
+    val maxOrdinal = AgentCommitsTable.ordinal.max()
+    return AgentCommitsTable.select(maxOrdinal)
+        .where { (AgentCommitsTable.agentId eq agent) and (AgentCommitsTable.commitIndex eq index) }
+        .single()[maxOrdinal] ?: -1
+}
+
+private fun insertForkCommit(target: Int, index: Int, position: Int, wireType: String, timestamp: Instant, payload: String) {
+    AgentCommitsTable.insert {
+        it[agentId] = target
+        it[commitIndex] = index
+        it[ordinal] = position
+        it[type] = wireType
+        it[createdAt] = timestamp
+        it[payloadJson] = payload
+    }
+}
+
+private fun isolateForkSnapshot(wireType: String, payloadJson: String): String {
+    val snapshotType = AgentCommitType.fromWireName(wireType)
+    if (snapshotType != AgentCommitType.AskUserSnapshot && snapshotType != AgentCommitType.UnstableSnapshot) return payloadJson
+    val items = OpenAiJsonCodec.parseToJsonElement(payloadJson) as JsonArray
+    val retained = items.filter { element ->
+        val item = element as JsonObject
+        when (snapshotType) {
+            // Completed forms remain readable, but an unanswered form cannot be answered on this fork.
+            AgentCommitType.AskUserSnapshot -> item["answer"]?.let { it != JsonNull } == true
+            // Keep the snapshot itself, including when emptied, so no previous wait can resurface.
+            else -> (item["type"] as? JsonPrimitive)?.contentOrNull != "await_event"
+        }
+    }
+    return if (retained.size == items.size) payloadJson else OpenAiJsonCodec.encodeToString(JsonArray.serializer(), JsonArray(retained))
 }

@@ -8,6 +8,7 @@ dependencies {
     api(project(":agent-storage-postgres"))
     api(project(":agent-turn-contract"))
     api(project(":utils-kotlinx-io-coroutines"))
+    api(project(":utils-redis"))
     api(libs.kotlinx.coroutines.core)
     implementation(libs.kotlin.logging)
     implementation(project(":agent-runtime-composition"))
@@ -24,7 +25,7 @@ dependencies {
     testRuntimeOnly(libs.slf4j.simple)
 }
 
-val pgSessionTestEnvNames = listOf(
+val sessionTestEnvNames = listOf(
     "KODEX_TEST_PG_HOST",
     "KODEX_TEST_PG_PORT",
     "KODEX_TEST_PG_DB",
@@ -32,10 +33,12 @@ val pgSessionTestEnvNames = listOf(
     "KODEX_TEST_PG_PASSWORD",
     "KODEX_TEST_PG_RO_USER",
     "KODEX_TEST_PG_RO_PASSWORD",
+    "KODEX_TEST_REDIS_URI",
+    "KODEX_TEST_REDIS_PASSWORD",
 )
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-    for (envName in pgSessionTestEnvNames) {
+    for (envName in sessionTestEnvNames) {
         providers.environmentVariable(envName).orNull?.let { value ->
             environment(envName, value)
         }

@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionRenewal
 import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionTtl
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
+import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -47,6 +48,8 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
     turnRenewalInterval: () -> Duration = { DefaultKodexSessionRenewalInterval },
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
     onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> (suspend () -> Unit) = { _, _ -> {} },
+    catalogNotifier: SessionCatalogNotifier = SessionGroupNonces(),
+    emitCompletionInTransaction: (JdbcTransaction.(String, kotlinx.serialization.json.JsonElement) -> Unit)? = null,
 ): PostgresKodexSessionRepository {
     require(sessionTtl.isPositive()) { "sessionTtl must be positive: $sessionTtl" }
     val turnStore = requireNotNull(dependencies.turnStore) {
@@ -69,6 +72,8 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
                 turnStore = turnStore,
                 dispatcher = dispatcher,
                 initialInventory = initialInventory,
+                catalogNotifier = catalogNotifier,
+                emitCompletionInTransaction = emitCompletionInTransaction ?: JdbcTransaction::emitCompletionEvent,
                 sessionTtl = sessionTtl,
                 origin = timeSource.markNow(),
                 onTurnActiveRenewal = onTurnActiveRenewal,
