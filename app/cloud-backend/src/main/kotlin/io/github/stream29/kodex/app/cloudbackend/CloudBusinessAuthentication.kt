@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.TokenRole
@@ -14,6 +16,18 @@ import kotlin.time.Instant
 internal const val BusinessCsrfHeader = "X-Kodex-Protocol"
 
 internal enum class BusinessCaller { OperatorBearer, OperatorCookie, AgentCli, EnvironmentAgent, Unauthenticated }
+
+/** The authenticated identity; only [Cli] variants may reach the server CLI. */
+internal sealed interface CallerIdentity {
+    sealed interface Cli : CallerIdentity {
+        val credential: BusinessCredential
+    }
+
+    data class OperatorBearer(override val credential: BusinessCredential) : Cli
+    data class AgentCli(val host: AgentCliHostKey, override val credential: BusinessCredential) : Cli
+    data class OperatorCookie(val credential: BusinessCredential) : CallerIdentity
+    data object EnvironmentAgent : CallerIdentity
+}
 
 /** A Cloud upstream request is never classified by a desktop page's loopback cookie. */
 internal class CloudBusinessAuthentication(
@@ -31,6 +45,21 @@ internal class CloudBusinessAuthentication(
         database: PostgresDatabase,
         tokens: PostgresDeviceTokenStore,
         agentCli: AgentCliCredentialRegistry,
+        activeHub: EnvironmentConnectionHub,
+        turnStore: TurnStore?,
+        acpBridges: AcpBridgeRegistry?,
+        terminalStore: EnvironmentTerminalStore?,
+    ) : this(
+        config, proxies, database, tokens, agentCli,
+        AgentCliHostLiveness(database, activeHub, turnStore, acpBridges, terminalStore)::isLiveHost,
+    )
+
+    constructor(
+        config: CloudBackendServerConfig,
+        proxies: TrustedProxyAllowlist,
+        database: PostgresDatabase,
+        tokens: PostgresDeviceTokenStore,
+        agentCli: AgentCliCredentialRegistry,
         isLiveHost: suspend (AgentCliHostKey) -> Boolean,
     ) : this(
         config, proxies, agentCli,
@@ -40,7 +69,22 @@ internal class CloudBusinessAuthentication(
         isLiveHost,
     )
 
-    override suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity {
+    override suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity =
+        when (val identity = authenticateCaller(call)) {
+            is CallerIdentity.OperatorCookie -> CloudBusinessIdentity(BusinessCaller.OperatorCookie, identity.credential)
+            is CallerIdentity.OperatorBearer -> CloudBusinessIdentity(BusinessCaller.OperatorBearer, identity.credential)
+            is CallerIdentity.AgentCli -> CloudBusinessIdentity(BusinessCaller.AgentCli, identity.credential, identity.host)
+            CallerIdentity.EnvironmentAgent -> CloudBusinessIdentity(BusinessCaller.EnvironmentAgent)
+        }
+
+    /** For POST /cli: a scope-bearing AgentCli identity can never be mistaken for an operator. */
+    suspend fun authenticateCli(call: RoutingCall): CallerIdentity.Cli =
+        when (val identity = authenticateCaller(call)) {
+            is CallerIdentity.Cli -> identity
+            is CallerIdentity.OperatorCookie, CallerIdentity.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        }
+
+    suspend fun authenticateCaller(call: RoutingCall): CallerIdentity {
         // This is also the identity reader used by the existing auth facade. It does not fall back
         // when any Authorization header was present, including duplicate/malformed values.
         val principal = resolvePrincipal(call)
@@ -51,32 +95,29 @@ internal class CloudBusinessAuthentication(
         return when {
             sessionId != null -> {
                 requireCookieOrigin(call)
-                CloudBusinessIdentity(
-                    BusinessCaller.OperatorCookie,
+                CallerIdentity.OperatorCookie(
                     BusinessCredential(
                         BusinessCredentialKey.Browser(sha256Hex(sessionId)), tokenId, principal.expiresAt,
                     ) { isBrowserActive(sessionId) },
                 )
             }
             cli != null -> {
-                if (!isLiveHost(cli.hostKey) || !agentCli.isActive(cli.credentialId)) {
+                if (!agentCli.isAuthorized(cli, isLiveHost)) {
                     rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
                 }
-                CloudBusinessIdentity(
-                    BusinessCaller.AgentCli,
-                    BusinessCredential(BusinessCredentialKey.AgentCli(cli.credentialId), null, cli.expiresAt) {
-                        agentCli.isActive(cli.credentialId) && isLiveHost(cli.hostKey)
-                    },
+                CallerIdentity.AgentCli(
                     cli.hostKey,
+                    BusinessCredential(BusinessCredentialKey.AgentCli(cli.credentialId), null, cli.expiresAt) {
+                        agentCli.isAuthorized(cli, isLiveHost)
+                    },
                 )
             }
-            principal.role == TokenRole.FrontendClient && tokenId != null -> CloudBusinessIdentity(
-                BusinessCaller.OperatorBearer,
+            principal.role == TokenRole.FrontendClient && tokenId != null -> CallerIdentity.OperatorBearer(
                 BusinessCredential(BusinessCredentialKey.Device(tokenId), tokenId, principal.expiresAt) {
                     isTokenActive(tokenId)
                 },
             )
-            principal.role == TokenRole.EnvironmentAgent -> CloudBusinessIdentity(BusinessCaller.EnvironmentAgent)
+            principal.role == TokenRole.EnvironmentAgent -> CallerIdentity.EnvironmentAgent
             // Durable legacy AgentCli rows are not proof of a current in-memory execution host.
             else -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
         }

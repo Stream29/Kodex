@@ -2,9 +2,16 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.select
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
@@ -26,6 +33,57 @@ public data class AgentCliHostKey(
     public val environmentId: EnvironmentId,
     public val connectionGeneration: ConnectionGeneration,
 )
+
+internal data class AgentCliHostAgent(val completed: Boolean, val environmentId: String)
+
+/** Reads current host state without loading the Agent or acquiring an execution lease. */
+internal class AgentCliHostLiveness(
+    private val readAgent: suspend (AgentId) -> AgentCliHostAgent?,
+    private val activeGeneration: (EnvironmentId) -> ConnectionGeneration?,
+    private val readTurnState: suspend (AgentId) -> TurnState,
+    private val hasLiveBridge: suspend (AgentCliHostKey) -> Boolean,
+    private val hasLiveTerminal: suspend (AgentCliHostKey) -> Boolean,
+) {
+    constructor(
+        database: PostgresDatabase,
+        activeHub: EnvironmentConnectionHub,
+        turnStore: TurnStore?,
+        acpBridges: AcpBridgeRegistry?,
+        terminalStore: EnvironmentTerminalStore?,
+    ) : this(
+        readAgent = { agentId ->
+            database.suspendTransaction {
+                AgentsTable.select(AgentsTable.completed, AgentsTable.cwdEnvironment)
+                    .where { AgentsTable.agentId eq agentId.value }
+                    .singleOrNull()
+                    ?.let { AgentCliHostAgent(it[AgentsTable.completed], it[AgentsTable.cwdEnvironment]) }
+            }
+        },
+        activeGeneration = activeHub::activeGeneration,
+        readTurnState = { agentId -> turnStore?.getTurnState(agentId) ?: TurnState.NotActive },
+        hasLiveBridge = { host ->
+            acpBridges?.hasLiveBridge(
+                host.agentId, host.invocationId, host.environmentId.value, host.connectionGeneration.value,
+            ) == true
+        },
+        hasLiveTerminal = { host ->
+            terminalStore?.hasLiveTerminalForHost(host.agentId, host.environmentId, host.connectionGeneration) == true
+        },
+    )
+
+    suspend fun isLiveHost(host: AgentCliHostKey): Boolean {
+        if (!hasCurrentGeneration(host)) return false
+        val agent = readAgent(host.agentId) ?: return false
+        if (agent.completed || agent.environmentId != host.environmentId.value) return false
+        val hasExecutionHost = readTurnState(host.agentId) is TurnState.Active ||
+            hasLiveBridge(host) || hasLiveTerminal(host)
+        // A disconnect or replacement can occur while any of the source reads is suspended.
+        return hasExecutionHost && hasCurrentGeneration(host)
+    }
+
+    private fun hasCurrentGeneration(host: AgentCliHostKey): Boolean =
+        activeGeneration(host.environmentId) == host.connectionGeneration
+}
 
 /** Verified in-memory `AgentCli` credential bound to one active execution host. */
 public data class ActiveAgentCliCredential(
@@ -161,6 +219,15 @@ public class AgentCliCredentialRegistry(
     public fun isActive(credentialId: String): Boolean {
         val entry = byId[credentialId] ?: return false
         return !entry.revoked && clock.now() < entry.expiresAt
+    }
+
+    /** A host read can suspend past revocation or expiry, so check the credential on both sides. */
+    internal suspend fun isAuthorized(
+        credential: ActiveAgentCliCredential,
+        isLiveHost: suspend (AgentCliHostKey) -> Boolean,
+    ): Boolean {
+        val id = credential.credentialId
+        return isActive(id) && isLiveHost(credential.hostKey) && isActive(id)
     }
 
     /** Immediately revokes one credential by [credentialId]. */
