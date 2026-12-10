@@ -43,7 +43,7 @@ public actual suspend fun notifyUnhandledErrorHooks(
     val selected = hooks.filter { NotificationHookType.StopUnhandledError in it.types }
     if (selected.isEmpty()) return
     withNotificationShell { execute ->
-        runSelectedHooks(selected, workingDirectory, unhandledErrorJson(message), execute, ::logHookFailure)
+        runUnhandledErrorHooks(message, selected, workingDirectory, execute, ::logHookFailure)
     }
 }
 
@@ -73,8 +73,16 @@ internal suspend fun notifyUnhandledErrorHooks(
 ) {
     val selected = hooks.filter { NotificationHookType.StopUnhandledError in it.types }
     if (selected.isEmpty()) return
-    runSelectedHooks(selected, workingDirectory, unhandledErrorJson(message), execute, report)
+    runUnhandledErrorHooks(message, selected, workingDirectory, execute, report)
 }
+
+private suspend fun runUnhandledErrorHooks(
+    message: String?,
+    selected: List<NotificationHook>,
+    workingDirectory: Path,
+    execute: suspend (ShellProcessCommand, String) -> Unit,
+    report: (String, Throwable) -> Unit,
+) = runSelectedHooks(selected, workingDirectory, unhandledErrorJson(message), execute, report)
 
 private suspend fun runSelectedHooks(
     selected: List<NotificationHook>,

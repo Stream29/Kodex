@@ -9,7 +9,6 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.rpc.models.*
-import io.github.stream29.kodex.rpc.models.Notification.AcpSessionStopped
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -101,31 +100,18 @@ val notificationHookControlTest by testSuite(testConfig = TestConfig.testScope(i
             assertEquals(List(3) { Json.encodeToString<Notification>(event) }, inputs)
         }
     }
-    test("ACP outcomes select existing hooks and send ACP identity and outcome fields on stdin") {
+    test("an Agent error retains both the root and the affected Agent in the hook payload") {
         runTest {
-            val notifications = flowOf(
-                AcpSessionStopped(7, "turn-1", AcpSessionStopped.Outcome.TurnCompleted("end_turn", "Done")),
-                AcpSessionStopped(7, "turn-2", AcpSessionStopped.Outcome.AwaitingAnswer(listOf("Which scope?"))),
-                AcpSessionStopped(7, "turn-3", AcpSessionStopped.Outcome.TurnFailed("Connection lost")),
-            )
+            val failure = Notification.Stop.UnhandledError(AgentId(7), "Connection lost", AgentId(17))
             val hooks = NotificationHookType.entries.map { NotificationHook(it.name, setOf(it), it.name, "env-1") }
             val seen = mutableListOf<Pair<String, String>>()
-            val failures = mutableListOf<Throwable>()
-            collectNotificationHooks(notifications, { hooks }, Path("."), { command, input ->
+            collectNotificationHooks(flowOf(failure), { hooks }, Path("."), { command, input ->
                 seen += command.command to input
-            }) { _, failure -> failures += failure }
+            }) { _, cause -> throw cause }
 
-            assertTrue(failures.isEmpty())
             assertEquals(
-                listOf(
-                    NotificationHookType.StopAssistantMessage.name to
-                        """{"type":"acp_session_stopped","acp_session_id":7,"turn_id":"turn-1","outcome":{"type":"turn_completed","stop_reason":"end_turn","last_assistant_text":"Done"}}""",
-                    NotificationHookType.AskUserCreated.name to
-                        """{"type":"acp_session_stopped","acp_session_id":7,"turn_id":"turn-2","outcome":{"type":"awaiting_answer","questions":["Which scope?"]}}""",
-                    NotificationHookType.StopUnhandledError.name to
-                        """{"type":"acp_session_stopped","acp_session_id":7,"turn_id":"turn-3","outcome":{"type":"turn_failed","message":"Connection lost"}}""",
-                ).map { (command, payload) -> command to Json.parseToJsonElement(payload) },
-                seen.map { (command, payload) -> command to Json.parseToJsonElement(payload) },
+                listOf(NotificationHookType.StopUnhandledError.name to failure),
+                seen.map { (command, input) -> command to Json.decodeFromString<Notification>(input) },
             )
         }
     }
