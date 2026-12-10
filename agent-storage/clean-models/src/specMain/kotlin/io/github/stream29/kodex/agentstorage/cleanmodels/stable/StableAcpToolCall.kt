@@ -26,6 +26,8 @@ public data class StableAcpToolCall(
     public val rawInput: JsonElement? = null,
     @SerialName("raw_output")
     public val rawOutput: JsonElement? = null,
+    public val content: List<JsonElement>? = null,
+    public val locations: List<JsonElement>? = null,
 ) : WorkCommit, ExpandableToolCommit {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> {
         val text = buildString {

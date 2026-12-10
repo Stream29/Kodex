@@ -25,6 +25,8 @@ public data class PendingAcpToolCall(
     public val rawInput: JsonElement? = null,
     @SerialName("raw_output")
     public val rawOutput: JsonElement? = null,
+    public val content: List<JsonElement>? = null,
+    public val locations: List<JsonElement>? = null,
 ) : PendingRecord {
     public fun toFailedStableToolCall(message: String): StableAcpToolCall =
         StableAcpToolCall(
@@ -35,5 +37,7 @@ public data class PendingAcpToolCall(
             summary = summary?.takeIf { it.isNotBlank() }?.let { "$it ($message)" } ?: message,
             rawInput = rawInput,
             rawOutput = rawOutput,
+            content = content,
+            locations = locations,
         )
 }

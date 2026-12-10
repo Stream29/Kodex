@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
@@ -14,6 +15,10 @@ import kotlinx.serialization.Serializable
 @SerialName("user_message")
 public data class StableUserMessage(
     public val content: List<ContentItem>,
+    @SerialName("author_agent_id")
+    public val authorAgentId: AgentId? = null,
+    @SerialName("author_name")
+    public val authorName: String? = null,
 ) : CompactionRetainedItem, AgentCommit.Steerable {
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(
@@ -31,6 +36,8 @@ public data class StableAssistantMessage(
     public val content: List<ContentItem>,
     public val id: ResponseItemId? = null,
     public val phase: MessagePhase? = null,
+    @SerialName("alert_kind")
+    public val alertKind: String? = null,
 ) : IndexCommit, AgentCommit.Steerable {
     public val text: String
         get() = content.mapNotNull { part ->

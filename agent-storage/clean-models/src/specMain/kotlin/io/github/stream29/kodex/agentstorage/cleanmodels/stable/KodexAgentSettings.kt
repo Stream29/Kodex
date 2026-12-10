@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningContext
@@ -155,6 +156,7 @@ public sealed interface AgentRunnerSettings {
     public data class Acp(
         override val providerConfig: AgentProviderConfig.Acp,
         public val externalSessionId: String? = null,
+        public val lastKnownConfigOptions: List<AcpConfigOption> = emptyList(),
     ) : AgentRunnerSettings
 }
 

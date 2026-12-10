@@ -50,6 +50,16 @@ public data class TurnLeaseState(
     public val leaseId: TurnLeaseId get() = TurnLeaseId(turnId)
 }
 
+/** Why an idle or interrupted turn is being resumed. */
+@Serializable
+public enum class ResumeReason {
+    @SerialName("user_requested")
+    UserRequested,
+
+    @SerialName("recovery_after_disconnect")
+    RecoveryAfterDisconnect,
+}
+
 /**
  * Persistent control command queued on an Agent's Redis control channel.
  */
@@ -80,6 +90,11 @@ public sealed interface TurnControl {
         override val targetEpoch: Long? = null,
         /** A Watchdog recovery obligation; a later terminal commit supersedes it. */
         public val interruptedAtIndex: Int? = null,
+        public val reason: ResumeReason = if (interruptedAtIndex != null) {
+            ResumeReason.RecoveryAfterDisconnect
+        } else {
+            ResumeReason.UserRequested
+        },
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
