@@ -35,6 +35,7 @@ import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
+import java.sql.SQLException
 import kotlin.io.encoding.Base64
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -45,6 +46,24 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 import kotlin.time.TimeSource
+
+internal suspend fun assertV7InternalReadsDenied(db: PostgresDatabase) {
+    val engine = PostgresAgentSql(db)
+    val role = readPgTestEnv().roCredentials.username
+    assertEquals(listOf(listOf(JsonPrimitive(role))), engine.query("SELECT current_user").rows)
+    assertTrue(engine.schema().relations.none { it.name in V7PrivateRelations })
+    for (table in V7PrivateRelations) {
+        db.readOnlyDataSource!!.connection.use { conn ->
+            conn.createStatement().use { stmt ->
+                val error = assertFailsWith<SQLException> { stmt.executeQuery("SELECT * FROM $table") }
+                assertEquals("42501", error.sqlState, table)
+            }
+        }
+        assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM $table").error?.code, table)
+    }
+}
+
+private val V7PrivateRelations = listOf("event_promises", "await_select_groups", "pending_event_waiters", "pg_wakeup_outbox")
 
 val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("schema metadata declares postgresql dialect, whitelisted tables only, and runnable PG examples") {
@@ -58,6 +77,14 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 setOf("agents", "agent_commits", "agent_timeline_preview_view", "session_catalog_view", "acp_client_configs"),
                 schema.relations.map { it.name }.toSet(),
             )
+            val commits = schema.relations.single { it.name == "agent_commits" }
+            assertEquals(listOf("id"), commits.primaryKey)
+            assertTrue(commits.columns.contains(PostgresAgentSqlColumn("ordinal", "INTEGER", false)))
+            val agents = schema.relations.single { it.name == "agents" }
+            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("turn_clock", "BIGINT", false)))
+            assertTrue(schema.payloadPaths.keys.containsAll(listOf("continuation", "continuation_invalid", "retry", "error")))
+            val preview = schema.relations.single { it.name == "agent_timeline_preview_view" }
+            assertEquals(emptyList(), preview.primaryKey)
             assertTrue(schema.examples.isNotEmpty())
             for (example in schema.examples) {
                 val res = engine.query(example.sql)
@@ -113,9 +140,9 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 ok.rows,
             )
 
-            // Reject private tables (schedules, agent_await_deadlines)
+            // PostgreSQL rejects these reads even when executed directly on the read-only pool.
+            assertV7InternalReadsDenied(db)
             assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM schedules").error?.code)
-            assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM agent_await_deadlines").error?.code)
             assertEquals(PostgresAgentSqlError.DENIED, engine.query("SELECT * FROM sessions").error?.code)
 
             // Reject DML writes & DDL
@@ -185,7 +212,10 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                     RequestUserInputResponse(mapOf("id" to RequestUserInputAnswer(listOf(image)))),
                 ),
             )
-            for ((index, commit) in commits.withIndex()) assertEquals(index, storage.commit(commit))
+            val (revertClock, turnClock) = storage.currentMainTrackFrontier()
+            for ((index, commit) in commits.withIndex()) {
+                assertEquals(index, storage.commitIfAt(revertClock, turnClock, null, listOf(commit)))
+            }
             val engine = PostgresAgentSql(db)
             val result = engine.query(
                 "SELECT type, payload_bytes, preview FROM agent_timeline_preview_view WHERE agent_id = 12 ORDER BY commit_index, type",

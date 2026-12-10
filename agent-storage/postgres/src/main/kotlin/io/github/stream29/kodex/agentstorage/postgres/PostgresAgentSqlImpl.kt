@@ -538,6 +538,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("parent_agent_id", "INTEGER", nullable = true),
                 pgColumn("completed", "BOOLEAN"),
                 pgColumn("cache_nonce", "BIGINT"),
+                pgColumn("turn_clock", "BIGINT"),
                 pgColumn("cwd_environment", "TEXT"),
                 pgColumn("cwd_path", "TEXT"),
                 pgColumn("provider_config", "JSONB"),
@@ -559,9 +560,14 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("type", "TEXT"),
                 pgColumn("created_at", "TIMESTAMPTZ"),
                 pgColumn("payload_json", "TEXT"),
+                pgColumn("id", "BIGINT"),
+                pgColumn("ordinal", "INTEGER"),
             ),
-            primaryKey = listOf("agent_id", "commit_index", "type"),
-            indices = listOf("idx_agent_commits_agent_type_index(agent_id, type, commit_index DESC)"),
+            primaryKey = listOf("id"),
+            indices = listOf(
+                "idx_agent_commits_agent_index_ordinal(agent_id, commit_index, ordinal) UNIQUE",
+                "idx_agent_commits_agent_type_index(agent_id, type, commit_index, ordinal)",
+            ),
         ),
         PostgresAgentSqlRelation(
             name = "agent_timeline_preview_view",
@@ -574,7 +580,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("payload_bytes", "INTEGER"),
                 pgColumn("preview", "TEXT"),
             ),
-            primaryKey = listOf("agent_id", "commit_index", "type"),
+            primaryKey = emptyList(),
             indices = emptyList(),
         ),
         PostgresAgentSqlRelation(
@@ -623,6 +629,10 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
     ),
     payloadPaths = mapOf(
         "settings_snapshot" to listOf("$.cwd.environmentId", "$.cwd.path", "$.name", "$.runner.type", "$.runner.providerConfig"),
+        "continuation" to listOf("$.revertClock", "$.cursor.type", "$.cursor.cwd", "$.cursor.providerId", "$.cursor.model", "$.cursor.clientConfigId"),
+        "continuation_invalid" to listOf("$.reason"),
+        "retry" to listOf("$.attempt", "$.message"),
+        "error" to listOf("$.message"),
         "event_terminal_exited" to listOf("$.session_id", "$.exit_code"),
         "llm_request_meta_response" to listOf("$.total_tokens", "$.latency_ms"),
     ),
@@ -633,32 +643,48 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 "WHERE NOT archived ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
-            title = "Next page of timeline previews for Agent 12 (after cursor 42/settings_snapshot)",
+            title = "Turn and revert clocks for Agent 12",
+            sql = "SELECT agent_id, turn_clock, cache_nonce FROM agents WHERE agent_id = 12",
+        ),
+        PostgresAgentSqlExample(
+            title = "Timeline previews for Agent 12 (up to 10 older index groups before 42)",
             sql = "SELECT agent_id, commit_index, type, created_at, payload_bytes, preview FROM agent_timeline_preview_view " +
-                "WHERE agent_id = 12 AND (commit_index, type) < (42, 'settings_snapshot') ORDER BY commit_index DESC, type DESC LIMIT 30",
+                "WHERE agent_id = 12 AND commit_index IN (SELECT DISTINCT commit_index FROM agent_commits " +
+                "WHERE agent_id = 12 AND commit_index < 42 ORDER BY commit_index DESC LIMIT 10) ORDER BY commit_index DESC, type",
+        ),
+        PostgresAgentSqlExample(
+            title = "Next page of timeline row keys for Agent 12 (after cursor index 42, ordinal 1)",
+            sql = "SELECT commit_index, ordinal, type, created_at FROM agent_commits " +
+                "WHERE agent_id = 12 AND (commit_index, ordinal) < (42, 1) ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Full payload for a selected timeline row (subject to the cell size limit)",
-            sql = "SELECT payload_json FROM agent_commits WHERE agent_id = 12 AND commit_index = 42 AND type = 'settings_snapshot'",
+            sql = "SELECT payload_json FROM agent_commits WHERE agent_id = 12 AND commit_index = 42 AND ordinal = 1",
         ),
         PostgresAgentSqlExample(
             title = "Latest settings name for Agent 12",
             sql = "SELECT coalesce(payload_json::json->>'name', '') AS name FROM agent_commits " +
-                "WHERE agent_id = 12 AND type = 'settings_snapshot' ORDER BY commit_index DESC LIMIT 1",
+                "WHERE agent_id = 12 AND type = 'settings_snapshot' ORDER BY commit_index DESC, ordinal DESC LIMIT 1",
         ),
         PostgresAgentSqlExample(
             title = "Recent terminal exits for Agent 12",
-            sql = "SELECT commit_index, payload_json::json->>'session_id' AS terminal_id, " +
+            sql = "SELECT commit_index, ordinal, payload_json::json->>'session_id' AS terminal_id, " +
                 "payload_json::json->>'exit_code' AS exit_code FROM agent_commits " +
                 "WHERE agent_id = 12 AND type = 'event_terminal_exited' AND commit_index >= 0 " +
-                "ORDER BY commit_index DESC LIMIT 30",
+                "ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Latency and total tokens for requests by Agent 12",
-            sql = "SELECT commit_index, payload_json::json->>'latency_ms' AS latency_ms, " +
+            sql = "SELECT commit_index, ordinal, payload_json::json->>'latency_ms' AS latency_ms, " +
                 "payload_json::json->>'total_tokens' AS total_tokens FROM agent_commits " +
                 "WHERE agent_id = 12 AND type = 'llm_request_meta_response' AND commit_index >= 0 " +
-                "ORDER BY commit_index DESC LIMIT 30",
+                "ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
+        ),
+        PostgresAgentSqlExample(
+            title = "Recent continuation changes, retries, and execution errors for Agent 12",
+            sql = "SELECT commit_index, ordinal, type, created_at FROM agent_commits " +
+                "WHERE agent_id = 12 AND type IN ('continuation', 'continuation_invalid', 'retry', 'error') " +
+                "ORDER BY commit_index DESC, ordinal DESC LIMIT 30",
         ),
     ),
 )
