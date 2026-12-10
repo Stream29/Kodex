@@ -8,13 +8,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
@@ -25,23 +23,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.ControlSettlementWrite
-import io.github.stream29.kodex.agentstorage.contract.StorageOwnerMismatchException
-import io.github.stream29.kodex.agentstorage.contract.withOwnerFence
-import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchException
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrAfter
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlRejection
-import io.github.stream29.kodex.agentturn.contract.ControlResult
-import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -64,9 +59,9 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlin.time.Instant
 
 private fun pgSettings(model: String): KodexAgentSettings =
@@ -82,6 +77,26 @@ private fun PostgresDatabase.seedRootZero() {
     }
 }
 
+private suspend fun PostgresAgentStorage.commit(
+    commits: List<AgentCommit>,
+    timestamp: Instant = Clock.System.now(),
+): Int {
+    val (revert, turn) = currentMainTrackFrontier()
+    return commitIfAt(revert, turn, null, commits, timestamp)
+}
+
+private suspend fun PostgresAgentStorage.commit(commit: AgentCommit): Int = commit(listOf(commit))
+
+private suspend fun PostgresAgentStorage.revertKeeping(index: Int): TimelineHead {
+    val (revert, turn) = currentMainTrackFrontier()
+    return revertTo(revert, turn, index)
+}
+
+private fun message(text: String) = StableUserMessage(listOf(ContentItem.InputText(text)))
+
+private val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Confirm", "Ship?")))
+private val answer = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("yes"))))
+
 private suspend fun checkSparseFamily(
     storage: PostgresAgentStorage,
     types: Set<AgentCommitType>,
@@ -89,9 +104,9 @@ private suspend fun checkSparseFamily(
     second: AgentCommit,
     spacer: AgentCommit,
 ) {
-    storage.revert(0)
+    storage.revertKeeping(-1)
     assertEquals(-1, storage.latestIndex())
-    assertNull(storage.getCommitExact(0, types))
+    assertEquals(emptyList(), storage.getCommitExact(0, types))
     assertEquals(0, storage.countCommitsIn(0..8, types))
     assertNull(storage.getCommitAtOrBefore(8, types))
     assertNull(storage.getCommitAtOrAfter(0, types))
@@ -111,8 +126,8 @@ private suspend fun checkSparseFamily(
     assertEquals(2, firstIndex)
     assertEquals(9, secondIndex)
     assertEquals(9, storage.latestIndex())
-    assertEquals(IndexedAgentCommit(2, first, t2), storage.getCommitExact(2, types))
-    assertNull(storage.getCommitExact(8, types))
+    assertEquals(listOf(IndexedAgentCommit(2, first, t2)), storage.getCommitExact(2, types))
+    assertEquals(emptyList(), storage.getCommitExact(8, types))
     assertEquals(1, storage.countCommitsIn(0..8, types))
     assertEquals(2, storage.countCommitsIn(0..99, types))
     assertEquals(IndexedAgentCommit(2, first, t2), storage.getCommitAtOrBefore(8, types))
@@ -130,10 +145,10 @@ private suspend fun checkSparseFamily(
         storage.getLastCommitsIn(0..99, types, limit = 1),
     )
     assertTrue(storage.getCommitsIn(8..3, types).isEmpty())
-    storage.revert(9)
+    storage.revertKeeping(8)
     assertEquals(8, storage.latestIndex())
     assertEquals(IndexedAgentCommit(2, first, t2), storage.getCommitAtOrBefore(8, types))
-    storage.revert(0)
+    storage.revertKeeping(-1)
     assertEquals(-1, storage.latestIndex())
 }
 
@@ -145,7 +160,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             val storage = PostgresAgentStorage.open(db, id)
             val settings = pgSettings("initial")
             storage.initialize(settings)
-            val clock = storage.currentFrontier().epoch
+            val clock = storage.currentHead().revertClock.value
             val cursor = ContinuationCursor.Responses("test-provider", OpenAiModelId("initial"), settings.cwd, previousResponseId = "response")
             val continuation = StableContinuation(cursor, clock)
             val before = storage.commit(continuation)
@@ -172,49 +187,49 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("command effects and receipts commit atomically under the durable owner fence") {
+    test("AskUser writes use the whole head without invalidating the main track; a new turn fences the old writer") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val oldStorage = PostgresAgentStorage.open(db, AgentId(0))
             val newStorage = PostgresAgentStorage.open(db, AgentId(0))
             oldStorage.initialize(pgSettings("initial"))
-            val initial = oldStorage.currentFrontier()
-            val old = assertNotNull(oldStorage.compareAndSetOwnerFence(oldStorage.currentOwnerFence(), TurnLeaseId("old")))
-            val next = assertNotNull(newStorage.compareAndSetOwnerFence(old, TurnLeaseId("new")))
-            assertNull(oldStorage.compareAndSetOwnerFence(old, null))
-            val message = StableUserMessage(listOf(ContentItem.InputText("input")))
-            val command = TurnControl.Steer("input", initial.epoch, listOf(message))
-            val batches = listOf(listOf(message), listOf(message))
-            assertFailsWith<StorageOwnerMismatchException> { oldStorage.commitIfAt(initial, old, command, batches) }
-            assertFailsWith<StorageOwnerMismatchException> { oldStorage.withOwnerFence(old) { oldStorage.commit(message) } }
-            assertEquals(initial, newStorage.currentFrontier())
-            assertNull(oldStorage.getControlResult(command.commandId))
-
-            val rollback = TurnControl.Compact("rollback", initial.epoch)
-            db.transaction {
-                exec("ALTER TABLE agent_control_settlements ADD CHECK (command_id <> 'rollback')")
+            val (head, initial) = oldStorage.beginTurn()
+            assertEquals(TimelineHead(RevertClock(1), 0), head)
+            assertEquals(MainTrackFrontier(head.revertClock, TurnClock(1), 0), initial)
+            val (revert, turn, mainIndex) = initial
+            val asks = coroutineScope {
+                listOf(oldStorage, newStorage).map { store ->
+                    async(Dispatchers.IO) { store.createAskUser(questions, expectedRevertClock = revert) }
+                }.awaitAll()
             }
-            assertFailsWith<PostgresFailure> { newStorage.commitIfAt(initial, next, rollback, batches) }
-            assertEquals(initial, oldStorage.currentFrontier())
-            assertNull(newStorage.getControlResult(rollback.commandId))
+            assertEquals(listOf(1, 2), asks.map { it.askId.value }.sorted())
+            assertEquals(2, oldStorage.currentHead().headIndex)
+            assertEquals(initial, oldStorage.currentMainTrackFrontier())
+            assertEquals(3, oldStorage.commitIfAt(revert, turn, mainIndex, listOf(message("after asks"))))
 
-            val applied = ControlResult.Applied(initial.epoch, initial.latestIndex + 2)
-            assertEquals(ControlSettlementWrite.Recorded(applied), newStorage.commitIfAt(initial, next, command, batches))
-            assertEquals(ControlSettlementWrite.Existing(applied), oldStorage.commitIfAt(initial, old, command, batches))
-            assertEquals(ControlAdmission.PayloadConflict, newStorage.getControlAdmission(command.copy(targetEpoch = null)))
-            val revert = TurnControl.Revert("revert", initial.epoch, initial.latestIndex + 1)
-            val prior = newStorage.currentFrontier()
-            val reverted = ControlResult.Applied(initial.epoch + 1, initial.latestIndex)
-            assertEquals(ControlSettlementWrite.Recorded(reverted), newStorage.revertIfAt(prior, next, revert))
-            assertEquals(ControlSettlementWrite.Existing(reverted), newStorage.revertIfAt(prior, next, revert))
-            assertEquals(applied, oldStorage.getControlResult(command.commandId))
+            val main = oldStorage.currentMainTrackFrontier()
+            val rejectedAnswer = assertFailsWith<IllegalStateException> {
+                newStorage.answerAskUser(asks.first().askId, answer, Clock.System.now(), revert) { _, _ ->
+                    error("injected durable event failure")
+                }
+            }
+            assertEquals("injected durable event failure", rejectedAnswer.message)
+            assertTrue(newStorage.getAskUsersAt(3).all { it.answer == null })
+            assertEquals(3, oldStorage.currentHead().headIndex)
+            val answered = newStorage.answerAskUser(asks.first().askId, answer, expectedRevertClock = revert)
+            assertEquals(answer, answered.answer?.response)
+            assertEquals(4, oldStorage.currentHead().headIndex)
+            assertEquals(main, oldStorage.currentMainTrackFrontier())
 
-            val stale = TurnControl.Compact("stale", initial.epoch)
-            val current = newStorage.currentFrontier()
-            assertFailsWith<StorageFrontierMismatchException> { newStorage.commitIfAt(current, next, stale, emptyList()) }
-            val rejected = ControlResult.Rejected(ControlRejection.StaleEpoch)
-            assertEquals(ControlSettlementWrite.Recorded(rejected), newStorage.settleControl(current, next, stale, rejected))
-            assertEquals(ControlAdmission.AlreadySettled(rejected), oldStorage.getControlAdmission(stale))
+            val (takeoverHead, takeover) = newStorage.beginTurn()
+            assertEquals(TimelineHead(revert, 4), takeoverHead)
+            assertEquals(main.copy(turnClock = TurnClock(2)), takeover)
+            val stale = assertFailsWith<MainTrackFrontierMismatchException> {
+                oldStorage.commitIfAt(revert, turn, main.mainTrackIndex, listOf(message("zombie")))
+            }
+            assertEquals(takeover, stale.actual)
+            assertFailsWith<MainTrackFrontierMismatchException> { oldStorage.revertTo(revert, turn, 0) }
+            assertEquals(takeoverHead, oldStorage.currentHead())
         }
     }
 
@@ -243,16 +258,16 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
             val parent = PostgresAgentStorage(db, AgentId(91))
-            assertEquals(spawn, parent.getCommitExact(0, AgentCommitType.IndexTypes)?.commit)
-            assertEquals(completion, parent.getCommitExact(1, AgentCommitType.IndexTypes)?.commit)
-            assertNull(parent.getCommitExact(1, AgentCommitType.WorkTypes))
+            assertEquals(spawn, parent.getCommitExact(0, AgentCommitType.IndexTypes).single().commit)
+            assertEquals(completion, parent.getCommitExact(1, AgentCommitType.IndexTypes).single().commit)
+            assertEquals(emptyList(), parent.getCommitExact(1, AgentCommitType.WorkTypes))
             for (elsewhere in listOf(12, 90, 92)) {
                 assertEquals(-1, PostgresAgentStorage(db, AgentId(elsewhere)).latestIndex())
             }
         }
     }
 
-    test("timeline metadata refreshes from durable state; only destructive reverts increment the nonce") {
+    test("timeline metadata refreshes from durable state and every successful revert increments the nonce") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val observer = PostgresAgentStorage(db, AgentId(0))
@@ -274,30 +289,29 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             store.commit(StableUserMessage(listOf(ContentItem.InputText("third"))))
             assertEquals(1L, store.cacheNonce())
 
-            store.revert(3) // No-op revert beyond tail must not increment nonce or emit callback.
-            assertEquals(1L, store.cacheNonce.value)
+            store.revertKeeping(2) // No records deleted, but the generation still changes.
+            assertEquals(2L, store.cacheNonce.value)
             assertEquals(2, store.latestIndexFlow.value)
 
-            store.revert(2)
-            assertEquals(2L, store.cacheNonce.value)
+            store.revertKeeping(1)
+            assertEquals(3L, store.cacheNonce.value)
             assertEquals(1, store.latestIndexFlow.value)
-            store.revert(2) // Already reverted; no-op.
-            assertEquals(2L, observer.cacheNonce())
+            assertEquals(3L, observer.cacheNonce())
             assertEquals(1L, observer.cacheNonce.value)
             observer.refreshObservableState()
-            assertEquals(2L, observer.cacheNonce.value)
+            assertEquals(3L, observer.cacheNonce.value)
             assertEquals(1, observer.latestIndexFlow.value)
 
-            store.revert(1)
-            assertEquals(3L, store.cacheNonce())
+            store.revertKeeping(0)
+            assertEquals(4L, store.cacheNonce())
             assertEquals(0, store.latestIndexFlow.value)
             assertEquals(
-                listOf(Triple(0, false, 1L), Triple(1, false, 1L), Triple(2, false, 1L), Triple(1, true, 2L), Triple(0, true, 3L)),
+                listOf(Triple(0, false, 1L), Triple(1, false, 1L), Triple(2, false, 1L), Triple(2, true, 2L), Triple(1, true, 3L), Triple(0, true, 4L)),
                 seen,
             )
 
             val reopened = PostgresAgentStorage(db, AgentId(0))
-            assertEquals(3L, reopened.cacheNonce.value)
+            assertEquals(4L, reopened.cacheNonce.value)
             assertEquals(0, reopened.latestIndexFlow.value)
         }
     }
@@ -313,8 +327,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             var callbacks = 0
             val store = PostgresAgentStorage(db, AgentId(0), onHistoryChanged = { callbacks++ })
             store.commit(UnstableSnapshot(emptyList()))
-            val failure = assertFailsWith<PostgresFailure> { store.revert(0) }
-            assertEquals(PostgresErrorKind.DataException, failure.kind)
+            assertFailsWith<IllegalStateException> { store.revertKeeping(-1) }
             assertEquals(1, callbacks)
             assertEquals(0, store.latestIndex())
             assertEquals(0, store.latestIndexFlow.value)
@@ -447,27 +460,32 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 )
                 exec("CREATE TRIGGER reject_revert BEFORE DELETE ON agent_commits FOR EACH ROW EXECUTE FUNCTION reject_revert_fn()")
             }
-            assertFailsWith<PostgresFailure> { storage.revert(0) }
-            assertNotNull(storage.getCommitExact(0, AgentCommitType.SettingsTypes))
+            assertFailsWith<PostgresFailure> { storage.revertKeeping(-1) }
+            assertEquals(AgentCommitType.SettingsSnapshot, storage.getCommitExact(0, AgentCommitType.SettingsTypes).single().commit.commitType)
         }
     }
 
-    test("getFirstCommitsIn and getLastCommitsIn apply AgentCommitType ordinal ordering before limit") {
+    test("ordinal group pagination keeps all duplicate-type rows and filters before selecting groups") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val storage = PostgresAgentStorage(db, AgentId(0))
-            val message = StableUserMessage(listOf(ContentItem.InputText("hello")))
+            val first = message("hello")
+            val second = message("again")
             val settings = pgSettings("test")
             val t10 = Instant.fromEpochSeconds(10)
-            val index = storage.commit(listOf(settings, message), t10)
-            assertEquals(0, index)
+            assertEquals(0, storage.commit(listOf(settings, first, second), t10))
+            assertEquals(1, storage.commit(listOf(AskUserSnapshot(emptyList())), t10))
+            assertEquals(2, storage.commit(listOf(second, first), t10))
+            val firstGroup = listOf(IndexedAgentCommit(0, settings, t10), IndexedAgentCommit(0, first, t10, 1), IndexedAgentCommit(0, second, t10, 2))
+            val lastGroup = listOf(IndexedAgentCommit(2, second, t10), IndexedAgentCommit(2, first, t10, 1))
+            assertEquals(firstGroup, storage.getFirstCommitsIn(0..20, limit = 1))
+            assertEquals(lastGroup, storage.getLastCommitsIn(0..20, limit = 1))
+            assertEquals(firstGroup, storage.getCommitExact(0))
+            val messagesOnly = setOf(AgentCommitType.UserMessage)
+            assertEquals(firstGroup.drop(1), storage.getFirstCommitsIn(0..20, messagesOnly, limit = 1))
             assertEquals(
-                listOf(IndexedAgentCommit(0, message, t10)),
-                storage.getFirstCommitsIn(0..0, setOf(AgentCommitType.UserMessage, AgentCommitType.SettingsSnapshot), limit = 1),
-            )
-            assertEquals(
-                listOf(IndexedAgentCommit(0, settings, t10)),
-                storage.getLastCommitsIn(0..0, setOf(AgentCommitType.UserMessage, AgentCommitType.SettingsSnapshot), limit = 1),
+                firstGroup.drop(1) + lastGroup,
+                storage.getLastCommitsIn(0..20, messagesOnly, limit = 2, expectedRevertClock = storage.currentHead().revertClock),
             )
         }
     }
@@ -525,7 +543,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("commitIfAt and revertIfAt enforce PostgreSQL frontier fencing across concurrent writers and stale epochs") {
+    test("one concurrent main-track CAS wins and a revert fences stale writes and even empty reads") {
         withIsolatedPostgresDatabaseSuspend(maxPoolSize = 8) { db ->
             db.seedRootZero()
             var historyCallbacks = 0
@@ -533,20 +551,18 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             val workerB = PostgresAgentStorage(db, AgentId(0), dispatcher = Dispatchers.IO)
             val workerC = PostgresAgentStorage(db, AgentId(0), dispatcher = Dispatchers.IO)
 
-            val fInit = workerA.currentFrontier()
-            assertEquals(StorageFrontier(epoch = 1L, latestIndex = -1), fInit)
-
-            // Matching frontier succeeds on empty timeline.
-            assertEquals(0, workerA.commitIfAt(fInit, listOf(StableUserMessage(listOf(ContentItem.InputText("m0"))))))
+            val (_, fInit) = workerA.beginTurn()
+            val (revert, turn, initIndex) = fInit
+            assertEquals(MainTrackFrontier(RevertClock(1), TurnClock(1), -1), fInit)
+            assertEquals(0, workerA.commitIfAt(revert, turn, initIndex, listOf(message("m0"))))
             assertEquals(1, historyCallbacks)
-            val f0 = workerA.currentFrontier()
-            assertEquals(StorageFrontier(epoch = 1L, latestIndex = 0), f0)
+            val f0 = workerA.currentMainTrackFrontier()
+            assertEquals(fInit.copy(mainTrackIndex = 0), f0)
 
-            // Stale latestIndex is rejected inside PG without modifying rows or emitting callbacks.
-            val staleIdx = assertFailsWith<StorageFrontierMismatchException> {
-                workerA.commitIfAt(fInit, listOf(StableUserMessage(listOf(ContentItem.InputText("stale")))))
+            val staleIdx = assertFailsWith<MainTrackFrontierMismatchException> {
+                workerA.commitIfAt(revert, turn, initIndex, listOf(message("stale")))
             }
-            assertEquals(fInit, staleIdx.expected)
+            assertEquals(initIndex, staleIdx.expectedMainTrackIndex)
             assertEquals(f0, staleIdx.actual)
             assertEquals(1, historyCallbacks)
             assertEquals(0, workerB.latestIndex())
@@ -557,111 +573,97 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 racers.mapIndexed { idx, writer ->
                     async(Dispatchers.IO) {
                         runCatching {
-                            writer.commitIfAt(f0, listOf(StableUserMessage(listOf(ContentItem.InputText("race-$idx")))))
+                            writer.commitIfAt(revert, turn, f0.mainTrackIndex, listOf(message("race-$idx")))
                         }
                     }
                 }.awaitAll()
             }
             assertEquals(1, raceResults.count { it.isSuccess })
-            assertEquals(3, raceResults.count { it.exceptionOrNull() is StorageFrontierMismatchException })
-            val f1 = workerA.currentFrontier()
-            assertEquals(StorageFrontier(epoch = 1L, latestIndex = 1), f1)
+            assertEquals(3, raceResults.count { it.exceptionOrNull() is MainTrackFrontierMismatchException })
+            assertEquals(f0.copy(mainTrackIndex = 1), workerA.currentMainTrackFrontier())
 
-            // revertIfAt on matching epoch advances cache_nonce in PG and returns expectedEpoch + 1.
-            val epoch2 = workerB.revertIfAt(expectedEpoch = 1L, untilExclusive = 1)
-            assertEquals(2L, epoch2)
-            assertEquals(StorageFrontier(epoch = 2L, latestIndex = 0), workerA.currentFrontier())
-
-            // Zombie worker holding stale epoch (even though latestIndex == 0 matches!) is fenced out by PG.
+            val reverted = workerB.revertTo(revert, turn, 0)
+            assertEquals(TimelineHead(RevertClock(2), 0), reverted)
+            assertEquals(reverted, workerA.currentHead())
             val callbacksBeforeZombie = historyCallbacks
-            val zombieErr = assertFailsWith<StorageFrontierMismatchException> {
-                workerA.commitIfAt(f0, listOf(StableUserMessage(listOf(ContentItem.InputText("zombie")))))
+            val zombieErr = assertFailsWith<RevertClockMismatchException> {
+                workerA.commitIfAt(revert, turn, 0, listOf(message("zombie")))
             }
-            assertEquals(f0, zombieErr.expected)
-            assertEquals(StorageFrontier(epoch = 2L, latestIndex = 0), zombieErr.actual)
+            assertEquals(revert, zombieErr.expected)
+            assertEquals(reverted.revertClock, zombieErr.actual)
             assertEquals(callbacksBeforeZombie, historyCallbacks)
-
-            // Stale revertIfAt on workerC (whose in-memory cacheNonce is still 1!) is rejected inside PG transaction.
-            assertEquals(1L, workerC.cacheNonce.value)
-            val staleRevertErr = assertFailsWith<StorageFrontierMismatchException> {
-                workerC.revertIfAt(expectedEpoch = 1L, untilExclusive = 0)
+            assertFailsWith<RevertClockMismatchException> { workerC.revertTo(revert, turn, -1) }
+            assertFailsWith<RevertClockMismatchException> { workerC.getFirstCommitsIn(IntRange.EMPTY, limit = 0, expectedRevertClock = revert) }
+            assertFailsWith<RevertClockMismatchException> { workerC.countCommitsIn(200..300, expectedRevertClock = revert) }
+            assertFailsWith<RevertClockMismatchException> {
+                workerC.createAskUser(questions, expectedRevertClock = revert)
             }
-            assertEquals(StorageFrontier(epoch = 1L, latestIndex = 0), staleRevertErr.expected)
-            assertEquals(StorageFrontier(epoch = 2L, latestIndex = 0), staleRevertErr.actual)
-            assertEquals(0, workerA.latestIndex())
-
-            // Fresh commitIfAt at epoch 2 succeeds.
-            assertEquals(1, workerC.commitIfAt(StorageFrontier(epoch = 2L, latestIndex = 0), listOf(StableUserMessage(listOf(ContentItem.InputText("post-revert"))))))
-            assertEquals(StorageFrontier(epoch = 2L, latestIndex = 1), workerA.currentFrontier())
+            assertEquals(1, workerC.commitIfAt(reverted.revertClock, turn, 0, listOf(message("post-revert"))))
+            assertEquals(TimelineHead(reverted.revertClock, 1), workerA.currentHead())
         }
     }
 
-    test("agent_await_deadlines projection updates directly from in-memory UnstableSnapshot and stays exact across revert and revertIfAt") {
+    test("pending settlements merge concurrent completions and do not overwrite unrelated records") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val storage = PostgresAgentStorage(db, AgentId(0))
-            storage.initialize(pgSettings("pg-await"))
-
-            assertNull(db.transaction { queryAgentAwaitDeadline(AgentId(0)) })
-
-            val d1 = Instant.parse("2026-12-01T12:00:10Z")
-            val d2 = Instant.parse("2026-12-01T12:00:05Z")
-            val unarmedAwait = PendingAwait(
-                callId = "call-unarmed",
-                arguments = AwaitEventArguments(listOf(AwaitEventInput.Timeout(10_000L)), name = "wait"),
-                timeoutAt = d2,
-                armedForAgentId = null,
-            )
-            val armedLater = PendingAwait(
-                callId = "call-later",
-                arguments = AwaitEventArguments(listOf(AwaitEventInput.Timeout(10_000L)), name = "wait"),
-                timeoutAt = d1,
-                armedForAgentId = AgentId(0),
-            )
-            val armedEarlier = PendingAwait(
-                callId = "call-earlier",
+            val secondStore = PostgresAgentStorage(db, AgentId(0))
+            fun pending(id: String) = PendingAwait(
+                callId = id,
                 arguments = AwaitEventArguments(listOf(AwaitEventInput.Timeout(5_000L)), name = "wait"),
-                timeoutAt = d2,
-                armedForAgentId = AgentId(0),
+                timeoutAt = Instant.fromEpochSeconds(5),
             )
+            val (first, second, other) = listOf(pending("first"), pending("second"), pending("other"))
+            val (_, frontier) = storage.beginTurn()
+            val (revert, turn, main) = frontier
+            assertEquals(0, storage.commitIfAt(revert, turn, main, listOf(UnstableSnapshot(listOf(first, second, other)))))
+            val indices = coroutineScope {
+                listOf(storage to first, secondStore to second).map { (writer, record) ->
+                    async(Dispatchers.IO) { writer.settlePendingIfAt(revert, turn, record, null) }
+                }.awaitAll()
+            }
+            assertEquals(listOf(1, 2), indices.sorted())
+            assertEquals(UnstableSnapshot(listOf(other)), storage.getCommitExact(2).single().commit)
+            assertFailsWith<PendingRecordMismatchException> { storage.settlePendingIfAt(revert, turn, first, null) }
+            assertEquals(2, storage.latestIndex())
+        }
+    }
 
-            // Unarmed await does not populate agent_await_deadlines.
-            val unarmedIdx = storage.commit(UnstableSnapshot(listOf(unarmedAwait)))
-            assertNull(db.transaction { queryAgentAwaitDeadline(AgentId(0)) })
-
-            // Armed awaits store the earliest armed deadline for AgentId(0).
-            val armedIdx = storage.commit(UnstableSnapshot(listOf(armedLater, armedEarlier)))
-            assertEquals(
-                StoredAgentAwaitDeadline(
-                    agentId = AgentId(0),
-                    snapshotCommitIndex = armedIdx,
-                    callId = "call-earlier",
-                    deadline = d2,
-                ),
-                db.transaction { queryAgentAwaitDeadline(AgentId(0)) },
-            )
-
-            // Clearing pending awaits deletes the deadline row.
-            val clearedIdx = storage.commit(UnstableSnapshot(emptyList()))
-            assertNull(db.transaction { queryAgentAwaitDeadline(AgentId(0)) })
-
-            // Reverting past clearedIdx re-exposes the armed deadline at armedIdx.
-            storage.revert(clearedIdx)
-            assertEquals(
-                StoredAgentAwaitDeadline(
-                    agentId = AgentId(0),
-                    snapshotCommitIndex = armedIdx,
-                    callId = "call-earlier",
-                    deadline = d2,
-                ),
-                db.transaction { queryAgentAwaitDeadline(AgentId(0)) },
-            )
-
-            // revertIfAt past armedIdx restores the unarmed snapshot and removes the deadline row.
-            val epoch = storage.cacheNonce()
-            storage.revertIfAt(epoch, armedIdx)
-            assertEquals(unarmedIdx, storage.latestIndex())
-            assertNull(db.transaction { queryAgentAwaitDeadline(AgentId(0)) })
+    test("revert atomically cancels the agent's pending waiters, preserving other agents and winners") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val storage = PostgresAgentStorage(db, AgentId(0))
+            val owned = "00000000-0000-0000-0000-000000000001"
+            val won = "00000000-0000-0000-0000-000000000002"
+            val other = "00000000-0000-0000-0000-000000000003"
+            db.transaction {
+                insertTestAgent(1, 0, 0)
+                exec("""
+                    INSERT INTO await_select_groups (select_group_id, agent_id, status, created_at, updated_at)
+                    VALUES ('$owned', 0, 'PENDING', now(), now()), ('$won', 0, 'WON', now(), now()),
+                           ('$other', 1, 'PENDING', now(), now())
+                """.trimIndent())
+                exec("""
+                    INSERT INTO pending_event_waiters (id, select_group_id, event_key, awake_agent_id, created_at)
+                    VALUES (gen_random_uuid(), '$owned', 'one', 0, now()),
+                           (gen_random_uuid(), '$owned', 'two', 0, now()),
+                           (gen_random_uuid(), '$other', 'one', 1, now())
+                """.trimIndent())
+                exec("ALTER TABLE await_select_groups ADD CONSTRAINT reject_cancel CHECK (status <> 'CANCELLED')")
+            }
+            storage.commit(message("retained on failure"))
+            assertFailsWith<PostgresFailure> { storage.revertKeeping(-1) }
+            assertEquals(TimelineHead(RevertClock(1), 0), storage.currentHead())
+            db.transaction { exec("ALTER TABLE await_select_groups DROP CONSTRAINT reject_cancel") }
+            assertEquals(TimelineHead(RevertClock(2), -1), storage.revertKeeping(-1))
+            db.transaction {
+                assertEquals(listOf("CANCELLED", "WON", "PENDING"), exec(
+                    "SELECT status FROM await_select_groups ORDER BY select_group_id",
+                ) { rs -> buildList { while (rs.next()) add(rs.getString(1)) } })
+                assertEquals(listOf(other), exec("SELECT select_group_id FROM pending_event_waiters") { rs ->
+                    buildList { while (rs.next()) add(rs.getString(1)) }
+                })
+            }
         }
     }
 

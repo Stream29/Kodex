@@ -62,8 +62,7 @@ public object AgentsTable : Table("agents") {
         integer("parent_agent_id").references(agentId, onDelete = ReferenceOption.CASCADE).nullable()
     public val completed: Column<Boolean> = bool("completed").default(false)
     public val cacheNonce: Column<Long> = long("cache_nonce").default(1L)
-    internal val ownerRevision: Column<Long> = long("owner_revision").default(0L)
-    internal val ownerLeaseId: Column<String?> = text("owner_lease_id").nullable()
+    public val turnClock: Column<Long> = long("turn_clock").default(0L)
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
     public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
@@ -71,26 +70,18 @@ public object AgentsTable : Table("agents") {
     override val primaryKey: PrimaryKey = PrimaryKey(agentId)
 }
 
-internal object AgentControlSettlementsTable : Table("agent_control_settlements") {
-    val agentId = integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
-    val commandId = text("command_id")
-    val payloadFingerprint = text("payload_fingerprint")
-    val resultJson = text("result_json")
-    val createdAt = instantWithTimeZone("created_at")
-
-    override val primaryKey: PrimaryKey = PrimaryKey(agentId, commandId)
-}
-
 /** Canonical Exposed table mapping for `agent_commits`. */
 public object AgentCommitsTable : Table("agent_commits") {
+    public val id: Column<Long> = long("id").autoIncrement()
     public val agentId: Column<Int> =
         integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
     public val commitIndex: Column<Int> = integer("commit_index")
+    public val ordinal: Column<Int> = integer("ordinal").default(0)
     public val type: Column<String> = text("type")
     public val createdAt: Column<Instant> = instantWithTimeZone("created_at")
     public val payloadJson: Column<String> = text("payload_json").withDefinition("COMPRESSION lz4")
 
-    override val primaryKey: PrimaryKey = PrimaryKey(agentId, commitIndex, type)
+    override val primaryKey: PrimaryKey = PrimaryKey(id)
 }
 
 /** Read-only catalog projection for all top-level sessions (Responses and ACP). */
@@ -143,20 +134,4 @@ public object SchedulesTable : Table("schedules") {
     public val createdAt: Column<Instant> = instantWithTimeZone("created_at")
 
     override val primaryKey: PrimaryKey = PrimaryKey(scheduleId)
-}
-
-/**
- * Canonical Exposed table mapping for private runtime projection `agent_await_deadlines`.
- *
- * Stores at most one active armed `await_event` deadline per `agent_id` so startup and resync
- * execute a single O(active rows) SELECT instead of scanning historical `unstable_snapshot` commits.
- */
-public object AgentAwaitDeadlinesTable : Table("agent_await_deadlines") {
-    public val agentId: Column<Int> =
-        integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
-    public val snapshotCommitIndex: Column<Int> = integer("snapshot_commit_index")
-    public val callId: Column<String> = text("call_id")
-    public val deadline: Column<Instant> = instantWithTimeZone("deadline")
-
-    override val primaryKey: PrimaryKey = PrimaryKey(agentId)
 }

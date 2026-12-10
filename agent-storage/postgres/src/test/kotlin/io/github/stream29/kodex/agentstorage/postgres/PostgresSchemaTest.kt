@@ -44,10 +44,12 @@ private fun JdbcTransaction.put(
     index: Int,
     payload: String,
     createdAt: Instant = Instant.fromEpochSeconds(0),
+    ordinal: Int = 0,
 ) {
     AgentCommitsTable.insert {
         it[agentId] = agent
         it[commitIndex] = index
+        it[AgentCommitsTable.ordinal] = ordinal
         it[AgentCommitsTable.type] = type
         it[AgentCommitsTable.createdAt] = createdAt
         it[payloadJson] = payload
@@ -118,11 +120,13 @@ val postgresSchemaTest by testSuite {
                     "agents",
                     "schema_version",
                     "agent_commits",
-                    "agent_control_settlements",
                     "acp_client_configs",
                     "sessions",
                     "schedules",
-                    "agent_await_deadlines",
+                    "event_promises",
+                    "await_select_groups",
+                    "pending_event_waiters",
+                    "pg_wakeup_outbox",
                 ),
                 tables,
             )
@@ -146,10 +150,11 @@ val postgresSchemaTest by testSuite {
 
             db.transaction {
                 rootAgent(0)
-                val agentRow = AgentsTable.select(AgentsTable.cacheNonce, AgentsTable.completed)
+                val agentRow = AgentsTable.select(AgentsTable.cacheNonce, AgentsTable.completed, AgentsTable.turnClock)
                     .where { AgentsTable.agentId eq 0 }
                     .single()
                 assertEquals(1L to false, agentRow[AgentsTable.cacheNonce] to agentRow[AgentsTable.completed])
+                assertEquals(0L, agentRow[AgentsTable.turnClock])
             }
 
             val checkNonce = assertFailsWith<PostgresFailure> {
@@ -173,12 +178,9 @@ val postgresSchemaTest by testSuite {
             assertEquals(PostgresErrorKind.ForeignKeyViolation, fkMissing.kind)
             assertEquals("23503", fkMissing.sqlState)
 
-            for (retired in listOf("missing", "index", "timestamp", "token_count_response")) {
-                val invalidType = assertFailsWith<PostgresFailure> {
-                    db.transaction { put(0, retired, 0, "{}") }
-                }
-                assertEquals(PostgresErrorKind.CheckViolation, invalidType.kind)
-            }
+            assertEquals("23514", assertFailsWith<PostgresFailure> {
+                db.transaction { exec("UPDATE agents SET turn_clock = -1 WHERE agent_id = 0") }
+            }.sqlState)
 
             val negIndex = assertFailsWith<PostgresFailure> {
                 db.transaction { put(0, "user_message", -1, "{}") }
@@ -301,18 +303,18 @@ val postgresSchemaTest by testSuite {
         }
     }
 
-    test("current schema accepts turn_aborted commits and refuses to rewrite a stale type check") {
+    test("v7 does not hard-code commit types and rejects a reintroduced v6 type check") {
         withIsolatedPostgresDatabase { db ->
             val aborted = StableTurnAborted(reason = TurnAbortReason.NonMessageStop, rawStopReason = "end_turn")
             val legacyTypes = (AgentCommitType.entries - aborted.commitType).joinToString(", ") { "'${it.wireName}'" }
             db.transaction {
                 rootAgent(1)
                 put(1, aborted.commitType.wireName, 0, aborted.encodePayloadJson())
+                put(1, "a_future_wire_type", 1, "{}")
                 AgentCommitsTable.deleteWhere { AgentCommitsTable.agentId eq 1 }
                 exec(
                     """
                     ALTER TABLE agent_commits
-                        DROP CONSTRAINT agent_commits_type_check,
                         ADD CONSTRAINT agent_commits_type_check CHECK (type IN ($legacyTypes))
                     """.trimIndent(),
                 )
@@ -326,6 +328,28 @@ val postgresSchemaTest by testSuite {
             assertEquals("23514", assertFailsWith<PostgresFailure> {
                 db.transaction { put(1, "unknown_commit", 2, "{}") }
             }.sqlState)
+        }
+    }
+
+    test("event and outbox tables revoke PUBLIC defaults and are inaccessible to the SQL role") {
+        withIsolatedPostgresDatabase(initializeSchema = false, withReadOnlyPool = true) { db ->
+            val tables = listOf("event_promises", "await_select_groups", "pending_event_waiters", "pg_wakeup_outbox")
+            val role = readPgTestEnv().roCredentials.username
+            db.transaction { exec("ALTER DEFAULT PRIVILEGES IN SCHEMA ${quotePostgresIdentifier(db.config.schema)} GRANT SELECT ON TABLES TO PUBLIC") }
+            initializeKodexPostgresSchema(db)
+            grantReadOnlySqlRole(db, role, enforceReadOnlyRole = false)
+            db.readOnlyDataSource!!.connection.use { connection ->
+                for (table in tables) {
+                    connection.createStatement().use { stmt ->
+                        val rejected = assertFailsWith<java.sql.SQLException> { stmt.executeQuery("SELECT * FROM $table").close() }
+                        assertEquals("42501", rejected.sqlState, table)
+                    }
+                    connection.rollback()
+                }
+                connection.createStatement().use { stmt ->
+                    stmt.executeQuery("SELECT * FROM agent_timeline_preview_view").use { assertFalse(it.next()) }
+                }
+            }
         }
     }
 
@@ -400,13 +424,13 @@ val postgresSchemaTest by testSuite {
                 recomputeAgentExecution(AgentId(0), isRoot = true)
                 assertEquals(listOf(0, StorageTestDaemonId, "", ".", t0, t2), catalog(0))
 
-                put(0, "assistant_message_final", 0, "{}", createdAt = t15)
+                put(0, "assistant_message_final", 0, "{}", createdAt = t15, ordinal = 1)
                 insertTestAgent(100, 0, 0)
                 put(100, "assistant_message_final", 0, "{}")
                 put(100, "settings_snapshot", 20, settingsPayload("child", "/child"), createdAt = Instant.fromEpochSeconds(1000))
                 recomputeAgentExecution(AgentId(100), isRoot = false)
                 recomputeAgentExecution(AgentId(0), isRoot = true)
-                assertEquals(listOf(0, StorageTestDaemonId, "", ".", t15, t2), catalog(0))
+                assertEquals(listOf(0, StorageTestDaemonId, "", ".", t0, t2), catalog(0))
                 assertTrue(
                     SessionCatalogViewTable
                         .selectAll()
@@ -425,6 +449,7 @@ val postgresSchemaTest by testSuite {
                 val t9 = Instant.fromEpochSeconds(11, 9_000)
                 put(0, "settings_snapshot", 0, settingsPayload("original", "/old"), createdAt = t0)
                 put(0, "settings_snapshot", 4, settingsPayload("forkable", "/kept"), createdAt = t0)
+                put(0, "user_message", 4, "{}", createdAt = t0, ordinal = 1)
                 put(0, "settings_snapshot", 9, settingsPayload("excluded", "/excluded"), createdAt = t9)
 
                 rootAgent(1)
@@ -432,6 +457,7 @@ val postgresSchemaTest by testSuite {
                     AgentCommitsTable.select(
                         intLiteral(1),
                         AgentCommitsTable.commitIndex,
+                        AgentCommitsTable.ordinal,
                         AgentCommitsTable.type,
                         AgentCommitsTable.createdAt,
                         AgentCommitsTable.payloadJson,
@@ -439,6 +465,7 @@ val postgresSchemaTest by testSuite {
                     columns = listOf(
                         AgentCommitsTable.agentId,
                         AgentCommitsTable.commitIndex,
+                        AgentCommitsTable.ordinal,
                         AgentCommitsTable.type,
                         AgentCommitsTable.createdAt,
                         AgentCommitsTable.payloadJson,
@@ -446,6 +473,7 @@ val postgresSchemaTest by testSuite {
                 )
                 recomputeAgentExecution(AgentId(1), isRoot = true)
                 assertEquals(listOf("forkable", "/kept", t0, t0), catalog(1).subList(2, 6))
+                assertEquals(3, AgentCommitsTable.selectAll().where { AgentCommitsTable.agentId eq 1 }.map { it[AgentCommitsTable.id] }.distinct().size)
 
                 insertTestAgent(10, 0, 0)
                 alignAgentIdSequenceForTest()

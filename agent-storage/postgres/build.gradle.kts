@@ -4,6 +4,19 @@ plugins {
     id("kodex.jvm-tests")
 }
 
+// Allows validating the core store on the T01/T03a baseline before T03b's SQL and migration fixtures land.
+val coreStorageTestsOnly = providers.gradleProperty("kodex.postgres.coreStorageTestsOnly").map(String::toBoolean).orElse(false)
+kotlin.sourceSets.named("test") {
+    if (coreStorageTestsOnly.get()) {
+        kotlin.exclude(
+            "**/AgentCwdMigrationTest.kt",
+            "**/ContinuationMigrationTest.kt",
+            "**/PostgresAgentSqlTest.kt",
+            "**/ResponsesProviderIdSchemaTest.kt",
+        )
+    }
+}
+
 dependencies {
     api(project(":agent-storage-core"))
     api(libs.exposed.core)
@@ -16,7 +29,7 @@ dependencies {
     implementation(libs.hikaricp)
     implementation(libs.kotlin.logging)
     testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation(project(":app-rpc-protocol"))
+    if (!coreStorageTestsOnly.get()) testImplementation(project(":app-rpc-protocol"))
     testRuntimeOnly(libs.slf4j.simple)
 }
 

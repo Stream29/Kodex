@@ -93,7 +93,7 @@ public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boo
     val createdAt = AgentCommitsTable
         .select(AgentCommitsTable.createdAt)
         .where { (AgentCommitsTable.agentId eq id) and (AgentCommitsTable.commitIndex eq 0) }
-        .orderBy(AgentCommitsTable.type to SortOrder.ASC)
+        .orderBy(AgentCommitsTable.ordinal to SortOrder.ASC)
         .limit(1)
         .singleOrNull()
         ?.get(AgentCommitsTable.createdAt)
@@ -103,7 +103,7 @@ public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boo
         .where { AgentCommitsTable.agentId eq id }
         .orderBy(
             AgentCommitsTable.commitIndex to SortOrder.DESC,
-            AgentCommitsTable.type to SortOrder.DESC,
+            AgentCommitsTable.ordinal to SortOrder.DESC,
         )
         .limit(1)
         .singleOrNull()
@@ -127,7 +127,7 @@ internal fun latestAgentSettings(id: Int): KodexAgentSettings? =
             (AgentCommitsTable.agentId eq id) and
                 (AgentCommitsTable.type eq AgentCommitType.SettingsSnapshot.wireName)
         }
-        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC)
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.ordinal to SortOrder.DESC)
         .limit(1)
         .singleOrNull()
         ?.let { AgentCommitType.SettingsSnapshot.decodePayloadJson(it[AgentCommitsTable.payloadJson]) as KodexAgentSettings }
