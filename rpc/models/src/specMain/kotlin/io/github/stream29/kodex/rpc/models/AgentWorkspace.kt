@@ -73,6 +73,7 @@ public enum class ExecutionReplayFailure {
 public enum class ReconfigureAgentExecutionRejection {
     BaselineMismatch,
     AgentBusy,
+    @Deprecated("Unanswered ask_user is now inherited across execution switches; retained for wire 0.14.0 compatibility.")
     PendingAskUnanswered,
     InvalidPath,
     NotDirectory,

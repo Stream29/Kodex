@@ -133,8 +133,6 @@ public sealed interface AgentRunnerSettings {
         override val providerConfig: AgentProviderConfig.Responses,
         public val reasoningSummary: ReasoningSummary = ReasoningSummary.Auto,
         public val reasoningContext: ReasoningContext = ReasoningContext.Auto,
-        public val turnState: String? = null,
-        public val previousResponseId: String? = null,
         public val toolChoice: ToolChoice = ToolChoice.Auto,
         public val parallelToolCalls: Boolean = false,
         public val include: Set<ResponseInclude> = emptySet(),
@@ -155,7 +153,6 @@ public sealed interface AgentRunnerSettings {
     @SerialName("acp")
     public data class Acp(
         override val providerConfig: AgentProviderConfig.Acp,
-        public val externalSessionId: String? = null,
         public val lastKnownConfigOptions: List<AcpConfigOption> = emptyList(),
     ) : AgentRunnerSettings
 }

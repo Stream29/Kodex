@@ -23,6 +23,7 @@ public enum class AgentCommitFamily {
     LlmRequestMeta,
     Unstable,
     AskUser,
+    Continuation,
 }
 
 /**
@@ -38,7 +39,7 @@ public enum class StableCommitPhase {
 }
 
 /**
- * Fine-grained persisted commit discriminator matching `agent_commits.type` (exact 34 entries).
+ * Fine-grained persisted commit discriminator matching `agent_commits.type` (exact 36 entries).
  */
 @Serializable
 public enum class AgentCommitType(
@@ -145,7 +146,13 @@ public enum class AgentCommitType(
     UnstableSnapshot("unstable_snapshot", AgentCommitFamily.Unstable),
 
     @SerialName("ask_user_snapshot")
-    AskUserSnapshot("ask_user_snapshot", AgentCommitFamily.AskUser);
+    AskUserSnapshot("ask_user_snapshot", AgentCommitFamily.AskUser),
+
+    @SerialName("continuation")
+    Continuation("continuation", AgentCommitFamily.Continuation),
+
+    @SerialName("continuation_invalid")
+    ContinuationInvalid("continuation_invalid", AgentCommitFamily.Continuation);
 
     /**
      * Authoritative mapping from persisted commit type to stable agent phase,
@@ -193,6 +200,8 @@ public enum class AgentCommitType(
             SettingsSnapshot,
             UnstableSnapshot,
             AskUserSnapshot,
+            Continuation,
+            ContinuationInvalid,
             -> null
         }
 
@@ -247,6 +256,22 @@ public enum class AgentCommitType(
         public val SettingsTypes: Set<AgentCommitType> = setOf(SettingsSnapshot)
         public val UnstableTypes: Set<AgentCommitType> = setOf(UnstableSnapshot)
         public val AskUserTypes: Set<AgentCommitType> = setOf(AskUserSnapshot)
+        public val ContinuationTypes: Set<AgentCommitType> = setOf(Continuation, ContinuationInvalid)
+
+        /**
+         * Model-output commit types that invalidate an earlier [StableContinuation] when committed
+         * at a strictly greater commit index.
+         */
+        public val ContinuationInvalidatingTypes: Set<AgentCommitType> = setOf(
+            AssistantMessageCommentary,
+            AssistantMessageFinal,
+            TurnAborted,
+            Reasoning,
+            AcpToolCall,
+            AcpPlanUpdate,
+            ToolHostedWebSearch,
+            ToolHostedImageGeneration,
+        )
 
         public fun fromWireName(wireName: String): AgentCommitType =
             byWireName[wireName] ?: throw IllegalArgumentException("Unknown AgentCommitType wireName: $wireName")
@@ -308,6 +333,8 @@ public sealed interface AgentCommit {
             is LlmRequestMeta.Response -> AgentCommitType.LlmRequestMetaResponse
             is UnstableSnapshot -> AgentCommitType.UnstableSnapshot
             is AskUserSnapshot -> AgentCommitType.AskUserSnapshot
+            is StableContinuation -> AgentCommitType.Continuation
+            is StableContinuationInvalid -> AgentCommitType.ContinuationInvalid
         }
 }
 
@@ -364,6 +391,7 @@ public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
         is LlmRequestMeta -> json.encodeToString(LlmRequestMeta.serializer(), this)
         is UnstableSnapshot -> json.encodeToString(UnstableEventListSerializer, events)
         is AskUserSnapshot -> json.encodeToString(AskUserEntryListSerializer, entries)
+        is ContinuationCommit -> json.encodeToString(ContinuationCommit.serializer(), this)
     }
 
 /**
@@ -387,6 +415,8 @@ public fun AgentCommitType.decodePayloadJson(
             json.decodeFromString(LlmRequestMeta.Response.serializer(), payloadJson)
         AgentCommitType.UnstableSnapshot -> UnstableSnapshot(json.decodeFromString(UnstableEventListSerializer, payloadJson))
         AgentCommitType.AskUserSnapshot -> AskUserSnapshot(json.decodeFromString(AskUserEntryListSerializer, payloadJson))
+        AgentCommitType.Continuation -> json.decodeFromString(StableContinuation.serializer(), payloadJson)
+        AgentCommitType.ContinuationInvalid -> json.decodeFromString(StableContinuationInvalid.serializer(), payloadJson)
         else -> error("Unhandled AgentCommitType: $this")
     }
     require(decoded.commitType == this) {

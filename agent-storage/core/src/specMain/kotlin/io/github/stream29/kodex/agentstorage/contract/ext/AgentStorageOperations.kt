@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -28,12 +29,28 @@ public expect suspend fun MutableKodexAgentStorage.initialize(initialSettings: K
  */
 public expect suspend fun KodexAgentStorage.activeMessageWindowAt(index: Int): List<AgentCommit>
 
-/** Appends one self-contained compaction output and its updated settings at a single index. */
+/**
+ * Returns the latest active [StableContinuation] visible at [throughIndex] for [revertClock],
+ * or `null` if no continuation exists in the active compaction window, if a
+ * [StableContinuationInvalid] sentinel supersedes it, if its `revertClock` does not match
+ * [revertClock], or if subsequent model-output commits supersede it.
+ */
+public expect suspend fun KodexAgentStorage.latestActiveContinuation(
+    revertClock: Long,
+    throughIndex: Int,
+): StableContinuation?
+
+/**
+ * Appends one self-contained compaction output, updated settings, compaction metadata, and
+ * continuation record ([continuation] when preserved, otherwise [StableContinuationInvalid]) at
+ * a single commit index.
+ */
 public expect suspend fun MutableKodexAgentStorage.appendCompaction(
     output: CompactionCheckpoint,
     timestamp: Instant,
     nextWindowId: String,
     previousSettings: KodexAgentSettings,
+    continuation: StableContinuation? = null,
 ): Int
 
 /**

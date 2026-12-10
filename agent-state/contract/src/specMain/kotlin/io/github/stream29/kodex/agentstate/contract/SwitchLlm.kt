@@ -3,7 +3,7 @@ package io.github.stream29.kodex.agentstate.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.openai.ReasoningContext
@@ -11,49 +11,6 @@ import io.github.stream29.kodex.openai.ReasoningSummary
 import io.github.stream29.kodex.openai.ResponseInclude
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolChoice
-
-/** An in-memory view of the existing runner cursor. Runner settings remain its durable authority. */
-public sealed interface ProviderContinuation {
-    public data class Responses(
-        public val turnState: String?,
-        public val previousResponseId: String?,
-    ) : ProviderContinuation {
-        init {
-            require(turnState != null || previousResponseId != null)
-        }
-    }
-
-    public data class Acp(public val externalSessionId: String) : ProviderContinuation
-}
-
-public val AgentRunnerSettings.providerContinuation: ProviderContinuation?
-    get() = when (this) {
-        is AgentRunnerSettings.Responses -> if (turnState == null && previousResponseId == null) {
-            null
-        } else {
-            ProviderContinuation.Responses(turnState, previousResponseId)
-        }
-        is AgentRunnerSettings.Acp -> externalSessionId?.let { ProviderContinuation.Acp(it) }
-    }
-
-/** Sets only the provider cursor. Null explicitly invalidates it; a different protocol is invalid. */
-public fun AgentRunnerSettings.withProviderContinuation(continuation: ProviderContinuation?): AgentRunnerSettings =
-    when (this) {
-        is AgentRunnerSettings.Responses -> {
-            val cursor = continuation?.let {
-                require(it is ProviderContinuation.Responses)
-                it
-            }
-            copy(turnState = cursor?.turnState, previousResponseId = cursor?.previousResponseId)
-        }
-        is AgentRunnerSettings.Acp -> {
-            val cursor = continuation?.let {
-                require(it is ProviderContinuation.Acp)
-                it
-            }
-            copy(externalSessionId = cursor?.externalSessionId)
-        }
-    }
 
 /** Caller-controlled Responses options not carried by [AgentProviderConfig.Responses]. */
 public data class ResponsesExecutionOptions(
@@ -114,7 +71,6 @@ public enum class SwitchLlmRejection {
     FrontierChanged,
     InvalidState,
     PendingTools,
-    UnansweredAsk,
     TargetUnavailable,
     MigrationFailed,
     Unsupported,
@@ -129,7 +85,7 @@ public interface SwitchCodec {
     /** Requires compatible protocol, binding and cursor identity; unknown identity is not reusable. */
     public suspend fun canReuseContinuation(
         source: KodexAgentSettings,
-        continuation: ProviderContinuation,
+        continuation: ContinuationCursor,
         target: SwitchLlmRequest,
     ): Boolean
 

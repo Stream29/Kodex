@@ -3,18 +3,25 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.time.Instant
 
 val agentStorageProjectionTest by testSuite {
@@ -35,5 +42,72 @@ val agentStorageProjectionTest by testSuite {
             stamp,
         )
         assertEquals(listOf<AgentCommit>(point, after), storage.activeMessageWindowAt(end))
+    }
+
+    test("latestActiveContinuation enforces compaction window, invalid sentinel, revertClock, and tail model output") {
+        val storage = InMemoryKodexAgentStorage.empty()
+        val stamp = Instant.parse("2026-11-18T00:00:00Z")
+        val settings = KodexAgentSettings(
+            cwd = AgentCwd("env-1", "/repo"),
+            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("acp-1")),
+        )
+        val clock1 = storage.cacheNonce()
+        val cont1 = StableContinuation(
+            cursor = ContinuationCursor.Acp("acp-1", AgentCwd("env-1", "/repo"), "ext-1"),
+            revertClock = clock1,
+        )
+        val idx0 = storage.commit(listOf(settings, cont1), stamp)
+        assertEquals(cont1, storage.latestActiveContinuation(clock1, idx0))
+
+        // Non-model commits and user input do not invalidate the continuation.
+        val idx1 = storage.commit(
+            listOf(
+                StableUserMessage(listOf(ContentItem.InputText("next"))),
+                UnstableSnapshot(emptyList()),
+                AskUserSnapshot(emptyList()),
+                LlmRequestMeta.Usage(10L),
+            ),
+            stamp,
+        )
+        assertEquals(cont1, storage.latestActiveContinuation(clock1, idx1))
+
+        // RevertClock mismatch invalidates the continuation.
+        assertNull(storage.latestActiveContinuation(clock1 + 1L, idx1))
+
+        // Subsequent model output invalidates the continuation.
+        val idx2 = storage.commit(
+            listOf(StableAssistantMessage(listOf(ContentItem.OutputText("reply")), phase = MessagePhase.FinalAnswer)),
+            stamp,
+        )
+        assertNull(storage.latestActiveContinuation(clock1, idx2))
+
+        // New continuation at tail restores validity; ContinuationInvalid supersedes it.
+        val cont2 = StableContinuation(
+            cursor = ContinuationCursor.Acp("acp-1", AgentCwd("env-1", "/repo"), "ext-2"),
+            revertClock = clock1,
+        )
+        val idx3 = storage.commit(listOf(cont2), stamp)
+        assertEquals(cont2, storage.latestActiveContinuation(clock1, idx3))
+
+        val idx4 = storage.commit(listOf(settings, StableContinuationInvalid("switch_llm")), stamp)
+        assertNull(storage.latestActiveContinuation(clock1, idx4))
+
+        // Compaction checkpoint with same-index continuation preserves it; without continuation clears it.
+        val idx5 = storage.appendCompaction(
+            output = StableSummaryCompaction("compact"),
+            timestamp = stamp,
+            nextWindowId = "w2",
+            previousSettings = settings,
+            continuation = cont2,
+        )
+        assertEquals(cont2, storage.latestActiveContinuation(clock1, idx5))
+
+        val idx6 = storage.appendCompaction(
+            output = StableSummaryCompaction("compact2"),
+            timestamp = stamp,
+            nextWindowId = "w3",
+            previousSettings = settings,
+        )
+        assertNull(storage.latestActiveContinuation(clock1, idx6))
     }
 }

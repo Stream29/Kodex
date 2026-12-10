@@ -45,7 +45,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val agentCommitSerializationTest by testSuite {
-    test("all 34 commit types round-trip wireName, SerialName, and AgentCommitFamily") {
+    test("all 36 commit types round-trip wireName, SerialName, and AgentCommitFamily") {
         val expected = mapOf(
             AgentCommitType.UserMessage to ("user_message" to AgentCommitFamily.Index),
             AgentCommitType.AssistantMessageCommentary to ("assistant_message_commentary" to AgentCommitFamily.Index),
@@ -81,8 +81,10 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.SettingsSnapshot to ("settings_snapshot" to AgentCommitFamily.Settings),
             AgentCommitType.UnstableSnapshot to ("unstable_snapshot" to AgentCommitFamily.Unstable),
             AgentCommitType.AskUserSnapshot to ("ask_user_snapshot" to AgentCommitFamily.AskUser),
+            AgentCommitType.Continuation to ("continuation" to AgentCommitFamily.Continuation),
+            AgentCommitType.ContinuationInvalid to ("continuation_invalid" to AgentCommitFamily.Continuation),
         )
-        assertEquals(34, AgentCommitType.entries.size)
+        assertEquals(36, AgentCommitType.entries.size)
         assertEquals(AgentCommitType.entries.toSet(), expected.keys)
         for ((type, spec) in expected) {
             val (wireName, family) = spec
@@ -150,16 +152,27 @@ val agentCommitSerializationTest by testSuite {
             name = "ACP Task",
             runner = AgentRunnerSettings.Acp(
                 providerConfig = AgentProviderConfig.Acp("agy-mac", mapOf("model" to "claude")),
-                externalSessionId = "ext-123",
             ),
         )
         val encodedAcp = OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), acpSettings)
         val acpRunner = encodedAcp.jsonObject.getValue("runner").jsonObject
         val acpProvider = acpRunner.getValue("providerConfig").jsonObject
         assertEquals(JsonPrimitive("agy-mac"), acpProvider["clientConfigId"])
-        assertEquals(JsonPrimitive("ext-123"), acpRunner["externalSessionId"])
+        assertTrue("externalSessionId" !in acpRunner)
         assertTrue("externalSessionId" !in acpProvider)
         assertEquals(acpSettings, OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encodedAcp))
+
+        // Legacy settings snapshots with embedded cursor fields remain decodable (ignored).
+        val legacyAcp = OpenAiJsonCodec.decodeFromString(
+            KodexAgentSettings.serializer(),
+            """{"cwd":{"environmentId":"env-mac","path":"/repo"},"name":"ACP Task","runner":{"type":"acp","providerConfig":{"clientConfigId":"agy-mac","configOverrides":{"model":"claude"}},"externalSessionId":"ext-123"}}""",
+        )
+        assertEquals(acpSettings, legacyAcp)
+        val legacyResponses = OpenAiJsonCodec.decodeFromString(
+            KodexAgentSettings.serializer(),
+            """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"},"turnState":"ts-1","previousResponseId":"resp_1"}}""",
+        )
+        assertEquals(AgentCwd("env-1", "."), legacyResponses.cwd)
 
         val decoded = OpenAiJsonCodec.decodeFromString(
             KodexAgentSettings.serializer(),
@@ -376,6 +389,25 @@ val agentCommitSerializationTest by testSuite {
                     ),
                 ),
             ),
+            StableContinuation(
+                cursor = ContinuationCursor.Responses(
+                    providerId = "test-provider",
+                    model = OpenAiModelId("gpt-5"),
+                    cwd = AgentCwd("env-1", "."),
+                    turnState = "ts-1",
+                    previousResponseId = "resp_1",
+                ),
+                revertClock = 1L,
+            ),
+            StableContinuation(
+                cursor = ContinuationCursor.Acp(
+                    clientConfigId = "acp-1",
+                    cwd = AgentCwd("env-1", "."),
+                    externalSessionId = "ext-1",
+                ),
+                revertClock = 2L,
+            ),
+            StableContinuationInvalid(reason = "switch_llm"),
         )
         for ((idx, commit) in commits.withIndex()) {
             val payload = commit.encodePayloadJson()
