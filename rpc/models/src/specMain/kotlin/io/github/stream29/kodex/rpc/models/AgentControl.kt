@@ -1,7 +1,60 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.Serializable
+
+/** HTTP 202: admission only. Queue disappearance without evidence does not establish a result. */
+@Serializable
+public data class TurnControlAccepted(public val commandId: String)
+
+/** Synchronous success: the addressed agent's completion has been committed. */
+@Serializable
+public data class AgentCompletionReceipt(public val agentId: AgentId)
+
+/**
+ * The caller supplies one stable command ID per intent from admission through reconciliation.
+ * The same agent and ID with the same operation and semantic payload returns the same admission
+ * without re-execution; reuse with a different payload conflicts. Invocation fencing is separate
+ * from deduplication. A null target epoch explicitly means no timeline precondition.
+ */
+public object TurnControlRequests {
+    @Serializable
+    public data class Submit(
+        public val commandId: String,
+        public val content: List<ContentItem>,
+        public val targetEpoch: RevertClock? = null,
+        public val expectedInvocationId: String? = null,
+    )
+
+    @Serializable
+    public data class SubmitAskUserAnswer(
+        public val commandId: String,
+        public val response: RequestUserInputResponse,
+    )
+
+    @Serializable
+    public data class AtEpoch(public val commandId: String, public val targetEpoch: RevertClock?)
+
+    @Serializable
+    public data class SwitchLlm(
+        public val commandId: String,
+        public val targetEpoch: RevertClock?,
+        public val intent: ExecutionConfigurationIntent,
+    )
+
+    @Serializable
+    public data class RevertTo(
+        public val commandId: String,
+        public val targetEpoch: RevertClock,
+        /** First commit index excluded from the resulting history. */
+        public val untilExclusive: Int,
+    )
+}
 
 /** Lease identity supplied to Stop; null is an explicit idle observation, never "stop current". */
 @Serializable

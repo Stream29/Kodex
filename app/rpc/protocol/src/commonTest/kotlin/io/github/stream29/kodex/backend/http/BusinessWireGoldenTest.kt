@@ -2,6 +2,7 @@ package io.github.stream29.kodex.backend.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RequestUserInputMode
@@ -19,6 +20,18 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class BusinessWireGoldenTest {
+    @Test
+    fun businessV015HeaderAndClassifiedRejections() {
+        assertEquals("X-Kodex-Protocol" to "0.15.0", BusinessProtocolHeader to BackendBusinessProtocol)
+        assertEquals(202, BusinessControlAcceptedStatus)
+        assertEquals(409, BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT.status)
+        assertEquals(409, BusinessErrorCode.REVERT_CLOCK_MISMATCH.status)
+        assertEquals(409, BusinessErrorCode.STREAM_NOT_CURRENT.status)
+        assertEquals(410, BusinessErrorCode.STREAM_NOT_RETAINED.status)
+        assertEquals(416, BusinessErrorCode.OFFSET_OUT_OF_RANGE.status)
+        assertFalse(BusinessErrorCode.entries.any { it.name == "AGENT_NOT_ACTIVE" })
+    }
+
     @Test
     fun newSessionDefaultsCarryEnvironmentAndPolymorphicProviderConfig() {
         val serializer = KodexNewSessionSettings.serializer()

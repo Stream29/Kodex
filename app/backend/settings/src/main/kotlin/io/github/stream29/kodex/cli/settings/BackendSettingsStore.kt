@@ -25,7 +25,8 @@ import kotlinx.io.IOException
 public interface BackendSettingsStore {
     /**
      * Last successfully loaded or persisted complete snapshot.
-     * Rejected proposals are never published.
+     * Rejected proposals are never published. Turn-control admission and queued changes
+     * are not persisted settings and must not be projected into this flow.
      */
     public val settings: StateFlow<BackendSettings>
 

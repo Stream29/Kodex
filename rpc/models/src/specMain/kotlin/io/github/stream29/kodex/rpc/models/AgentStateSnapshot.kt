@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
 import io.github.stream29.kodex.openai.MessageRole
 import kotlinx.serialization.SerialName
@@ -101,11 +102,7 @@ public object OutputPresentation {
     public data class UnknownDiagnostic(public val payload: JsonElement)
 }
 
-/**
- * HTTP current-state value. Retains the legacy branches without changing their old serializer.
- * Active references are withdrawn on state change without waiting for text EOF or persisted
- * history; neither nonce equality nor completion of a read is proof of a historical commit.
- */
+/** The eight durable phases at one history position. Live execution is reported by TurnState. */
 @Serializable
 public sealed interface AgentStateSnapshot {
     @Serializable @SerialName("empty")
@@ -114,68 +111,31 @@ public sealed interface AgentStateSnapshot {
     @Serializable @SerialName("user_message")
     public data object UserMessage : AgentStateSnapshot
 
-    @Serializable @SerialName("assistant_message")
-    public data object AssistantMessage : AgentStateSnapshot
+    @Serializable @SerialName("assistant_commentary")
+    public data object AssistantCommentary : AgentStateSnapshot
+
+    @Serializable @SerialName("assistant_final")
+    public data object AssistantFinal : AgentStateSnapshot
 
     @Serializable @SerialName("tool_pending")
-    public data class ToolPending(public val events: List<PendingToolCall>) : AgentStateSnapshot {
+    public data class ToolPending(public val events: List<PendingRecord>) : AgentStateSnapshot {
         init {
-            require(events.isNotEmpty()) { "ToolPending requires at least one pending local tool event." }
+            require(events.any { it !is PendingAwait }) { "ToolPending requires an ordinary pending record." }
+        }
+    }
+
+    @Serializable @SerialName("await_pending")
+    public data class AwaitPending(public val events: List<PendingAwait>) : AgentStateSnapshot {
+        init {
+            require(events.isNotEmpty()) { "AwaitPending requires at least one pending await." }
         }
     }
 
     @Serializable @SerialName("tool_completed")
     public data object ToolCompleted : AgentStateSnapshot
 
-    @Serializable @SerialName("external_write")
-    public data object ExternalWrite : AgentStateSnapshot
-
-    @Serializable @SerialName("compacting")
-    public data object Compacting : AgentStateSnapshot
-
-    @Serializable @SerialName("request_started")
-    public data object RequestStarted : AgentStateSnapshot
-
-    @Serializable
-    public sealed interface ActiveOutput : AgentStateSnapshot {
-        public val nonce: Long
-        public val parts: List<OutputPart>
-
-        @Serializable @SerialName("request_message")
-        public data class Message(
-            override val nonce: Long,
-            public val presentation: OutputPresentation.Message,
-            override val parts: List<OutputPart>,
-        ) : ActiveOutput
-
-        @Serializable @SerialName("request_agent_message")
-        public data class AgentMessage(
-            override val nonce: Long,
-            public val presentation: OutputPresentation.AgentMessage,
-            override val parts: List<OutputPart>,
-        ) : ActiveOutput
-
-        @Serializable @SerialName("request_reasoning")
-        public data class Reasoning(
-            override val nonce: Long,
-            public val presentation: OutputPresentation.Reasoning,
-            override val parts: List<OutputPart>,
-        ) : ActiveOutput
-
-        @Serializable @SerialName("request_tool_call")
-        public data class ToolCall(
-            override val nonce: Long,
-            public val presentation: OutputPresentation.Tool,
-            override val parts: List<OutputPart>,
-        ) : ActiveOutput
-
-        @Serializable @SerialName("request_unknown")
-        public data class Unknown(
-            override val nonce: Long,
-            public val presentation: OutputPresentation.Unknown,
-            override val parts: List<OutputPart>,
-        ) : ActiveOutput
-    }
+    @Serializable @SerialName("compacted")
+    public data object Compacted : AgentStateSnapshot
 }
 
 public const val ActiveTextMaxChunkBytes: Int = 16 * 1024

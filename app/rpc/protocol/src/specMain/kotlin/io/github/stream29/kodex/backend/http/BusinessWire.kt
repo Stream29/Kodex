@@ -11,10 +11,14 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 public const val BusinessHttpPrefix: String = "/api"
+/** Request header carrying BackendBusinessProtocol. */
+public const val BusinessProtocolHeader: String = "X-Kodex-Protocol"
 public const val BusinessJsonContentType: String = "application/json"
 public const val BusinessSseContentType: String = "text/event-stream; charset=utf-8"
 public const val BusinessCacheControl: String = "no-store"
 public const val BusinessMaxUrlBytes: Int = 8 * 1024
+/** A turn-control admission receipt, not an execution result. */
+public const val BusinessControlAcceptedStatus: Int = 202
 /** One timestamp and UUIDv4 per explicit NeverReplay command, not a request correlation ID. */
 public const val BusinessCommandNonceHeader: String = "X-Kodex-Command-Nonce"
 
@@ -77,19 +81,20 @@ public enum class BusinessErrorCode(public val status: Int) {
     AGENT_NOT_FOUND(404), SESSION_NOT_FOUND(404), SHELL_NOT_REGISTERED(404), SCHEDULE_NOT_FOUND(404),
     MCP_SERVER_NOT_FOUND(404), MCP_TOOL_NOT_FOUND(404), ASK_NOT_FOUND(404), CREDENTIAL_NOT_FOUND(404),
     SUBSCRIPTION_STREAM_NOT_FOUND(404),
-    AGENT_NOT_ACTIVE(409), AGENT_COMPLETED(409), SESSION_HAS_RUNNING_SUBAGENTS(409),
+    AGENT_COMPLETED(409), SESSION_HAS_RUNNING_SUBAGENTS(409),
     CACHE_NONCE_MISMATCH(409), TURN_BUSY(409), OAUTH_BUSY(409), MCP_SERVER_DISABLED(409), CREDENTIAL_LABEL_CONFLICT(409),
     ASK_ALREADY_ANSWERED(409), SHELL_STDIN_CLOSED(409), OUTPUT_NOT_CURRENT(409),
     COMMAND_ATTEMPT_UNCONFIRMED(409),
     ACP_CLIENT_CONFIG_CONFLICT(409),
-    OAUTH_RESULT_UNAVAILABLE(410), OUTPUT_NOT_RETAINED(410),
+    CONTROL_PAYLOAD_CONFLICT(409), REVERT_CLOCK_MISMATCH(409), STREAM_NOT_CURRENT(409),
+    OAUTH_RESULT_UNAVAILABLE(410), OUTPUT_NOT_RETAINED(410), STREAM_NOT_RETAINED(410),
     REQUEST_TOO_LARGE(413), UNSUPPORTED_MEDIA_TYPE(415),
     OFFSET_OUT_OF_RANGE(416), OFFSET_NOT_UTF8_BOUNDARY(416),
     INVALID_SETTINGS(422), INVALID_HISTORY_BOUNDARY(422), INVALID_ENVIRONMENT_OR_DIRECTORY(422),
     INVALID_SCHEDULE(422), INVALID_ACCESS_TARGET(422), ASK_DISABLED(422), INVALID_OAUTH_TARGET(422),
     FORK_NOT_ALLOWED(422), UNSUPPORTED_IMAGE_INPUT(422),
     BUSY(429),
-    INTERNAL(500), SUBAGENT_NOTICE_FAILED(500), AGENT_RUN_FAILURE_REPORTED(500),
+    INTERNAL(500), SUBAGENT_NOTICE_FAILED(500), AGENT_RUN_FAILURE_REPORTED(500), PENDING_CLEAR_PARTIALLY_COMMITTED(500),
     PROVIDER_FAILED(502),
     UNAVAILABLE(503), PROVIDER_UNAVAILABLE(503), RESPONSE_LIMIT(503),
     DEADLINE_EXCEEDED(504),
