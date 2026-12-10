@@ -1,18 +1,12 @@
 plugins {
     id("kodex.jvm")
-    alias(libs.plugins.kotlin.serialization)
     id("kodex.jvm-tests")
 }
 
 dependencies {
     api(project(":agent-turn-contract"))
     api(project(":utils-redis"))
-    implementation(libs.kotlin.logging)
-    testImplementation(project(":agent-eventbus"))
-    testImplementation(project(":agent-session-test"))
-    testImplementation(project(":agent-turn-core"))
     testImplementation(project(":agent-turn-test"))
-    testImplementation(libs.kotlinx.coroutines.test)
     testRuntimeOnly(libs.slf4j.simple)
 }
 

@@ -1,20 +1,22 @@
 package io.github.stream29.kodex.agentturn.redis
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
-import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnControlEnvelope
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
-import io.github.stream29.kodex.agentturn.contract.TurnHasPendingControlsException
-import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
-import io.github.stream29.kodex.agentturn.contract.TurnLease
-import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
-import io.github.stream29.kodex.agentturn.contract.TurnReleaseResult
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.security.MessageDigest
+import java.util.HexFormat
 
 internal class RedisTurnKeys(
     rawKeyPrefix: String,
-    public val wakeupStreamKey: String = "${rawKeyPrefix.trimEnd(':')}:wakeups",
+    val wakeupStreamKey: String = "${rawKeyPrefix.trimEnd(':')}:wakeups",
 ) {
     val prefix: String = rawKeyPrefix.trimEnd(':')
 
@@ -22,69 +24,48 @@ internal class RedisTurnKeys(
 
     fun turnKey(agentId: AgentId): String = "${agentPrefix(agentId)}:turn"
     fun controlsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:controls"
+    fun controlsVersionKey(agentId: AgentId): String = "${agentPrefix(agentId)}:controls_ver"
+    fun admissionKey(agentId: AgentId, commandId: String): String = "${agentPrefix(agentId)}:admission:$commandId"
     fun wakeupQueuedKey(agentId: AgentId): String = "${agentPrefix(agentId)}:wakeup_queued"
-    fun stoppedInputsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:stopped_inputs"
-    fun scheduleReceiptsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:schedule_receipts"
-    fun controlsPubSubChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:controls_events"
-    fun turnPubSubChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:turn_events"
-    fun activeLeasesPubSubChannel(): String = "$prefix:active_leases_events"
-    fun watchdogZSetKey(): String = "$prefix:watchdog:active_turns"
-    fun watchdogClaimsKey(): String = "$prefix:watchdog:claims"
-    fun watchdogMember(agentId: AgentId): String = agentId.value.toString()
+    fun controlsChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:controls"
+    fun turnChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:turn"
+    fun headChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:head"
+    fun headKey(agentId: AgentId): String = "${agentPrefix(agentId)}:head"
+    fun errorChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:error"
+    val watchdogKey: String = "$prefix:watchdog:active_turns"
+    val watchdogStatesKey: String = "$prefix:watchdog:turn_states"
+    val watchdogClaimsKey: String = "$prefix:watchdog:claims"
 }
 
-internal fun encodeTurnLeaseState(state: TurnLeaseState?): String =
-    if (state == null) "" else TurnControlJson.encodeToString(TurnLeaseState.serializer(), state)
+// Lua reads these top-level clocks without rounding Int64s through cjson's double representation.
+private fun JsonObject.mapClock(field: String, convert: (String) -> JsonPrimitive): JsonObject =
+    get(field)?.let { JsonObject(this + (field to convert(it.jsonPrimitive.content))) } ?: this
 
-internal fun decodeTurnLeaseState(raw: String?): TurnLeaseState? {
-    if (raw.isNullOrBlank()) return null
-    return runCatching {
-        TurnControlJson.decodeFromString(TurnLeaseState.serializer(), raw)
-    }.getOrNull()?.takeIf { it.turnId.isNotBlank() }
-}
+internal fun encodeTurn(state: TurnState.Active): String =
+    TurnControlJson.encodeToJsonElement(TurnState.serializer(), state).jsonObject.mapClock("turnClock", ::JsonPrimitive)
+        .toString()
 
-/**
- * Decodes a Redis `:turn` hash into [TurnLeaseState], tolerating legacy 9-branch hashes
- * (`state_kind` without `cancelling`) without crashing or dropping queued controls.
- */
-internal fun decodeTurnHash(
-    turnId: String?,
-    cancellingRaw: String?,
-    legacyStateKind: String?,
-): TurnLeaseState? {
-    val id = turnId?.takeIf { it.isNotBlank() } ?: return null
-    val cancelling = when {
-        cancellingRaw == "1" || cancellingRaw.equals("true", ignoreCase = true) -> true
-        cancellingRaw == "0" || cancellingRaw.equals("false", ignoreCase = true) -> false
-        legacyStateKind != null && legacyStateKind.endsWith(".Cancelling") -> true
-        else -> false
-    }
-    return TurnLeaseState(turnId = id, cancelling = cancelling)
-}
+internal fun decodeTurn(raw: String): TurnState.Active =
+    TurnControlJson.decodeFromJsonElement(
+        TurnState.serializer(),
+        TurnControlJson.parseToJsonElement(raw).jsonObject.mapClock("turnClock") { JsonPrimitive(it.toLong()) },
+    ) as TurnState.Active
 
 internal fun encodeControl(control: TurnControl): String =
-    TurnControlJson.encodeToString(TurnControl.serializer(), control)
+    TurnControlJson.encodeToJsonElement(TurnControl.serializer(), control).jsonObject
+        .mapClock("targetEpoch", ::JsonPrimitive).toString()
 
-internal fun decodeEnvelopeOrNull(raw: String): TurnControlEnvelope? =
-    runCatching {
-        TurnControlEnvelope(raw = raw, control = TurnControlJson.decodeFromString(TurnControl.serializer(), raw))
-    }.getOrNull()
+internal fun decodeControl(raw: String): TurnControl =
+    TurnControlJson.decodeFromJsonElement(
+        TurnControl.serializer(),
+        TurnControlJson.parseToJsonElement(raw).jsonObject.mapClock("targetEpoch") { JsonPrimitive(it.toLong()) },
+    )
 
-internal fun decodeStartTurnResult(result: String?, agentId: AgentId, turnId: String, deadlineMs: Long): TurnLease =
-    when (result) {
-        "OK" -> TurnLease(turnId = turnId, deadlineEpochMs = deadlineMs)
-        "ALREADY_ACTIVE" -> throw TurnAlreadyActiveException("Active turn already exists for agent ${agentId.value}")
-        else -> throw IllegalStateException("Unexpected startTurn result: $result")
-    }
+internal fun controlFingerprint(control: TurnControl): String {
+    require(control.commandId.isNotBlank()) { "TurnControl.commandId must not be blank." }
+    require(control !is TurnControl.Steer || control.events.isNotEmpty()) { "Steer must contain events." }
+    return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(control.canonicalIdentity().encodeToByteArray()))
+}
 
-internal fun decodeFinishTurnResult(result: String?, agentId: AgentId, turnId: String): TurnReleaseResult =
-    when (result) {
-        "OK" -> TurnReleaseResult.Released
-        "WOKEN" -> TurnReleaseResult.ReleasedAndWoken
-        "PENDING_WORK" -> TurnReleaseResult.PendingWork
-        "CANCELLING" -> throw TurnCancellingException("Turn $turnId is cancelling for agent ${agentId.value}")
-        "HAS_CONTROLS" -> throw TurnHasPendingControlsException(
-            "Pending control commands remain for agent ${agentId.value}",
-        )
-        else -> throw TurnInvalidException("Turn $turnId is not active for agent ${agentId.value}")
-    }
+internal fun decodeHead(raw: String): TimelineHead =
+    TimelineHead(RevertClock(raw.substringBefore(':').toLong()), raw.substringAfter(':').toInt())

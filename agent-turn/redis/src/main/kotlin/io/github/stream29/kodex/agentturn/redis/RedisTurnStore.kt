@@ -1,5 +1,3 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class)
-
 package io.github.stream29.kodex.agentturn.redis
 
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -8,18 +6,14 @@ import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.redactRedisUri
-import kotlin.time.Clock
+
+private const val DEFAULT_DEDUP_TTL_MS: Long = 86_400_000L
 
 /**
- * Redis-backed [TurnStore] with startup legacy-key reconciliation.
+ * Redis-backed [TurnStore]. The lease and FIFO format requires a drained old namespace at cutover.
  */
 public interface RedisTurnStoreHandle : TurnStore {
-    /**
-     * One-time startup reconciliation:
-     * - Removes legacy `kodex:stream:*` keys from retired `:utils-stream-redis`.
-     * - Cleans incompatible/corrupt legacy `:turn` hashes without dropping valid queued `Steer`/`Resume` controls.
-     * - Re-arms Watchdog ZSET entries for idle queues that have valid pending controls.
-     */
+    /** Removes retired `kodex:stream:*` keys; does not rearm parked queues or migrate old leases. */
     public suspend fun reconcileLegacyStateOnStartup()
 }
 
@@ -37,12 +31,14 @@ public data class RedisTurnStoreConfig(
     public val leaseTtlMs: Long = 5_000L,
     public val claimTtlMs: Long = 10_000L,
     public val tls: RedisTlsConfig = RedisTlsConfig(),
+    public val dedupTtlMs: Long = DEFAULT_DEDUP_TTL_MS,
 ) {
     init {
         require(uri.isNotBlank()) { "Redis URI must not be blank." }
         require(keyPrefix.trimEnd(':').isNotBlank()) { "Redis keyPrefix must not be blank." }
         require(leaseTtlMs > 0L) { "leaseTtlMs must be positive, got $leaseTtlMs." }
         require(claimTtlMs > 0L) { "claimTtlMs must be positive, got $claimTtlMs." }
+        require(dedupTtlMs > 0L) { "dedupTtlMs must be positive, got $dedupTtlMs." }
     }
 
     public fun toConnectionConfig(): RedisConnectionConfig = RedisConnectionConfig(
@@ -57,7 +53,7 @@ public data class RedisTurnStoreConfig(
             "wakeupStreamKey=$wakeupStreamKey, " +
             "username=${if (username != null) "***" else "null"}, " +
             "password=${if (password != null) "***" else "null"}, " +
-            "leaseTtlMs=$leaseTtlMs, claimTtlMs=$claimTtlMs, tls=$tls)"
+            "leaseTtlMs=$leaseTtlMs, claimTtlMs=$claimTtlMs, dedupTtlMs=$dedupTtlMs, tls=$tls)"
 }
 
 /**
@@ -66,13 +62,14 @@ public data class RedisTurnStoreConfig(
  */
 public fun RedisTurnStore(
     config: RedisTurnStoreConfig,
-    nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    nowMs: (() -> Long)? = null,
 ): RedisTurnStoreHandle = RedisTurnStoreImpl(
     sharedClient = SharedRedisClient.open(config.toConnectionConfig()),
     ownsClient = true,
     keys = RedisTurnKeys(config.keyPrefix, config.wakeupStreamKey),
     leaseTtlMs = config.leaseTtlMs,
     claimTtlMs = config.claimTtlMs,
+    dedupTtlMs = config.dedupTtlMs,
     nowMs = nowMs,
 )
 
@@ -87,17 +84,20 @@ public fun RedisTurnStore(
     wakeupStreamKey: String = RedisTurnWakeups.DEFAULT_STREAM_KEY,
     leaseTtlMs: Long = 5_000L,
     claimTtlMs: Long = 10_000L,
-    nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    nowMs: (() -> Long)? = null,
+    dedupTtlMs: Long = DEFAULT_DEDUP_TTL_MS,
 ): RedisTurnStoreHandle {
     require(keyPrefix.trimEnd(':').isNotBlank()) { "Redis keyPrefix must not be blank." }
     require(leaseTtlMs > 0L) { "leaseTtlMs must be positive, got $leaseTtlMs." }
     require(claimTtlMs > 0L) { "claimTtlMs must be positive, got $claimTtlMs." }
+    require(dedupTtlMs > 0L) { "dedupTtlMs must be positive, got $dedupTtlMs." }
     return RedisTurnStoreImpl(
         sharedClient = client,
         ownsClient = false,
         keys = RedisTurnKeys(keyPrefix, wakeupStreamKey),
         leaseTtlMs = leaseTtlMs,
         claimTtlMs = claimTtlMs,
+        dedupTtlMs = dedupTtlMs,
         nowMs = nowMs,
     )
 }
