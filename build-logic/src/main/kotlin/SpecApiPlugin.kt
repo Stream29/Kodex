@@ -24,6 +24,7 @@ import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.TaskAction
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
 
 @CacheableTransform
 abstract class SpecApiRuleTransform : TransformAction<TransformParameters.None> {
@@ -57,8 +58,11 @@ class SpecApiPlugin : Plugin<Project> {
                 attributes.attribute(ARTIFACT_TYPE_ATTRIBUTE, "spec-api-rule")
             }.files
             val settingsDir = layout.settingsDirectory
+            val multiplatform = extensions.findByType(KotlinMultiplatformExtension::class.java)
+            val jvm = if (multiplatform == null) extensions.getByType(KotlinJvmProjectExtension::class.java) else null
             extensions.configure(DetektExtension::class.java) {
                 config.setFrom(settingsDir.file("lint/detekt.yml"))
+                if (jvm != null) config.from(settingsDir.file("lint/detekt-jvm.yml"))
                 disableDefaultRuleSets.set(true)
                 allRules.set(false)
                 failOnSeverity.set(FailOnSeverity.Warning)
@@ -95,9 +99,9 @@ class SpecApiPlugin : Plugin<Project> {
                 dependsOn(report)
                 output.set(layout.buildDirectory.file("reports/spec-api/module.sarif"))
             }
-            val kotlin = extensions.getByType(KotlinMultiplatformExtension::class.java)
             sources.from(providers.provider {
-                val main = kotlin.targets.flatMap { target ->
+                val targets = multiplatform?.targets ?: listOf(checkNotNull(jvm).target)
+                val main = targets.flatMap { target ->
                     target.compilations.findByName("main")?.allKotlinSourceSets.orEmpty()
                 }.distinct().filter { it.name != "specMain" }
                 main.map { it.allKotlinSources }

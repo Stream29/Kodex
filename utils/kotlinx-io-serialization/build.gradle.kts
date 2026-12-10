@@ -3,6 +3,7 @@ plugins {
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-shared")
     id("kodex.kmp-jvm")
+    id("kodex.kmp-tests")
 }
 
 kotlin {
@@ -10,6 +11,9 @@ kotlin {
         named("specMain").dependencies {
             api(libs.kotlinx.io.core)
             api(libs.kotlinx.serialization.core)
+        }
+        commonTest.dependencies {
+            implementation(libs.kotlinx.serialization.json)
         }
     }
 }

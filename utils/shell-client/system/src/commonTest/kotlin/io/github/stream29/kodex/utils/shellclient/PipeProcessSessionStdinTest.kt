@@ -26,6 +26,26 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 val pipeProcessSessionStdinTest by testSuite {
+    test("cancelling the session settles a write after it enters the raw sink") {
+        withPipeFixture {
+            val sent = send("blocked")
+            dispatcher.runQueued()
+            assertTrue(raw.stdin.blocked.isCompleted)
+            assertFalse(sent.isCompleted)
+
+            sessionJob.cancel()
+            dispatcher.runQueued()
+            assertTrue(raw.stdin.cancelled)
+            assertIs<CancellationException>(sent.completedValue().exceptionOrNull())
+            assertEquals(1, raw.closeCalls)
+            assertFalse(sessionJob.isCompleted, "Session completed before raw cleanup")
+
+            raw.allowClose.complete(Unit)
+            dispatcher.runQueued()
+            assertTrue(sessionJob.isCompleted)
+        }
+    }
+
     test("root exit and both EOFs cancel a blocked write before joining native cleanup") {
         withPipeFixture {
             val acknowledged = send("first")

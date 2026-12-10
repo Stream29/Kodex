@@ -1,6 +1,32 @@
 processors:
-  active: false
+  active: true
+  exclude:
+    - KtFileCountProcessor
+    - PackageCountProcessor
+    - ClassCountProcessor
+    - FunctionCountProcessor
+    - PropertyCountProcessor
+    - ProjectCyclomaticComplexityProcessor
+    - ProjectCognitiveComplexityProcessor
+    - ProjectLLOCProcessor
+    - ProjectCLOCProcessor
+    - ProjectLOCProcessor
+    - ProjectSLOCProcessor
 
 spec-api:
   PublicApiOutsideSpec:
     active: true
+  CrossModuleImplImport:
+    active: true
+    compositionRootImports:
+      # Client agent's stdio host owns construction of its MCP service.
+      - 'app/client-agent/src/commonMain/kotlin/io/github/stream29/kodex/clientagent/ClientAgentStdioMcpHost.kt|io.github.stream29.kodex.mcp.impl.McpServiceImpl'
+      # Backend composition builds the state observer and execution wiring.
+      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation'
+      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver'
+      - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.observeTurnWork'
+      # Production and test session repositories assemble their own runtime.
+      - 'agent-session/postgres/src/main/kotlin/io/github/stream29/kodex/agentsession/postgres/PostgresKodexSessionRepositoryImpl.kt|io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime'
+      - 'agent-session/postgres/src/main/kotlin/io/github/stream29/kodex/agentsession/postgres/PostgresKodexSessionRepositoryImpl.kt|io.github.stream29.kodex.agentstate.impl.KodexAgentState'
+      - 'agent-session/test/src/main/kotlin/io/github/stream29/kodex/agentsession/inmemory/InMemoryKodexSessionRepository.kt|io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime'
+      - 'agent-session/test/src/main/kotlin/io/github/stream29/kodex/agentsession/inmemory/InMemoryKodexSessionRepository.kt|io.github.stream29.kodex.agentstate.impl.KodexAgentState'

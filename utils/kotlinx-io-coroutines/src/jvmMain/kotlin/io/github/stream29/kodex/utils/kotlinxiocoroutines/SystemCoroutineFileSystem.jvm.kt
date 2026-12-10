@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.utils.kotlinxiocoroutines
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -70,7 +73,10 @@ private class JvmCoroutineFileSystem(
         path: Path,
         block: suspend (CoroutineRawSource) -> R,
     ): R = withContext(IoDispatcher) {
-        JvmCoroutineRawSource(delegate.source(path)).use(block)
+        JvmCoroutineRawSource(delegate.source(path)).use {
+            currentCoroutineContext().ensureActive()
+            block(it)
+        }
     }
 
     override suspend fun <R> useSink(
@@ -89,7 +95,10 @@ private class JvmCoroutineFileSystem(
         } else {
             delegate.sink(path, append)
         }
-        JvmCoroutineRawSink(rawSink).use(block)
+        JvmCoroutineRawSink(rawSink).use {
+            currentCoroutineContext().ensureActive()
+            block(it)
+        }
     }
 
     override suspend fun protectPrivateFile(path: Path): Unit =

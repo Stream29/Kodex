@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.utils.kotlinxiocoroutines
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.io.Buffer
 import kotlinx.io.RawSink
@@ -42,7 +44,10 @@ internal class BlockingCoroutineFileSystem(
         path: Path,
         block: suspend (CoroutineRawSource) -> R,
     ): R = withContext(IoDispatcher) {
-        BlockingCoroutineRawSource(delegate.source(path)).use(block)
+        BlockingCoroutineRawSource(delegate.source(path)).use {
+            currentCoroutineContext().ensureActive()
+            block(it)
+        }
     }
 
     override suspend fun <R> useSink(
@@ -56,7 +61,10 @@ internal class BlockingCoroutineFileSystem(
         } else {
             BlockingCoroutineRawSink(delegate.sink(path, append))
         }
-        sink.use(block)
+        sink.use {
+            currentCoroutineContext().ensureActive()
+            block(it)
+        }
     }
 
     override suspend fun protectPrivateFile(path: Path): Unit =

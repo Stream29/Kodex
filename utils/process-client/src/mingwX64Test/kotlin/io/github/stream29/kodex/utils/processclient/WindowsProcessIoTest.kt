@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.Buffer
@@ -26,6 +27,41 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 val windowsProcessIoTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    for ((name, dispatcher) in listOf("process start" to WindowsProcessStart, "wait drain" to WindowsWaitDrain)) {
+        test("$name does not block unrelated process start and close while four workers are busy") {
+            val owner = Job()
+            val client = CoroutineScope(currentCoroutineContext() + owner).ProcessClient()
+            try {
+                coroutineScope {
+                    val release = CompletableDeferred<Unit>()
+                    val entered = List(4) { CompletableDeferred<Unit>() }
+                    entered.forEach { signal ->
+                        launch(dispatcher) {
+                            runBlocking {
+                                signal.complete(Unit)
+                                release.await()
+                            }
+                        }
+                    }
+                    try {
+                        withTimeout(10.seconds) {
+                            entered.awaitAll()
+                            val child = client.start(windowsCmd("exit /b 23"))
+                            assertEquals(23, child.exitCode.await())
+                            // Owner join is bounded even if closeAndJoin is non-cancellable.
+                            owner.cancelAndJoin()
+                        }
+                    } finally {
+                        release.complete(Unit)
+                    }
+                }
+            } finally {
+                client.close()
+                withContext(NonCancellable) { owner.cancelAndJoin() }
+            }
+        }
+    }
+
     test("cmd keeps stderr separate and reports exit before either pipe has been read") {
         val client = CoroutineScope(currentCoroutineContext()).ProcessClient()
         try {
@@ -49,7 +85,7 @@ val windowsProcessIoTest by testSuite(compartment = { TestCompartment.RealTime }
         try {
             withTimeout(20.seconds) {
                 coroutineScope {
-                    (1..4).map { index ->
+                    (1..6).map { index ->
                         async {
                             val out = "stdout-$index-abcdefghijklmnopqrstuvwxyz"
                             val err = "stderr-$index-abcdefghijklmnopqrstuvwxyz"

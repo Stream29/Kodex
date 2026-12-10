@@ -4,14 +4,19 @@ package io.github.stream29.kodex.utils.shellclient
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import platform.windows.CloseHandle
@@ -28,6 +33,40 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 val windowsConPtyTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    for ((name, dispatcher) in listOf("start" to WindowsPtyStart, "close" to WindowsPtyClose)) {
+        test("ConPTY $name remains available beyond four blocked operations") {
+            val owner = Job()
+            val client = CoroutineScope(currentCoroutineContext() + owner).ShellClient()
+            try {
+                coroutineScope {
+                    val release = CompletableDeferred<Unit>()
+                    val entered = List(4) { CompletableDeferred<Unit>() }
+                    entered.forEach { signal ->
+                        launch(dispatcher) {
+                            runBlocking {
+                                signal.complete(Unit)
+                                release.await()
+                            }
+                        }
+                    }
+                    try {
+                        withTimeout(15.seconds) {
+                            entered.awaitAll()
+                            val session = client.start(windowsTerminal("exit 37"))
+                            assertEquals(37, session.exitCode.await())
+                            session.scope.coroutineContext[Job]!!.join()
+                        }
+                    } finally {
+                        release.complete(Unit)
+                    }
+                }
+            } finally {
+                client.close()
+                withContext(NonCancellable) { owner.cancelAndJoin() }
+            }
+        }
+    }
+
     test("ConPTY exit is published after final output and EOF") {
         val owner = Job()
         val client = CoroutineScope(currentCoroutineContext() + owner).ShellClient()

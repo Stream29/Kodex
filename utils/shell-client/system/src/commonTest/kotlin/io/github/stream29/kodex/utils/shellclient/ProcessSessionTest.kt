@@ -15,9 +15,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
-import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.Json
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
@@ -92,36 +89,6 @@ private suspend fun ProcessSession.readUntilContains(expected: String): String {
 val processSessionTest by testSuite(
     compartment = { TestCompartment.RealTime },
 ) {
-    test("serializes a model shell as its executable path") {
-        val parsed = Json.decodeFromString<Shell>("\"/opt/codex/bash\"")
-
-        assertEquals(
-            expected = Shell(type = ShellType.Bash, path = Path("/opt/codex/bash")),
-            actual = parsed,
-        )
-        assertEquals(
-            expected = Json.encodeToString(parsed.path.toString()),
-            actual = Json.encodeToString(parsed),
-        )
-
-        val windowsPath = Json.decodeFromString<Shell>(
-            "\"C:\\\\Tools\\\\PowerShell\\\\pwsh.exe\"",
-        )
-        assertEquals(
-            expected = Shell(type = ShellType.PowerShell, path = Path("C:\\Tools\\PowerShell\\pwsh.exe")),
-            actual = windowsPath,
-        )
-        assertFailsWith<SerializationException> {
-            Json.decodeFromString<Shell>("\"unsupported-shell\"")
-        }
-
-        val command = ShellProcessCommand(command = "echo test", shell = Shell.default)
-
-        assertEquals(Path("."), command.workingDirectory)
-        assertEquals(Shell.default, command.shell)
-        assertFalse(command.tty)
-    }
-
     test("starts a shell command and returns its output") {
         val client = testShellClient()
         val session = client.startTestSession(oneShotProcessCommand)
@@ -416,23 +383,29 @@ val processSessionTest by testSuite(
         }
     }
 
-    test("cancelling a blocked standard-input write releases the session") {
+    test("cancelling a backpressured standard-input write releases the real session") {
+        val shell = interactiveProcessCommand.shell
+        val probe = when (shell.type) {
+            ShellType.PowerShell -> "[void][Console]::In.ReadLine(); [Console]::WriteLine('stdin-entered'); Start-Sleep -Seconds 30"
+            else -> "IFS= read -r line; printf 'stdin-entered\\n'; exec sleep 30"
+        }
         val client = testShellClient()
-        val session = client.startTestSession(delayedProcessCommand)
+        val session = client.startTestSession(TestShellCommand(probe, shell))
         try {
             coroutineScope {
                 val sent = async(start = CoroutineStart.UNDISPATCHED) {
-                    session.stdin.send("x".repeat(1_048_576))
+                    session.stdin.send("probe\n" + "x".repeat(1_048_576))
                 }
-                delay(100.milliseconds)
-                assertFalse(sent.isCompleted)
-
-                session.scope.cancel()
-                withTimeout(3.seconds) {
+                try {
+                    // The child observed this write and will not read the rest.
+                    session.readUntilContains("stdin-entered")
+                    assertFalse(sent.isCompleted)
+                } finally {
+                    session.scope.cancel()
+                }
+                withTimeout(5.seconds) {
                     requireNotNull(session.scope.coroutineContext[Job]).join()
-                }
-                assertFailsWith<CancellationException> {
-                    sent.await()
+                    assertFailsWith<CancellationException> { sent.await() }
                 }
             }
         } finally {

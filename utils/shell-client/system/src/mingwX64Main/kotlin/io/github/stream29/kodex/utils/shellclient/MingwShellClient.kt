@@ -83,8 +83,8 @@ internal actual class PlatformShellClient actual constructor(
     }
 }
 
-private val WindowsPtyStart = Dispatchers.IO.limitedParallelism(4, "Kodex.WindowsPtyStart")
-private val WindowsPtyClose = Dispatchers.IO.limitedParallelism(4, "Kodex.WindowsPtyClose")
+internal val WindowsPtyStart = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Start")
+internal val WindowsPtyClose = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Close")
 
 private suspend fun ShellProcessCommand.startWindowsPtyProcess(owner: CoroutineScope): ProcessSession {
     val native = memScoped {
@@ -441,4 +441,3 @@ private fun String.windowsEnvironmentName(): String {
     val separator = indexOf('=', startIndex = if (startsWith('=')) 1 else 0)
     return if (separator == -1) this else substring(0, separator)
 }
-

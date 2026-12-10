@@ -109,7 +109,7 @@ private object WindowsPipePort {
 }
 
 private val WindowsIoDelivery = CoroutineScope(Dispatchers.Default + SupervisorJob())
-private val WindowsWaitDrain = Dispatchers.IO.limitedParallelism(4, "Kodex.WindowsWaitDrain")
+internal val WindowsWaitDrain = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ProcessIO")
 private const val WindowsPipeChunk = 8_192
 
 private data class PipeCompletion(val count: Int, val error: UInt)

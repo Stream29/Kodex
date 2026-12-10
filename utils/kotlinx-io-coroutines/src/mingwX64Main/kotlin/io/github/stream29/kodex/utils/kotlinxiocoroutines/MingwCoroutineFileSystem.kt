@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.utils.kotlinxiocoroutines
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
 import kotlinx.cinterop.CPointed
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.UIntVar
@@ -161,7 +164,10 @@ private object MingwCoroutineFileSystem : CoroutineFileSystem {
                 flagsAndAttributes = FILE_ATTRIBUTE_NORMAL.toUInt(),
                 operation = "Open source",
             ),
-        ).use(block)
+        ).use {
+            currentCoroutineContext().ensureActive()
+            block(it)
+        }
     }
 
     override suspend fun <R> useSink(
@@ -182,7 +188,10 @@ private object MingwCoroutineFileSystem : CoroutineFileSystem {
                 flagsAndAttributes = FILE_ATTRIBUTE_NORMAL.toUInt(),
                 operation = "Open sink",
             ),
-        ).use(block)
+        ).use {
+            currentCoroutineContext().ensureActive()
+            block(it)
+        }
     }
 }
 

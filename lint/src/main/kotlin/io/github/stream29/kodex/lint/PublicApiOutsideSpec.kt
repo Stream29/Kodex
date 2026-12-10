@@ -22,7 +22,7 @@ import org.jetbrains.kotlin.psi.KtTypeAlias
 class SpecApiRuleSetProvider : RuleSetProvider {
     override val ruleSetId = RuleSetId("spec-api")
 
-    override fun instance() = RuleSet(ruleSetId, listOf(::PublicApiOutsideSpec))
+    override fun instance() = RuleSet(ruleSetId, listOf(::PublicApiOutsideSpec, ::CrossModuleImplImport))
 }
 
 /**

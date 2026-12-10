@@ -58,7 +58,7 @@ internal actual class PlatformProcessClient actual constructor(
     }
 }
 
-private val WindowsProcessStart = Dispatchers.IO.limitedParallelism(4, "Kodex.WindowsProcessStart")
+internal val WindowsProcessStart = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ProcessClientIO")
 
 private suspend fun ProcessCommand.startWindowsProcess(owner: CoroutineScope): ProcessSession {
     val pipes = mutableListOf<ProcessPipe>()
