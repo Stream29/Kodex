@@ -20,8 +20,10 @@ import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
@@ -135,9 +137,12 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
 
             val initialSettings = KodexAgentSettings(
                 cwd = AgentCwd("env-e2e", "/repo"),
-                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg"), externalSessionId = "ext-e2e"),
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg")),
             )
             val storage = InMemoryKodexAgentStorage(initialSettings, agentId = agentId)
+            storage.commit(listOf(StableContinuation(
+                ContinuationCursor.Acp("agy-cfg", initialSettings.cwd, "ext-e2e"), storage.cacheNonce(),
+            )))
             val turnStore = InMemoryTurnStore()
             val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
             val modelCatalog = ownedOpenAiModelCatalog(client = client)

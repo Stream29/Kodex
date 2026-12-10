@@ -16,7 +16,6 @@ import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.StreamingTurnScope
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
-import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.commitControlEffect
@@ -31,14 +30,19 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalEx
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.StorageOwnerMismatchException
 import io.github.stream29.kodex.agentstate.contract.installControlOwner
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -127,39 +131,32 @@ val acpWatchdogRecoveryRuntimeTest by testSuite {
     }
 
     for (ask in listOf(false, true)) {
-        test("idle reconfiguration rejects a parked ${if (ask) "ask" else "await"} without changing settings") {
+        test("idle reconfiguration ${if (ask) "inherits an unanswered ask" else "clears a parked await"} without sampling") {
             runTest {
                 withAcpRecoveryRuntime(recoverInterruptedTurns = true, settings = testResponsesSettings()) {
                     state.modify { it.commit(userInput("Already durable")) }
-                    if (ask) {
-                        state.createAskUser(
+                    val unanswered = if (ask) {
+                        listOf(state.createAskUser(
                             RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Choice", "Which one?"))),
                             AskUserDeliveryMode.SteerTurn,
-                        )
+                        ))
                     } else {
                         state.modify { it.commit(UnstableSnapshot(listOf(PendingAwait(
                             "parked", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), name = "Wait"),
                         )))) }
+                        emptyList()
                     }
                     val before = storage.currentFrontier()
-                    runtime.configureControlExecutor { command ->
-                        check(ask) { "ToolPending must not reach the executor" }
-                        val current = storage.getSettingsAt(storage.latestIndex())
-                        val target = (current.runner as AgentRunnerSettings.Responses).providerConfig.copy(model = OpenAiModelId("new-model"))
-                        val rejected = assertIs<SwitchLlmResult.Rejected>(
-                            runtime.switchLlm(SwitchLlmRequest(current.cwd, target, command.expectedEpoch)),
-                        )
-                        assertEquals(SwitchLlmRejection.UnansweredAsk, rejected.reason)
-                        ControlResult.Rejected(ControlRejection.PreconditionFailed, rejected.reason.name)
-                    }
+                    installModelExecutor()
                     turnStore.submitControl(agentId, TurnControl.ReconfigureExecution(
                         "parked-change", before.epoch, ExecutionConfigurationIntent.Patch.Model(OpenAiModelId("new-model")),
                     ))
                     runtime.drainControls()
-                    val rejection = assertIs<ControlResult.Rejected>(storage.getControlResult("parked-change"))
-                    assertEquals(ControlRejection.PreconditionFailed, rejection.reason)
-                    assertTrue(rejection.detail.orEmpty().contains(if (ask) "UnansweredAsk" else "tool"))
-                    assertEquals(before, storage.currentFrontier())
+                    val applied = assertIs<ControlResult.Applied>(storage.getControlResult("parked-change"))
+                    assertEquals(before.epoch, storage.currentFrontier().epoch)
+                    assertEquals(before.latestIndex + (if (ask) 1 else 2), applied.commitIndex)
+                    assertTrue(storage.getUnstableAtOrNull(applied.commitIndex).orEmpty().isEmpty())
+                    assertEquals(unanswered, storage.getAskUsersAt(applied.commitIndex))
                 }
             }
         }
@@ -482,6 +479,15 @@ val acpWatchdogRecoveryRuntimeTest by testSuite {
                     awaitCancellation()
                 },
             ) {
+                if (runner is AgentRunnerSettings.Acp) {
+                    val frontier = storage.currentFrontier()
+                    state.modify {
+                        it.commit(StableContinuation(
+                            ContinuationCursor.Acp(runner.providerConfig.clientConfigId, defaultAcpSettings.cwd, "ext-1"),
+                            frontier.epoch,
+                        ))
+                    }
+                }
                 state.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("Cancel me")))))
                 val turnJob = launch {
                     try {
@@ -501,11 +507,18 @@ val acpWatchdogRecoveryRuntimeTest by testSuite {
                 assertNull(turnStore.getTurnState(agentId))
                 val expired = turnStore.claimExpiredWatchdog(limit = 8)
                 assertTrue(expired.isEmpty(), "Explicit Stop must retire the agent from Watchdog")
-                val aborted = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All)
-                    .map { it.commit }
-                    .filterIsInstance<StableTurnAborted>()
-                    .single()
-                assertEquals(TurnAbortReason.Cancelled, aborted.reason)
+                val terminal = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.TurnTerminalTypes).single()
+                assertEquals(TurnAbortReason.Cancelled, assertIs<StableTurnAborted>(terminal.commit).reason)
+                val frontier = storage.currentFrontier()
+                val continuation = storage.latestActiveContinuation(frontier.epoch, terminal.index)
+                if (runner is AgentRunnerSettings.Acp) {
+                    assertEquals(ContinuationCursor.Acp(runner.providerConfig.clientConfigId, defaultAcpSettings.cwd, "ext-1"), continuation?.cursor)
+                    assertEquals(continuation, assertIs<StableContinuation>(
+                        storage.getCommitsIn(terminal.index..terminal.index, AgentCommitType.ContinuationTypes).single().commit,
+                    ))
+                } else {
+                    assertNull(continuation)
+                }
                 assertEquals(listOf(preserved), turnStore.listControls(agentId).map { it.control })
                 assertNull(storage.getControlResult(preserved.commandId))
             }
@@ -561,7 +574,7 @@ private class AcpRecoveryFixture(
 
 private val defaultAcpSettings = KodexAgentSettings(
     cwd = AgentCwd("env-1", "/repo"),
-    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg"), externalSessionId = "ext-1"),
+    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg")),
 )
 
 private suspend fun CoroutineScope.withAcpRecoveryRuntime(

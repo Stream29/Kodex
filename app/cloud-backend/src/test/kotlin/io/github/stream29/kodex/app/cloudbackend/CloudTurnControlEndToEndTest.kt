@@ -14,10 +14,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -50,8 +52,10 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.ControlResult
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -100,9 +104,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
@@ -120,6 +128,7 @@ import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 import kotlin.test.assertEquals
@@ -131,6 +140,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 internal class ManagedTwoPieceStack(
@@ -313,6 +323,10 @@ internal suspend fun withDualCloudBackend(
     enableWatchdogB: Boolean = false,
     acpPeer: ControlledAcpPeer? = null,
     beforeAcpRelease: (suspend (AgentId, String) -> Unit)? = null,
+    turnWakeupPrefetchB: Int = CloudBackendServerConfig.DefaultTurnWakeupPrefetch,
+    beforeStartTurnB: (suspend (AgentId) -> Unit)? = null,
+    decorateWakeupSourceB: (TurnWakeupSource) -> TurnWakeupSource = { it },
+    beforeDrainSessionsB: suspend () -> Unit = {},
     block: suspend CoroutineScope.(DualCloudContext) -> Unit,
 ) {
     val tempRoot = Files.createTempDirectory("kodex-turn-505-").toFile()
@@ -363,12 +377,17 @@ internal suspend fun withDualCloudBackend(
                             leaseTtlMs = turnLeaseTtlMs,
                             claimTtlMs = turnClaimTtlMs,
                         ).use { turnStoreB ->
-                            val runtimeTurnStoreB = if (beforeAcpRelease == null) turnStoreB else object : TurnStore by turnStoreB {
+                            val runtimeTurnStoreB = object : TurnStore by turnStoreB {
+                                override suspend fun startTurn(agentId: AgentId, turnId: String): TurnLease {
+                                    beforeStartTurnB?.invoke(agentId)
+                                    return turnStoreB.startTurn(agentId, turnId)
+                                }
+
                                 override suspend fun releaseIfIdle(
                                     agentId: AgentId,
                                     leaseId: io.github.stream29.kodex.agentturn.contract.TurnLeaseId,
                                 ): io.github.stream29.kodex.agentturn.contract.TurnReleaseResult {
-                                    beforeAcpRelease(agentId, leaseId.value)
+                                    beforeAcpRelease?.invoke(agentId, leaseId.value)
                                     return turnStoreB.releaseIfIdle(agentId, leaseId)
                                 }
                             }
@@ -443,6 +462,7 @@ internal suspend fun withDualCloudBackend(
                                                 turnKeyPrefix = turnPrefix,
                                                 turnLeaseTtlMs = turnLeaseTtlMs,
                                                 turnClaimTtlMs = turnClaimTtlMs,
+                                                turnWakeupPrefetch = turnWakeupPrefetchB,
                                             )
                                             withCloudBackendServer(
                                                 config = cfgA,
@@ -467,10 +487,14 @@ internal suspend fun withDualCloudBackend(
                                                     environmentBridge = bridgeB,
                                                     checkRedisReady = { true },
                                                     turnStore = turnStoreB,
-                                                    turnWakeupSource = wakeupsB.asTurnWakeupSource(),
+                                                    turnWakeupSource = decorateWakeupSourceB(wakeupsB.asTurnWakeupSource()),
                                                     enableTurnWakeupWorker = enableWakeupWorkerB,
                                                     enableTurnWatchdog = enableWatchdogB,
                                                     sharedRedis = redisB,
+                                                    drainSessionsOnShutdown = {
+                                                        beforeDrainSessionsB()
+                                                        servicesB.shutdownSessions()
+                                                    },
                                                 ) { handleB ->
                                                     val daemonToken = tokenStore.createToken(
                                                         label = "turn-control-fixture",
@@ -520,6 +544,7 @@ internal suspend fun createInitializedUnopenedRootAgent(
     ctx: DualCloudContext,
     cwd: String = "/multi-instance-work",
     runner: AgentRunnerSettings? = null,
+    continuation: ((AgentCwd) -> ContinuationCursor)? = null,
 ): AgentId {
     val boundRunner = runner ?: AgentRunnerSettings.Responses(AgentProviderConfig.Responses(
         providerId = checkNotNull(ctx.nodeA.services.providerStore.defaultLlmProviderId()),
@@ -536,6 +561,9 @@ internal suspend fun createInitializedUnopenedRootAgent(
                 runner = boundRunner,
             ),
         )
+        continuation?.invoke(workspace)?.let { cursor ->
+            storage.commit(StableContinuation(cursor, storage.currentFrontier().epoch))
+        }
     }
     repoA.closeSession(agentId)
     assertNull(repoA.openSessions.value[agentId], "Node A must not retain a local openSession")
@@ -553,9 +581,11 @@ internal suspend fun DualCloudContext.registerAcpProfile(id: String = "controlle
 
 internal suspend fun DualCloudContext.createAcpRoot(): AgentId {
     registerAcpProfile()
+    val config = AgentProviderConfig.Acp("controlled-acp")
     return createInitializedUnopenedRootAgent(
         this,
-        runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("controlled-acp"), externalSessionId = "external-acp"),
+        runner = AgentRunnerSettings.Acp(config),
+        continuation = { cwd -> ContinuationCursor.Acp(config.clientConfigId, cwd, "external-acp") },
     )
 }
 
@@ -915,6 +945,41 @@ private fun assistantFinalFlow(text: String) = flow {
     emit(ResponsesStreamEvent.Completed(Response(id = "resp-${UUID.randomUUID()}", endTurn = true)))
 }
 
+private fun wakeupTestClient(respond: suspend FlowCollector<ResponsesStreamEvent>.(String) -> Unit): OpenAiClient =
+    mockOpenAiClient {
+        listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
+        createResponse { request ->
+            val prompt = request.input.filterIsInstance<ResponseItem.Message>()
+                .last { it.role == MessageRole.User }
+                .content.filterIsInstance<ContentItem.InputText>().single().text
+            flow { respond(prompt) }
+        }
+    }
+
+private suspend fun DualCloudContext.awaitWakeupFinal(agentId: AgentId, text: String, timeout: Duration = 15.seconds) {
+    val storage = PostgresAgentStorage(database, agentId)
+    withTimeout(timeout) {
+        while (storage.acpHistory().none { entry ->
+                (entry.commit as? StableAssistantMessage)?.content?.filterIsInstance<ContentItem.OutputText>()
+                    ?.any { it.text == text } == true
+            }
+        ) delay(20)
+    }
+}
+
+private suspend fun DualCloudContext.awaitWakeupPendingCount(stack: ManagedTwoPieceStack, expected: Long) {
+    SharedRedisClient.open(RedisConnectionConfig(uri = stack.redisUri)).use { redis ->
+        redis.connectStrings().use { connection ->
+            val commands = connection.async()
+            withTimeout(5.seconds) {
+                while (commands.xpending("$turnPrefix:wakeups", RedisTurnWakeups.DEFAULT_CONSUMER_GROUP)
+                        .awaitRedisCancellable().count != expected
+                ) delay(20)
+            }
+        }
+    }
+}
+
 val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val stackFixture = testFixture {
         ManagedTwoPieceStack.start()
@@ -970,16 +1035,180 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             turns.startTurn(parent, leaseId)
             val oldControl = TurnControl.Resume("legacy-recovery", targetEpoch = null)
             turns.enqueueControl(parent, oldControl)
-            handleCloudTurnWakeup(parent, turns, repo)
+            handleCloudTurnWakeup(parent, turns, repo, turnScope = this)
             assertEquals(leaseId, turns.getTurnState(parent)?.turnId)
             assertEquals(oldControl, turns.listControls(parent).single().control)
 
             turns.finishTurnAndWake(parent, leaseId)
-            handleCloudTurnWakeup(parent, turns, repo)
+            handleCloudTurnWakeup(parent, turns, repo, turnScope = this)
             assertTrue(turns.listControls(parent).isEmpty())
             assertNull(turns.getTurnState(parent))
             assertNull(repo.openSessions.value[parent])
             assertNull(ctx.nodeB.services.sessionRepository.openSessions.value[parent])
+        }
+    }
+
+    test("G: prefetch two admits four held turns and a fifth input, then isolates Stop and provider failure") {
+        withTimeout(60.seconds) {
+            val stack = stackFixture()
+            val started = (1..4).associate { "long-$it" to CompletableDeferred<Unit>() }
+            val stopped = CompletableDeferred<Unit>()
+            val failProvider = CompletableDeferred<Unit>()
+            val releaseSiblings = CompletableDeferred<Unit>()
+            withDualCloudBackend(
+                stack = stack,
+                turnWakeupPrefetchB = 2,
+                clientB = {
+                    wakeupTestClient { prompt ->
+                        started[prompt]?.complete(Unit)
+                        when (prompt) {
+                            "long-1" -> try {
+                                awaitCancellation()
+                            } finally {
+                                stopped.complete(Unit)
+                            }
+                            "long-2" -> {
+                                failProvider.await()
+                                error("injected post-lease provider failure")
+                            }
+                            "long-3", "long-4" -> releaseSiblings.await()
+                        }
+                        emitAll(assistantFinalFlow("final for $prompt"))
+                    }
+                },
+            ) { ctx ->
+                val agents = started.keys.associateWith { createInitializedUnopenedRootAgent(ctx, cwd = "/g-$it") }
+                val fifth = createInitializedUnopenedRootAgent(ctx, cwd = "/g-fifth")
+                val after = createInitializedUnopenedRootAgent(ctx, cwd = "/g-after")
+                val submitter = ctx.nodeA.services.runtime
+                for ((prompt, agent) in agents) submitter.submit(agent, listOf(ContentItem.InputText(prompt)))
+                withTimeout(15.seconds) { started.values.forEach { it.await() } }
+                val leases = agents.mapValues { (_, agent) -> assertNotNull(ctx.nodeA.turnStore.getTurnState(agent)).turnId }
+
+                submitter.submit(fifth, listOf(ContentItem.InputText("fifth")))
+                ctx.awaitWakeupFinal(fifth, "final for fifth")
+                ctx.awaitWakeupPendingCount(stack, expected = 0)
+                for ((prompt, agent) in agents) {
+                    assertEquals(leases.getValue(prompt), ctx.nodeA.turnStore.getTurnState(agent)?.turnId)
+                }
+
+                val stoppedAgent = agents.getValue("long-1")
+                val failedAgent = agents.getValue("long-2")
+                submitter.cancelRunningTurn(stoppedAgent)
+                failProvider.complete(Unit)
+                withTimeout(15.seconds) {
+                    stopped.await()
+                    submitter.getRunningTurnFlow(stoppedAgent).first { !it }
+                    submitter.getRunningTurnFlow(failedAgent).first { !it }
+                }
+                assertTrue(PostgresAgentStorage(ctx.database, stoppedAgent).acpHistory().any {
+                    it.commit is StableTurnAborted
+                })
+
+                submitter.submit(after, listOf(ContentItem.InputText("after")))
+                ctx.awaitWakeupFinal(after, "final for after")
+                for (prompt in listOf("long-3", "long-4")) {
+                    assertEquals(leases.getValue(prompt), ctx.nodeA.turnStore.getTurnState(agents.getValue(prompt))?.turnId)
+                }
+                releaseSiblings.complete(Unit)
+                for (prompt in listOf("long-3", "long-4")) {
+                    ctx.awaitWakeupFinal(agents.getValue(prompt), "final for $prompt")
+                }
+            }
+        }
+    }
+
+    test("G: pre-lease failure leaves the wakeup pending for Redis reclaim") {
+        withTimeout(60.seconds) {
+            val stack = stackFixture()
+            val failStart = AtomicBoolean(true)
+            val firstDisposition = CompletableDeferred<Boolean>()
+            withDualCloudBackend(
+                stack = stack,
+                turnWakeupPrefetchB = 2,
+                beforeStartTurnB = { check(!failStart.get()) { "injected transient lease admission failure" } },
+                decorateWakeupSourceB = { source ->
+                    object : TurnWakeupSource by source {
+                        override suspend fun consume(prefetch: Int, onWakeup: suspend (String) -> Boolean) {
+                            source.consume(prefetch) { agent -> onWakeup(agent).also { firstDisposition.complete(it) } }
+                        }
+                    }
+                },
+                clientB = { wakeupTestClient { emitAll(assistantFinalFlow("reclaimed")) } },
+            ) { ctx ->
+                val agent = createInitializedUnopenedRootAgent(ctx, cwd = "/g-prelease")
+                ctx.nodeA.services.runtime.submit(agent, listOf(ContentItem.InputText("retry via reclaim")))
+                assertFalse(withTimeout(10.seconds) { firstDisposition.await() })
+                assertNull(ctx.nodeA.turnStore.getTurnState(agent))
+                assertTrue(ctx.nodeA.turnStore.hasPendingControls(agent))
+                ctx.awaitWakeupPendingCount(stack, expected = 1)
+                failStart.set(false)
+                ctx.awaitWakeupFinal(agent, "reclaimed", timeout = 25.seconds)
+                ctx.awaitWakeupPendingCount(stack, expected = 0)
+            }
+        }
+    }
+
+    test("G: server cancellation joins the consumer and handed-off turn before draining sessions") {
+        withTimeout(60.seconds) {
+            val providerEntered = CompletableDeferred<Unit>()
+            val consumerStopped = CompletableDeferred<Unit>()
+            val turnCleanupEntered = CompletableDeferred<Boolean>()
+            val finishTurnCleanup = CompletableDeferred<Unit>()
+            val turnJob = CompletableDeferred<Job>()
+            val sessionDrainStarted = CompletableDeferred<Boolean>()
+            val server = launch {
+                withDualCloudBackend(
+                    stack = stackFixture(),
+                    turnWakeupPrefetchB = 2,
+                    decorateWakeupSourceB = { source ->
+                        object : TurnWakeupSource by source {
+                            override suspend fun consume(prefetch: Int, onWakeup: suspend (String) -> Boolean) {
+                                try {
+                                    source.consume(prefetch, onWakeup)
+                                } finally {
+                                    consumerStopped.complete(Unit)
+                                }
+                            }
+                        }
+                    },
+                    beforeDrainSessionsB = {
+                        sessionDrainStarted.complete(turnJob.isCompleted && turnJob.await().isCompleted)
+                    },
+                    clientB = {
+                        wakeupTestClient {
+                            try {
+                                providerEntered.complete(Unit)
+                                awaitCancellation()
+                            } finally {
+                                withContext(NonCancellable) {
+                                    turnCleanupEntered.complete(consumerStopped.isCompleted)
+                                    finishTurnCleanup.await()
+                                }
+                            }
+                        }
+                    },
+                ) { ctx ->
+                    val agent = createInitializedUnopenedRootAgent(ctx, cwd = "/g-shutdown")
+                    ctx.nodeA.services.runtime.submit(agent, listOf(ContentItem.InputText("shutdown")))
+                    providerEntered.await()
+                    val session = assertNotNull(ctx.nodeB.services.sessionRepository.openSessions.value[agent])
+                    turnJob.complete(assertNotNull(session.runtime.runningTurn.value))
+                    awaitCancellation()
+                }
+            }
+            try {
+                withTimeout(15.seconds) { turnJob.await() }
+                server.cancel()
+                assertTrue(withTimeout(10.seconds) { turnCleanupEntered.await() })
+                assertFalse(sessionDrainStarted.isCompleted)
+                finishTurnCleanup.complete(Unit)
+                assertTrue(withTimeout(10.seconds) { sessionDrainStarted.await() })
+                server.join()
+            } finally {
+                finishTurnCleanup.complete(Unit)
+                server.cancelAndJoin()
+            }
         }
     }
 

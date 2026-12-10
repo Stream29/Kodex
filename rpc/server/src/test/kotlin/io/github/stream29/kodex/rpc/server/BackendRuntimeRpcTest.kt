@@ -77,9 +77,18 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 val runtime = repository.openSessions.value.getValue(index).runtime
                 runtime.appendUserMessage(listOf(ContentItem.InputText("one")))
                 runtime.modify {
+                    val frontier = it.currentFrontier()
+                    val settings = it.getSettingsAt(frontier.latestIndex)
+                    val runner = assertIs<AgentRunnerSettings.Responses>(settings.runner)
                     it.commit(
                         listOf(
                             StableReasoning(ResponseItem.Reasoning(encryptedContent = "test-reasoning")),
+                            StableContinuation(
+                                ContinuationCursor.Responses(
+                                    runner.providerConfig.providerId, runner.providerConfig.model, settings.cwd, turnState = "test-state",
+                                ),
+                                frontier.epoch,
+                            ),
                             UnstableSnapshot(emptyList()),
                             LlmRequestMeta.Response(
                                 totalTokens = 0,
@@ -96,6 +105,7 @@ val backendRuntimeRpcTest by testSuite(compartment = { TestCompartment.RealTime 
                 checkTimeline(index, rpc, storage, AgentCommitType.IndexTypes) { it as IndexCommit }
                 checkTimeline(index, rpc, storage, AgentCommitType.WorkTypes) { it as WorkCommit }
                 checkTimeline(index, rpc, storage, AgentCommitType.SettingsTypes) { it as KodexAgentSettings }
+                checkTimeline(index, rpc, storage, AgentCommitType.ContinuationTypes) { it as ContinuationCommit }
                 checkTimeline(index, rpc, storage, AgentCommitType.LlmRequestMetaTypes) { it as LlmRequestMeta }
                 checkTimeline(index, rpc, storage, AgentCommitType.UnstableTypes) { (it as UnstableSnapshot).events }
                 val nonce = rpc.getCacheNonce(index)

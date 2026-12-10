@@ -17,11 +17,17 @@ import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitIndexExpression
-import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
@@ -117,19 +123,50 @@ internal suspend fun handleCloudTurnWakeup(
     agentId: AgentId,
     turnStore: TurnStore,
     sessionRepository: KodexSessionRepository,
+    turnScope: CoroutineScope,
     configureControlExecutor: (KodexAgentSession) -> Unit = {},
 ) {
-    val record = sessionRepository.getAgentRecord(agentId) ?: return
+    try {
+        val session = prepareCloudTurnWakeup(agentId, turnStore, sessionRepository, configureControlExecutor) ?: return
+        val handoff = CompletableDeferred<Unit>()
+        val turn = turnScope.async(CoroutineName("cloud-turn-agent-${agentId.value}")) {
+            session.runtime.drainControls(onLeaseAcquired = { handoff.complete(Unit) })
+        }
+        turn.invokeOnCompletion { failure ->
+            if (failure == null || failure is TurnAlreadyActiveException ||
+                failure is ConcurrentAgentRuntimeResumeException || failure is AgentResumeNotAdmittedException
+            ) {
+                handoff.complete(Unit)
+            } else if (!handoff.completeExceptionally(failure) && failure !is CancellationException) {
+                // The lease now owns recovery; a turn failure cannot change the wakeup disposition.
+                turnPersistenceLogger.warn(failure) { "Wakeup-driven Turn failed after lease handoff for agent=${agentId.value}." }
+            }
+        }
+        handoff.await()
+    } catch (cancellation: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        // The worker treats cancellation as business Stop. Before handoff, leave the wakeup pending instead.
+        throw IllegalStateException("Wakeup cancelled before lease handoff for agent=${agentId.value}.", cancellation)
+    }
+}
+
+private suspend fun prepareCloudTurnWakeup(
+    agentId: AgentId,
+    turnStore: TurnStore,
+    sessionRepository: KodexSessionRepository,
+    configureControlExecutor: (KodexAgentSession) -> Unit,
+): KodexAgentSession? {
+    val record = sessionRepository.getAgentRecord(agentId) ?: return null
     if (record.parentAgentId != null && record.completed) {
         turnStore.discardTerminalWorkIfIdle(agentId)
-        return
+        return null
     }
-    if (turnStore.getTurnState(agentId) != null) return
+    if (turnStore.getTurnState(agentId) != null) return null
 
     // Wakeups are notifications, not commands; Stop's settlement queue may be the only work.
-    if (!turnStore.hasPendingControls(agentId)) return
+    if (!turnStore.hasPendingControls(agentId)) return null
 
-    val session = sessionRepository.openAgent(agentId) ?: return
+    val session = sessionRepository.openAgent(agentId) ?: return null
     configureControlExecutor(session)
     val localTurn = session.runtime.runningTurn.value
     if (localTurn != null && session.runtime.acquiredTurnId(localTurn) != null &&
@@ -137,24 +174,12 @@ internal suspend fun handleCloudTurnWakeup(
     ) {
         // A release wakeup can arrive before the previous job clears its local slot.
         session.runtime.runningTurn.first { it !== localTurn }
-        if (turnStore.getTurnState(agentId) != null || !turnStore.hasPendingControls(agentId)) return
+        if (turnStore.getTurnState(agentId) != null || !turnStore.hasPendingControls(agentId)) return null
     }
-    if (session.runtime.runningTurn.value != null) return
+    if (session.runtime.runningTurn.value != null) return null
     (session.storage as? PostgresAgentStorage)?.refreshObservableState()
     if (session.runtime.runningTurn.value == null) {
-        runCatching { session.runtime.modify {} }
+        session.runtime.modify {}
     }
-    try {
-        session.runtime.drainControls()
-    } catch (_: TurnAlreadyActiveException) {
-        // Another worker acquired the Turn lease concurrently.
-    } catch (_: ConcurrentAgentRuntimeResumeException) {
-        // Another Turn is already active locally or remotely.
-    } catch (_: AgentResumeNotAdmittedException) {
-        // Agent cannot resume in its current state.
-    } catch (cancellation: CancellationException) {
-        throw cancellation
-    } catch (failure: Throwable) {
-        turnPersistenceLogger.warn(failure) { "Wakeup-driven Turn failed for agent=${agentId.value}." }
-    }
+    return session
 }

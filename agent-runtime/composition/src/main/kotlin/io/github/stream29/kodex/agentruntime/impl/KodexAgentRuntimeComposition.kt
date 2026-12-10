@@ -44,6 +44,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
@@ -63,10 +64,11 @@ import io.github.stream29.kodex.agentstorage.contract.StorageOwnerFence
 import io.github.stream29.kodex.agentstorage.contract.StorageOwnerMismatchException
 import io.github.stream29.kodex.agentstorage.contract.StorageFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.withOwnerFence
-import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -327,13 +329,28 @@ private class AgentRuntimeImpl(
         request: SwitchLlmRequest,
         resolveCodec: suspend () -> SwitchCodec?,
     ): SwitchLlmResult {
-        val current = state.value
-        if (current is KodexAgentStateValue.ToolPending) return SwitchLlmResult.Rejected(SwitchLlmRejection.PendingTools)
-        if (!current.isStableState) return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
+        if (!state.value.isStableState) return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
         lease.host.requireActiveTurn()
-        if (hasUnansweredAsk()) return SwitchLlmResult.Rejected(SwitchLlmRejection.UnansweredAsk)
         try {
             val codec = resolveCodec() ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable)
+            val frontier = storage.currentFrontier()
+            if (frontier.latestIndex < 0) return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
+            if (request.expectedEpoch != null && request.expectedEpoch != frontier.epoch) {
+                return SwitchLlmResult.Rejected(SwitchLlmRejection.StaleEpoch)
+            }
+            val hasPendingTools = state.value is KodexAgentStateValue.ToolPending ||
+                (storage.getSettingsAt(frontier.latestIndex).runner is AgentRunnerSettings.Acp &&
+                    !storage.getUnstableAtOrNull(frontier.latestIndex).isNullOrEmpty())
+            if (hasPendingTools) {
+                // The source only writes failed tool results and their reduced snapshot here.
+                // This clears the projected await deadline but must not settle the switch receipt.
+                requireCurrentProvider().clearPending(
+                    lease.host.forIntermediateWrites(),
+                    "execution reconfigured; pending tool call cleared",
+                    includeAwaits = true,
+                )
+            }
+            // Read the new tail after clearing; only the epoch is the caller's baseline.
             return delegate.switchLlm(request, codec)
         } finally {
             retireInactiveProviders()
@@ -430,6 +447,9 @@ private class AgentRuntimeImpl(
     override suspend fun resume(): Unit = runAdmittedTurn(continuationRequested = true)
 
     override suspend fun drainControls(): Unit = runAdmittedTurn()
+
+    override suspend fun drainControls(onLeaseAcquired: () -> Unit): Unit =
+        runAdmittedTurn(onLeaseAcquired = onLeaseAcquired)
 
     override suspend fun resume(onAccepted: () -> Unit): Unit =
         runAdmittedTurn(onAccepted = onAccepted, continuationRequested = true)
@@ -552,6 +572,7 @@ private class AgentRuntimeImpl(
 
     private suspend fun runAdmittedTurn(
         wake: AwaitWake? = null,
+        onLeaseAcquired: (() -> Unit)? = null,
         onAccepted: (() -> Unit)? = null,
         onFailureReported: (() -> Unit)? = null,
         continuationRequested: Boolean = false,
@@ -561,6 +582,7 @@ private class AgentRuntimeImpl(
         withRunningTurn(
             observeExecution = true,
             continuationWithoutCommand = continuationRequested || wake != null,
+            onLeaseAcquired = onLeaseAcquired,
             onStopped = { explicitStop ->
                 if (started) {
                     delegate.clearPending()
@@ -586,6 +608,8 @@ private class AgentRuntimeImpl(
                     }
                 ) {
                     currentCoroutineContext()[TurnExecutionObservation]?.recovery()
+                }
+                if (continuationRequested) {
                     delegate.healOrphanedPendingRecords("tool execution interrupted before completion")
                 }
                 if (wake != null) {
@@ -849,6 +873,7 @@ private class AgentRuntimeImpl(
                             acceptResume(command.reason)
                         }
                         is TurnControl.Revert -> {
+                            closeAcpBridge()
                             obligation = false
                             resumeReason = null
                         }
@@ -881,6 +906,10 @@ private class AgentRuntimeImpl(
             val result = if (rejection != null) rejection else when (command) {
                 is TurnControl.Steer -> error("Steer must be accepted at the sampling boundary.")
                 is TurnControl.Resume -> {
+                    if (command.interruptedAtIndex != null) {
+                        observation?.recovery()
+                        delegate.healOrphanedPendingRecords("tool execution interrupted before completion")
+                    }
                     val pending = delegate.state.value as? KodexAgentStateValue.ToolPending
                     if (pending != null && pending.events.all { it is PendingAwait } &&
                         resolvePendingAwaitEvents() != AwaitResolution.Completed
@@ -894,7 +923,7 @@ private class AgentRuntimeImpl(
                     }
                 }
                 is TurnControl.Compact -> {
-                    if (!delegate.state.value.canCompact || hasUnansweredAsk()) {
+                    if (!delegate.state.value.canCompact) {
                         ControlResult.Rejected(ControlRejection.PreconditionFailed, "Cannot compact while an operation is pending.")
                     } else {
                         observedEffect = true
@@ -909,8 +938,8 @@ private class AgentRuntimeImpl(
                 }
                 is TurnControl.ReconfigureExecution -> {
                     val executor = configurationExecutor.load()
-                    if (!state.value.isStableState || state.value is KodexAgentStateValue.ToolPending) {
-                        ControlResult.Rejected(ControlRejection.PreconditionFailed, "Cannot switch while a tool or stream is pending.")
+                    if (!state.value.isStableState) {
+                        ControlResult.Rejected(ControlRejection.PreconditionFailed, "Cannot switch while streaming.")
                     } else if (executor == null) {
                         ControlResult.Rejected(ControlRejection.Unsupported, "Execution configuration is unavailable.")
                     } else {
@@ -925,12 +954,11 @@ private class AgentRuntimeImpl(
                     when {
                         command.untilExclusive <= 0 || command.untilExclusive.toLong() > frontier.latestIndex.toLong() + 1L ->
                             ControlResult.Rejected(ControlRejection.InvalidPayload, "Invalid history boundary.")
-                        !canRevertHistory(frontier.latestIndex, command.untilExclusive - 1) ->
-                            ControlResult.Rejected(ControlRejection.Unsupported, "History revert cannot rewind an ACP session.")
                         else -> {
                             delegate.modifyControl { store ->
                                 store.revertIfAt(store.currentFrontier(), lease.owner, command)
                             }
+                            closeAcpBridge()
                             obligation = false
                             resumeReason = null
                             checkNotNull(commands.getControlResult(command.commandId))
@@ -983,11 +1011,6 @@ private class AgentRuntimeImpl(
             checkNotNull(store.getControlResult(command.commandId))
         }
 
-    private suspend fun hasUnansweredAsk(): Boolean {
-        val index = storage.latestIndex()
-        return index >= 0 && storage.getAskUsersAt(index).any { it.answer == null }
-    }
-
     private suspend fun hasInterruptedInference(since: Int): Boolean {
         val latest = storage.latestIndex()
         if (latest < since) return false
@@ -1028,25 +1051,29 @@ private class AgentRuntimeImpl(
         }
     }
 
-    private suspend fun canRevertHistory(latest: Int, target: Int): Boolean =
-        storage.getSettingsAt(latest).runner.providerConfig !is AgentProviderConfig.Acp &&
-            storage.getSettingsAt(target).runner.providerConfig !is AgentProviderConfig.Acp
-
     private suspend fun commitCancelledIfNonTerminal() {
         delegate.modify { storage ->
-            val latest = storage.latestIndex()
+            val frontier = storage.currentFrontier()
+            val latest = frontier.latestIndex
             if (latest < 0) return@modify
             val lastType = storage.getLastCommitsIn(0..latest, AgentCommitType.StatePhaseCommitTypes, limit = 1)
                 .lastOrNull()
                 ?.commit
                 ?.commitType
             if (lastType != null && lastType !in AgentCommitType.TurnTerminalTypes) {
+                val settings = storage.getSettingsAt(latest)
+                val continuation = storage.latestActiveContinuation(frontier.epoch, latest)?.takeIf {
+                    val cursor = it.cursor as? ContinuationCursor.Acp ?: return@takeIf false
+                    val runner = settings.runner as? AgentRunnerSettings.Acp ?: return@takeIf false
+                    cursor.cwd == settings.cwd && cursor.clientConfigId == runner.providerConfig.clientConfigId
+                }
                 storage.commit(
-                    listOf(
+                    listOfNotNull(
                         StableTurnAborted(
                             reason = TurnAbortReason.Cancelled,
                             message = "Turn cancelled.",
                         ),
+                        continuation,
                     ),
                     clock.now(),
                 )
@@ -1365,6 +1392,7 @@ private class AgentRuntimeImpl(
     private suspend fun <T> withRunningTurn(
         observeExecution: Boolean = false,
         continuationWithoutCommand: Boolean = false,
+        onLeaseAcquired: (() -> Unit)? = null,
         onStopped: suspend (explicitStop: Boolean) -> Unit = {},
         block: suspend (ActiveTurnLease) -> T,
     ): T {
@@ -1463,7 +1491,11 @@ private class AgentRuntimeImpl(
                 } else null
                 observation = activeObservation
                 val owned = OwnedRuntimeTurn(this, lease)
-                withContext(if (activeObservation == null) owned else owned + activeObservation) { block(lease) }
+                withContext(if (activeObservation == null) owned else owned + activeObservation) {
+                    currentCoroutineContext().ensureActive()
+                    onLeaseAcquired?.invoke()
+                    block(lease)
+                }
             }
         } catch (cancelling: TurnCancellingException) {
             val cancelled = CancellationException("Turn $turnId is cancelling.", cancelling)

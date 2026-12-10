@@ -5,7 +5,7 @@ package io.github.stream29.kodex.rpc.server
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpLiveConfigRequiresIdleException
 import io.github.stream29.kodex.acp.backend.AcpLlmProvider
-import io.github.stream29.kodex.acp.backend.AcpSessionConfigSnapshot
+import io.github.stream29.kodex.acp.backend.activeAcpContinuation
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
@@ -15,7 +15,6 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
@@ -439,14 +438,16 @@ internal class BackendAgentRuntimeRpc(
         val settings = storage.getSettingsAt(frontier.latestIndex)
         val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
         val provider = runtime.llmProviders.resolve(settings.cwd, runner.providerConfig) as? AcpLlmProvider ?: return null
-        val binding = provider.sessionConfig.value?.takeIf { settings.matchesAcpBinding(it) } ?: return null
+        val binding = provider.liveSessionConfig(settings) ?: return null
 
         val options = try {
-            provider.setLiveConfigOptions(settings, mapOf(id to value))
+            provider.setLiveConfigOptions(settings, mapOf(id to value), expectedExternalSessionId = binding.externalSessionId)
         } catch (_: AcpLiveConfigRequiresIdleException) {
             // Recheck the exact lease and binding before stopping; never stop a replacement turn.
             val head = storage.currentFrontier()
-            if (head.epoch != frontier.epoch || !storage.getSettingsAt(head.latestIndex).matchesAcpBinding(binding)) {
+            if (head.epoch != frontier.epoch || head.latestIndex < 0 ||
+                provider.liveSessionConfig(storage.getSettingsAt(head.latestIndex))?.externalSessionId != binding.externalSessionId
+            ) {
                 return null
             }
             when (controls.stop(agentId, lease)) {
@@ -463,7 +464,9 @@ internal class BackendAgentRuntimeRpc(
                             }
                             val current = storage.currentFrontier()
                             if (result !is ControlResult.OutcomeUnknown && current.epoch == frontier.epoch &&
-                                storage.getSettingsAt(current.latestIndex).matchesAcpBinding(binding)
+                                current.latestIndex >= 0 && binding.matchesContinuation(
+                                    storage.activeAcpContinuation(storage.getSettingsAt(current.latestIndex), current),
+                                )
                             ) {
                                 controls.submitControl(agentId, TurnControl.Resume(
                                     Uuid.generateV7().toString(), current.epoch, reason = ResumeReason.UserRequested,
@@ -484,11 +487,17 @@ internal class BackendAgentRuntimeRpc(
         val settlement = runtime.withExecutionSettings {
             val currentFrontier = storage.currentFrontier()
             val current = storage.getSettingsAt(currentFrontier.latestIndex)
-            check(currentFrontier.epoch == frontier.epoch && current.matchesAcpBinding(binding)) {
+            val currentLease = effectiveTurnStore.getTurnState(agentId)
+            val live = provider.liveSessionConfig(current)
+            // Streaming outputs can temporarily supersede the durable cursor. The original
+            // lease and exact live binding are the authority while this turn still owns it.
+            check(currentFrontier.epoch == frontier.epoch && currentLease?.leaseId == lease &&
+                !currentLease.cancelling && live?.externalSessionId == binding.externalSessionId
+            ) {
                 "ACP configuration changed remotely, but its original history or binding is no longer current."
             }
             val confirmed = options.firstOrNull { it.id == id }?.currentValue ?: value
-            val inventory = provider.sessionConfig.value?.takeIf { current.matchesAcpBinding(it) }?.options ?: options
+            val inventory = live.options
             val currentRunner = current.runner as AgentRunnerSettings.Acp
             val next = current.copy(runner = currentRunner.copy(
                 providerConfig = currentRunner.providerConfig.copy(
@@ -516,17 +525,19 @@ internal class BackendAgentRuntimeRpc(
             val provider = binding?.let { (cwd, clientId) ->
                 runtime.llmProviders.resolve(cwd, AgentProviderConfig.Acp(clientId)) as? AcpLlmProvider
             }
-            provider?.sessionConfig ?: flowOf(null)
-        }.combine(runtime.runningTurn) { snapshot, turn -> snapshot.takeIf { turn == null } }
-            .filterNotNull().collect { snapshot ->
+            provider?.sessionConfig?.map { snapshot -> snapshot?.let { provider to it } } ?: flowOf(null)
+        }.combine(runtime.runningTurn) { observation, turn -> observation.takeIf { turn == null } }
+            .filterNotNull().collect { (provider, snapshot) ->
                 view.acpConfigWrites.withLock {
                     try {
                         runtime.modify { storage ->
                             val frontier = storage.currentFrontier()
                             if (frontier.latestIndex < 0 || runtime.runningTurn.value != null) return@modify
                             val current = storage.getSettingsAt(frontier.latestIndex)
-                            if (!current.matchesAcpBinding(snapshot)) return@modify
-                            val runner = current.runner as AgentRunnerSettings.Acp
+                            val runner = current.runner as? AgentRunnerSettings.Acp ?: return@modify
+                            if (provider.liveSessionConfig(current) != snapshot ||
+                                !snapshot.matchesContinuation(storage.activeAcpContinuation(current, frontier))
+                            ) return@modify
                             if (runner.lastKnownConfigOptions == snapshot.options) return@modify
                             storage.commitIfAt(frontier, listOf(current.copy(runner = runner.copy(
                                 lastKnownConfigOptions = snapshot.options,
@@ -593,10 +604,10 @@ internal class BackendAgentRuntimeRpc(
         command: TurnControl.ReconfigureExecution,
     ): ReconfigureAgentExecutionResult {
         val stateVal = runtime.state.value
-        if (!stateVal.isStableState || stateVal is KodexAgentStateValue.ToolPending) {
+        if (!stateVal.isStableState) {
             return ReconfigureAgentExecutionResult.Rejected(
                 ReconfigureAgentExecutionRejection.AgentBusy,
-                "Cannot reconfigure execution while tools or streaming operations are pending.",
+                "Cannot reconfigure execution while streaming.",
             )
         }
         val storage = runtime.storage
@@ -614,13 +625,6 @@ internal class BackendAgentRuntimeRpc(
             return ReconfigureAgentExecutionResult.Rejected(
                 ReconfigureAgentExecutionRejection.Unsupported,
                 "Agent storage is not initialized.",
-            )
-        }
-        val unansweredAsks = storage.getAskUsersAt(latest).any { it.answer == null }
-        if (unansweredAsks) {
-            return ReconfigureAgentExecutionResult.Rejected(
-                ReconfigureAgentExecutionRejection.PendingAskUnanswered,
-                "Answer pending user questions before reconfiguring execution.",
             )
         }
         val currentSettings = storage.getSettingsAt(latest)
@@ -755,7 +759,6 @@ internal class BackendAgentRuntimeRpc(
                         ReconfigureAgentExecutionRejection.BaselineMismatch
                     SwitchLlmRejection.InvalidState, SwitchLlmRejection.PendingTools ->
                         ReconfigureAgentExecutionRejection.AgentBusy
-                    SwitchLlmRejection.UnansweredAsk -> ReconfigureAgentExecutionRejection.PendingAskUnanswered
                     SwitchLlmRejection.TargetUnavailable -> when (targetRunner) {
                         is AgentRunnerSettings.Responses -> ReconfigureAgentExecutionRejection.ProviderUnavailable
                         is AgentRunnerSettings.Acp -> ReconfigureAgentExecutionRejection.AcpClientUnavailable
@@ -1208,12 +1211,6 @@ private fun DirectoryQueryFailure.toReconfigureRejection(): ReconfigureAgentExec
 }
 
 private data class ResolvedExecution(val cwd: AgentCwd, val runner: AgentRunnerSettings)
-
-private fun KodexAgentSettings.matchesAcpBinding(snapshot: AcpSessionConfigSnapshot): Boolean {
-    val acp = runner as? AgentRunnerSettings.Acp ?: return false
-    return cwd.path == snapshot.cwd && acp.providerConfig.clientConfigId == snapshot.clientConfigId &&
-        acp.externalSessionId == snapshot.externalSessionId
-}
 
 /** The worker resolves field patches against committed settings, never a frontend's stale snapshot. */
 private fun KodexAgentSettings.resolveIntent(intent: ExecutionConfigurationIntent, targetId: String?): ResolvedExecution? {

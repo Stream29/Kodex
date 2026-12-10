@@ -5,6 +5,7 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -490,6 +491,7 @@ val activeTextDomainTest by testSuite(
         val failNextAppend = AtomicBoolean(false)
         val appendDone = CompletableDeferred<Unit>()
         val holdAfterFailure = CompletableDeferred<Unit>()
+        val holdAfterOverflow = CompletableDeferred<Unit>()
         val turnCounter = AtomicInteger()
 
         withRealActiveTextHttp(
@@ -520,6 +522,7 @@ val activeTextDomainTest by testSuite(
                                 emit(ResponsesStreamEvent.OutputItemAdded(0, msg))
                                 emit(ResponsesStreamEvent.OutputTextDelta("msg-cap", 0, 0, "0123456789abcdef"))
                                 emit(ResponsesStreamEvent.OutputTextDelta("msg-cap", 0, 0, "0123456789abcdef0123"))
+                                holdAfterOverflow.await()
                                 emit(
                                     ResponsesStreamEvent.OutputItemDone(
                                         0, msg.copy(content = listOf(ContentItem.OutputText("0123456789abcdef0123456789abcdef0123"))),
@@ -573,7 +576,9 @@ val activeTextDomainTest by testSuite(
                 a.getRunningTurnFlow(id).first { !it }
                 // Full output still committed to durable history despite degraded preview!
                 val lastIdx = a.getLatestIndex(id)
-                val commits = a.getLastCommitsIn(id, a.getCacheNonce(id), 0, lastIdx, limit = 1)
+                val commits = a.getLastCommitsIn(
+                    id, a.getCacheNonce(id), 0, lastIdx, types = setOf(AgentCommitType.AssistantMessageFinal), limit = 1,
+                )
                 assertTrue(commits.single().toString().contains("ok-lost-receipt-after-recover"))
 
                 // Second turn: capacity overflow degrades to TextUnavailable without cancelling generation.
@@ -582,6 +587,7 @@ val activeTextDomainTest by testSuite(
                 a.getStateFlow(id).filterIsInstance<AgentStateSnapshot.ActiveOutput.Message>().first {
                     it.parts.firstOrNull() is OutputPart.TextUnavailable
                 }
+                holdAfterOverflow.complete(Unit)
                 a.getRunningTurnFlow(id).first { !it }
                 val afterCap = a.getLatestIndex(id)
                 assertTrue(afterCap > lastIdx)

@@ -45,12 +45,16 @@ internal class RuntimeProviderHost(
     private val turn: Job,
     private val clock: Clock,
     override val resumeReason: ResumeReason? = null,
+    private val settleControlOnCommit: Boolean = true,
 ) : ProviderHost {
     override val storage get() = state.storage
     private val commands = storage.requireControlCommandStorage()
 
     fun forSampling(reason: ResumeReason?): RuntimeProviderHost =
-        if (reason == resumeReason) this else RuntimeProviderHost(state, turnStore, agentId, owner, turn, clock, reason)
+        if (reason == resumeReason) this else RuntimeProviderHost(state, turnStore, agentId, owner, turn, clock, reason, settleControlOnCommit)
+
+    fun forIntermediateWrites(): RuntimeProviderHost =
+        RuntimeProviderHost(state, turnStore, agentId, owner, turn, clock, resumeReason, settleControlOnCommit = false)
 
     override suspend fun requireActiveTurn() {
         currentCoroutineContext().ensureActive()
@@ -96,7 +100,10 @@ internal class RuntimeProviderHost(
     }
 
     override suspend fun commit(expected: StorageFrontier, commits: List<AgentCommit>): Int = owned {
-        state.modify { commands.commitControlEffect(commits, clock.now(), expected) }
+        state.modify {
+            if (settleControlOnCommit) commands.commitControlEffect(commits, clock.now(), expected)
+            else commands.commitIfAt(expected, commits, clock.now())
+        }
     }
 
     override suspend fun createAskUser(

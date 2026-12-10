@@ -17,12 +17,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -234,11 +239,19 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
         runtimeFixture { repository, agentId, runtime ->
             val management = testSessionManagement(repository, { error("Fork must not read global defaults") })
             val session = repository.openSessions.value.getValue(agentId)
-            session.runtime.appendUserMessage(listOf(ContentItem.InputText("keep")))
-            val boundarySettings = session.storage.getSettingsAt(1)
-            session.runtime.appendUserMessage(listOf(ContentItem.InputText("remove")))
             val source = session.storage as ObservableKodexAgentStorage
             val nonce = source.cacheNonce.value
+            val settings = source.getSettingsAt(0)
+            val runner = assertIs<AgentRunnerSettings.Responses>(settings.runner)
+            val cursor = StableContinuation(
+                ContinuationCursor.Responses(runner.providerConfig.providerId, runner.providerConfig.model, settings.cwd, turnState = "private"),
+                nonce,
+            )
+            session.runtime.modify {
+                it.commit(listOf(StableUserMessage(listOf(ContentItem.InputText("keep"))), cursor))
+            }
+            val boundarySettings = session.storage.getSettingsAt(1)
+            session.runtime.appendUserMessage(listOf(ContentItem.InputText("remove")))
             val fork = management.forkAgentHistory(agentId, 2, nonce)
             assertFalse(management.getSessionCatalog(false).single { it.rootAgentId == fork }.isActive)
             val target = repository.open(fork).storage
@@ -251,7 +264,11 @@ val backendSessionManagementTest by testSuite(compartment = { TestCompartment.Re
             val current = target.getSettingsAt(target.latestIndex())
             assertNotEquals(boundarySettings.threadId, current.threadId)
             assertNotEquals(boundarySettings.turnId, current.turnId)
-            assertNull(assertIs<AgentRunnerSettings.Responses>(current.runner).turnState)
+            assertEquals(boundarySettings.runner, current.runner)
+            val forkFrontier = target.currentFrontier()
+            assertEquals(StableContinuationInvalid("fork"), target.getCommitExact(forkFrontier.latestIndex, AgentCommitType.ContinuationTypes)?.commit)
+            assertNull(target.latestActiveContinuation(forkFrontier.epoch, forkFrontier.latestIndex))
+            assertEquals(cursor, source.latestActiveContinuation(nonce, source.latestIndex()))
             assertEquals(boundarySettings.windowId, current.windowId)
             assertEquals("[fork] ${boundarySettings.name}", current.name)
             assertEquals(2, runtime.getLatestIndex(agentId))

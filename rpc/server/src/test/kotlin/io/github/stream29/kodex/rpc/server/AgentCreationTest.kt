@@ -29,10 +29,7 @@ private val acpBConfig = AgentProviderConfig.Acp(acpB.id, mapOf("mode" to "expli
 
 private fun source(config: AgentProviderConfig) = KodexAgentSettings(
     rootCwd,
-    runner = when (config) {
-        is AgentProviderConfig.Responses -> AgentRunnerSettings.Responses(config, turnState = "private state")
-        is AgentProviderConfig.Acp -> AgentRunnerSettings.Acp(config, externalSessionId = "private session")
-    },
+    runner = AgentRunnerSettings.fresh(config),
     requestUserInputMode = RequestUserInputMode.NoQuestion,
     turnId = "source-turn",
 )

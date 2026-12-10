@@ -17,16 +17,19 @@ import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
@@ -420,12 +423,15 @@ private fun scriptedConversationClient(
         }
     }
 
+private const val ConversationProviderId = "conversation-test-provider"
+private val conversationCwd = AgentCwd("conversation-test-daemon", "/")
+
 val minimalAgentConversationTest by testSuite {
     testFixture {
         val testStorage = InMemoryKodexAgentStorage(
             KodexAgentSettings(
-                environmentId = "conversation-test-daemon",
-                runner = AgentRunnerSettings.Responses(model = OpenAiModelId("test-model")),
+                cwd = conversationCwd,
+                runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(ConversationProviderId, OpenAiModelId("test-model"))),
             ),
         )
         val testRequests = mutableListOf<ResponsesApiRequest>()
@@ -456,8 +462,9 @@ val minimalAgentConversationTest by testSuite {
             runtime.resume()
 
             assertEquals("Hello from the storage-backed loop.", storage.lastAssistantMessage())
-            assertEquals(3, storage.latestIndex())
+            assertEquals(2, requests.size)
             assertEquals(user, requests[0].input.last())
+            assertEquals("response_1", requests[1].previousResponseId)
             assertEquals(
                 listOf(
                     user,
@@ -465,15 +472,23 @@ val minimalAgentConversationTest by testSuite {
                 ),
                 requests[1].input.takeLast(2),
             )
-            assertIs<StableUserMessage>(storage.getCommitExact(1, AgentCommitType.IndexTypes)?.commit)
-            assertIs<StableAssistantMessage>(storage.getCommitExact(2, AgentCommitType.IndexTypes)?.commit)
-            assertIs<StableAssistantMessage>(storage.getCommitExact(3, AgentCommitType.IndexTypes)?.commit)
+            val latest = storage.latestIndex()
+            val history = storage.getCommitsIn(0..latest, AgentCommitType.IndexTypes)
+            assertEquals(3, history.size)
+            assertIs<StableUserMessage>(history[0].commit)
+            assertIs<StableAssistantMessage>(history[1].commit)
+            assertIs<StableAssistantMessage>(history[2].commit)
             assertEquals(
                 OpenAiModelId("test-model"),
-                assertIs<AgentRunnerSettings.Responses>(checkNotNull(storage.getSettingsAt(2)).runner).model,
+                assertIs<AgentRunnerSettings.Responses>(storage.getSettingsAt(latest).runner).providerConfig.model,
             )
-            assertTrue(checkNotNull(storage.getCommitExact(3)?.createdAt) > Instant.fromEpochSeconds(0))
-            assertEquals(0, storage.getCommitAtOrBefore(storage.latestIndex(), AgentCommitType.LlmRequestMetaTypes)?.index)
+            val cursor = assertIs<ContinuationCursor.Responses>(
+                storage.latestActiveContinuation(storage.cacheNonce(), latest)?.cursor,
+            )
+            assertEquals("response_2", cursor.previousResponseId)
+            assertEquals(ConversationProviderId, cursor.providerId)
+            assertEquals(conversationCwd, cursor.cwd)
+            assertTrue(history.last().createdAt > Instant.fromEpochSeconds(0))
         }
     }
 }
@@ -488,8 +503,8 @@ val openAiStoryContinuationProbeTest by testSuite {
         ) { client ->
             val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
-                    environmentId = "conversation-test-daemon",
-                    runner = AgentRunnerSettings.Responses(model = testOpenAiModel()),
+                    cwd = conversationCwd,
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(ConversationProviderId, testOpenAiModel())),
                 ),
             )
             val agent = KodexAgentState(
@@ -555,9 +570,8 @@ val openAiReadMediaToolRuntimeProbeTest by testSuite {
             try {
                 val storage = InMemoryKodexAgentStorage(
                     KodexAgentSettings(
-                        environmentId = "conversation-test-daemon",
-                        cwd = imageRoot.toString(),
-                        runner = AgentRunnerSettings.Responses(model = testOpenAiModel()),
+                        cwd = conversationCwd.copy(path = imageRoot.toString()),
+                        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(ConversationProviderId, testOpenAiModel())),
                     ),
                 )
                 val createdState = testScope.KodexAgentState(
@@ -627,9 +641,9 @@ val openAiForcedCompactProbeTest by testSuite {
             val model = testOpenAiModel()
             val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
-                    environmentId = "conversation-test-daemon",
+                    cwd = conversationCwd,
                     runner = AgentRunnerSettings.Responses(
-                        model = model,
+                        providerConfig = AgentProviderConfig.Responses(ConversationProviderId, model),
                         promptCacheKey = "kodex-forced-compact-probe",
                     ),
                     instructions = "Summarize the conversation into a compact continuation context.",

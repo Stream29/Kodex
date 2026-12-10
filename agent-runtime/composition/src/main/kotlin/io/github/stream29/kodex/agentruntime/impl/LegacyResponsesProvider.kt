@@ -2,13 +2,13 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
-import io.github.stream29.kodex.agentstate.contract.ProviderContinuation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -77,13 +77,9 @@ internal class LegacyResponsesProvider(private val state: KodexAgentState) : Age
     private object NoMigrationCodec : SwitchCodec {
         override suspend fun canReuseContinuation(
             source: KodexAgentSettings,
-            continuation: ProviderContinuation,
+            continuation: ContinuationCursor,
             target: SwitchLlmRequest,
         ): Boolean = false
-
-        override suspend fun canReplayDirectly(window: List<AgentCommit>, target: SwitchLlmRequest): Boolean = false
-        override suspend fun repairForReplay(window: List<AgentCommit>, target: SwitchLlmRequest) = null
-        override suspend fun summarize(window: List<AgentCommit>, target: SwitchLlmRequest) = null
     }
 
     private class SteerPreemption : CancellationException("Preempted by pending steer.")

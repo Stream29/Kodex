@@ -14,12 +14,14 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -650,7 +652,10 @@ val cloudAcpNewSessionTest by testSuite(
                         external = prompt.sessionId
                         peer.finish(prompt)
                         api.agent.getRunningTurnFlow(root).first { !it }
-                        assertEquals(external, assertIs<AgentRunnerSettings.Acp>(ctx.readRunner(root)).externalSessionId)
+                        val storage = ctx.services.sessionRepository.openSessions.value.getValue(root).storage
+                        assertEquals(external, assertIs<ContinuationCursor.Acp>(
+                            storage.latestActiveContinuation(storage.cacheNonce(), storage.latestIndex())?.cursor,
+                        ).externalSessionId)
                     }
                 }
                 ctx.handle.environmentHub.environments.first { it.single().status == EnvironmentStatus.Offline }

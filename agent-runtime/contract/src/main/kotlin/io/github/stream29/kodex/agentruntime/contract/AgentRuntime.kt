@@ -124,6 +124,12 @@ public interface AgentRuntime : KodexAgentState {
     /** Claims the execution lease and handles queued control work without implying Resume. */
     public suspend fun drainControls(): Unit = resume()
 
+    /** Signals when the worker can hand off wakeup consumption to the admitted turn. */
+    public suspend fun drainControls(onLeaseAcquired: () -> Unit) {
+        onLeaseAcquired()
+        drainControls()
+    }
+
     /** Installs the host's configuration validation and handoff executor. Called before queue execution. */
     public fun configureControlExecutor(executor: suspend (TurnControl.ReconfigureExecution) -> ControlResult) {}
 

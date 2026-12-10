@@ -40,6 +40,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.merge
@@ -59,7 +60,8 @@ private val serverLogger = KotlinLogging.logger {}
  * business routes (`/api/...`), retired `/rpc/v1` stub, Environment Agent execution control
  * WebSocket (`/agent/v1/connect`), and Cloud OAuth callback endpoints, and stops it cleanly
  * when [block] completes. An owning caller can use [drainSessionsOnShutdown] to cancel
- * session-owned work after Turn workers stop, while environment connections are still available.
+ * session-owned work after wakeup consumers and their handed-off turns stop, while environment
+ * connections are still available.
  */
 public suspend fun <R> withCloudBackendServer(
     config: CloudBackendServerConfig,
@@ -292,6 +294,7 @@ public suspend fun <R> withCloudBackendServer(
 
     var primaryError: Throwable? = null
     var turnWorkerScope: CoroutineScope? = null
+    var turnExecutionScope: CoroutineScope? = null
     val notificationHookDispatcher = CloudNotificationHookDispatcher(
         parentScope = this,
         notifications = services.notifications,
@@ -342,8 +345,12 @@ public suspend fun <R> withCloudBackendServer(
         }
         val activeTurnWatchdog = if (turnStore != null) {
             val workerScope = supervisorChildScope().also { turnWorkerScope = it }
+            // Explicitly joined below: server cancellation must stop consumers before cancelling turns.
+            val turnScope = CoroutineScope(coroutineContext + SupervisorJob() + CoroutineName("cloud-turn-execution"))
+                .also { turnExecutionScope = it }
             startCloudTurnWorkers(
                 workerScope = workerScope,
+                turnScope = turnScope,
                 config = config,
                 database = database,
                 services = services,
@@ -375,8 +382,9 @@ public suspend fun <R> withCloudBackendServer(
                 businessSubscriptions.stop()
                 try {
                     try {
-                        backgroundScope.cancelAndJoin()
                         turnWorkerScope?.cancelAndJoin()
+                        turnExecutionScope?.cancelAndJoin()
+                        backgroundScope.cancelAndJoin()
                         drainSessionsOnShutdown()
                     } finally {
                         effectiveRegistry.setRevocationListener(null)
@@ -408,6 +416,7 @@ public suspend fun <R> withCloudBackendServer(
 
 private fun startCloudTurnWorkers(
     workerScope: CoroutineScope,
+    turnScope: CoroutineScope,
     config: CloudBackendServerConfig,
     database: PostgresDatabase,
     services: BackendServices,
@@ -431,6 +440,7 @@ private fun startCloudTurnWorkers(
                 agentId = agentId,
                 turnStore = turnStore,
                 sessionRepository = services.sessionRepository,
+                turnScope = turnScope,
                 configureControlExecutor = services::configureControlExecutor,
             )
         }

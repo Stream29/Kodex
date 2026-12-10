@@ -9,8 +9,8 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
@@ -137,14 +137,6 @@ internal class BackendSessionManagement(
             if (repository.getAgentRecord(agentId) == null) throw AgentNotFound()
             val source = repository.openSessions.value[agentId]?.takeIf { it.coroutineContext.job.isActive }
             if (nonce != null && source == null) throw AgentNotActive()
-            // Hard constraint: active ACP sessions do not support Fork.
-            val currentSourceSettings = source?.storage?.getSettingsAtOrNull(Int.MAX_VALUE)
-            if (currentSourceSettings?.runner is AgentRunnerSettings.Acp) {
-                throw globalRejection(
-                    BusinessErrorCode.FORK_NOT_ALLOWED,
-                    "Forking is not supported for ACP sessions.",
-                )
-            }
             var copy: AgentForkCopy? = null
             suspend fun capture() {
                 currentCoroutineContext().ensureActive()
@@ -169,28 +161,15 @@ internal class BackendSessionManagement(
                     }
                 }
                 val (targetRootAgentId, settings) = checkNotNull(copy)
-                if (settings.runner is AgentRunnerSettings.Acp) {
-                    withContext(NonCancellable) { runCatching { repository.delete(targetRootAgentId) } }
-                    throw globalRejection(
-                        BusinessErrorCode.FORK_NOT_ALLOWED,
-                        "Forking is not supported for ACP sessions.",
-                    )
-                }
                 val target = repository.open(targetRootAgentId)
                 try {
-                    val forkedRunner = when (val runner = settings.runner) {
-                        is AgentRunnerSettings.Responses -> runner.copy(turnState = null)
-                        is AgentRunnerSettings.Acp -> runner.copy(externalSessionId = null)
-                    }
+                    val forkedSettings = settings.copy(
+                        threadId = Uuid.generateV7().toString(),
+                        turnId = Uuid.generateV7().toString(),
+                        name = "[fork] ${settings.name.trim().ifEmpty { "Session $targetRootAgentId" }}",
+                    )
                     target.runtime.modify { storage ->
-                        storage.commit(
-                            settings.copy(
-                                threadId = Uuid.generateV7().toString(),
-                                turnId = Uuid.generateV7().toString(),
-                                name = "[fork] ${settings.name.trim().ifEmpty { "Session $targetRootAgentId" }}",
-                                runner = forkedRunner,
-                            ),
-                        )
+                        storage.commit(listOf(forkedSettings, StableContinuationInvalid(reason = "fork")))
                     }
                 } finally {
                     withContext(NonCancellable) { repository.closeSession(targetRootAgentId) }
