@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.agentstate.contract.ProviderContinuation
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
@@ -8,8 +7,9 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.openai.ProviderTarget
@@ -22,16 +22,11 @@ internal class ResponsesSwitchCodec(
 ) : SwitchCodec {
     override suspend fun canReuseContinuation(
         source: KodexAgentSettings,
-        continuation: ProviderContinuation,
+        continuation: ContinuationCursor,
         target: SwitchLlmRequest,
     ): Boolean {
-        val sourceConfig = (source.runner as? AgentRunnerSettings.Responses)?.providerConfig ?: return false
-        val targetConfig = target.providerConfig as? AgentProviderConfig.Responses ?: return false
-        return continuation is ProviderContinuation.Responses &&
-            (!continuation.turnState.isNullOrBlank() || !continuation.previousResponseId.isNullOrBlank()) &&
-            source.cwd == target.cwd &&
-            sourceConfig.providerId == targetConfig.providerId &&
-            sourceConfig.model == targetConfig.model
+        return continuation is ContinuationCursor.Responses &&
+            continuation.matchesResponsesBinding(target.providerConfig, target.cwd)
     }
 
     override suspend fun validateReplay(
@@ -77,3 +72,9 @@ internal class ResponsesSwitchCodec(
             else target.chatGptAccountId == null && origin.bearerToken == target.bearerToken
     }
 }
+
+internal fun ContinuationCursor.Responses.matchesResponsesBinding(
+    config: AgentProviderConfig,
+    cwd: AgentCwd,
+): Boolean = config is AgentProviderConfig.Responses &&
+    providerId == config.providerId && model == config.model && this.cwd == cwd

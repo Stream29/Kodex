@@ -10,13 +10,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -28,6 +32,7 @@ import io.github.stream29.kodex.agentstorage.contract.StorageOwnerMismatchExcept
 import io.github.stream29.kodex.agentstorage.contract.withOwnerFence
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrAfter
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -133,6 +138,40 @@ private suspend fun checkSparseFamily(
 }
 
 val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("same-index settings invalidation and compaction continuation groups round-trip") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val id = AgentId(0)
+            val storage = PostgresAgentStorage.open(db, id)
+            val settings = pgSettings("initial")
+            storage.initialize(settings)
+            val clock = storage.currentFrontier().epoch
+            val cursor = ContinuationCursor.Responses("test-provider", OpenAiModelId("initial"), settings.cwd, previousResponseId = "response")
+            val continuation = StableContinuation(cursor, clock)
+            val before = storage.commit(continuation)
+            val invalidGroup = listOf(settings, StableContinuationInvalid("new settings"))
+            val invalidated = storage.commit(invalidGroup)
+
+            val compactedSettings = pgSettings("compacted")
+            val compactedContinuation = continuation.copy(cursor = cursor.copy(model = OpenAiModelId("compacted")))
+            val compactedGroup = listOf(StableSummaryCompaction("summary"), compactedSettings, LlmRequestMeta.Compaction(12), compactedContinuation)
+            val compacted = storage.commit(compactedGroup)
+
+            val reopened = PostgresAgentStorage.open(db, id)
+            assertEquals(before + 1, invalidated)
+            assertEquals(invalidated + 1, compacted)
+            for ((index, commits) in listOf(invalidated to invalidGroup, compacted to compactedGroup)) {
+                val rows = reopened.getCommitsIn(index..index, AgentCommitType.All)
+                assertEquals(commits.size, rows.size)
+                assertTrue(rows.all { it.index == index })
+                assertEquals(commits.toSet(), rows.map { it.commit }.toSet())
+            }
+            assertEquals(continuation, reopened.latestActiveContinuation(clock, before))
+            assertNull(reopened.latestActiveContinuation(clock, invalidated))
+            assertEquals(compactedContinuation, reopened.latestActiveContinuation(clock, compacted))
+        }
+    }
+
     test("command effects and receipts commit atomically under the durable owner fence") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()

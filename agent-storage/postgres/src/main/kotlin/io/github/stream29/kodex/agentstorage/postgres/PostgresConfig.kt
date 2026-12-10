@@ -79,7 +79,7 @@ public data class PostgresConfig(
     public val appPool: PostgresPoolConfig = PostgresPoolConfig(poolName = "kodex-pg-app"),
     public val readOnlyPool: PostgresPoolConfig = PostgresPoolConfig(
         poolName = "kodex-pg-ro",
-        maximumPoolSize = 2,
+        maximumPoolSize = PostgresAgentSqlMaxConcurrentQueries,
         minimumIdle = 2,
     ),
 ) {
@@ -118,4 +118,3 @@ public class PostgresFailure(
     message: String,
     cause: Throwable? = null,
 ) : RuntimeException(message, cause)
-

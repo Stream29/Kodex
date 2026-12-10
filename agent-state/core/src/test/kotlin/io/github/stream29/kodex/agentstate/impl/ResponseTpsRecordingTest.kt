@@ -3,8 +3,10 @@ package io.github.stream29.kodex.agentstate.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -19,6 +21,7 @@ import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
+import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -48,6 +51,47 @@ val responseTpsRecordingTest by testSuite {
     }
 
     testFixture { testSuiteCoroutineScope.supervisorChildScope() } closeWith { cancelAndJoin() } asContextForEach {
+        test("completed response retains the adopted turn state after output and advances the response ID") {
+            val storage = responseTpsStorage()
+            val message = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("Done")))
+            var requests = 0
+            val agent = KodexAgentState(
+                mockOpenAiClient {
+                    createResponse { request, onResponseHeaders ->
+                        val number = ++requests
+                        assertEquals(if (number == 1) null else "response-1", request.previousResponseId)
+                        onResponseHeaders(OpenAiResponseHeaders("turn-$number", "request-$number"))
+                        flowOf(
+                            ObservedResponseEvent(ResponsesStreamEvent.OutputItemDone(0, message)),
+                            timedCompletion(Response(id = "response-$number", endTurn = true), 1L, 10L),
+                        ).wireEvents()
+                    }
+                },
+                storage,
+            )
+            try {
+                agent.appendUserMessage(listOf(ContentItem.InputText("input")))
+                for (number in 1..2) {
+                    assertEquals(RequestFinish.Finish, agent.requestResponseApi())
+                    val frontier = storage.currentFrontier()
+                    val cursor = storage.latestActiveContinuation(frontier.epoch, frontier.latestIndex)?.cursor
+                    val responses = assertIs<ContinuationCursor.Responses>(cursor)
+                    assertEquals("turn-1", responses.turnState)
+                    assertEquals("response-$number", responses.previousResponseId)
+                    val metadata = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(frontier.latestIndex))
+                    val diagnostics = requireNotNull(metadata.diagnostics)
+                    assertEquals(number == 2, diagnostics.turnStateSent)
+                    assertEquals(true, diagnostics.turnStateReceived)
+                    assertEquals(number == 1, diagnostics.turnStateAdopted)
+                    assertEquals(frontier.latestIndex, storage.getCommitAtOrBefore(
+                        frontier.latestIndex, setOf(AgentCommitType.LlmRequestMetaResponse),
+                    )?.index)
+                }
+            } finally {
+                agent.cancelAndJoin()
+            }
+        }
+
         test("successful completion prefers provider output including zero and keeps genuine usage") {
             for (reported in listOf(0L, 21L)) {
                 val storage = responseTpsStorage()
@@ -115,6 +159,8 @@ val responseTpsRecordingTest by testSuite {
                 assertEquals(RequestFinish.Finish, agent.requestResponseApi())
                 assertNull(storage.responseMeasurement())
                 assertEquals(LlmRequestMeta.Usage(10), storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
+                val cursor = storage.latestActiveContinuation(storage.cacheNonce(), storage.latestIndex())?.cursor
+                assertEquals("no-created", assertIs<ContinuationCursor.Responses>(cursor).previousResponseId)
             } finally {
                 agent.cancelAndJoin()
             }
@@ -131,6 +177,7 @@ val responseTpsRecordingTest by testSuite {
                 failedAgent.appendUserMessage(listOf(ContentItem.InputText("input")))
                 assertEquals(RequestFinish.Retryable, failedAgent.requestResponseApi())
                 assertNull(failedStorage.responseMeasurement())
+                assertNull(failedStorage.latestActiveContinuation(failedStorage.cacheNonce(), failedStorage.latestIndex()))
             } finally {
                 failedAgent.cancelAndJoin()
             }

@@ -249,6 +249,19 @@ val cliCommandsTest by testSuite {
             assertTrue(messages.single().startsWith("Usage: kodex"))
             assertContains(messages.single(), "--help")
             assertContains(messages.single(), "-h")
+            if (arguments.take(2) == listOf("agent", "sql")) {
+                assertContains(messages.single(), "--schema")
+                assertContains(messages.single(), "--stdin")
+            }
+        }
+    }
+
+    test("Agent SQL parses schema and stdin modes") {
+        for ((option, input) in listOf("--schema" to AgentSqlInput.Schema, "--stdin" to AgentSqlInput.Stdin)) {
+            assertEquals(0, dispatchCli(listOf("agent", "sql", option), { message, _ -> fail(message) }) {
+                assertEquals(input, assertIs<AgentSqlCommand>(it).input)
+                0
+            })
         }
     }
 
@@ -389,8 +402,6 @@ val cliCommandsTest by testSuite {
             listOf("agent", "status", "--agent", "0/1"),
             listOf("agent", "status", "--agent", "1", "--url", "http://127.0.0.1:8000"),
             listOf("session", "status"), listOf("agent", "wait"),
-            listOf("agent", "history", "--limit", "0"),
-            listOf("agent", "history", "--before", "4", "--after", "1"),
             listOf("session", "spawn", "--env-id", "env-macbook"),
             listOf("session", "spawn", "--cwd", ":path"),
             listOf("session", "spawn", "--cwd", "env:"),
@@ -452,6 +463,7 @@ val cliCommandsTest by testSuite {
         for (unknownSubcommand in listOf(
             listOf("unknown"),
             listOf("session", "fork"),
+            listOf("agent", "history"),
         )) {
             val messages = mutableListOf<String>()
             val code = dispatchCli(unknownSubcommand, { message, error ->

@@ -6,13 +6,11 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.AgentStreamKind
 import io.github.stream29.kodex.agentstate.contract.ProviderCompaction
-import io.github.stream29.kodex.agentstate.contract.ProviderContinuation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.StreamingTurnScope
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
-import io.github.stream29.kodex.agentstate.contract.withProviderContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -22,6 +20,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
@@ -32,6 +31,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExe
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
@@ -140,7 +141,7 @@ class AcpLlmProviderTest {
     }
 
     private suspend fun TestScope.assertSteerPreempts(event: AgentCommit.Steerable, pendingAsk: AskUserDeliveryMode? = null) {
-        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val host = seededHost("ext-live")
         if (pendingAsk != null) host.createAskUser(question, pendingAsk)
         val wire = ProviderWire()
         withProvider({ wire }) { provider ->
@@ -165,6 +166,7 @@ class AcpLlmProviderTest {
             assertEquals(event, host.leading)
             assertTrue(host.history().none { it is StableTurnAborted })
             assertEquals(MessagePhase.Commentary, host.history().filterIsInstance<StableAssistantMessage>().single().phase)
+            assertEquals(first.sid, host.externalId())
             if (pendingAsk != null) assertNull(host.storage.getAskUsersAt(host.storage.latestIndex()).single().answer)
 
             host.leading = null
@@ -181,7 +183,7 @@ class AcpLlmProviderTest {
 
     @Test
     fun nativeCompactKeepsCursorAndRecordsUsageWithoutAnAssistantMessage() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-existing"))
+        val host = seededHost("ext-existing")
         host.accept(user("Keep prior task history"))
         val wire = ProviderWire(advertiseCompact = true, onPrompt = { prompt ->
             update(prompt.sid, """{"sessionUpdate":"usage_update","used":42,"size":1000}""")
@@ -195,7 +197,12 @@ class AcpLlmProviderTest {
             assertEquals("ext-existing", prompt.sid)
             assertEquals(listOf("/compact"), prompt.texts)
             val batch = host.storage.getCommitsIn(index..index, AgentCommitType.All).map { it.commit }
-            assertEquals(LlmRequestMeta.Usage(42, 1000), batch.filterIsInstance<LlmRequestMeta>().single())
+            assertEquals(LlmRequestMeta.Compaction(42), batch.filterIsInstance<LlmRequestMeta>().single())
+            assertEquals(
+                StableContinuation(ContinuationCursor.Acp("acp", host.settings().cwd, "ext-existing"), host.storage.cacheNonce()),
+                batch.filterIsInstance<StableContinuation>().single(),
+            )
+            assertEquals(1, batch.filterIsInstance<KodexAgentSettings>().single().windowNumber)
             assertTrue(batch.any { it is StableSummaryCompaction })
             assertTrue(host.history().none { it is StableTurnAborted || it is StableAssistantMessage })
             assertFalse(provider.supportsAutoCompaction(host.settings().copy(autoCompactionTokenLimit = 1L)))
@@ -204,9 +211,10 @@ class AcpLlmProviderTest {
 
     @Test
     fun noCompactCapabilityCommitsLocalCheckpointAndRebuildsOnNextTurn() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-existing"))
+        val host = TestHost(acpSettings())
         host.accept(user("Keep prior task history"))
         host.storage.commit(listOf(assistant("Previous work")))
+        host.seedContinuation("ext-existing")
         val oldWire = ProviderWire()
         val newWire = ProviderWire(createdSessionId = "ext-next")
         val wires = ArrayDeque(listOf(oldWire, newWire))
@@ -217,6 +225,10 @@ class AcpLlmProviderTest {
             assertTrue(checkpoint.summary.contains("Previous work"))
             assertEquals(listOf(user("Keep prior task history")), checkpoint.retainedItems)
             assertEquals(index, host.storage.latestIndex())
+            val batch = host.storage.getCommitsIn(index..index, AgentCommitType.All).map { it.commit }
+            assertEquals(StableContinuationInvalid(reason = "compaction_summary"), batch.filterIsInstance<StableContinuationInvalid>().single())
+            assertEquals(1, batch.filterIsInstance<KodexAgentSettings>().single().windowNumber)
+            assertEquals(LlmRequestMeta.Compaction(), batch.filterIsInstance<LlmRequestMeta>().single())
             assertTrue(oldWire.prompts.tryReceive().isFailure)
             assertFalse(oldWire.isOpen)
 
@@ -224,7 +236,7 @@ class AcpLlmProviderTest {
             val running = async { request(provider, host, turn) }
             val next = newWire.prompts.receive()
             assertEquals("ext-next", next.sid)
-            assertTrue(next.texts.first().contains("kodex agent history --agent 1"))
+            assertEquals(renderAcpHistoryReadInstruction(AgentId(1)), next.texts.first())
             assertFalse(next.texts.first().contains("Previous work"))
             assertFalse(next.texts.first().contains("Keep prior task history"))
             assertEquals("Next input", next.texts.last())
@@ -234,35 +246,89 @@ class AcpLlmProviderTest {
     }
 
     @Test
-    fun liveConfigOnUnseededTargetDoesNotClaimAContinuation() = runTest {
-        val host = TestHost(acpSettings())
-        host.storage.commit(listOf(StableSummaryCompaction("Migrated task history")))
-        val configWire = ProviderWire(createdSessionId = "config-only")
+    fun idleConfigAfterSwitchIsSettingsOnlyAndFirstPromptSeedsAResumableSession() = runTest {
+        val target = acpSettings()
+        val responses = AgentProviderConfig.Responses("prior-provider", OpenAiModelId("prior-model"))
+        val host = TestHost(target.copy(runner = AgentRunnerSettings.fresh(responses)))
+        host.accept(user("Migrated task history"))
+        host.storage.commit(listOf(target, StableContinuationInvalid(reason = "switch")))
         val promptWire = ProviderWire(createdSessionId = "ext-seeded")
-        val wires = ArrayDeque(listOf(configWire, promptWire))
+        val resumeWire = ProviderWire()
+        val wires = ArrayDeque(listOf(promptWire, resumeWire))
         withProvider(wires::removeFirst) { provider ->
-            provider.setConfigOption(host, "model", "requested")
+            provider.setConfigOption(host, "model", "confirmed")
+            assertEquals(2, wires.size)
             assertNull(host.externalId())
+            assertEquals(mapOf("model" to "confirmed"), assertIs<AgentRunnerSettings.Acp>(host.settings().runner).providerConfig.configOverrides)
             val turn = host.accept(user("Continue"))
             val running = async { request(provider, host, turn) }
             val prompt = promptWire.prompts.receive()
             assertEquals("ext-seeded", prompt.sid)
-            assertTrue(prompt.texts.first().contains("kodex agent history --agent 1"))
-            assertFalse(prompt.texts.first().contains("Migrated task history"))
+            assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1)), "Continue"), prompt.texts)
+            assertEquals(1, promptWire.methods.count { it == "session/new" })
             assertTrue(promptWire.methods.contains("session/set_config_option"))
+            assertEquals("ext-seeded", host.externalId(), "The cursor must be durable before the prompt replies")
             promptWire.answer(prompt, "Done")
             assertEquals(RequestFinish.Finish, running.await())
             assertEquals("ext-seeded", host.externalId())
+            val tail = host.storage.latestIndex()
+            val output = host.storage.getCommitsIn(tail..tail, AgentCommitType.All).map { it.commit }
+            assertTrue(output.any { it is StableContinuation } && output.any { it is StableAssistantMessage })
+
+            provider.onEnvironmentDisconnected("env-1", 1L)
+            val resumed = async { request(provider, host, host.accept(user("Follow up"))) }
+            val next = resumeWire.prompts.receive()
+            assertEquals("ext-seeded", next.sid)
+            assertEquals(listOf("Follow up"), next.texts)
+            assertTrue("session/resume" in resumeWire.methods)
+            assertFalse("session/new" in resumeWire.methods)
+            resumeWire.answer(next, "Resumed")
+            assertEquals(RequestFinish.Finish, resumed.await())
         }
     }
 
     @Test
-    fun switchCodecOnlyReusesTheExactCursorAndBinding() = runTest {
-        val source = acpSettings(externalId = "ext-current")
-        val cursor = ProviderContinuation.Acp("ext-current")
+    fun changedRevertClockCannotReuseTheOldSession() = runTest {
+        assertInvalidatedSessionRebuilds { host ->
+            val oldClock = host.storage.cacheNonce()
+            val removed = host.storage.commit(listOf(user("Reverted input")))
+            host.storage.revert(removed)
+            assertTrue(host.storage.cacheNonce() > oldClock)
+        }
+    }
+
+    @Test
+    fun explicitInvalidationCannotReuseTheOldSession() = runTest {
+        assertInvalidatedSessionRebuilds { host ->
+            host.storage.commit(listOf(StableContinuationInvalid(reason = "test")))
+        }
+    }
+
+    private suspend fun TestScope.assertInvalidatedSessionRebuilds(invalidate: suspend (TestHost) -> Unit) {
+        val host = TestHost(acpSettings())
+        val oldWire = ProviderWire(createdSessionId = "ext-old", onPrompt = { answer(it, "Prior work") })
+        val newWire = ProviderWire(createdSessionId = "ext-new", onPrompt = { answer(it, "Done") })
+        val wires = ArrayDeque(listOf(oldWire, newWire))
+        withProvider(wires::removeFirst) { provider ->
+            request(provider, host, host.accept(user("Prior task")))
+            assertEquals("ext-old", host.externalId())
+            invalidate(host)
+            assertNull(host.externalId())
+            request(provider, host, host.accept(user("Next input")))
+            assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1)), "Next input"), newWire.prompts.receive().texts)
+            assertEquals(listOf("initialize", "session/new", "session/prompt"), newWire.methods)
+            assertFalse(oldWire.isOpen)
+            assertEquals("ext-new", host.externalId())
+        }
+    }
+
+    @Test
+    fun switchCodecOnlyReusesAnAcpCursorMatchingTheTargetBinding() = runTest {
+        val source = acpSettings()
+        val cursor = ContinuationCursor.Acp("acp", source.cwd, "ext-current")
         val target = SwitchLlmRequest(source.cwd, AgentProviderConfig.Acp("acp", mapOf("model" to "new")))
         assertTrue(AcpSwitchCodec.canReuseContinuation(source, cursor, target))
-        assertFalse(AcpSwitchCodec.canReuseContinuation(source, ProviderContinuation.Acp("stale"), target))
+        assertTrue(AcpSwitchCodec.canReuseContinuation(source.copy(cwd = source.cwd.copy(path = "/unrelated")), cursor, target))
         assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target.copy(providerConfig = AgentProviderConfig.Acp("different"))))
         assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target.copy(cwd = source.cwd.copy(path = "/different"))))
         assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target.copy(cwd = source.cwd.copy(environmentId = "different"))))
@@ -271,14 +337,14 @@ class AcpLlmProviderTest {
         assertFalse(AcpSwitchCodec.canReuseContinuation(source, cursor, target.copy(providerConfig = responses)))
         assertFalse(AcpSwitchCodec.canReuseContinuation(
             source.copy(runner = AgentRunnerSettings.fresh(responses)),
-            ProviderContinuation.Responses(null, "resp-old"),
+            ContinuationCursor.Responses("test-provider", OpenAiModelId("other"), source.cwd, previousResponseId = "resp-old"),
             target,
         ))
     }
 
     @Test
     fun switchCodecLeavesOpaqueAndLongHistoryUntouchedAndTargetReadsItByCli() = runTest {
-        val source = acpSettings(externalId = "offline-source")
+        val source = acpSettings()
         val target = SwitchLlmRequest(source.cwd.copy(path = "/new-target"), AgentProviderConfig.Acp("acp"))
         val user = user("Keep the requirements")
         val opaque = StableContextCompaction(encryptedContent = "source-only", retainedItems = listOf(user))
@@ -299,7 +365,7 @@ class AcpLlmProviderTest {
             val prompt = wire.prompts.receive()
             assertEquals("target-only", prompt.sid)
             assertEquals("Continue on target", prompt.texts.last())
-            assertTrue(prompt.texts.first().contains("kodex agent history --agent 1"))
+            assertEquals(renderAcpHistoryReadInstruction(AgentId(1)), prompt.texts.first())
             assertTrue(prompt.texts.none { "Keep the requirements" in it || "Work completed" in it || "context_handoff" in it })
             assertTrue(wire.methods.none { it == "session/resume" || it == "session/load" })
             wire.answer(prompt, "Target done")
@@ -324,7 +390,10 @@ class AcpLlmProviderTest {
             val args = wire.newSessionParams.single()
             val append = args.getValue("systemPrompt").jsonObject
             assertEquals("append", append.getValue("mode").jsonPrimitive.content)
-            assertTrue("kodex agent history --agent 1" in append.toString())
+            assertEquals(
+                renderAcpHistoryReadInstruction(AgentId(1)),
+                append.getValue("content").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content,
+            )
             assertFalse("Earlier private input" in append.toString())
             assertEquals(listOf("The actual next task"), wire.prompts.receive().texts)
             assertEquals(1, wire.methods.count { it == "session/prompt" })
@@ -344,7 +413,7 @@ class AcpLlmProviderTest {
 
     @Test
     fun offlineCheckLeavesInputForTheRuntimeToConsumeAfterReconnect() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-offline"))
+        val host = seededHost("ext-offline")
         val queued = user("Queued while offline")
         host.leading = queued
         withProvider({ error("Should not open a transport while offline") }, online = { false }) { provider ->
@@ -369,6 +438,8 @@ class AcpLlmProviderTest {
             }
             val first = firstWire.prompts.receive()
             firstWire.update(first.sid, """{"sessionUpdate":"tool_call","toolCallId":"build","title":"Build","status":"in_progress"}""")
+            firstWire.update(first.sid, """{"sessionUpdate":"tool_call","toolCallId":"read","title":"Read","status":"in_progress"}""")
+            firstWire.update(first.sid, """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Build started"}}""")
             runCurrent()
             provider.onEnvironmentDisconnected("env-1", 0L)
             assertTrue(firstWire.isOpen)
@@ -376,7 +447,7 @@ class AcpLlmProviderTest {
             failure.await()
             assertEquals("ext-live", host.externalId())
             assertTrue(host.history().none { it is StableTurnAborted })
-            assertEquals("failed", host.history().filterIsInstance<StableAcpToolCall>().single().status)
+            assertEquals(listOf("failed", "failed"), host.history().filterIsInstance<StableAcpToolCall>().map { it.status })
             assertTrue(host.storage.getUnstableAtOrNull(host.storage.latestIndex()).orEmpty().isEmpty())
 
             val resumed = async { request(provider, host, host.accept()) }
@@ -390,7 +461,7 @@ class AcpLlmProviderTest {
 
     @Test
     fun missingExternalSessionRebuildsFromDurableHistoryWithContinuation() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-missing"))
+        val host = seededHost("ext-missing")
         host.accept(user("Finish task X"))
         val firstWire = ProviderWire(resumeMissing = true)
         val newWire = ProviderWire(createdSessionId = "ext-rebuilt")
@@ -399,7 +470,8 @@ class AcpLlmProviderTest {
             val running = async { request(provider, host, host.accept()) }
             val next = newWire.prompts.receive()
             assertEquals("ext-rebuilt", next.sid)
-            assertTrue(next.texts.first().contains("kodex agent history --agent 1"))
+            assertEquals(renderAcpHistoryReadInstruction(AgentId(1)), next.texts.first())
+            assertEquals(listOf("initialize", "session/resume", "session/load"), firstWire.methods)
             assertFalse(next.texts.first().contains("Finish task X"))
             assertEquals(AcpRecoveryContinuationPrompt, next.texts.last())
             newWire.answer(next, "Recovered after rebuild")
@@ -422,7 +494,7 @@ class AcpLlmProviderTest {
 
     @Test
     fun cancelledLocalTurnFlushesPartialOutputButLeavesTerminationToRuntime() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val host = seededHost("ext-live")
         val wire = ProviderWire()
         withProvider({ wire }) { provider ->
             val running = launch { request(provider, host, host.accept(user("Long task"))) }
@@ -432,13 +504,14 @@ class AcpLlmProviderTest {
             running.cancelAndJoin()
             assertEquals(listOf(prompt.sid), wire.cancellations)
             assertEquals(MessagePhase.Commentary, host.history().filterIsInstance<StableAssistantMessage>().single().phase)
+            assertEquals(prompt.sid, host.externalId())
             assertTrue(host.history().none { it is StableTurnAborted })
         }
     }
 
     @Test
     fun stalledSteerCancelRetiresAttachmentAndLeavesRecoveryToRuntime() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val host = seededHost("ext-live")
         val wire = ProviderWire(onCancel = { awaitCancellation() })
         withProvider({ wire }) { provider ->
             val running = async {
@@ -456,7 +529,7 @@ class AcpLlmProviderTest {
 
     @Test
     fun rpcErrorWithHealthyTransportIsRecordedAsFailure() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val host = seededHost("ext-live")
         val wire = ProviderWire(onPrompt = { fail(it.id, "Invalid prompt arguments") })
         withProvider({ wire }) { provider ->
             assertFailsWith<AcpRpcException> { request(provider, host, host.accept(user("Error case"))) }
@@ -466,7 +539,7 @@ class AcpLlmProviderTest {
 
     @Test
     fun inProgressAskNeverPublishesAToolRowAndFollowingAssistantTextIsPreserved() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val host = seededHost("ext-live")
         val wire = ProviderWire(onPrompt = { prompt ->
             update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"in_progress"}""")
             update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"ask","status":"in_progress","args":{"questions":[{"id":"q1","question":"Ship now?","options":["yes","no"]}]}}""")
@@ -615,7 +688,7 @@ class AcpLlmProviderTest {
 
     @Test
     fun userRequestedResumeUsesNeutralPromptAndFreshInputIsNotPrefixed() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val host = seededHost("ext-live")
         val wire = ProviderWire(onPrompt = { answer(it, "Done") })
         withProvider({ wire }) { provider ->
             provider.requestLlm(host, host.accept(), ResumeReason.UserRequested) { error("not used") }
@@ -628,14 +701,14 @@ class AcpLlmProviderTest {
 
     @Test
     fun configOptionPersistsTheConfirmedValueAndUpdatesObservation() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val host = seededHost("ext-live")
         val wire = ProviderWire()
         withProvider({ wire }) { provider ->
             val options = provider.setConfigOption(host, "model", "requested")
             assertEquals("confirmed", options.single().currentValue)
             val current = assertIs<AgentRunnerSettings.Acp>(host.settings().runner)
             assertEquals(mapOf("model" to "confirmed"), current.providerConfig.configOverrides)
-            assertEquals("ext-live", current.externalSessionId)
+            assertEquals("ext-live", host.externalId())
             assertEquals(options, current.lastKnownConfigOptions)
             assertEquals(options, provider.observeConfigOptions().first())
             val index = host.storage.latestIndex()
@@ -646,7 +719,7 @@ class AcpLlmProviderTest {
 
     @Test
     fun attachAndConfigNotificationPersistSessionObservationWithoutInventingOverrides() = runTest {
-        val host = TestHost(acpSettings(externalId = "ext-live"))
+        val host = seededHost("ext-live")
         val wire = ProviderWire(openConfigValue = "default-model")
         withProvider({ wire }) { provider ->
             val running = async { request(provider, host, host.accept(user("Work"))) }
@@ -658,6 +731,12 @@ class AcpLlmProviderTest {
             assertEquals("remote-model", settings.lastKnownConfigOptions.single().currentValue)
             assertTrue(settings.providerConfig.configOverrides.isEmpty())
             assertEquals("ext-live", provider.sessionConfig.value?.externalSessionId)
+            val live = checkNotNull(provider.liveSessionConfig(host.settings()))
+            assertTrue(live.matchesContinuation(host.storage.activeAcpContinuation(host.settings(), host.storage.currentFrontier())))
+            assertNull(provider.liveSessionConfig(host.settings().copy(cwd = host.settings().cwd.copy(environmentId = "other"))))
+            assertFailsWith<IllegalStateException> {
+                provider.setLiveConfigOptions(host.settings(), mapOf("model" to "requested"), expectedExternalSessionId = "different")
+            }
             val observed = provider.setLiveConfigOptions(host.settings(), mapOf("model" to "requested"))
             assertEquals("confirmed", observed.single().currentValue)
             assertEquals(observed, provider.sessionConfig.value?.options)
@@ -682,10 +761,12 @@ class AcpLlmProviderTest {
 
 private val question = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Ship", "Ship now?")))
 
-private fun acpSettings(externalId: String? = null) = KodexAgentSettings(
+private fun acpSettings() = KodexAgentSettings(
     cwd = AgentCwd("env-1", "/repo"),
-    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp"), externalSessionId = externalId),
+    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp")),
 )
+
+private suspend fun seededHost(externalId: String) = TestHost(acpSettings()).also { it.seedContinuation(externalId) }
 
 private fun user(text: String) = StableUserMessage(listOf(ContentItem.InputText(text)))
 private fun assistant(text: String) = StableAssistantMessage(listOf(ContentItem.OutputText(text)), phase = MessagePhase.FinalAnswer)
@@ -755,8 +836,10 @@ private class TestHost(initial: KodexAgentSettings) : ProviderHost {
         val frontier = storage.currentFrontier()
         val settings = settings()
         val result = produce(frontier.latestIndex, settings)
-        val next = settings.copy(windowNumber = settings.windowNumber + 1, runner = settings.runner.withProviderContinuation(result.continuation))
-        return commit(frontier, listOf(result.checkpoint, next, result.usage))
+        val next = settings.copy(windowNumber = settings.windowNumber + 1)
+        val continuation = result.continuation?.let { StableContinuation(it, frontier.epoch) }
+            ?: StableContinuationInvalid(reason = "compaction_summary")
+        return commit(frontier, listOf(result.checkpoint, next, result.usage, continuation))
     }
 
     override suspend fun commit(expected: StorageFrontier, commits: List<AgentCommit>): Int =
@@ -772,7 +855,12 @@ private class TestHost(initial: KodexAgentSettings) : ProviderHost {
     }
 
     suspend fun settings() = storage.getSettingsAt(storage.latestIndex())
-    suspend fun externalId() = assertIs<AgentRunnerSettings.Acp>(settings().runner).externalSessionId
+    suspend fun seedContinuation(id: String) {
+        val settings = settings()
+        val config = assertIs<AgentRunnerSettings.Acp>(settings.runner).providerConfig
+        storage.commit(listOf(StableContinuation(ContinuationCursor.Acp(config.clientConfigId, settings.cwd, id), storage.cacheNonce())))
+    }
+    suspend fun externalId() = storage.activeAcpContinuation(settings(), storage.currentFrontier())?.externalSessionId
     suspend fun history() = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All).map { it.commit }
 }
 

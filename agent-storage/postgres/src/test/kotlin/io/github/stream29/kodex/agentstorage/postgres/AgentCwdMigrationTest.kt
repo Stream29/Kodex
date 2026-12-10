@@ -18,6 +18,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningSummary
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -32,6 +33,7 @@ import kotlin.test.assertTrue
 // Restore exactly the v4 layout at the relations changed by this migration. All other tables
 // (including control settlements and owner fencing) are unchanged from the v4 baseline.
 private fun PostgresDatabase.restoreV4(writeVersionMarker: Boolean) = transaction {
+    restoreV6Layout()
     exec("ALTER TABLE agent_commits DROP CONSTRAINT agent_commits_responses_provider_id_check")
     exec("DROP VIEW session_catalog_view")
     exec("ALTER TABLE agents DROP COLUMN cwd_environment, DROP COLUMN cwd_path, DROP COLUMN provider_config")
@@ -71,7 +73,7 @@ private const val cwdMigration = "agent-cwd-and-provider-config"
 internal const val providerIdMigration = "require-responses-provider-id"
 
 val agentCwdMigrationTest by testSuite {
-    test("v3 snapshot history, ACP/Responses projections, control owners, defaults and read-only role migrate through v4 v5 v6") {
+    test("v3 snapshot history, ACP/Responses projections, control owners, defaults and read-only role migrate through v4 v5 v6 v7") {
         withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
             db.restoreV4(writeVersionMarker = true)
             db.transaction {
@@ -123,6 +125,8 @@ val agentCwdMigrationTest by testSuite {
                 ) { it.next(); it.getLong(1) }
             }
             assertEquals(0L, missingCount)
+            db.migrate(continuationMigration)
+            assertEquals(7, version())
             requireKodexPostgresSchema(db)
 
             val sql = PostgresAgentSql(db)
@@ -143,7 +147,8 @@ val agentCwdMigrationTest by testSuite {
             assertEquals(listOf("/current", "/child/current", "/acp"), agentRows.map { it[2].jsonPrimitive.content })
             val historical = sql.query("SELECT payload_json FROM agent_commits WHERE type = 'settings_snapshot' ORDER BY agent_id, commit_index")
             assertNull(historical.error)
-            val snapshots = assertNotNull(historical.rows).map { Json.decodeFromString<KodexAgentSettings>(it.single().jsonPrimitive.content) }
+            val historicalRows = assertNotNull(historical.rows)
+            val snapshots = historicalRows.map { OpenAiJsonCodec.decodeFromString<KodexAgentSettings>(it.single().jsonPrimitive.content) }
             assertEquals(5, snapshots.size)
             assertEquals(listOf("backfilled", "root-provider", "backfilled"), snapshots
                 .mapNotNull { (it.runner.providerConfig as? AgentProviderConfig.Responses)?.providerId })
@@ -173,9 +178,12 @@ val agentCwdMigrationTest by testSuite {
             val responses = root.runner as AgentRunnerSettings.Responses
             assertEquals(ReasoningSummary.Detailed, responses.reasoningSummary)
             assertEquals(ReasoningContext.AllTurns, responses.reasoningContext)
-            assertEquals(listOf("turn-state", "response", "cache", "install", "session"), listOf(responses.turnState, responses.previousResponseId, responses.promptCacheKey, responses.installationId, responses.sessionId))
+            assertEquals(listOf("cache", "install", "session"), listOf(responses.promptCacheKey, responses.installationId, responses.sessionId))
             assertTrue(responses.parallelToolCalls)
-            assertEquals("external", (snapshots[3].runner as AgentRunnerSettings.Acp).externalSessionId)
+            val legacyRunners = historicalRows.map { Json.parseToJsonElement(it.single().jsonPrimitive.content).jsonObject.getValue("runner").jsonObject }
+            assertEquals("turn-state", legacyRunners[1].getValue("turnState").jsonPrimitive.content)
+            assertEquals("response", legacyRunners[1].getValue("previousResponseId").jsonPrimitive.content)
+            assertEquals("external", legacyRunners[3].getValue("externalSessionId").jsonPrimitive.content)
             val childStorage = PostgresAgentStorage(db, AgentId(11))
             assertEquals(StorageOwnerFence(3, TurnLeaseId("active-lease")), childStorage.currentOwnerFence())
             assertEquals(ControlResult.Applied(1, 3), childStorage.getControlResult("command"))
@@ -206,7 +214,6 @@ val agentCwdMigrationTest by testSuite {
                 )
             }
             assertEquals(PostgresAgentSqlError.DENIED, sql.query("SELECT * FROM cloud_settings").error?.code)
-            db.migrate(cwdMigration)
         }
     }
 
@@ -226,7 +233,7 @@ val agentCwdMigrationTest by testSuite {
         }
     }
 
-    test("v3 to v6 cutover succeeds and all steps can safely be repeated") {
+    test("v3 to v7 cutover can retry earlier migrations before v7") {
         withIsolatedPostgresDatabase { db ->
             db.restoreV4(writeVersionMarker = true)
             db.transaction {
@@ -240,6 +247,7 @@ val agentCwdMigrationTest by testSuite {
                 db.migrate(cwdMigration)
                 db.migrate(providerIdMigration)
             }
+            db.migrate(continuationMigration)
             requireKodexPostgresSchema(db)
         }
     }

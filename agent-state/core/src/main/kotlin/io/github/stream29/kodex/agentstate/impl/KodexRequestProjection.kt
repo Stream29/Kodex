@@ -13,6 +13,7 @@ internal fun KodexAgentSettings.toResponsesApiRequest(
     input: List<ResponseItem>,
     clientMetadata: CodexResponsesClientMetadata,
     tools: List<ToolSpec>,
+    previousResponseId: String?,
 ): ResponsesApiRequest {
     val responses = requireNotNull(runner as? AgentRunnerSettings.Responses) {
         "Cannot build a ResponsesApiRequest for non-Responses runner: ${runner::class.simpleName}."
@@ -22,7 +23,7 @@ internal fun KodexAgentSettings.toResponsesApiRequest(
         input = input,
         instructions = instructions,
         store = false,
-        previousResponseId = responses.previousResponseId,
+        previousResponseId = previousResponseId,
         tools = tools,
         toolChoice = responses.toolChoice,
         parallelToolCalls = responses.parallelToolCalls,

@@ -500,10 +500,10 @@ val kodexAgentStateImplTest by testSuite {
             assertEquals(KodexAgentStateValue.ToolPending(listOf(pendingTool(call))), agent.state.value)
 
             val completed = completedTool(call, "hello")
-            agent.completeToolCall(completed)
+            val completedAt = agent.completeToolCall(completed)
 
-            assertEquals(completed, storage.getWorkEventExact(3))
-            assertEquals(emptyList(), storage.getUnstableExact(3))
+            assertEquals(completed, storage.getWorkEventExact(completedAt))
+            assertEquals(emptyList(), storage.getUnstableExact(completedAt))
             assertEquals(KodexAgentStateValue.ToolCompleted, agent.state.value)
         }
 
@@ -568,13 +568,15 @@ val kodexAgentStateImplTest by testSuite {
             agent.appendUserMessage(userMessage("Run both.").content)
             agent.requestResponseApi()
 
-            assertEquals(5, agent.clearPending())
-            assertEquals(failedTool(first, "user interrupt"), storage.getWorkEventExact(4))
-            assertEquals(listOf(pendingTool(second)), storage.getUnstableExact(4))
-            assertEquals(failedTool(second, "user interrupt"), storage.getWorkEventExact(5))
-            assertEquals(emptyList(), storage.getUnstableExact(5))
+            val beforeClear = storage.latestIndex()
+            val cleared = agent.clearPending()
+            assertEquals(beforeClear + 2, cleared)
+            assertEquals(failedTool(first, "user interrupt"), storage.getWorkEventExact(cleared - 1))
+            assertEquals(listOf(pendingTool(second)), storage.getUnstableExact(cleared - 1))
+            assertEquals(failedTool(second, "user interrupt"), storage.getWorkEventExact(cleared))
+            assertEquals(emptyList(), storage.getUnstableExact(cleared))
             assertEquals(KodexAgentStateValue.ToolCompleted, agent.state.value)
-            assertEquals(5, agent.clearPending())
+            assertEquals(cleared, agent.clearPending())
         }
 
         test("tool completions may arrive out of order") {
@@ -598,18 +600,19 @@ val kodexAgentStateImplTest by testSuite {
             agent.requestResponseApi()
 
             val secondCompleted = completedTool(second, "second result")
-            agent.completeToolCall(secondCompleted)
+            val secondCompletedAt = agent.completeToolCall(secondCompleted)
             assertEquals(
                 listOf(first.callId),
-                checkNotNull(storage.getUnstableExact(4)).filterIsInstance<PendingToolCall>().map { it.callId },
+                checkNotNull(storage.getUnstableExact(secondCompletedAt)).filterIsInstance<PendingToolCall>().map { it.callId },
             )
             assertEquals(KodexAgentStateValue.ToolPending(listOf(pendingTool(first))), agent.state.value)
 
             val firstCompleted = completedTool(first, "first result")
-            agent.completeToolCall(firstCompleted)
-            assertEquals(emptyList(), storage.getUnstableExact(5))
-            assertEquals(secondCompleted, storage.getWorkEventExact(4))
-            assertEquals(firstCompleted, storage.getWorkEventExact(5))
+            val firstCompletedAt = agent.completeToolCall(firstCompleted)
+            assertEquals(secondCompletedAt + 1, firstCompletedAt)
+            assertEquals(emptyList(), storage.getUnstableExact(firstCompletedAt))
+            assertEquals(secondCompleted, storage.getWorkEventExact(secondCompletedAt))
+            assertEquals(firstCompleted, storage.getWorkEventExact(firstCompletedAt))
             assertEquals(KodexAgentStateValue.ToolCompleted, agent.state.value)
         }
 

@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.AgentStreamKind
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstate.contract.ProviderContinuation
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.ReconfigureExecutionResult
@@ -24,8 +23,6 @@ import io.github.stream29.kodex.agentstate.contract.canAppendUserMessage
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canRequestResponseApi
 import io.github.stream29.kodex.agentstate.contract.isStableState
-import io.github.stream29.kodex.agentstate.contract.providerContinuation
-import io.github.stream29.kodex.agentstate.contract.withProviderContinuation
 import io.github.stream29.kodex.agentstate.tool.toPendingToolEvent
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -37,6 +34,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -48,6 +46,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommitPhase
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
@@ -94,6 +94,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.answerAskUser
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.createAskUser
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -405,14 +406,16 @@ private class KodexAgentStateImpl(
                 check(state.value == KodexAgentStateValue.Compacting) {
                     "Compaction ownership was lost before its result was committed."
                 }
-                val nextRunner = snapshot.settings.runner.withProviderContinuation(output.continuation)
                 val nextSettings = snapshot.settings.copy(
-                    runner = nextRunner,
                     windowNumber = snapshot.settings.windowNumber + 1,
                     previousWindowId = snapshot.settings.windowId,
                     windowId = Uuid.generateV7().toString(),
                 )
-                val commits = listOf(output.checkpoint, nextSettings, output.usage)
+                val continuation = output.continuation?.let { StableContinuation(it, revertClock = frontier.epoch) }
+                    ?: StableContinuationInvalid(
+                        reason = if (output.checkpoint is StableSummaryCompaction) "compaction_summary" else "compaction",
+                    )
+                val commits = listOf(output.checkpoint, nextSettings, output.usage, continuation)
                 val index = storage.commitControlEffect(commits, now(), frontier)
                 latestIndex.value = index
                 state.value = storage.stateAt(index)
@@ -433,6 +436,11 @@ private class KodexAgentStateImpl(
             val responsesRunner = requireNotNull(settings.runner as? AgentRunnerSettings.Responses) {
                 "requestResponseApi() requires a Responses runner, got ${settings.runner::class.simpleName}."
             }
+            val revertClock = storage.currentFrontier().epoch
+            val requestCursor = responsesContinuationAt(revertClock, snapshotIndex, settings)
+            var responseTurnState = requestCursor?.turnState
+            var turnStateReceived = false
+            var turnStateAdopted = false
             try {
                 var activeOutputIndex: Long? = null
                 var activeFlow: MutableSharedFlow<AgentStreamEvent>? = null
@@ -480,7 +488,7 @@ private class KodexAgentStateImpl(
                     input = input,
                     instructions = settings.instructions,
                     store = false,
-                    previousResponseId = responsesRunner.previousResponseId,
+                    previousResponseId = requestCursor?.previousResponseId,
                     tools = toolSpecs,
                     toolChoice = responsesRunner.toolChoice,
                     parallelToolCalls = responsesRunner.parallelToolCalls,
@@ -496,7 +504,7 @@ private class KodexAgentStateImpl(
                     windowId = windowId,
                     threadSource = "user",
                     turnTrigger = "user",
-                    turnState = responsesRunner.turnState,
+                    turnState = requestCursor?.turnState,
                     target = resolvedTarget,
                     onResponseHeaders = { headers ->
                         val failure = headers.failure
@@ -504,18 +512,28 @@ private class KodexAgentStateImpl(
                             lastResponseFailure = failure
                         } else {
                             responseHeaders = headers
-                        }
-                        try {
                             headers.turnState?.let { value ->
-                                appendTurnStateIfAbsent(settings.turnId, value)
+                                turnStateReceived = true
+                                if (responseTurnState == null) {
+                                    try {
+                                        val cursor = ContinuationCursor.Responses(
+                                            providerId = responsesRunner.providerConfig.providerId,
+                                            model = responsesRunner.providerConfig.model,
+                                            cwd = settings.cwd,
+                                            turnState = value,
+                                            previousResponseId = requestCursor?.previousResponseId,
+                                        )
+                                        if (appendTurnState(settings.turnId, cursor, revertClock)) {
+                                            responseTurnState = value
+                                            turnStateAdopted = true
+                                        }
+                                    } catch (failure: CancellationException) {
+                                        throw failure
+                                    } catch (failure: Throwable) {
+                                        throw IllegalStateException("Unable to persist the Responses turn state.", failure)
+                                    }
+                                }
                             }
-                        } catch (failure: CancellationException) {
-                            throw failure
-                        } catch (failure: Throwable) {
-                            throw IllegalStateException(
-                                "Unable to persist the Responses turn state.",
-                                failure,
-                            )
                         }
                     },
                 ).withReadObservations().collect { observed ->
@@ -617,7 +635,22 @@ private class KodexAgentStateImpl(
                     completed?.let { result ->
                         withContext(NonCancellable) {
                             writeResponseResult {
-                                appendResponseMetadata(result, responseHeaders, settings, responsesRunner, windowId)
+                                val continuation = StableContinuation(
+                                    cursor = ContinuationCursor.Responses(
+                                        providerId = responsesRunner.providerConfig.providerId,
+                                        model = responsesRunner.providerConfig.model,
+                                        cwd = settings.cwd,
+                                        turnState = responseTurnState,
+                                        previousResponseId = result.response.id,
+                                    ),
+                                    revertClock = revertClock,
+                                )
+                                appendResponseMetadata(
+                                    result, responseHeaders, settings, responsesRunner, windowId, continuation,
+                                    turnStateSent = requestCursor?.turnState != null,
+                                    turnStateReceived = turnStateReceived,
+                                    turnStateAdopted = turnStateAdopted,
+                                )
                             }
                         }
                     }
@@ -726,6 +759,9 @@ private class KodexAgentStateImpl(
                         input = input + ResponseItem.CompactionTrigger,
                         clientMetadata = clientMetadata,
                         tools = toolSpecs,
+                        previousResponseId = responsesContinuationAt(
+                            storage.currentFrontier().epoch, snapshotIndex, snapshotSettings,
+                        )?.previousResponseId,
                     ),
                     target = resolvedProvider?.target,
                 )
@@ -1058,22 +1094,11 @@ private class KodexAgentStateImpl(
                 settings = storage.getSettingsAt(frontier.latestIndex),
             )
         }
-        val hasUnansweredAsk = storage.getAskUsersAt(frontier.latestIndex).any { it.answer == null }
-        require(!hasUnansweredAsk) { "Cannot reconfigure agent execution while an ask_user question is unanswered." }
-
         val current = storage.getSettingsAt(frontier.latestIndex)
-        val normalizedRunner = if (advanceWindow) {
-            when (targetRunner) {
-                is AgentRunnerSettings.Responses -> targetRunner.copy(turnState = null, previousResponseId = null)
-                is AgentRunnerSettings.Acp -> targetRunner.copy(externalSessionId = null)
-            }
-        } else {
-            targetRunner
-        }
         val nextSettings = if (advanceWindow) {
             current.copy(
                 cwd = AgentCwd(targetEnvironmentId, targetCwd),
-                runner = normalizedRunner,
+                runner = targetRunner,
                 windowNumber = current.windowNumber + 1,
                 previousWindowId = current.windowId,
                 windowId = Uuid.generateV7().toString(),
@@ -1081,7 +1106,7 @@ private class KodexAgentStateImpl(
         } else {
             current.copy(
                 cwd = AgentCwd(targetEnvironmentId, targetCwd),
-                runner = normalizedRunner,
+                runner = targetRunner,
             )
         }
         if (nextSettings == current && checkpoint == null) {
@@ -1092,12 +1117,22 @@ private class KodexAgentStateImpl(
                 settings = current,
             )
         }
+        val activeCursor = storage.latestActiveContinuation(frontier.epoch, frontier.latestIndex)?.cursor
+        val matchesTargetBinding = when (activeCursor) {
+            is ContinuationCursor.Responses -> activeCursor.matchesResponsesBinding(targetRunner.providerConfig, nextSettings.cwd)
+            is ContinuationCursor.Acp -> activeCursor.clientConfigId ==
+                (targetRunner.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId && activeCursor.cwd == nextSettings.cwd
+            null -> false
+        }
         val commits = buildList<AgentCommit> {
             if (checkpoint != null) add(checkpoint)
             add(nextSettings)
             if (checkpoint != null || advanceWindow) add(LlmRequestMeta.Compaction(0L))
+            if (activeCursor != null && (checkpoint != null || advanceWindow || !matchesTargetBinding)) {
+                add(StableContinuationInvalid(reason = "reconfigure_execution"))
+            }
         }
-        val committed = storage.commitControlEffect(commits, now())
+        val committed = storage.commitControlEffect(commits, now(), frontier)
         latestIndex.value = committed
         state.value = storage.stateAt(committed)
         ReconfigureExecutionResult(
@@ -1131,10 +1166,6 @@ private class KodexAgentStateImpl(
         }
         val source = storage.getSettingsAt(frontier.latestIndex)
         val sourceRunner = source.runner
-        val hasUnansweredAsk = storage.getAskUsersAt(frontier.latestIndex).any { it.answer == null }
-        if (hasUnansweredAsk) {
-            return@withLock SwitchLlmResult.Rejected(SwitchLlmRejection.UnansweredAsk)
-        }
         val targetProviderConfig = request.providerConfig
         val targetRunner = when (targetProviderConfig) {
             is AgentProviderConfig.Responses -> {
@@ -1162,20 +1193,12 @@ private class KodexAgentStateImpl(
             is AgentProviderConfig.Acp ->
                 AgentRunnerSettings.Acp(targetProviderConfig)
         }
-        val continuation = sourceRunner.providerContinuation
-        val reuse = when (targetProviderConfig) {
-            is AgentProviderConfig.Acp -> continuation is ProviderContinuation.Acp &&
-                continuation.externalSessionId.isNotBlank() && source.cwd == request.cwd &&
-                (sourceRunner as? AgentRunnerSettings.Acp)?.providerConfig?.clientConfigId == targetProviderConfig.clientConfigId
-            is AgentProviderConfig.Responses -> continuation != null &&
-                targetCodec.canReuseContinuation(source, continuation, request)
-        }
-        val targetSettings = source.copy(
-            cwd = request.cwd,
-            runner = targetRunner.withProviderContinuation(continuation.takeIf { reuse }),
-        )
+        val activeContinuation = storage.latestActiveContinuation(frontier.epoch, frontier.latestIndex)
+        val targetSettings = source.copy(cwd = request.cwd, runner = targetRunner)
         try {
-            if (targetSettings == source) {
+            val reuse = activeContinuation != null &&
+                targetCodec.canReuseContinuation(source, activeContinuation.cursor, request)
+            if (targetSettings == source && (reuse || activeContinuation == null)) {
                 storage.commitControlEffect(emptyList(), now(), frontier)
                 return@withLock SwitchLlmResult.Applied(frontier.latestIndex, compacted = false, continuationReused = reuse)
             }
@@ -1197,7 +1220,12 @@ private class KodexAgentStateImpl(
                     )
                 }
             }
-            val index = storage.commitControlEffect(listOf(targetSettings), now(), frontier)
+            val commits = if (!reuse && activeContinuation != null) {
+                listOf(targetSettings, StableContinuationInvalid(reason = "switch_llm"))
+            } else {
+                listOf(targetSettings)
+            }
+            val index = storage.commitControlEffect(commits, now(), frontier)
             latestIndex.value = index
             state.value = storage.stateAt(index)
             SwitchLlmResult.Applied(
@@ -1367,24 +1395,28 @@ private class KodexAgentStateImpl(
         return index
     }
 
-    private suspend fun appendTurnStateIfAbsent(
+    private suspend fun responsesContinuationAt(
+        revertClock: Long,
+        index: Int,
+        settings: KodexAgentSettings,
+    ): ContinuationCursor.Responses? =
+        (storage.latestActiveContinuation(revertClock, index)?.cursor as? ContinuationCursor.Responses)
+            ?.takeIf { it.matchesResponsesBinding(settings.runner.providerConfig, settings.cwd) }
+
+    private suspend fun appendTurnState(
         turnId: String,
-        turnState: String,
-    ) {
-        writeResponseResult {
-            val latestSettings = storage.getSettingsAt(storage.latestIndex())
-            val responsesRunner = latestSettings.runner as? AgentRunnerSettings.Responses ?: return@writeResponseResult
-            if (latestSettings.turnId != turnId || responsesRunner.turnState != null) {
-                return@writeResponseResult
-            }
-            val index = storage.commit(
-                listOf(
-                    latestSettings.copy(runner = responsesRunner.copy(turnState = turnState)),
-                ),
-                now(),
-            )
-            latestIndex.value = index
+        cursor: ContinuationCursor.Responses,
+        revertClock: Long,
+    ): Boolean = writeResponseResult {
+        val frontier = storage.currentFrontier()
+        val latestSettings = storage.getSettingsAt(frontier.latestIndex)
+        if (frontier.epoch != revertClock || latestSettings.turnId != turnId ||
+            !cursor.matchesResponsesBinding(latestSettings.runner.providerConfig, latestSettings.cwd)
+        ) {
+            return@writeResponseResult false
         }
+        latestIndex.value = storage.commit(listOf(StableContinuation(cursor, revertClock)), now())
+        true
     }
 
     private suspend fun appendResponseMetadata(
@@ -1393,44 +1425,42 @@ private class KodexAgentStateImpl(
         settings: KodexAgentSettings,
         responsesRunner: AgentRunnerSettings.Responses,
         requestWindowId: String,
+        continuation: StableContinuation,
+        turnStateSent: Boolean,
+        turnStateReceived: Boolean,
+        turnStateAdopted: Boolean,
     ) {
         val response = result.response
         val reportedTotalTokens = response.usage?.totalTokens ?: result.observation?.reportedTotalTokens
         val elapsedNanoseconds = result.observation?.elapsed?.inWholeNanoseconds?.takeIf { it in 1L until Long.MAX_VALUE }
         val outputTokens = result.outputTokens?.takeIf { it >= 0 }
-        if (elapsedNanoseconds == null || outputTokens == null) {
-            if (reportedTotalTokens != null) {
-                latestIndex.value = storage.commit(listOf(LlmRequestMeta.Usage(reportedTotalTokens)), now())
-            }
-            return
-        }
-        val contextTokens = reportedTotalTokens ?: storage.getLlmRequestMetaAtOrNull(storage.latestIndex())?.totalTokens ?: 0L
-        val index = storage.commit(
-            listOf(
-                LlmRequestMeta.Response(
-                    totalTokens = contextTokens,
-                    elapsedNanoseconds = elapsedNanoseconds,
-                    outputTokens = outputTokens,
-                    usage = response.usage,
-                    diagnostics = TokenCountDiagnostics(
-                        turnId = settings.turnId,
-                        windowId = requestWindowId,
-                        requestedModel = responsesRunner.providerConfig.model.value,
-                        requestedReasoningEffort = responsesRunner.reasoning.effort.wireName,
-                        requestedServiceTier = responsesRunner.providerConfig.serviceTier.requestValue,
-                        responseId = response.id,
-                        requestId = responseHeaders?.requestId,
-                        model = response.model,
-                        serviceTier = response.serviceTier,
-                        turnStateSent = responsesRunner.turnState != null,
-                        turnStateReceived = responseHeaders?.turnState != null,
-                        turnStateAdopted = responseHeaders?.turnState != null && responsesRunner.turnState == null,
-                    ),
+        val metadata = if (elapsedNanoseconds != null && outputTokens != null) {
+            val contextTokens = reportedTotalTokens ?: storage.getLlmRequestMetaAtOrNull(storage.latestIndex())?.totalTokens ?: 0L
+            LlmRequestMeta.Response(
+                totalTokens = contextTokens,
+                elapsedNanoseconds = elapsedNanoseconds,
+                outputTokens = outputTokens,
+                usage = response.usage,
+                diagnostics = TokenCountDiagnostics(
+                    turnId = settings.turnId,
+                    windowId = requestWindowId,
+                    requestedModel = responsesRunner.providerConfig.model.value,
+                    requestedReasoningEffort = responsesRunner.reasoning.effort.wireName,
+                    requestedServiceTier = responsesRunner.providerConfig.serviceTier.requestValue,
+                    responseId = response.id,
+                    requestId = responseHeaders?.requestId,
+                    model = response.model,
+                    serviceTier = response.serviceTier,
+                    turnStateSent = turnStateSent,
+                    turnStateReceived = turnStateReceived,
+                    turnStateAdopted = turnStateAdopted,
                 ),
-            ),
-            now(),
-        )
-        latestIndex.value = index
+            )
+        } else {
+            reportedTotalTokens?.let { LlmRequestMeta.Usage(it) }
+        }
+        val commits = if (metadata == null) listOf(continuation) else listOf(metadata, continuation)
+        latestIndex.value = storage.commit(commits, now())
     }
 
     private data class PendingResponseMetadata(

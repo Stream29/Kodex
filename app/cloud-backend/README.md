@@ -265,14 +265,14 @@ In `kodex app` / `kodex web` mode, all external Cloud Backend networking, TLS, B
 
 Missing or rejected credentials open a local **Connect & Sign In** screen in App and Web mode, or a terminal sign-in prompt for the TUI. Password and device authorization require HTTPS except for an explicitly local loopback backend.
 
-Inside daemon `exec_command` shells, Kodex automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, and a connection-bound in-memory `KODEX_BACKEND_TOKEN` (`AgentCli`, zero PG token churn, immediately revoked on host/session close, session delete, environment revocation, or connection generation supersession). `AgentCli` credentials are governed by a default-deny kRPC authorization matrix scoped strictly to the bound `(agentId, invocationId)` plus redacted MCP tool discovery/call and model listing.
+Inside daemon `exec_command` shells, Kodex automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, and a connection-bound in-memory `KODEX_BACKEND_TOKEN` (`AgentCli`, prefix `kdx_cli_`, zero PG token churn, immediately revoked on host/session close, session delete, environment revocation, or connection generation supersession). `AgentCli` access is governed by the authorization matrix. Agent-scoped operations use the bound `(agentId, invocationId)`; `kodex agent sql` instead uses the public read-only query model. For ACP session history onboarding, use `kodex agent sql` to read `agent_timeline_preview_view`.
 
 ### C. Browser Same-Origin Wasm UI
 
 1. Open `https://kodex.example.com:8443/` in a modern browser with WebAssembly support.
 2. Before serving public traffic, initialize the single administrator with `kodex-cloud-backend user init --username <name>`. It prompts for a hidden password (or accepts one line via `--password-stdin`). On an uninitialized server, the startup log also contains a one-time browser setup code. Treat that code as a secret.
 3. Browser password and fallback `FrontendClient` token login both set an `HttpOnly; SameSite=Strict` cookie (`kodex_session`, also `Secure` on HTTPS). The backend verifies `Origin` before upgrading cookie-authenticated `/rpc/v1` WebSockets.
-4. Browser sessions have full operator Session/TUI access; read-only SQL RPCs (`queryAgentSql`, `getAgentSqlSchema`) remain restricted to operator `FrontendClient` Bearer tokens (denied for browser cookies and `AgentCli`).
+4. Browser sessions have full operator Session/TUI access, but browser cookies cannot call the read-only SQL operations `queryAgentSql` (`G46`) and `getAgentSqlSchema` (`G47`). Both operations accept operator `FrontendClient` bearer tokens and active `AgentCli` bearer tokens.
 5. `kodex-cloud-backend user reset-password` replaces the password and revokes all browser sessions. It does not revoke CLI or daemon device tokens.
 6. Register a passkey under **Settings → Access / Security** while connected directly to the backend in a browser. Passkeys use the public hostname as their RP ID, so configure `--public-base-url` when serving through a reverse proxy and use the same hostname for subsequent sign-in.
 

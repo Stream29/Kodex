@@ -8,15 +8,19 @@ import io.github.stream29.kodex.agentstate.contract.forcedCompact
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -53,7 +57,6 @@ val reconfigureExecutionTest by testSuite {
                 cwd = AgentCwd("env-a", "/repo/a"),
                 runner = AgentRunnerSettings.Responses(
                     AgentProviderConfig.Responses(providerId = "provider-a", model = OpenAiModelId("model-a")),
-                    turnState = "ts-1",
                 ),
             )
             val storage = InMemoryKodexAgentStorage(initial)
@@ -70,7 +73,7 @@ val reconfigureExecutionTest by testSuite {
             assertEquals(0, stale.committedIndex)
             assertEquals(before, storage.getSettingsAt(0))
 
-            val targetRunner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp-1"), externalSessionId = "ext-1")
+            val targetRunner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp-1"))
             val result = agent.reconfigureExecution(
                 expectNonce = storage.cacheNonce(),
                 targetEnvironmentId = "env-b",
@@ -88,18 +91,17 @@ val reconfigureExecutionTest by testSuite {
             assertEquals(KodexAgentStateValue.Empty, agent.state.value)
         }
 
-        test("same-provider reconfiguration updates model in place and rejects ToolPending or unanswered ask_user") {
+        test("same-provider reconfiguration updates model in place, preserves unanswered asks, and rejects ToolPending") {
             val initial = testResponsesSettings(
                 cwd = AgentCwd("env-a", "/repo/a"),
                 runner = AgentRunnerSettings.Responses(
                     AgentProviderConfig.Responses(providerId = "provider-a", model = OpenAiModelId("model-1")),
-                    turnState = "keep-turn-state",
-                    previousResponseId = "resp-1",
                 ),
             )
             val storage = InMemoryKodexAgentStorage(initial)
             val agent = KodexAgentState(mockOpenAiClient(), storage)
             agent.appendUserMessage(listOf(ContentItem.InputText("Hello")))
+            seedResponsesContinuation(agent, storage, initial)
 
             val currentRunner = storage.getSettingsAt(agent.latestIndex.value).responsesRunner
             val updatedRunner = currentRunner.copy(
@@ -115,24 +117,24 @@ val reconfigureExecutionTest by testSuite {
             assertTrue(result.matched)
             val committed = storage.getSettingsAt(result.committedIndex)
             assertEquals(OpenAiModelId("model-2"), committed.responsesRunner.providerConfig.model)
-            assertEquals("keep-turn-state", committed.responsesRunner.turnState)
-            assertEquals("resp-1", committed.responsesRunner.previousResponseId)
+            assertNull(storage.latestActiveContinuation(storage.cacheNonce(), result.committedIndex))
             assertEquals(0L, committed.windowNumber)
 
-            // Reject when ask_user is unanswered.
-            agent.createAskUser(
+            val ask = agent.createAskUser(
                 RequestUserInputArgs(
                     listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Proceed?")),
                 ),
             )
-            assertFailsWith<IllegalArgumentException> {
-                agent.reconfigureExecution(
-                    expectNonce = null,
-                    targetEnvironmentId = "env-a",
-                    targetCwd = "/repo/b",
-                    targetRunner = updatedRunner,
-                )
-            }
+            val moved = agent.reconfigureExecution(
+                expectNonce = null,
+                targetEnvironmentId = "env-a",
+                targetCwd = "/repo/b",
+                targetRunner = updatedRunner,
+            )
+            assertTrue(moved.matched)
+            assertEquals("/repo/b", moved.settings.cwd.path)
+            assertEquals(listOf(ask), storage.getAskUsersAt(moved.committedIndex))
+            assertNull(ask.answer)
 
             // Reject when ToolPending.
             val pendingStorage = InMemoryKodexAgentStorage(initial)
@@ -159,8 +161,6 @@ val reconfigureExecutionTest by testSuite {
                 cwd = AgentCwd("env-a", "/repo/a"),
                 runner = AgentRunnerSettings.Responses(
                     AgentProviderConfig.Responses(providerId = "provider-local", model = OpenAiModelId("main-model")),
-                    turnState = "old-turn-state",
-                    previousResponseId = "old-resp",
                 ),
             )
             val storage = InMemoryKodexAgentStorage(initial)
@@ -186,6 +186,7 @@ val reconfigureExecutionTest by testSuite {
             )
             val userMsg = StableUserMessage(listOf(ContentItem.InputText("Implement unified runner.")))
             agent.appendUserMessage(userMsg.content)
+            seedResponsesContinuation(agent, storage, initial)
 
             val compactIndex = agent.forcedCompact()
             val summaryCommit = assertIs<StableSummaryCompaction>(storage.getIndexEntryExact(compactIndex))
@@ -195,8 +196,10 @@ val reconfigureExecutionTest by testSuite {
             assertEquals(false, capturedRequests.single().store)
             assertEquals(emptyList(), capturedRequests.single().tools)
             assertEquals(0L, storage.getLlmRequestMetaAtOrNull(compactIndex)?.totalTokens)
+            assertNull(storage.latestActiveContinuation(storage.cacheNonce(), compactIndex))
 
             val windowBefore = storage.getSettingsAt(compactIndex)
+            seedResponsesContinuation(agent, storage, windowBefore)
             val handoffCheckpoint = StableSummaryCompaction(
                 summary = "Handoff brief for provider-b",
                 retainedItems = storage.buildCompactionRetainedItems(compactIndex),
@@ -207,8 +210,6 @@ val reconfigureExecutionTest by testSuite {
                 targetCwd = "/repo/b",
                 targetRunner = AgentRunnerSettings.Responses(
                     AgentProviderConfig.Responses(providerId = "provider-b", model = OpenAiModelId("model-b")),
-                    turnState = "should-be-cleared",
-                    previousResponseId = "should-be-cleared",
                 ),
                 advanceWindow = true,
                 checkpoint = handoffCheckpoint,
@@ -218,8 +219,7 @@ val reconfigureExecutionTest by testSuite {
             assertEquals(windowBefore.windowNumber + 1, switched.settings.windowNumber)
             assertEquals(windowBefore.windowId, switched.settings.previousWindowId)
             assertNotEquals(windowBefore.windowId, switched.settings.windowId)
-            assertNull(switched.settings.responsesRunner.turnState)
-            assertNull(switched.settings.responsesRunner.previousResponseId)
+            assertNull(storage.latestActiveContinuation(storage.cacheNonce(), switched.committedIndex))
             assertIs<LlmRequestMeta.Compaction>(storage.getLlmRequestMetaAtOrNull(switched.committedIndex))
         }
 
@@ -292,14 +292,32 @@ val reconfigureExecutionTest by testSuite {
                 expectNonce = storageWithPlainSummary.cacheNonce(),
                 targetEnvironmentId = "env-a",
                 targetCwd = "/repo/a",
-                targetRunner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("claude-acp"), externalSessionId = "stale-ext"),
+                targetRunner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("claude-acp")),
                 advanceWindow = true,
                 checkpoint = checkpoint,
             )
             assertTrue(reconfigured.matched)
             val acpRunner = assertIs<AgentRunnerSettings.Acp>(reconfigured.settings.runner)
-            assertNull(acpRunner.externalSessionId)
+            assertEquals("claude-acp", acpRunner.providerConfig.clientConfigId)
             assertEquals(checkpoint, storageWithPlainSummary.getIndexEntryExact(reconfigured.committedIndex))
         }
+    }
+}
+
+private suspend fun seedResponsesContinuation(
+    agent: io.github.stream29.kodex.agentstate.contract.KodexAgentState,
+    storage: InMemoryKodexAgentStorage,
+    settings: io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings,
+) {
+    val config = settings.responsesRunner.providerConfig
+    agent.modify {
+        it.commit(
+            listOf(
+                StableContinuation(
+                    ContinuationCursor.Responses(config.providerId, config.model, settings.cwd, "old-turn", "old-response"),
+                    storage.cacheNonce(),
+                ),
+            ),
+        )
     }
 }

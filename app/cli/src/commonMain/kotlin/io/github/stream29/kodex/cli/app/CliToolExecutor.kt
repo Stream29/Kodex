@@ -795,7 +795,7 @@ private suspend fun executeSessionAgentOperation(
     env: (String) -> String?, readStdin: () -> String, backendUrl: String?,
 ): Int {
     var agentId = (command as? ExplicitAgentOperation)?.agentId ?: (command as? AgentCompleteCommand)?.agentId
-        ?: (command as? AskAnswerCommand)?.agentId ?: (command as? AgentHistoryCommand)?.agentId
+        ?: (command as? AskAnswerCommand)?.agentId
     var rootAgentId = (command as? ExplicitSessionOperation)?.rootAgentId
     var parentAgentId: AgentId? = null
     var phase = "input"
@@ -1004,15 +1004,6 @@ private suspend fun executeSessionAgentOperation(
             is AgentSubmitCommand -> {
                 submit(command.agentId, command.message.readText(readStdin))
                 agentReceipt(command.agentId, accepted = true)
-            }
-            is AgentHistoryCommand -> {
-                val target = command.agentId ?: env(KodexAgentIdEnvironmentVariable)?.toIntOrNull()
-                    ?.takeIf { it >= 0 }?.let(::AgentId)
-                    ?: throw OperationRejected("missing_agent", "Pass --agent or set a valid $KodexAgentIdEnvironmentVariable.")
-                agentId = target
-                phase = "history"
-                write(readAgentHistory(services.agent, target, command).toString())
-                return 0
             }
             is AgentResumeCommand -> {
                 activate(command.agentId)

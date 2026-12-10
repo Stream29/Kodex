@@ -5,6 +5,8 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -46,7 +48,12 @@ public data class AcpSessionConfigSnapshot(
     public val cwd: String,
     public val externalSessionId: String,
     public val options: List<AcpConfigOption>,
-)
+) {
+    /** Compare with a durable cursor already resolved for the current execution settings. */
+    public fun matchesContinuation(cursor: ContinuationCursor.Acp?): Boolean =
+        cursor != null && clientConfigId == cursor.clientConfigId && cwd == cursor.cwd.path &&
+            externalSessionId == cursor.externalSessionId
+}
 
 /** Thrown when the remote environment hosting an ACP client is temporarily offline or disconnected. */
 public class AcpEnvironmentOfflineException(
@@ -73,6 +80,7 @@ public sealed interface AcpAttachResult {
     public data class Created(
         override val externalSessionId: String,
         override val configOptions: List<AcpConfigOption>,
+        public val systemPromptAppendApplied: Boolean,
     ) : AcpAttachResult
 
     public data object ExternalMissing : AcpAttachResult {
@@ -108,7 +116,6 @@ public class AcpBridgeHandle(
         val externalSessionId: String,
         val bridge: AcpV1Bridge,
         val identity: Any,
-        var historyPrompt: String?,
     ) {
         @Volatile
         var awaitingPromptResponse: (() -> Boolean)? = null
@@ -136,6 +143,15 @@ public class AcpBridgeHandle(
 
     public val isAttached: Boolean
         get() = attachment?.let { isAttachmentCurrent(it) } == true
+
+    internal fun currentSessionConfig(clientConfigId: String, cwd: AgentCwd): AcpSessionConfigSnapshot? =
+        synchronized(attachmentStateLock) {
+            val active = attachment ?: return@synchronized null
+            mutableSessionConfig.value?.takeIf {
+                active.client.id == clientConfigId && active.client.environmentId == cwd.environmentId &&
+                    active.cwd == cwd.path && isAttachmentCurrent(active)
+            }
+        }
 
     /** Whether the attached ACP session advertised the standard native `/compact` command. */
     public val supportsNativeCompact: Boolean
@@ -269,7 +285,6 @@ public class AcpBridgeHandle(
             }
             val active = LiveAttachment(
                 clientConfig, generation, cwd, opened.externalSessionId, bridge, identity,
-                newSessionHistoryPrompt.takeIf { expectedExternalSessionId == null && !opened.systemPromptAppendApplied },
             )
             val visible = synchronized(attachmentStateLock) {
                 attachment = active
@@ -277,7 +292,9 @@ public class AcpBridgeHandle(
                 sessionConfig.value?.options.orEmpty()
             }
             cacheOptions(clientConfig, visible)
-            if (expectedExternalSessionId == null) AcpAttachResult.Created(active.externalSessionId, visible)
+            if (expectedExternalSessionId == null) {
+                AcpAttachResult.Created(active.externalSessionId, visible, opened.systemPromptAppendApplied)
+            }
             else AcpAttachResult.Resumed(active.externalSessionId, visible)
         } catch (cancelled: CancellationException) {
             if (attachment?.identity === identity) closeAttachmentLocked()
@@ -379,15 +396,13 @@ public class AcpBridgeHandle(
         }
 
         try {
-            val promptParts = listOfNotNull(active.historyPrompt?.let(AcpPromptPart::Text)) + parts
-            active.bridge.promptFenced(externalSessionId, promptParts) { send, waiting ->
+            active.bridge.promptFenced(externalSessionId, parts) { send, waiting ->
                 mutex.withLock {
                     requireCurrentAttachment()
                     beforePrompt()
                     try {
                         active.awaitingPromptResponse = waiting
                         send()
-                        active.historyPrompt = null
                     } catch (failure: Throwable) {
                         // The prompt may have been partially written. Retire only this attachment.
                         closeAttachmentLocked()
@@ -426,42 +441,6 @@ public class AcpBridgeHandle(
         }
     }
 
-    public suspend fun setConfigOption(
-        clientConfig: AcpClientConfig,
-        cwd: String,
-        externalSessionId: String?,
-        configOverrides: Map<String, String>,
-        configId: String,
-        value: String,
-    ): Pair<String, List<AcpConfigOption>> =
-        setConfigOption(clientConfig, cwd, externalSessionId, configOverrides, configId, value) {}
-
-    internal suspend fun setConfigOption(
-        clientConfig: AcpClientConfig,
-        cwd: String,
-        externalSessionId: String?,
-        configOverrides: Map<String, String>,
-        configId: String,
-        value: String,
-        beforeWrite: suspend () -> Unit,
-    ): Pair<String, List<AcpConfigOption>> {
-        val isAgy = isAgyCommand(clientConfig.command)
-        require(!(isAgy && configId == "mode")) { "Mode is fixed to accept-edits for agy sessions." }
-        val attached = ensureAttached(clientConfig, cwd, externalSessionId, configOverrides)
-        val resolvedExternalId = when (attached) {
-            is AcpAttachResult.ExternalMissing -> {
-                val created = ensureAttached(clientConfig, cwd, null, configOverrides)
-                check(created is AcpAttachResult.Created) { "Expected fresh ACP session creation." }
-                created.externalSessionId
-            }
-            else -> attached.externalSessionId
-        }
-        val active = attachment?.takeIf {
-            it.externalSessionId == resolvedExternalId && it.client.id == clientConfig.id && it.cwd == cwd
-        } ?: error("ACP bridge disconnected while updating config option.")
-        return resolvedExternalId to writeConfigOptions(active, mapOf(configId to value), beforeWrite)
-    }
-
     /**
      * Writes to the supplied binding only; never attaches, opens a new session, or waits for
      * a prompt to finish. The caller owns durable intent and the stop/modify/resume fallback.
@@ -471,11 +450,20 @@ public class AcpBridgeHandle(
         cwd: String,
         externalSessionId: String,
         overrides: Map<String, String>,
+    ): List<AcpConfigOption> =
+        setLiveConfigOptions(clientConfigId, cwd, externalSessionId, overrides) {}
+
+    internal suspend fun setLiveConfigOptions(
+        clientConfigId: String,
+        cwd: String,
+        externalSessionId: String,
+        overrides: Map<String, String>,
+        beforeWrite: suspend () -> Unit,
     ): List<AcpConfigOption> {
         val active = attachment?.takeIf {
             it.externalSessionId == externalSessionId && it.client.id == clientConfigId && it.cwd == cwd
         } ?: error("ACP session is no longer attached to the expected binding.")
-        return writeConfigOptions(active, overrides) {}
+        return writeConfigOptions(active, overrides, beforeWrite)
     }
 
     private suspend fun writeConfigOptions(

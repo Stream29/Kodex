@@ -54,13 +54,14 @@ private fun PostgresDatabase.assertProviderChecks() {
 }
 
 val responsesProviderIdSchemaTest by testSuite {
-    test("fresh v6 checks both Responses IDs without requiring a registered provider; ACP still works") {
+    test("fresh schema checks both Responses IDs without requiring a registered provider; ACP still works") {
         withIsolatedPostgresDatabase { it.assertProviderChecks() }
     }
 
     test("v5 upgrade diagnoses missing IDs, backfills only invalid rows, and preserves strict decoding") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.transaction {
+                restoreV6Layout()
                 exec("UPDATE schema_version SET version = 5")
                 exec("ALTER TABLE agent_commits DROP CONSTRAINT agent_commits_responses_provider_id_check")
                 exec("ALTER TABLE agents DROP CONSTRAINT agents_provider_config_check")
@@ -86,6 +87,7 @@ val responsesProviderIdSchemaTest by testSuite {
 
             db.migrate(providerIdMigration, "explicit-backfill")
             db.migrate(providerIdMigration)
+            db.migrate(continuationMigration)
             requireKodexPostgresSchema(db)
             for ((agent, id) in listOf(10 to "explicit-backfill", 99 to "must-keep")) {
                 val bound = PostgresAgentStorage(db, AgentId(agent)).getSettingsAt(0).runner.providerConfig

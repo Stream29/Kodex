@@ -128,11 +128,20 @@ private val CoreDdl = listOf(
     SELECT s.root_agent_id, s.cwd_environment, s.cwd_path, a.provider_config, s.name, s.archived, s.created_at, s.updated_at
     FROM sessions s JOIN agents a ON a.agent_id = s.root_agent_id
     """.trimIndent(),
+    // The constant join prevents view writes without blocking predicate pushdown.
+    """
+    CREATE VIEW agent_timeline_preview_view AS
+    SELECT agent_id, commit_index, type, created_at,
+           octet_length(payload_json) AS payload_bytes,
+           left(regexp_replace(payload_json, 'data:image/[^;"''[:space:]]+;base64,[A-Za-z0-9+/=]+',
+                               '[data:image redacted]', 'gi'), 1200) AS preview
+    FROM agent_commits CROSS JOIN (SELECT 1) AS read_only
+    """.trimIndent(),
     "REVOKE ALL PRIVILEGES ON TABLE sessions, schedules, agent_await_deadlines, agent_control_settlements FROM PUBLIC",
 )
 
 private val CoreTables = setOf("schema_version", "agents", "agent_commits", "agent_control_settlements", "acp_client_configs", "sessions", "schedules", "agent_await_deadlines")
-private val CoreRelations = CoreTables + setOf("session_catalog_view")
+private val CoreRelations = CoreTables + setOf("session_catalog_view", "agent_timeline_preview_view")
 
 internal fun quotePostgresIdentifier(identifier: String): String {
     require(identifier.isNotBlank()) { "PostgreSQL identifier must not be blank." }
@@ -141,7 +150,7 @@ internal fun quotePostgresIdentifier(identifier: String): String {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 6
+public const val PostgresSchemaVersion: Int = 7
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
@@ -213,6 +222,11 @@ private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
         "root_agent_id:int4", "cwd_environment:text", "cwd_path:text", "provider_config:jsonb",
         "name:text", "archived:bool", "created_at:timestamptz", "updated_at:timestamptz",
     )
+    requireReadOnlyView(
+        "agent_timeline_preview_view",
+        "agent_id:int4", "commit_index:int4", "type:text", "created_at:timestamptz",
+        "payload_bytes:int4", "preview:text",
+    )
     requireCompression("agent_commits", "payload_json", "l")
 
     requireConstraint("agents", "PRIMARY KEY (agent_id)")
@@ -251,7 +265,7 @@ private fun requireCoreSchema(catalog: PostgresSchemaCatalog) = with(catalog) {
 
 /**
  * Grants the minimal `kodex agent sql` privileges: schema usage and SELECT on
- * `agents`, `agent_commits`, `session_catalog_view`, and `acp_client_configs` only.
+ * `agents`, `agent_commits`, `session_catalog_view`, `agent_timeline_preview_view`, and `acp_client_configs` only.
  */
 public fun grantReadOnlySqlRole(
     database: PostgresDatabase,
@@ -266,7 +280,7 @@ public fun grantReadOnlySqlRole(
         exec("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $schemaIdent FROM $roleIdent")
         exec("REVOKE ALL PRIVILEGES ON TABLE $schemaIdent.sessions, $schemaIdent.schedules, $schemaIdent.agent_await_deadlines, $schemaIdent.agent_control_settlements FROM PUBLIC")
         exec("GRANT USAGE ON SCHEMA $schemaIdent TO $roleIdent")
-        exec("GRANT SELECT ON TABLE $schemaIdent.agents, $schemaIdent.agent_commits, $schemaIdent.session_catalog_view, $schemaIdent.acp_client_configs TO $roleIdent")
+        exec("GRANT SELECT ON TABLE $schemaIdent.agents, $schemaIdent.agent_commits, $schemaIdent.session_catalog_view, $schemaIdent.agent_timeline_preview_view, $schemaIdent.acp_client_configs TO $roleIdent")
         if (enforceReadOnlyRole) {
             exec("ALTER ROLE $roleIdent SET default_transaction_read_only = on")
         }

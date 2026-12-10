@@ -1,13 +1,12 @@
 package io.github.stream29.kodex.acp.backend
 
-import io.github.stream29.kodex.agentstate.contract.ProviderContinuation
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
@@ -27,16 +26,14 @@ private const val ManualSummaryCharBudget = 8_000
 public object AcpSwitchCodec : SwitchCodec {
     override suspend fun canReuseContinuation(
         source: KodexAgentSettings,
-        continuation: ProviderContinuation,
+        continuation: ContinuationCursor,
         target: SwitchLlmRequest,
     ): Boolean {
-        val sourceRunner = source.runner as? AgentRunnerSettings.Acp ?: return false
         val targetConfig = target.providerConfig as? AgentProviderConfig.Acp ?: return false
-        return continuation is ProviderContinuation.Acp &&
+        return continuation is ContinuationCursor.Acp &&
             continuation.externalSessionId.isNotBlank() &&
-            sourceRunner.externalSessionId == continuation.externalSessionId &&
-            sourceRunner.providerConfig.clientConfigId == targetConfig.clientConfigId &&
-            source.cwd == target.cwd
+            continuation.clientConfigId == targetConfig.clientConfigId &&
+            continuation.cwd == target.cwd
     }
 
     override suspend fun canReplayDirectly(window: List<AgentCommit>, target: SwitchLlmRequest): Boolean =

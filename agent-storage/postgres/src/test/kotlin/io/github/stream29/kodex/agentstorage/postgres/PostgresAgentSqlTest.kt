@@ -2,6 +2,24 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.utils.applypatch.Patch
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -10,6 +28,8 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.eq
@@ -17,6 +37,7 @@ import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import kotlin.io.encoding.Base64
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -34,7 +55,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals("postgresql", schema.engine)
             assertEquals(PostgresAgentSqlQueryModelVersion, schema.queryModelVersion)
             assertEquals(
-                setOf("agents", "agent_commits", "session_catalog_view", "acp_client_configs"),
+                setOf("agents", "agent_commits", "agent_timeline_preview_view", "session_catalog_view", "acp_client_configs"),
                 schema.relations.map { it.name }.toSet(),
             )
             assertTrue(schema.examples.isNotEmpty())
@@ -142,7 +163,78 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("enforces server-side 1000ms statement_timeout, Statement.cancel + evictConnection, and single-slot BUSY") {
+    test("previews redact every image across commit types, truncate long text, and allow full payload drill-down") {
+        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+            db.transaction {
+                insertTestAgent(12)
+                insertTestSession(12)
+            }
+            val storage = PostgresAgentStorage(db, AgentId(12))
+            val image = "data:image/png;base64,Ab+/123="
+            val commits = listOf(
+                StableUserMessage(listOf(ContentItem.InputImage(image), ContentItem.InputImage("DATA:IMAGE/JPEG;BASE64,Zz=="))),
+                StablePatch("patch", diff = Patch("$image ${"界".repeat(1400)}", emptyList()), result = StablePatchToolExecutionResult.Failure("fixture")),
+                StableCommandExecution(
+                    "command",
+                    action = StableCommandExecutionAction.ExecCommand(ExecCommandArguments("echo preview", "preview fixture", yieldTimeMillis = 1000)),
+                    result = StableCommandExecutionResult.Failure(image),
+                ),
+                StableAskUserEvent(
+                    AskId(1),
+                    RequestUserInputArgs(listOf(RequestUserInputQuestion("id", "Image", "Which image?"))),
+                    RequestUserInputResponse(mapOf("id" to RequestUserInputAnswer(listOf(image)))),
+                ),
+            )
+            for ((index, commit) in commits.withIndex()) assertEquals(index, storage.commit(commit))
+            val engine = PostgresAgentSql(db)
+            val result = engine.query(
+                "SELECT type, payload_bytes, preview FROM agent_timeline_preview_view WHERE agent_id = 12 ORDER BY commit_index, type",
+            )
+            assertNull(result.error, result.toString())
+            val rows = assertNotNull(result.rows)
+            assertEquals(commits.map { it.commitType.wireName }, rows.map { it[0].jsonPrimitive.content })
+            for ((index, row) in rows.withIndex()) {
+                val payload = commits[index].encodePayloadJson()
+                assertEquals(payload.encodeToByteArray().size.toString(), row[1].jsonObject.getValue("value").jsonPrimitive.content)
+                val preview = row[2].jsonPrimitive.content
+                assertFalse("Ab+/123=" in preview)
+                assertFalse("Zz==" in preview)
+                assertEquals(if (index == 0) 2 else 1, preview.split("[data:image redacted]").size - 1)
+                assertEquals(
+                    payload.replace(image, "[data:image redacted]")
+                        .replace("DATA:IMAGE/JPEG;BASE64,Zz==", "[data:image redacted]")
+                        .take(1200),
+                    preview,
+                )
+                val full = engine.query(
+                    "SELECT payload_json FROM agent_commits WHERE agent_id = 12 AND commit_index = $index AND type = '${commits[index].commitType.wireName}'",
+                )
+                assertNull(full.error)
+                assertEquals(listOf(listOf(JsonPrimitive(payload))), full.rows)
+            }
+        }
+    }
+
+    test("concurrent queries use all configured slots and only reject overflow with BUSY") {
+        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+            assertFailsWith<IllegalArgumentException> { PostgresAgentSql(db, maxConcurrentQueries = 0) }
+            val defaultPool = PostgresConfig(host = "localhost", database = "unused").readOnlyPool
+            assertEquals(8, PostgresAgentSqlMaxConcurrentQueries)
+            assertEquals(PostgresAgentSqlMaxConcurrentQueries, defaultPool.maximumPoolSize)
+            assertEquals(2, defaultPool.minimumIdle)
+            val limit = 2
+            val engine = PostgresAgentSql(db, maxConcurrentQueries = limit)
+            // Start each query through admission before probing overflow, without a scheduling delay.
+            val queries = List(limit) {
+                async(start = CoroutineStart.UNDISPATCHED) { engine.query("SELECT pg_sleep(0.5)") }
+            }
+            assertEquals(PostgresAgentSqlError.BUSY, engine.query("SELECT 1").error?.code)
+            for (query in queries) assertNull(query.await().error)
+            assertNull(engine.query("SELECT 1").error)
+        }
+    }
+
+    test("enforces server-side 1000ms statement_timeout and Statement.cancel + evictConnection") {
         withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
             val engine = PostgresAgentSql(db, deadlineMillis = 1000L)
 
@@ -158,15 +250,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             assertNull(afterTimeout.error)
             assertEquals(1, afterTimeout.rows?.size)
 
-            // 2. Single-concurrency BUSY rejection while another query is running.
-            val slowEngine = PostgresAgentSql(db, deadlineMillis = 3000L)
-            val first = async(Dispatchers.IO) { slowEngine.query("SELECT pg_sleep(0.5)") }
-            delay(100.milliseconds)
-            val second = slowEngine.query("SELECT 1")
-            assertEquals(PostgresAgentSqlError.BUSY, second.error?.code)
-            assertNull(first.await().error)
-
-            // 3. Coroutine cancellation invokes Statement.cancel() + evictConnection and cancels PG backend query.
+            // 2. Coroutine cancellation invokes Statement.cancel() + evictConnection and cancels PG backend query.
             val cancelEngine = PostgresAgentSql(db, deadlineMillis = 10_000L)
             val marker = "kodex_cancel_probe_${System.nanoTime()}"
             val job = launch(Dispatchers.IO) {

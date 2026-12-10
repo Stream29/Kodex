@@ -106,7 +106,6 @@ val compactionSettingsConsistencyTest by testSuite {
                                 serviceTier = ServiceTier.Fast,
                                 reasoningEffort = ReasoningEffort.High,
                             ),
-                            turnState = "latest-routing",
                         ),
                     )
                     assertEquals(snapshotIndex + 2, agent.updateSettings(selected))
@@ -126,9 +125,7 @@ val compactionSettingsConsistencyTest by testSuite {
                     assertEquals(storage.latestIndex(), agent.latestIndex.value)
                     val committed = storage.getSettingsAt(checkpoint)
                     assertNotEquals(initial.windowId, committed.windowId)
-                    assertEquals(latest.withResponses {
-                        copy(turnState = null, previousResponseId = null)
-                    }.copy(
+                    assertEquals(latest.copy(
                         windowNumber = latest.windowNumber + 1,
                         previousWindowId = latest.windowId,
                         windowId = committed.windowId,

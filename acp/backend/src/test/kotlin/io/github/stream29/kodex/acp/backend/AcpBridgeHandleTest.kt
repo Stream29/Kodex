@@ -104,9 +104,9 @@ class AcpBridgeHandleTest {
             assertEquals(1, transport.cancelCount)
             transport.finishPrompt("cancelled")
             assertEquals("cancelled", prompt.await().stopReason)
-            val idle = async { handle.setConfigOption(client, "/repo", "external", emptyMap(), "model", "new") }
+            val idle = async { handle.setLiveConfigOptions(client.id, "/repo", "external", mapOf("model" to "new")) }
             transport.replyConfig(transport.configCalls.receive(), "model" to "new")
-            assertEquals("new", idle.await().second.single().currentValue)
+            assertEquals("new", idle.await().single().currentValue)
             val resumed = async { handle.prompt("external", listOf(AcpPromptPart.Text("Continue"))) }
             transport.promptIds.receive()
             transport.promptIds.receive()

@@ -26,7 +26,7 @@ val kodexRequestProjectionTest by testSuite {
                             threadId = thread, turnId = "turn-$window",
                             windowId = "$thread:$window", turnMetadata = kind,
                         )
-                        val request = settings.toResponsesApiRequest(emptyList(), metadata, emptyList())
+                        val request = settings.toResponsesApiRequest(emptyList(), metadata, emptyList(), previousResponseId = null)
                         val encoded = OpenAiJsonCodec.encodeToJsonElement(ResponsesApiRequest.serializer(), request).jsonObject
                         assertEquals(override ?: thread, request.promptCacheKey)
                         assertEquals(JsonPrimitive(override ?: thread), encoded["prompt_cache_key"])

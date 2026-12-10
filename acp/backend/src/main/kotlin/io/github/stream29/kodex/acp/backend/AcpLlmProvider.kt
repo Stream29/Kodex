@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.AgentStreamKind
 import io.github.stream29.kodex.agentstate.contract.ProviderCompaction
-import io.github.stream29.kodex.agentstate.contract.ProviderContinuation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -23,11 +22,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
@@ -40,8 +42,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
@@ -84,6 +89,16 @@ private val AgyQuotaNotice = Regex(
     """^(?:⚠\uFE0F?\s*)?(?:(?:usage|quota|rate)[ -]limit|(?:\d+[- ]hour\s+)?(?:third[- ]party\s+)?(?:usage|quota|rate)[ -]limit\s+(?:reached|exceeded))\b""",
     RegexOption.IGNORE_CASE,
 )
+
+/** Resolves the durable ACP cursor for these settings at the supplied storage frontier. */
+public suspend fun KodexAgentStorage.activeAcpContinuation(
+    settings: KodexAgentSettings,
+    frontier: StorageFrontier,
+): ContinuationCursor.Acp? {
+    val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
+    val cursor = latestActiveContinuation(frontier.epoch, frontier.latestIndex)?.cursor as? ContinuationCursor.Acp
+    return cursor?.takeIf { it.clientConfigId == runner.providerConfig.clientConfigId && it.cwd == settings.cwd }
+}
 
 /** ACP execution and live configuration for one resident Agent. */
 public class AcpLlmProvider(
@@ -131,38 +146,42 @@ public class AcpLlmProvider(
         if (turn.inputs.isNotEmpty() && inputs.isEmpty()) return RequestFinish.Finish
 
         return host.withStreamingTurn(allowEmpty = true) {
-            val runner = settings.acpRunner
             val client = resolveClient(settings)
             host.requireActiveTurn()
+            val frontier = StorageFrontier(host.storage.cacheNonce(), snapshotIndex)
+            val active = host.storage.activeAcpContinuation(settings, frontier)
             val historyIndex = if (turn.inputs.isEmpty()) snapshotIndex else turn.beforeInputsIndex
-            suspend fun historyPrompt(): String? {
-                val id = agentId ?: return null
-                return if (hasHistory(host, historyIndex)) renderAcpHistoryReadInstruction(id) else null
-            }
-            if (inputs.isEmpty() && runner.externalSessionId == null && !hasHistory(host, historyIndex)) {
-                return@withStreamingTurn RequestFinish.Finish
-            }
-            val original = attach(settings, client, if (runner.externalSessionId == null) historyPrompt() else null)
-            val attached = if (original == AcpAttachResult.ExternalMissing) {
-                AcpProviderLogger.info { "ACP session ${runner.externalSessionId} is missing; opening a new session." }
+            val restored = active?.let { attach(settings, client, it.externalSessionId) }
+            val attached: AcpAttachResult
+            val historyInstruction: String?
+            if (restored == null || restored == AcpAttachResult.ExternalMissing) {
+                val hasHistory = hasHistory(host, historyIndex)
+                if (restored == null && inputs.isEmpty() && !hasHistory) {
+                    return@withStreamingTurn RequestFinish.Finish
+                }
+                if (restored == AcpAttachResult.ExternalMissing) {
+                    AcpProviderLogger.info { "ACP session ${active.externalSessionId} is missing; opening a new session." }
+                }
                 host.requireActiveTurn()
-                handle.ensureAttached(client, settings.cwd.path, null, runner.providerConfig.configOverrides, historyPrompt())
+                historyInstruction = agentId?.takeIf { hasHistory }?.let(::renderAcpHistoryReadInstruction)
+                attached = attach(settings, client, null, historyInstruction)
             } else {
-                original
+                historyInstruction = null
+                attached = restored
             }
-            val parts = inputs.ifEmpty { listOf(AcpPromptPart.Text(continuationPrompt(resumeReason))) }
+            val includeHistory = attached is AcpAttachResult.Created && !attached.systemPromptAppendApplied
+            val parts = listOfNotNull(historyInstruction?.takeIf { includeHistory }?.let(AcpPromptPart::Text)) +
+                inputs.ifEmpty { listOf(AcpPromptPart.Text(continuationPrompt(resumeReason))) }
+            val continuation = StableContinuation(
+                ContinuationCursor.Acp(client.id, settings.cwd, attached.externalSessionId), frontier.epoch,
+            )
             if (attached is AcpAttachResult.Created || normalizedAskSessionId != attached.externalSessionId) {
                 normalizedAskSessionId = attached.externalSessionId
                 normalizedAskCalls.clear()
             }
 
             observeTurnWork {
-                executeStreamingPrompt(host, this, client, attached.externalSessionId, parts) {
-                    updateSettingsInFlight { current ->
-                        current.copy(runner = current.acpRunner.copy(externalSessionId = attached.externalSessionId))
-                            .withObservedConfig()
-                    }
-                }
+                executeStreamingPrompt(host, this, client, continuation, parts, attached is AcpAttachResult.Created)
             }
         }
     }
@@ -171,10 +190,13 @@ public class AcpLlmProvider(
         host: ProviderHost,
         turnScope: StreamingTurnScope,
         clientConfig: AcpClientConfig,
-        externalSessionId: String,
+        continuation: StableContinuation,
         parts: List<AcpPromptPart>,
-        persistAttachment: suspend () -> Unit,
+        created: Boolean,
     ): RequestFinish {
+        val cursor = continuation.cursor as ContinuationCursor.Acp
+        val externalSessionId = cursor.externalSessionId
+        var hasDurableBinding = !created
         val isAgy = isAgyCommand(clientConfig.command)
         val turnMutex = Mutex()
         val thoughtBuf = StringBuilder()
@@ -200,7 +222,7 @@ public class AcpLlmProvider(
             return next
         }
 
-        suspend fun flushBuffers(finalMessage: Boolean) {
+        suspend fun flushBuffers(finalMessage: Boolean, trailing: List<AgentCommit> = emptyList()) {
             val commits = mutableListOf<AgentCommit>()
             if (thoughtBuf.isNotEmpty()) {
                 commits += StableReasoning(
@@ -222,28 +244,33 @@ public class AcpLlmProvider(
                 activeStreamFlow = null
                 turnScope.finishOutput()
             }
-            if (commits.isNotEmpty()) {
-                turnScope.commitInFlight(commits)
+            if (commits.isNotEmpty() || trailing.isNotEmpty()) {
+                turnScope.commitInFlight(commits + trailing)
                 thoughtBuf.clear()
                 messageBuf.clear()
             }
         }
 
-        fun pendingCleanup(message: String): List<AgentCommit> =
-            if (activePendingTools.isEmpty()) emptyList()
-            else activePendingTools.values.mapNotNull { it.failAcpTool(message) } + UnstableSnapshot(emptyList())
+        suspend fun settlePendingTools(message: String) {
+            // Storage allows only one commit per family in a batch, including tool settlements.
+            while (activePendingTools.isNotEmpty()) {
+                val (id, pending) = activePendingTools.entries.first()
+                val remaining = activePendingTools.filterKeys { it != id }.values.toList()
+                turnScope.commitInFlight(listOfNotNull(pending.failAcpTool(message), UnstableSnapshot(remaining)))
+                activePendingTools.remove(id)
+            }
+        }
 
-        suspend fun cleanupFailedPrompt(failure: Throwable, abort: StableTurnAborted?) {
+        suspend fun cleanupFailedPrompt(failure: Throwable, trailing: List<AgentCommit>) {
             withContext(NonCancellable) {
                 turnMutex.withLock {
                     acceptingUpdates = false
-                    runCatching { flushBuffers(finalMessage = false) }.exceptionOrNull()
+                    runCatching {
+                        flushBuffers(finalMessage = false)
+                        settlePendingTools("ACP prompt interrupted")
+                        if (trailing.isNotEmpty()) turnScope.commitInFlight(trailing)
+                    }.exceptionOrNull()
                         ?.takeUnless { it === failure }?.let(failure::addSuppressed)
-                    val cleanup = pendingCleanup("ACP prompt interrupted") + listOfNotNull(abort)
-                    if (cleanup.isNotEmpty()) {
-                        runCatching { turnScope.commitInFlight(cleanup) }.exceptionOrNull()
-                            ?.takeUnless { it === failure }?.let(failure::addSuppressed)
-                    }
                 }
             }
         }
@@ -255,6 +282,7 @@ public class AcpLlmProvider(
                         host = host,
                         turnScope = turnScope,
                         update = update,
+                        cursor = cursor,
                         thoughtBuf = thoughtBuf,
                         messageBuf = messageBuf,
                         toolCallJson = toolCallJson,
@@ -275,7 +303,12 @@ public class AcpLlmProvider(
                 steerChanges = host.observeLeadingSteer(),
                 beforePrompt = {
                     host.requireActiveTurn()
-                    persistAttachment()
+                    turnScope.updateSettingsInFlight { it.withObservedConfig(cursor) }
+                    if (created) {
+                        // Record the ID while holding the same attachment fence as the prompt send.
+                        turnScope.commitInFlight(listOf(continuation))
+                        hasDurableBinding = true
+                    }
                     host.requireActiveTurn()
                 },
             ) {
@@ -288,16 +321,13 @@ public class AcpLlmProvider(
             val preempted = steerCancelArmed && stopReason == "cancelled"
             return turnMutex.withLock {
                 acceptingUpdates = false
-                val healed = pendingCleanup("tool call did not complete before turn ended")
-                if (healed.isNotEmpty()) {
+                if (activePendingTools.isNotEmpty()) {
                     flushBuffers(finalMessage = false)
-                    turnScope.commitInFlight(healed)
-                    activePendingTools.clear()
+                    settlePendingTools("tool call did not complete before turn ended")
                 }
 
                 val hasFinalText = messageBuf.isNotEmpty()
-                flushBuffers(finalMessage = stopReason == "end_turn")
-                turnScope.updateSettingsInFlight { it.withObservedConfig() }
+                turnScope.updateSettingsInFlight { it.withObservedConfig(cursor) }
 
                 val aborted = when {
                     preempted -> null
@@ -316,25 +346,34 @@ public class AcpLlmProvider(
 
                 val usage = latestUsage ?: result.usage
                 val meta = promptMetadata(host, result, usage, isAgy && aborted == null)
-                val trailing = listOfNotNull(meta, aborted)
-                if (trailing.isNotEmpty()) turnScope.commitInFlight(trailing)
+                val trailing = listOfNotNull(meta, aborted, continuation)
+                if (aborted != null) {
+                    // Commentary and the abort are both Index-family records.
+                    flushBuffers(finalMessage = false)
+                    turnScope.commitInFlight(trailing)
+                } else {
+                    flushBuffers(finalMessage = stopReason == "end_turn", trailing = trailing)
+                }
                 if (preempted) RequestFinish.Continue else RequestFinish.Finish
             }
         } catch (cancelled: CancellationException) {
             // The runtime owns terminal Stop; shutdown instead releases the lease for recovery.
-            cleanupFailedPrompt(cancelled, abort = null)
+            cleanupFailedPrompt(cancelled, listOfNotNull(continuation.takeIf { hasDurableBinding }))
             throw cancelled
         } catch (failure: Throwable) {
             val disconnected = !handle.isAttached ||
                 failure is RecoverableTurnInterruptionException ||
                 AcpBridgeHandle.isDisconnectError(failure)
-            cleanupFailedPrompt(
-                failure,
-                abort = if (disconnected) null else StableTurnAborted(
+            val trailing = when {
+                failure is AcpRpcException && AcpBridgeHandle.isExternalMissingError(failure) ->
+                    StableContinuationInvalid(reason = "external_session_missing")
+                disconnected -> continuation.takeIf { hasDurableBinding }
+                else -> StableTurnAborted(
                     reason = TurnAbortReason.Failed,
                     message = failure.message?.withoutNul() ?: "ACP turn failed.",
-                ),
-            )
+                )
+            }
+            cleanupFailedPrompt(failure, listOfNotNull(trailing))
             if (disconnected) {
                 withContext(NonCancellable) { handle.closeBridge() }
                 if (failure !is RecoverableTurnInterruptionException) {
@@ -376,6 +415,7 @@ public class AcpLlmProvider(
         host: ProviderHost,
         turnScope: StreamingTurnScope,
         update: AcpV1SessionUpdate,
+        cursor: ContinuationCursor.Acp,
         thoughtBuf: StringBuilder,
         messageBuf: StringBuilder,
         toolCallJson: LinkedHashMap<String, JsonObject>,
@@ -466,7 +506,7 @@ public class AcpLlmProvider(
                 onUsage(AcpContextUsage(used = used, size = size))
             }
 
-            "config_option_update" -> turnScope.updateSettingsInFlight { it.withObservedConfig() }
+            "config_option_update" -> turnScope.updateSettingsInFlight { it.withObservedConfig(cursor) }
 
             "session_info_update" -> {
                 val title = obj.stringField("title")?.takeIf { it.isNotBlank() } ?: return
@@ -488,27 +528,27 @@ public class AcpLlmProvider(
         try {
             val index = host.withCompactingTurn { snapshotIndex, settings ->
                 host.requireActiveTurn()
-                val attached = attach(settings, resolveClient(settings))
+                val frontier = StorageFrontier(host.storage.cacheNonce(), snapshotIndex)
+                val active = host.storage.activeAcpContinuation(settings, frontier)
+                val attached = active?.let { attach(settings, resolveClient(settings), it.externalSessionId) }
                 val window = host.storage.activeMessageWindowAt(snapshotIndex)
                 val checkpoint = AcpSwitchCodec.summaryCheckpoint(
                     window,
                     host.storage.buildCompactionRetainedItems(snapshotIndex),
                 )
 
-                // A fresh session has no remote history to compact. Keep the checkpoint as
-                // the local checkpoint without recording an empty session as current.
+                // No remote history to compact unless we can restore the durable cursor.
                 if ((attached is AcpAttachResult.Reused || attached is AcpAttachResult.Resumed) &&
                     handle.supportsNativeCompact
                 ) {
                     host.requireActiveTurn()
                     val result = handle.compactNative(attached.externalSessionId)
                     check(result.stopReason == "end_turn") { "ACP /compact stopped with reason: ${result.stopReason}" }
-                    val usage = result.usage?.let { LlmRequestMeta.Usage(it.used, it.normalizedContextWindowTokens()) }
                     retainedCursor = true
                     ProviderCompaction(
                         checkpoint = checkpoint,
-                        continuation = ProviderContinuation.Acp(attached.externalSessionId),
-                        usage = usage ?: LlmRequestMeta.Compaction(),
+                        continuation = active,
+                        usage = LlmRequestMeta.Compaction(result.usage?.used ?: 0L),
                     )
                 } else {
                     ProviderCompaction(checkpoint)
@@ -533,11 +573,23 @@ public class AcpLlmProvider(
     override fun observeConfigOptions(): Flow<List<AcpConfigOption>> =
         sessionConfig.map { it?.options.orEmpty() }.distinctUntilChanged()
 
-    /** Out-of-band write against a persisted binding. Runtime owns persistence and fallback orchestration. */
-    public suspend fun setLiveConfigOptions(settings: KodexAgentSettings, overrides: Map<String, String>): List<AcpConfigOption> {
-        val runner = settings.acpRunner
-        val externalId = checkNotNull(runner.externalSessionId) { "ACP session is not attached yet." }
-        return handle.setLiveConfigOptions(runner.providerConfig.clientConfigId, settings.cwd.path, externalId, overrides)
+    /** Returns a snapshot only if the live bridge still matches the full execution binding. */
+    public fun liveSessionConfig(settings: KodexAgentSettings): AcpSessionConfigSnapshot? {
+        val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
+        return handle.currentSessionConfig(runner.providerConfig.clientConfigId, settings.cwd)
+    }
+
+    /** Out-of-band write against the live binding. Runtime owns persistence and fallback orchestration. */
+    public suspend fun setLiveConfigOptions(
+        settings: KodexAgentSettings,
+        overrides: Map<String, String>,
+        expectedExternalSessionId: String? = null,
+    ): List<AcpConfigOption> {
+        val live = checkNotNull(liveSessionConfig(settings)) { "ACP session is not attached to these settings." }
+        check(expectedExternalSessionId == null || live.externalSessionId == expectedExternalSessionId) {
+            "ACP session is no longer attached to the expected binding."
+        }
+        return handle.setLiveConfigOptions(live.clientConfigId, live.cwd, live.externalSessionId, overrides)
     }
 
     override suspend fun setConfigOption(
@@ -549,25 +601,27 @@ public class AcpLlmProvider(
         val frontier = host.storage.currentFrontier()
         val settings = host.storage.getSettingsAt(frontier.latestIndex)
         val runner = settings.acpRunner
-        val (resolvedExternalId, options) = handle.setConfigOption(
-            clientConfig = resolveClient(settings),
-            cwd = settings.cwd.path,
-            externalSessionId = runner.externalSessionId,
-            configOverrides = runner.providerConfig.configOverrides,
-            configId = configId,
-            value = value,
-            beforeWrite = { host.requireActiveTurn() },
-        )
-        val confirmedValue = options.firstOrNull { it.id == configId }?.currentValue ?: value
-        // Do not claim a continuation before a new session has been given its history instruction.
-        val needsOnboarding = resolvedExternalId != runner.externalSessionId && hasHistory(host, frontier.latestIndex)
+        val client = resolveClient(settings)
+        require(!(isAgyCommand(client.command) && configId == "mode")) { "Mode is fixed to accept-edits for agy sessions." }
+        val active = host.storage.activeAcpContinuation(settings, frontier)
+        // Only a valid, already-bound session can confirm the change. Before the first prompt
+        // (or after the remote session went missing), persist the intent without opening a session.
+        val observed = active?.let {
+            val attached = attach(settings, client, it.externalSessionId)
+            if (attached == AcpAttachResult.ExternalMissing) null
+            else handle.setLiveConfigOptions(
+                it.clientConfigId, it.cwd.path, it.externalSessionId, mapOf(configId to value),
+                beforeWrite = { host.requireActiveTurn() },
+            )
+        }
+        val confirmedValue = observed?.firstOrNull { it.id == configId }?.currentValue ?: value
+        val options = observed ?: runner.lastKnownConfigOptions
         val nextSettings = settings.copy(
             runner = runner.copy(
                 providerConfig = runner.providerConfig.copy(
                     configOverrides = runner.providerConfig.configOverrides + (configId to confirmedValue),
                 ),
-                externalSessionId = resolvedExternalId.takeUnless { needsOnboarding },
-                lastKnownConfigOptions = sessionConfig.value?.options ?: runner.lastKnownConfigOptions,
+                lastKnownConfigOptions = options,
             ),
         )
         host.commit(frontier, if (nextSettings == settings) emptyList() else listOf(nextSettings))
@@ -606,12 +660,13 @@ public class AcpLlmProvider(
     private suspend fun attach(
         settings: KodexAgentSettings,
         client: AcpClientConfig,
+        expectedExternalSessionId: String?,
         historyPrompt: String? = null,
     ): AcpAttachResult =
         handle.ensureAttached(
             client,
             settings.cwd.path,
-            settings.acpRunner.externalSessionId,
+            expectedExternalSessionId,
             settings.acpRunner.providerConfig.configOverrides,
             historyPrompt,
         )
@@ -619,12 +674,10 @@ public class AcpLlmProvider(
     private suspend fun hasHistory(host: ProviderHost, index: Int): Boolean = index >= 0 &&
         host.storage.getLastCommitsIn(0..index, AgentCommitType.CleanEventTypes, limit = 1).isNotEmpty()
 
-    private fun KodexAgentSettings.withObservedConfig(): KodexAgentSettings {
-        val snapshot = sessionConfig.value ?: return this
+    private fun KodexAgentSettings.withObservedConfig(cursor: ContinuationCursor.Acp): KodexAgentSettings {
+        val snapshot = liveSessionConfig(this)?.takeIf { it.matchesContinuation(cursor) } ?: return this
         val runner = runner as? AgentRunnerSettings.Acp ?: return this
-        if (runner.externalSessionId != snapshot.externalSessionId ||
-            runner.providerConfig.clientConfigId != snapshot.clientConfigId || cwd.path != snapshot.cwd
-        ) return this
+        if (cwd != cursor.cwd) return this
         return copy(runner = runner.copy(lastKnownConfigOptions = snapshot.options))
     }
 

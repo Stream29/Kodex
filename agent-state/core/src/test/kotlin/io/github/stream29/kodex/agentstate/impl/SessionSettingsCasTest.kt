@@ -4,9 +4,11 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -75,7 +77,10 @@ val sessionSettingsCasTest by testSuite {
             val agent = KodexAgentState(mockOpenAiClient(), storage)
             val current = storage.getSettingsAt(0)
 
-            assertFalse(agent.compareAndSetSettings(current.withResponses { copy(turnState = "stale") }, current))
+            assertFalse(agent.compareAndSetSettings(
+                current.withResponses { copy(providerConfig = providerConfig.copy(model = OpenAiModelId("stale"))) },
+                current,
+            ))
             assertFalse(agent.compareAndSetSettings(current.copy(name = "stale"), current))
 
             assertEquals(
@@ -336,11 +341,7 @@ val sessionSettingsCasTest by testSuite {
                 if (headersFirst) {
                     deliverHeaders.complete(Unit)
                     headersStored.await()
-                    val beforeCas = storage.latestIndex()
-                    assertFalse(agent.compareAndSetSettings(current, update))
-                    assertEquals(beforeCas, storage.latestIndex())
-                    val fresh = storage.getSettingsAt(beforeCas)
-                    assertTrue(agent.compareAndSetSettings(fresh, fresh.copy(name = updatedName)))
+                    assertTrue(agent.compareAndSetSettings(current, update))
                 } else {
                     assertTrue(agent.compareAndSetSettings(current, update))
                     deliverHeaders.complete(Unit)
@@ -348,7 +349,8 @@ val sessionSettingsCasTest by testSuite {
                 }
                 val finalSettings = storage.getSettingsAt(storage.latestIndex())
                 assertEquals(updatedName, finalSettings.name)
-                assertEquals("received-turn-state", finalSettings.responsesRunner.turnState)
+                val cursor = storage.latestActiveContinuation(storage.cacheNonce(), storage.latestIndex())?.cursor
+                assertEquals("received-turn-state", assertIs<ContinuationCursor.Responses>(cursor).turnState)
                 assertEquals(current.responsesRunner.providerConfig.model, requests.single().model)
                 assertSame(requestState, agent.state.value)
                 assertEquals(current, storage.getSettingsExact(settingsIndex))

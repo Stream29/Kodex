@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliInstructions
@@ -17,6 +18,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class AcpV1BridgeSystemPromptTest {
     @Test
@@ -149,6 +151,17 @@ class AcpV1BridgeSystemPromptTest {
         }
         assertEquals(listOf("initialize", "session/resume", "session/resume", "session/load"), wire.calls.map { it.first })
         assertEquals(listOf(true, false, false), wire.calls.drop(1).map { "_meta" in it.second })
+    }
+
+    @Test
+    fun historyInstructionReadsPaginatedSqlPreviews() {
+        val instruction = renderAcpHistoryReadInstruction(AgentId(42))
+        assertTrue("kodex agent sql --stdin" in instruction)
+        assertTrue("agent_timeline_preview_view" in instruction)
+        assertTrue("agent_id = 42 AND (commit_index, type)" in instruction)
+        assertTrue("ORDER BY commit_index, type" in instruction)
+        assertTrue("agent_commits" in instruction)
+        assertFalse("kodex agent history" in instruction)
     }
 
     @Test

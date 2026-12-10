@@ -4,10 +4,31 @@ import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliI
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 
-internal fun renderAcpHistoryReadInstruction(agentId: AgentId): String =
-    "This is a new ACP session for an existing Kodex agent. Before continuing, use " +
-        "`kodex agent history --agent ${agentId.value}` to review its persisted timeline, including prior decisions and results. " +
-        "Continue from that state without rerunning completed work."
+internal fun renderAcpHistoryReadInstruction(agentId: AgentId): String = """
+    This is a new ACP session for an existing Kodex agent. Before continuing, read its persisted
+    timeline to recover prior decisions, completed work, and unresolved tasks:
+
+    ```sh
+    kodex agent sql --stdin <<'SQL'
+    SELECT commit_index, type, preview
+    FROM agent_timeline_preview_view
+    WHERE agent_id = ${agentId.value} AND (commit_index, type) > (-1, '')
+      AND type NOT IN (
+        'reasoning', 'settings_snapshot', 'unstable_snapshot', 'ask_user_snapshot',
+        'continuation', 'continuation_invalid', 'llm_request_meta_usage',
+        'llm_request_meta_initialization', 'llm_request_meta_compaction', 'llm_request_meta_response'
+      )
+    ORDER BY commit_index, type
+    LIMIT 30;
+    SQL
+    ```
+
+    To read the next page, replace `(-1, '')` with the last returned `(commit_index, type)`.
+    Check `truncated` before treating a short page as the end. For full details (such as a patch
+    diff or long output), query `payload_json` from `agent_commits` for the same `agent_id` and
+    `commit_index` (and `type` when needed). Use `kodex agent sql --schema` for the schema.
+    Continue from the recorded state without rerunning completed work.
+""".trimIndent()
 
 // The external session ID is negotiated during session/new or session/resume. Refer to environment
 // variables so new and resume can send the same append text without baking IDs or credentials into

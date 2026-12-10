@@ -48,6 +48,7 @@ public class PostgresAgentSql(
     private val maxResultBytes: Int = PostgresAgentSqlResultBytes,
     private val maxResultRows: Int = PostgresAgentSqlResultRows,
     private val fetchSize: Int = PostgresAgentSqlFetchSize,
+    maxConcurrentQueries: Int = PostgresAgentSqlMaxConcurrentQueries,
 ) {
     init {
         require(deadlineMillis > 0L) { "deadlineMillis must be positive: $deadlineMillis" }
@@ -58,22 +59,23 @@ public class PostgresAgentSql(
             "maxResultRows must be in 1..$PostgresAgentSqlResultRows: $maxResultRows"
         }
         require(fetchSize > 0) { "fetchSize must be positive: $fetchSize" }
+        require(maxConcurrentQueries >= 1) { "maxConcurrentQueries must be >= 1: $maxConcurrentQueries" }
     }
 
-    private val slot = Semaphore(permits = 1)
+    private val slots = Semaphore(permits = maxConcurrentQueries)
 
     /** Returns the machine-readable PostgreSQL `--schema` metadata for the public read-only model. */
     public fun schema(): PostgresAgentSqlSchemaResult = DefaultPostgresAgentSqlSchema
 
     /**
-     * Executes one read-only PostgreSQL query with single-concurrency admission, server-side
+     * Executes one read-only PostgreSQL query with bounded concurrent admission, server-side
      * `statement_timeout`, `setFetchSize` streaming cursor budgets, and `Statement.cancel()` +
      * `HikariDataSource.evictConnection` cleanup on cancellation or timeout.
      */
     public suspend fun query(sql: String): PostgresAgentSqlQueryResult {
         val started = TimeSource.Monotonic.markNow()
-        if (!slot.tryAcquire()) {
-            return failed(started, PostgresAgentSqlError.BUSY, "Another SQL query is running on this backend.")
+        if (!slots.tryAcquire()) {
+            return failed(started, PostgresAgentSqlError.BUSY, "All SQL query slots are in use on this backend.")
         }
         try {
             val trimmed = sql.trim()
@@ -150,7 +152,7 @@ public class PostgresAgentSql(
                 }
             }
         } finally {
-            slot.release()
+            slots.release()
         }
     }
 
@@ -562,6 +564,20 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
             indices = listOf("idx_agent_commits_agent_type_index(agent_id, type, commit_index DESC)"),
         ),
         PostgresAgentSqlRelation(
+            name = "agent_timeline_preview_view",
+            derived = true,
+            columns = listOf(
+                pgColumn("agent_id", "INTEGER"),
+                pgColumn("commit_index", "INTEGER"),
+                pgColumn("type", "TEXT"),
+                pgColumn("created_at", "TIMESTAMPTZ"),
+                pgColumn("payload_bytes", "INTEGER"),
+                pgColumn("preview", "TEXT"),
+            ),
+            primaryKey = listOf("agent_id", "commit_index", "type"),
+            indices = emptyList(),
+        ),
+        PostgresAgentSqlRelation(
             name = "session_catalog_view",
             derived = true,
             columns = listOf(
@@ -615,6 +631,15 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
             title = "Recently updated sessions (Responses and ACP)",
             sql = "SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name, updated_at FROM session_catalog_view " +
                 "WHERE NOT archived ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
+        ),
+        PostgresAgentSqlExample(
+            title = "Next page of timeline previews for Agent 12 (after cursor 42/settings_snapshot)",
+            sql = "SELECT agent_id, commit_index, type, created_at, payload_bytes, preview FROM agent_timeline_preview_view " +
+                "WHERE agent_id = 12 AND (commit_index, type) < (42, 'settings_snapshot') ORDER BY commit_index DESC, type DESC LIMIT 30",
+        ),
+        PostgresAgentSqlExample(
+            title = "Full payload for a selected timeline row (subject to the cell size limit)",
+            sql = "SELECT payload_json FROM agent_commits WHERE agent_id = 12 AND commit_index = 42 AND type = 'settings_snapshot'",
         ),
         PostgresAgentSqlExample(
             title = "Latest settings name for Agent 12",

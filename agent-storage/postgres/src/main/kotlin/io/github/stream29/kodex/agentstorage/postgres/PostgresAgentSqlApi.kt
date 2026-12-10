@@ -19,6 +19,7 @@ public const val PostgresAgentSqlDeadlineMillis: Long = 1000L
 public const val PostgresAgentSqlLockTimeoutMillis: Long = 250L
 public const val PostgresAgentSqlIdleInTransactionTimeoutMillis: Long = 2000L
 public const val PostgresAgentSqlFetchSize: Int = 100
+public const val PostgresAgentSqlMaxConcurrentQueries: Int = 8
 
 @Serializable
 public enum class PostgresAgentSqlError {

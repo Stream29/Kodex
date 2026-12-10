@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -35,7 +36,9 @@ public actual suspend fun MutableKodexAgentStorage.appendCompaction(
             output,
             nextSettings,
             LlmRequestMeta.Compaction(0L),
-            continuation ?: StableContinuationInvalid(reason = "compaction"),
+            continuation ?: StableContinuationInvalid(
+                reason = if (output is StableSummaryCompaction) "compaction_summary" else "compaction",
+            ),
         ),
         timestamp,
     )

@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -78,7 +79,10 @@ val agentContextProjectionTest by testSuite {
                 assertEquals(user, input.last())
                 assertEquals(StableUserMessage(user.content), storage.getIndexEntryAt(1))
                 assertEquals(1, storage.getCommitAtOrBefore(Int.MAX_VALUE, AgentCommitType.IndexTypes)?.index)
-                assertEquals(1, storage.latestIndex())
+                assertEquals(
+                    listOf(AgentCommitType.Continuation),
+                    storage.getCommitsIn(2..storage.latestIndex(), AgentCommitType.entries.toSet()).map { it.commit.commitType },
+                )
             }
         }
 
