@@ -25,14 +25,19 @@ fun Project.registerJvmTestSlice(
     }
 }
 
-/** TestBalloon selects by suite/case path, not by the JVM facade class of a Kotlin file. */
+/**
+ * TestBalloon selects by suite/case path via the Gradle TestFilter, which its Gradle plugin
+ * translates into `TESTBALLOON_INCLUDE_PATTERNS` / `TESTBALLOON_EXCLUDE_PATTERNS` in a `doFirst`
+ * hook (overwriting any static `environment(...)` entries configured earlier).
+ */
 fun Test.selectTestBalloonCases(include: List<String> = emptyList(), exclude: List<String> = emptyList()) {
-    // TestBalloon's default list separator is U+2B25 (not a newline or a comma).
-    val separator = "\u2B25"
-    val selection = mapOf(
-        "TESTBALLOON_INCLUDE_PATTERNS" to include.joinToString(separator),
-        "TESTBALLOON_EXCLUDE_PATTERNS" to exclude.joinToString(separator),
-    )
-    environment(selection)
-    inputs.properties(selection)
+    filter {
+        isFailOnNoMatchingTests = false
+        for (pattern in include) {
+            includeTestsMatching(pattern)
+        }
+        for (pattern in exclude) {
+            excludeTestsMatching(pattern)
+        }
+    }
 }
