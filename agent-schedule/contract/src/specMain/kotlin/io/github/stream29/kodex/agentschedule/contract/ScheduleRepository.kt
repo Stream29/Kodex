@@ -37,9 +37,8 @@ public sealed interface ScheduleTriggerSpec {
  * Persistence repository for external one-shot timers and recurring cron schedules.
  *
  * Schedule rows live outside `agent_commits` and are unaffected by conversation `revert`
- * or `fork`. Callers consuming due schedules via [listDue] must durably deliver or record
- * the outcome for the target before calling [delete] (for `cron == null`) or [advance]
- * (for `cron != null`) so triggers are not lost across crashes.
+ * or `fork`. Use [ScheduleTriggerStore] for durable firing; [listDue] and [advance]
+ * do not provide an atomic delivery guarantee.
  */
 public interface ScheduleRepository {
     /** Earliest [ScheduleRecord.triggerAt] across all persisted schedules, or `null` when empty. */
@@ -105,6 +104,18 @@ public interface ScheduleRepository {
 
     /** Deletes [scheduleId], returning `true` if it existed. */
     public suspend fun delete(scheduleId: Long): Boolean
+}
+
+/** Durable firing of persisted schedules, independent of the management API. */
+public interface ScheduleTriggerStore {
+    /**
+     * Claims at most one currently stored trigger due at or before [now]. Atomically records its
+     * wakeup obligation and either deletes the one-shot or advances the cron strictly past [now].
+     *
+     * Returns `true` after commit, not after delivery. Returns `false` if nothing was claimable;
+     * another worker may still be holding a due row.
+     */
+    public suspend fun claimAndFireDue(now: Instant): Boolean
 }
 
 /**

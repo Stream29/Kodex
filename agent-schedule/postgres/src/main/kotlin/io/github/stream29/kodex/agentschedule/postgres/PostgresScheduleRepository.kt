@@ -5,12 +5,17 @@ package io.github.stream29.kodex.agentschedule.postgres
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerStore
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -26,37 +31,48 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.TextColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.intLiteral
 import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.lessEq
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption.PostgreSQL
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
+import org.postgresql.PGConnection
+import java.security.MessageDigest
+import java.sql.SQLException
+import java.util.HexFormat
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 private val scheduleRepoLogger = KotlinLogging.logger {}
+private const val ScheduleChangesChannel = "kodex_schedule_changes"
+private const val NotificationWaitMillis = 1_000
 
 /** A child agent cannot be the target of a schedule; map this to INVALID_SCHEDULE at ingress. */
 public typealias NonRootScheduleTargetException = io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 
 /**
- * PostgreSQL-backed single-instance [ScheduleRepository] persisting the `schedules` table via Exposed DSL.
+ * PostgreSQL schedule management and atomic firing shared by all backend replicas.
  */
 public class PostgresScheduleRepository internal constructor(
     private val database: PostgresDatabase,
     private val dispatcher: CoroutineDispatcher,
     private val requireAccess: () -> Unit,
     initialNextTriggerAt: Instant?,
-) : ScheduleRepository {
-    /** Serializes edits and deletion against durable scheduler trigger handoff and settlement. */
-    private val handoffMutex = Mutex()
-    /** Serializes PG schedule mutations with publication of the trigger projection and changes nonce. */
+) : ScheduleRepository, ScheduleTriggerStore {
+    // Match the schema-scoped EventRouter.outboxReadyChannel consumed by T11a.
+    private val outboxReadyChannel = "kodex_event_outbox_" + HexFormat.of().formatHex(
+        MessageDigest.getInstance("SHA-256").digest(database.config.schema.encodeToByteArray()),
+    ).take(24)
+
+    /** Serializes canonical reads with their local publication; never held across a mutation. */
     private val projectionMutex = Mutex()
     private val mutableNextTriggerAt: MutableStateFlow<Instant?> = MutableStateFlow(initialNextTriggerAt)
     private val mutableChangesNonce = MutableStateFlow(0L)
@@ -65,38 +81,29 @@ public class PostgresScheduleRepository internal constructor(
         mutableNextTriggerAt.asStateFlow()
     public override val changesNonce: StateFlow<Long> = mutableChangesNonce.asStateFlow()
 
-    /**
-     * Executes [block] serialized against [delete] and [update]. The runner holds this across both
-     * durable handoff and conditional PG settlement.
-     */
-    public suspend fun <T> withHandoffLock(block: suspend () -> T): T =
-        handoffMutex.withLock { block() }
-
     private suspend fun <T> read(block: JdbcTransaction.() -> T): T =
         database.suspendTransaction(dispatcher) {
             requireAccess()
             block()
         }
 
-    private suspend fun <T : Any> write(block: JdbcTransaction.() -> T?): T? {
+    private suspend fun <T : Any> write(
+        refreshOnNoChange: Boolean = false,
+        block: JdbcTransaction.() -> T?,
+    ): T? {
         currentCoroutineContext().ensureActive()
-        return projectionMutex.withLock {
-            withContext(NonCancellable) {
-                val update = database.suspendTransaction(dispatcher) {
-                    requireAccess()
-                    block()?.let { it to queryEarliestTrigger() }
-                }
-                update?.let { (result, earliest) ->
-                    publishChange(earliest)
-                    result
-                }
+        return withContext(NonCancellable) {
+            val result = read {
+                block()?.also { notify(ScheduleChangesChannel, database.config.schema) }
             }
+            if (result != null) {
+                refreshProjectionWithRetry(invalidate = true)
+            } else if (refreshOnNoChange) {
+                // A caller interpreting false needs the current minimum, not the old wake target.
+                refreshProjection(invalidate = false)
+            }
+            result
         }
-    }
-
-    private fun publishChange(earliest: Instant?) {
-        mutableNextTriggerAt.value = earliest
-        mutableChangesNonce.value += 1L
     }
 
     public override suspend fun create(
@@ -151,69 +158,57 @@ public class PostgresScheduleRepository internal constructor(
     public override suspend fun get(scheduleId: Long): ScheduleRecord? = read { findSchedule(scheduleId) }
 
     public override suspend fun update(scheduleId: Long, edit: (ScheduleRecord) -> ScheduleRecord): ScheduleRecord? =
-        handoffMutex.withLock {
-            write {
-                val current = findSchedule(scheduleId) ?: return@write null
-                val updated = edit(current)
-                val normalizedCron = updated.cron?.trim()?.also { nextCronTriggerAt(it, current.createdAt) }
-                val count = SchedulesTable.update({ SchedulesTable.scheduleId eq scheduleId }) {
-                    it[triggerAt] = updated.triggerAt
-                    it[cron] = normalizedCron
-                    it[description] = updated.description
-                }
-                if (count == 0) null else findSchedule(scheduleId)
+        write {
+            val current = SchedulesTable.selectAll()
+                .where { SchedulesTable.scheduleId eq scheduleId }
+                .forUpdate(PostgreSQL.ForUpdate())
+                .singleOrNull()
+                ?.let(::decodeScheduleRow)
+                ?: return@write null
+            val updated = edit(current)
+            val normalizedCron = updated.cron?.trim()?.also { nextCronTriggerAt(it, current.createdAt) }
+            val count = SchedulesTable.update({ SchedulesTable.scheduleId eq scheduleId }) {
+                it[triggerAt] = updated.triggerAt
+                it[cron] = normalizedCron
+                it[description] = updated.description
             }
+            check(count == 1) { "Locked schedule $scheduleId could not be updated." }
+            checkNotNull(findSchedule(scheduleId))
         }
 
-    public override suspend fun listDue(now: Instant): List<ScheduleRecord> = read {
-        SchedulesTable
-            .selectAll()
-            .where { SchedulesTable.triggerAt lessEq now }
-            .orderBy(
-                SchedulesTable.triggerAt to SortOrder.ASC,
-                SchedulesTable.scheduleId to SortOrder.ASC,
-            )
-            .map(::decodeScheduleRow)
-    }
+    public override suspend fun listDue(now: Instant): List<ScheduleRecord> = read { dueSchedules(now).map(::decodeScheduleRow) }
 
-    /** Returns `true` if [scheduleId] currently exists with exact [expectedTriggerAt]. */
-    public suspend fun existsAt(scheduleId: Long, expectedTriggerAt: Instant): Boolean = read {
-        SchedulesTable
-            .select(intLiteral(1))
-            .where { (SchedulesTable.scheduleId eq scheduleId) and (SchedulesTable.triggerAt eq expectedTriggerAt) }
+    public override suspend fun claimAndFireDue(now: Instant): Boolean = write(refreshOnNoChange = true) {
+        val claimed = dueSchedules(now)
             .limit(1)
-            .firstOrNull() != null
-    }
+            .forUpdate(PostgreSQL.ForUpdate(mode = PostgreSQL.MODE.SKIP_LOCKED))
+            .singleOrNull()
+            ?.let(::decodeScheduleRow)
+            // PostgreSQL rounds bound timestamps to microseconds, so verify the stored Instant.
+            ?.takeIf { it.triggerAt <= now }
+            ?: return@write null
 
-    /**
-     * Conditionally advances [scheduleId] to [nextTriggerAt] only if its current `trigger_at` equals
-     * [expectedTriggerAt], then rereads and publishes `MIN(trigger_at)` under [projectionMutex].
-     */
-    public suspend fun advanceIfAt(
-        scheduleId: Long,
-        expectedTriggerAt: Instant,
-        nextTriggerAt: Instant,
-    ): Boolean = write {
-        val updated = SchedulesTable.update({
-            (SchedulesTable.scheduleId eq scheduleId) and (SchedulesTable.triggerAt eq expectedTriggerAt)
-        }) {
-            it[triggerAt] = nextTriggerAt
-        }
-        Unit.takeIf { updated != 0 }
-    } != null
+        // Do not wait on an agent deletion that may itself be waiting to cascade onto this row.
+        AgentsTable.select(AgentsTable.agentId)
+            .where { AgentsTable.agentId eq claimed.agentId.value }
+            .forUpdate(PostgreSQL.ForKeyShare(mode = PostgreSQL.MODE.SKIP_LOCKED))
+            .singleOrNull()
+            ?: return@write null
 
-    /**
-     * Conditionally deletes [scheduleId] only if its current `trigger_at` equals [expectedTriggerAt],
-     * then rereads and publishes `MIN(trigger_at)` under [projectionMutex].
-     */
-    public suspend fun deleteIfAt(
-        scheduleId: Long,
-        expectedTriggerAt: Instant,
-    ): Boolean = write {
-        val deleted = SchedulesTable.deleteWhere {
-            (SchedulesTable.scheduleId eq scheduleId) and (SchedulesTable.triggerAt eq expectedTriggerAt)
+        val currentTrigger = (SchedulesTable.scheduleId eq claimed.scheduleId) and
+            (SchedulesTable.triggerAt eq claimed.triggerAt) and (SchedulesTable.cron eq claimed.cron)
+        val nextAt = claimed.cron?.let { nextCronTriggerAt(it, now) }
+        val settled = if (nextAt == null) {
+            SchedulesTable.deleteWhere { currentTrigger }
+        } else {
+            SchedulesTable.update({ currentTrigger }) { it[triggerAt] = nextAt }
         }
-        Unit.takeIf { deleted != 0 }
+        check(settled == 1) { "Locked schedule ${claimed.scheduleId} no longer matches its claimed trigger." }
+
+        val commandId = "schedule:${claimed.scheduleId}:${claimed.triggerAt}"
+        enqueueScheduleWakeup(claimed, commandId)
+        notify(outboxReadyChannel, commandId)
+        Unit
     } != null
 
     public override suspend fun advance(
@@ -226,40 +221,84 @@ public class PostgresScheduleRepository internal constructor(
         Unit.takeIf { updated != 0 }
     } != null
 
-    public override suspend fun delete(scheduleId: Long): Boolean = handoffMutex.withLock {
-        write {
-            val deleted = SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId }
-            Unit.takeIf { deleted != 0 }
-        } != null
+    public override suspend fun delete(scheduleId: Long): Boolean = write {
+        val deleted = SchedulesTable.deleteWhere { SchedulesTable.scheduleId eq scheduleId }
+        Unit.takeIf { deleted != 0 }
+    } != null
+
+    /** Rereads the canonical minimum, including changes made outside this repository. */
+    public suspend fun refreshNextTriggerAt(): Unit = refreshProjectionWithRetry(invalidate = true)
+
+    private suspend fun refreshProjection(invalidate: Boolean) {
+        projectionMutex.withLock {
+            val earliest = read { queryEarliestTrigger() }
+            val changed = mutableNextTriggerAt.value != earliest
+            mutableNextTriggerAt.value = earliest
+            if (invalidate || changed) mutableChangesNonce.value += 1L
+        }
+    }
+
+    private suspend fun refreshProjectionWithRetry(invalidate: Boolean) {
+        for (attempt in 1..3) {
+            try {
+                refreshProjection(invalidate)
+                return
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (failure: Exception) {
+                if (attempt == 3) {
+                    scheduleRepoLogger.error(failure) { "Failed to refresh schedule nextTriggerAt after $attempt attempts." }
+                    return
+                }
+                delay((50L * attempt).milliseconds)
+            }
+        }
     }
 
     /**
-     * Executes a canonical reread of `MIN(trigger_at)` inside [projectionMutex] (including `null`
-     * for empty set), retrying on transient read failure so [nextTriggerAt] never publishes a stale
-     * captured minimum outside [projectionMutex].
+     * Keeps [nextTriggerAt] current until cancelled. Listen before refreshing to cover commits
+     * during startup and reconnect. Small pools use short reads rather than reserving a lease.
      */
-    public suspend fun refreshNextTriggerAt() {
-        projectionMutex.withLock {
-            var attempt = 0
+    public suspend fun listenForChanges() {
+        if (database.config.appPool.maximumPoolSize <= 2) {
+            // Leave one connection available for transactions even with a browser revocation listener.
             while (true) {
+                refreshProjectionWithRetry(invalidate = false)
+                delay(1.seconds)
+            }
+        }
+
+        withContext(database.ioDispatcher) {
+            while (true) {
+                currentCoroutineContext().ensureActive()
                 try {
-                    val earliest = database.suspendTransaction(dispatcher) {
-                        requireAccess()
-                        queryEarliestTrigger()
-                    }
-                    publishChange(earliest)
-                    return
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (failure: Exception) {
-                    attempt += 1
-                    if (attempt >= 3) {
-                        scheduleRepoLogger.error(failure) { "Failed to refresh schedule nextTriggerAt after $attempt attempts." }
-                        return
-                    }
-                    scheduleRepoLogger.warn(failure) { "Retrying schedule nextTriggerAt refresh (attempt $attempt)." }
-                    delay((50L * attempt).milliseconds)
+                    listenForChangesOnConnection()
+                } catch (_: SQLException) {
+                    scheduleRepoLogger.warn { "Schedule change listener disconnected; reconnecting." }
+                } catch (_: PostgresFailure) {
+                    scheduleRepoLogger.warn { "Could not refresh the schedule projection; reconnecting." }
                 }
+                delay(1.seconds)
+            }
+        }
+    }
+
+    private suspend fun listenForChangesOnConnection() {
+        database.jdbcDataSource.connection.use { connection ->
+            val pg = connection.unwrap(PGConnection::class.java)
+            connection.createStatement().use { it.execute("LISTEN $ScheduleChangesChannel") }
+            try {
+                refreshProjection(invalidate = true)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val notifications = pg.getNotifications(NotificationWaitMillis)
+                    currentCoroutineContext().ensureActive()
+                    if (notifications.orEmpty().any { it.parameter == database.config.schema }) {
+                        refreshProjection(invalidate = true)
+                    }
+                }
+            } finally {
+                connection.createStatement().use { it.execute("UNLISTEN $ScheduleChangesChannel") }
             }
         }
     }
@@ -297,6 +336,33 @@ private fun JdbcTransaction.queryEarliestTrigger(): Instant? =
         .limit(1)
         .firstOrNull()
         ?.getOrNull(SchedulesTable.triggerAt)
+
+private fun dueSchedules(now: Instant) = SchedulesTable.selectAll()
+    .where { SchedulesTable.triggerAt lessEq now }
+    .orderBy(SchedulesTable.triggerAt to SortOrder.ASC, SchedulesTable.scheduleId to SortOrder.ASC)
+
+private fun JdbcTransaction.enqueueScheduleWakeup(claimed: ScheduleRecord, commandId: String) {
+    val control = TurnControl.Steer(
+        commandId = commandId,
+        events = listOf(StableScheduleEvent(claimed.scheduleId, claimed.description)),
+    )
+    exec(
+        """
+        INSERT INTO pg_wakeup_outbox (agent_id, command_id, payload_json, created_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT (agent_id, command_id) DO NOTHING
+        """.trimIndent(),
+        args = listOf(
+            AgentsTable.agentId.columnType to claimed.agentId.value,
+            TextColumnType() to commandId,
+            TextColumnType() to TurnControlJson.encodeToString(TurnControl.serializer(), control),
+        ),
+    )
+}
+
+private fun JdbcTransaction.notify(channel: String, payload: String) {
+    exec("SELECT pg_notify(?, ?)", args = listOf(TextColumnType() to channel, TextColumnType() to payload))
+}
 
 private fun findSchedule(scheduleId: Long): ScheduleRecord? =
     SchedulesTable.selectAll()

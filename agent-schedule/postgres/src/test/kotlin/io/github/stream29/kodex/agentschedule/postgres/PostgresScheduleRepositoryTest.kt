@@ -2,9 +2,12 @@
 
 package io.github.stream29.kodex.agentschedule.postgres
 
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresChannelBinding
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
@@ -15,28 +18,43 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.openai.OpenAiModelId
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import org.jetbrains.exposed.v1.jdbc.deleteAll
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
+import org.postgresql.PGConnection
+import java.security.MessageDigest
+import java.sql.Connection
+import java.util.HexFormat
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 private suspend fun <T> withIsolatedSchedulePostgres(block: suspend (PostgresDatabase) -> T): T =
@@ -66,12 +84,13 @@ private fun openScheduleTestDatabase(): ScheduleTestDatabase {
         admin.transaction { exec("CREATE SCHEMA \"$schemaName\"") }
         val testConfig = adminConfig.copy(
             schema = schemaName,
+            socketTimeoutSeconds = 15,
             appPool = PostgresPoolConfig(poolName = "sched-$schemaName", maximumPoolSize = 4, minimumIdle = 1),
         )
         val db = PostgresDatabase.open(testConfig, creds)
         try {
             initializeKodexPostgresSchema(db)
-            return ScheduleTestDatabase(admin, schemaName, db)
+            return ScheduleTestDatabase(admin, schemaName, db, creds)
         } catch (failure: Throwable) {
             runCatching { db.close() }.exceptionOrNull()?.let(failure::addSuppressed)
             throw failure
@@ -87,6 +106,7 @@ private class ScheduleTestDatabase(
     private val admin: PostgresDatabase,
     private val schema: String,
     val database: PostgresDatabase,
+    private val credentials: PostgresCredentials,
 ) : AutoCloseable {
     private val useLock = Mutex()
 
@@ -94,6 +114,14 @@ private class ScheduleTestDatabase(
         database.transaction { exec("TRUNCATE agents, sessions, schedules RESTART IDENTITY CASCADE") }
         block(database)
     }
+
+    fun openPeer(name: String, maximumPoolSize: Int = 2): PostgresDatabase = PostgresDatabase.open(
+        database.config.copy(
+            applicationName = "$schema-$name",
+            appPool = PostgresPoolConfig(poolName = "$schema-$name", maximumPoolSize = maximumPoolSize, minimumIdle = 0),
+        ),
+        credentials,
+    )
 
     override fun close() = admin.use {
         try {
@@ -128,7 +156,59 @@ private fun JdbcTransaction.seedRoot(id: Int) {
     }
 }
 
-val postgresScheduleRepositoryTest by testSuite {
+private data class WakeupRow(val agentId: AgentId, val commandId: String, val event: StableScheduleEvent)
+
+private fun wakeupFor(schedule: ScheduleRecord): WakeupRow = WakeupRow(
+    schedule.agentId,
+    "schedule:${schedule.scheduleId}:${schedule.triggerAt}",
+    StableScheduleEvent(schedule.scheduleId, schedule.description),
+)
+
+private suspend fun PostgresDatabase.readWakeups(): List<WakeupRow> = suspendTransaction {
+    checkNotNull(exec("SELECT agent_id, command_id, payload_json FROM pg_wakeup_outbox ORDER BY id") { rows ->
+        buildList {
+            while (rows.next()) {
+                val commandId = rows.getString(2)
+                val control = assertIs<TurnControl.Steer>(
+                    TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(3)),
+                )
+                assertEquals(commandId, control.commandId)
+                add(
+                    WakeupRow(
+                        AgentId(rows.getInt(1)),
+                        commandId,
+                        assertIs<StableScheduleEvent>(control.events.single()),
+                    ),
+                )
+            }
+        }
+    })
+}
+
+private suspend fun <T> PostgresDatabase.withHeldTestTransaction(block: suspend (Connection) -> T): T =
+    jdbcDataSource.connection.use { connection ->
+        connection.autoCommit = false
+        try {
+            block(connection)
+        } finally {
+            connection.rollback()
+        }
+    }
+
+private suspend fun PostgresDatabase.awaitBlockedBackend(blockerPid: Int): Int = withTimeout(5.seconds) {
+    var blockedPid: Int?
+    do {
+        blockedPid = suspendTransaction {
+            exec("SELECT pid FROM pg_stat_activity WHERE $blockerPid = ANY(pg_blocking_pids(pid))") { rows ->
+                if (rows.next()) rows.getInt(1) else null
+            }
+        }
+        if (blockedPid == null) delay(20.milliseconds)
+    } while (blockedPid == null)
+    checkNotNull(blockedPid)
+}
+
+val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val shared = testFixture { openScheduleTestDatabase() } closeWith { close() }
 
     test("two roots share the due queue but not schedule ownership or cascades") {
@@ -239,24 +319,16 @@ val postgresScheduleRepositoryTest by testSuite {
                 assertEquals(listOf(cron, first, tied), repo.listAll())
                 assertEquals(4L, repo.changesNonce.value)
 
-                // An edit waiting for handoff settlement must preserve the advanced trigger.
-                val descriptionOnly = repo.withHandoffLock {
-                    val pending = async { repo.update(cron.scheduleId) { it.copy(description = "") } }
-                    runCurrent()
-                    assertFalse(pending.isCompleted)
-                    assertFalse(repo.advanceIfAt(cron.scheduleId, later, later))
-                    assertEquals(4L, repo.changesNonce.value)
-                    assertTrue(repo.advanceIfAt(cron.scheduleId, earlier, later))
-                    pending
-                }
-                val renamed = assertNotNull(descriptionOnly.await())
+                assertFalse(repo.claimAndFireDue(created))
+                assertEquals(4L, repo.changesNonce.value)
+                assertTrue(repo.claimAndFireDue(earlier))
+                val renamed = assertNotNull(repo.update(cron.scheduleId) { it.copy(description = "") })
                 assertEquals(cron.copy(triggerAt = later, description = ""), renamed)
                 assertEquals(6L, repo.changesNonce.value)
 
                 assertFailsWith<IllegalArgumentException> { repo.update(edited.scheduleId, later, "bad cron", "rejected") }
                 assertNull(repo.update(Long.MAX_VALUE, later, null, "absent"))
                 assertNull(repo.get(Long.MAX_VALUE))
-                assertFalse(repo.deleteIfAt(edited.scheduleId, earlier))
                 assertEquals(renamed, repo.get(edited.scheduleId))
                 assertEquals(6L, repo.changesNonce.value)
 
@@ -266,7 +338,9 @@ val postgresScheduleRepositoryTest by testSuite {
                 )
                 assertTrue(repo.advance(edited.scheduleId, later))
                 assertTrue(repo.delete(edited.scheduleId))
-                assertTrue(repo.deleteIfAt(first.scheduleId, earlier))
+                assertTrue(repo.claimAndFireDue(earlier))
+                assertFalse(repo.claimAndFireDue(earlier))
+                assertNull(repo.get(first.scheduleId))
                 assertEquals(10L, repo.changesNonce.value)
                 assertEquals(later, repo.nextTriggerAt.value)
                 assertEquals(listOf(tied), repo.listAll())
@@ -311,7 +385,7 @@ val postgresScheduleRepositoryTest by testSuite {
         }
     }
 
-    test("create, advance, and delete leave the projection unchanged when COMMIT fails") {
+    test("create, advance, and delete leave the projection unchanged when their writes fail") {
         runTest {
             withIsolatedSchedulePostgres { db ->
                 db.transaction {
@@ -332,25 +406,21 @@ val postgresScheduleRepositoryTest by testSuite {
 
                 db.transaction { exec("CREATE TRIGGER reject_insert AFTER INSERT ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
                 assertFailsWith<PostgresFailure> { repo.create(AgentId(7), first, null, "rollback", first) }
-                runCurrent()
                 assertNull(repo.nextTriggerAt.value)
                 assertEquals(0L, repo.changesNonce.value)
                 assertTrue(repo.list(AgentId(7)).isEmpty())
 
                 db.transaction { exec("DROP TRIGGER reject_insert ON schedules") }
                 val saved = repo.create(AgentId(7), first, null, "saved", first)
-                runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
 
                 db.transaction { exec("CREATE TRIGGER reject_update AFTER UPDATE ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
                 assertFailsWith<PostgresFailure> { repo.advance(saved.scheduleId, changed) }
                 assertFailsWith<PostgresFailure> { repo.update(saved.scheduleId, changed, null, "rollback") }
-                runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
 
                 db.transaction { exec("CREATE TRIGGER reject_delete AFTER DELETE ON schedules FOR EACH ROW EXECUTE FUNCTION reject_sched_fn()") }
                 assertFailsWith<PostgresFailure> { repo.delete(saved.scheduleId) }
-                runCurrent()
                 assertEquals(first, repo.nextTriggerAt.value)
                 assertEquals(listOf(saved), repo.list(AgentId(7)))
                 assertEquals(1L, repo.changesNonce.value)
@@ -366,7 +436,6 @@ val postgresScheduleRepositoryTest by testSuite {
                 val writer = backgroundScope.PostgresScheduleRepository(db, dispatcher)
                 val first = Instant.fromEpochSeconds(10)
                 writer.create(AgentId(7), first, null, "remove with session", first)
-                runCurrent()
                 assertFailsWith<IllegalStateException> {
                     db.transaction {
                         AgentsTable.deleteWhere { agentId eq 7 }
@@ -386,7 +455,7 @@ val postgresScheduleRepositoryTest by testSuite {
         }
     }
 
-    test("conditional deleteIfAt and advanceIfAt match exact (scheduleId, triggerAt) and refresh nextTriggerAt under projectionMutex") {
+    test("a claim consumes at most one due row and refreshes the earliest trigger") {
         runTest {
             shared().withCleanSchedules { db ->
                 db.transaction { seedRoot(7) }
@@ -400,20 +469,222 @@ val postgresScheduleRepositoryTest by testSuite {
                 val recurring = repo.create(AgentId(7), dueAt, "*/5 * * * *", "cron", created)
                 val notYetDue = repo.create(AgentId(7), futureAt, null, "future", created)
 
-                assertTrue(repo.existsAt(oneShot.scheduleId, dueAt))
-                assertFalse(repo.existsAt(oneShot.scheduleId, futureAt))
-                assertFalse(repo.deleteIfAt(oneShot.scheduleId, futureAt))
-                assertTrue(repo.deleteIfAt(oneShot.scheduleId, dueAt))
-                assertFalse(repo.existsAt(oneShot.scheduleId, dueAt))
+                assertFalse(repo.claimAndFireDue(created))
+                assertTrue(repo.claimAndFireDue(dueAt))
+                assertNull(repo.get(oneShot.scheduleId))
+                assertEquals(recurring, repo.get(recurring.scheduleId))
+                assertEquals(dueAt, repo.nextTriggerAt.value)
 
-                assertFalse(repo.advanceIfAt(recurring.scheduleId, futureAt, nextCron))
-                assertTrue(repo.advanceIfAt(recurring.scheduleId, dueAt, nextCron))
-
-                val remaining = repo.list(AgentId(7))
-                assertEquals(2, remaining.size)
+                assertTrue(repo.claimAndFireDue(dueAt))
+                assertFalse(repo.claimAndFireDue(dueAt))
                 assertEquals(nextCron, repo.nextTriggerAt.value)
-                assertTrue(remaining.any { it.scheduleId == notYetDue.scheduleId && it.triggerAt == futureAt })
-                assertEquals(nextCron, remaining.first { it.scheduleId == recurring.scheduleId }.triggerAt)
+                assertEquals(listOf(recurring.copy(triggerAt = nextCron), notYetDue), repo.list(AgentId(7)))
+            }
+        }
+    }
+
+    test("a description-only edit queued behind a claim preserves the committed cron advance") {
+        shared().withCleanSchedules { db ->
+            db.transaction { seedRoot(7) }
+            coroutineScope {
+                val claimer = PostgresScheduleRepository(db)
+                val editor = PostgresScheduleRepository(db)
+                val created = Instant.parse("2026-11-15T10:00:00Z")
+                val due = Instant.parse("2026-11-15T10:05:00Z")
+                val next = Instant.parse("2026-11-15T10:10:00Z")
+                val schedule = claimer.create(AgentId(7), due, "*/5 * * * *", "before edit", created)
+
+                db.withHeldTestTransaction { blocker ->
+                    val blockerPid = blocker.unwrap(PGConnection::class.java).backendPID
+                    blocker.createStatement().use { it.execute("LOCK TABLE pg_wakeup_outbox IN ACCESS EXCLUSIVE MODE") }
+
+                    // Stop the claim at the outbox INSERT with its schedule row lock still held.
+                    val claim = async { claimer.claimAndFireDue(due) }
+                    val claimPid = db.awaitBlockedBackend(blockerPid)
+                    val edit = async { editor.update(schedule.scheduleId) { it.copy(description = "after edit") } }
+                    db.awaitBlockedBackend(claimPid)
+                    blocker.commit()
+
+                    withTimeout(5.seconds) {
+                        assertTrue(claim.await())
+                        assertEquals(schedule.copy(triggerAt = next, description = "after edit"), edit.await())
+                    }
+                }
+                assertEquals(next, editor.nextTriggerAt.value)
+                assertEquals(listOf(wakeupFor(schedule)), db.readWakeups())
+            }
+        }
+    }
+
+    test("replicas skip a locked due row and persist exactly one wakeup per occurrence") {
+        openScheduleTestDatabase().use { fixture ->
+            val db = fixture.database
+            db.transaction {
+                seedRoot(7)
+                seedRoot(8)
+            }
+            val created = Instant.parse("2026-11-15T10:00:00Z")
+            val oneShotAt = Instant.parse("2026-11-15T10:05:00.123456789Z")
+            val cronAt = Instant.parse("2026-11-15T10:05:00.500Z")
+            val claimAt = Instant.parse("2026-11-15T10:06:00Z")
+            val nextCron = Instant.parse("2026-11-15T10:10:00Z")
+            val (oneShot, recurring) = coroutineScope {
+                val writer = PostgresScheduleRepository(db)
+                val oneShotId = writer.create(AgentId(7), oneShotAt, null, "once", created).scheduleId
+                val oneShot = assertNotNull(writer.get(oneShotId))
+                val recurring = writer.create(AgentId(8), cronAt, "*/5 * * * *", "recurring", created)
+                assertEquals(Instant.parse("2026-11-15T10:05:00.123457Z"), oneShot.triggerAt)
+
+                fixture.openPeer("replica-a").use { firstDb ->
+                    fixture.openPeer("replica-b").use { secondDb ->
+                        val first = PostgresScheduleRepository(firstDb)
+                        val second = PostgresScheduleRepository(secondDb)
+
+                        suspend fun raceClaims(): Int = withTimeout(5.seconds) {
+                            val start = CompletableDeferred<Unit>()
+                            val results = listOf(first, second).map { replica ->
+                                async {
+                                    start.await()
+                                    replica.claimAndFireDue(claimAt)
+                                }
+                            }
+                            start.complete(Unit)
+                            results.awaitAll().count { it }
+                        }
+
+                        db.withHeldTestTransaction { blocker ->
+                            blocker.prepareStatement("SELECT schedule_id FROM schedules WHERE schedule_id = ? FOR UPDATE").use {
+                                it.queryTimeout = 5
+                                it.setLong(1, oneShot.scheduleId)
+                                it.executeQuery().use { row -> assertTrue(row.next()) }
+                            }
+                            assertEquals(1, raceClaims())
+                            assertEquals(oneShot, first.get(oneShot.scheduleId))
+                            assertEquals(recurring.copy(triggerAt = nextCron), second.get(recurring.scheduleId))
+                            assertEquals(listOf(wakeupFor(recurring)), db.readWakeups())
+                        }
+
+                        assertEquals(1, raceClaims())
+                        assertFalse(first.claimAndFireDue(claimAt))
+                        assertFalse(second.claimAndFireDue(claimAt))
+                    }
+                }
+                oneShot to recurring
+            }
+
+            // Both claimers are closed. The obligation survives even though the one-shot row is gone.
+            fixture.openPeer("reopened").use { reopenedDb ->
+                coroutineScope {
+                    val reopened = PostgresScheduleRepository(reopenedDb)
+                    assertNull(reopened.get(oneShot.scheduleId))
+                    assertEquals(listOf(recurring.copy(triggerAt = nextCron)), reopened.listAll())
+                    assertEquals(nextCron, reopened.nextTriggerAt.value)
+                    assertEquals(listOf(wakeupFor(recurring), wakeupFor(oneShot)), reopenedDb.readWakeups())
+                }
+            }
+        }
+    }
+
+    test("a deferred outbox failure rolls back both one-shot deletion and cron advancement") {
+        openScheduleTestDatabase().use { fixture ->
+            val db = fixture.database
+            db.transaction {
+                seedRoot(7)
+                exec(
+                    """
+                    CREATE FUNCTION reject_schedule_wakeup() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        RAISE EXCEPTION 'injected schedule wakeup failure' USING ERRCODE = '23514';
+                    END;
+                    $$
+                    """.trimIndent(),
+                )
+                exec(
+                    """
+                    CREATE CONSTRAINT TRIGGER reject_schedule_wakeup
+                    AFTER INSERT ON pg_wakeup_outbox DEFERRABLE INITIALLY DEFERRED
+                    FOR EACH ROW EXECUTE FUNCTION reject_schedule_wakeup()
+                    """.trimIndent(),
+                )
+            }
+
+            coroutineScope {
+                val repo = PostgresScheduleRepository(db)
+                val created = Instant.parse("2026-11-15T10:00:00Z")
+                val due = Instant.parse("2026-11-15T10:05:00Z")
+                val next = Instant.parse("2026-11-15T10:10:00Z")
+
+                suspend fun assertFailedClaim(saved: ScheduleRecord) {
+                    val nonce = repo.changesNonce.value
+                    val failure = assertFailsWith<PostgresFailure> { repo.claimAndFireDue(due) }
+                    assertEquals("23514", failure.sqlState)
+                    assertEquals(due, repo.nextTriggerAt.value)
+                    assertEquals(nonce, repo.changesNonce.value)
+                    assertEquals(listOf(saved), repo.listAll())
+                    assertTrue(db.readWakeups().isEmpty())
+                }
+
+                val oneShot = repo.create(AgentId(7), due, null, "retain one-shot", created)
+                assertFailedClaim(oneShot)
+                assertTrue(repo.delete(oneShot.scheduleId))
+                val recurring = repo.create(AgentId(7), due, "*/5 * * * *", "retain cron", created)
+                assertFailedClaim(recurring)
+
+                db.transaction { exec("DROP TRIGGER reject_schedule_wakeup ON pg_wakeup_outbox") }
+                assertTrue(repo.claimAndFireDue(due))
+                assertEquals(next, repo.nextTriggerAt.value)
+                assertEquals(listOf(wakeupFor(recurring)), db.readWakeups())
+            }
+        }
+    }
+
+    test("a committed claim wakes the outbox listener and reloads a different repository") {
+        openScheduleTestDatabase().use { fixture ->
+            val db = fixture.database
+            db.transaction { seedRoot(7) }
+            // A larger pool exercises LISTEN rather than the small-pool polling path.
+            fixture.openPeer("listener", maximumPoolSize = 3).use { listenerDb ->
+                coroutineScope {
+                    val writer = PostgresScheduleRepository(db)
+                    val reader = PostgresScheduleRepository(listenerDb)
+                    val created = Instant.parse("2026-11-15T10:00:00Z")
+                    val due = Instant.parse("2026-11-15T10:05:00Z")
+                    val saved = writer.create(AgentId(7), due, null, "notified", created)
+                    assertNull(reader.nextTriggerAt.value)
+
+                    val listener = launch { reader.listenForChanges() }
+                    try {
+                        // Catch a change committed before LISTEN, then observe a change sent after LISTEN.
+                        withTimeout(5.seconds) { reader.nextTriggerAt.first { it == due } }
+                        val suffix = HexFormat.of().formatHex(
+                            MessageDigest.getInstance("SHA-256").digest(db.config.schema.encodeToByteArray()),
+                        ).take(24)
+                        val channel = "kodex_event_outbox_$suffix"
+                        db.jdbcDataSource.connection.use { outboxListener ->
+                            outboxListener.createStatement().use { it.execute("LISTEN $channel") }
+                            try {
+                                assertTrue(writer.claimAndFireDue(due))
+                                withTimeout(5.seconds) { reader.nextTriggerAt.first { it == null } }
+                                withTimeout(5.seconds) {
+                                    withContext(db.ioDispatcher) {
+                                        val pg = outboxListener.unwrap(PGConnection::class.java)
+                                        while (pg.getNotifications(250).orEmpty().none {
+                                                it.name == channel && it.parameter == wakeupFor(saved).commandId
+                                            }
+                                        ) {
+                                            currentCoroutineContext().ensureActive()
+                                        }
+                                    }
+                                }
+                            } finally {
+                                outboxListener.createStatement().use { it.execute("UNLISTEN $channel") }
+                            }
+                        }
+                        assertNull(reader.get(saved.scheduleId))
+                    } finally {
+                        listener.cancelAndJoin()
+                    }
+                }
             }
         }
     }

@@ -4,36 +4,28 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentturn.contract.TurnControl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.transformLatest
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 
 private val runnerLogger = KotlinLogging.logger {}
 
 @OptIn(ExperimentalCoroutinesApi::class)
+@Suppress("UNUSED_PARAMETER") // The existing persistence composition still passes sessions.
 internal fun launchCloudScheduleRunner(
     scope: CoroutineScope,
     schedules: PostgresScheduleRepository,
@@ -44,14 +36,17 @@ internal fun launchCloudScheduleRunner(
     admissionOpen: () -> Boolean,
     fatal: CompletableDeferred<Throwable>,
 ): Job = scope.launchRunner("cloud-schedule", isStopping, fatal) {
+    launch(CoroutineName("cloud-schedule-listener")) {
+        schedules.listenForChanges()
+    }
     runRunnerLoop(isStopping, { error ->
         runnerLogger.error(error) { "Cloud schedule runner failed; will retry." }
     }) {
-        val wakeTarget = schedules.nextTriggerAt.transformLatest { nextTrigger ->
+        schedules.nextTriggerAt.transformLatest { nextTrigger ->
             if (nextTrigger == null) return@transformLatest
             val waitDuration = nextTrigger - clock.now()
             if (waitDuration.isPositive()) delay(waitDuration)
-            emit(nextTrigger)
+            emit(Unit)
         }.first()
 
         ensureOpen()
@@ -59,78 +54,16 @@ internal fun launchCloudScheduleRunner(
             delay(20.milliseconds)
             return@runRunnerLoop
         }
-        val fireTime = clock.now()
-        val due = schedules.listDue(fireTime)
-        if (due.isEmpty()) {
-            if (fireTime < wakeTarget) {
-                delay(wakeTarget - fireTime + 1.milliseconds)
-            }
-            return@runRunnerLoop
-        }
-        var hadDeliveryFailure = false
-        for (record in due) {
-            ensureOpen()
-            if (!admissionOpen()) {
-                hadDeliveryFailure = true
-                break
-            }
-            val targetAgentId = record.agentId
-            try {
-                schedules.withHandoffLock {
-                    val current = schedules.get(record.scheduleId)
-                        ?.takeIf { it.triggerAt == record.triggerAt } ?: return@withHandoffLock
-                    val receiptKey = "${current.scheduleId}:${current.triggerAt.toEpochMilliseconds()}"
-                    val target = sessions.getAgentRecord(targetAgentId)
-                    val completedChild = target?.parentAgentId != null && target.completed
-                    if (target == null || completedChild) {
-                        runnerLogger.warn {
-                            "Dropping schedule ${current.scheduleId} for missing or completed target agent $targetAgentId."
-                        }
-                        withContext(NonCancellable) {
-                            schedules.deleteIfAt(current.scheduleId, current.triggerAt)
-                            sessions.turnStore.clearScheduleTriggerReceipt(targetAgentId, receiptKey)
-                        }
-                        return@withHandoffLock
-                    }
-                    sessions.turnStore.enqueueScheduleTriggerIfNotRecorded(
-                        agentId = targetAgentId,
-                        receiptKey = receiptKey,
-                        control = TurnControl.Steer(
-                            commandId = "schedule:$receiptKey",
-                            targetEpoch = null,
-                            events = listOf(StableScheduleEvent(current.scheduleId, current.description)),
-                        ),
-                    )
-                    withContext(NonCancellable) {
-                        val nextAt = current.cron?.let { cron ->
-                            runCatching { nextCronTriggerAt(cron, maxOf(fireTime, current.triggerAt)) }.getOrNull()
-                        }
-                        if (nextAt == null) {
-                            schedules.deleteIfAt(current.scheduleId, current.triggerAt)
-                        } else {
-                            schedules.advanceIfAt(current.scheduleId, current.triggerAt, nextAt)
-                        }
-                        runCatching {
-                            sessions.turnStore.clearScheduleTriggerReceipt(targetAgentId, receiptKey)
-                        }
-                    }
-                }
-            } catch (cancellation: CancellationException) {
-                throw cancellation
-            } catch (failure: Exception) {
-                runnerLogger.warn(failure) {
-                    "Failed to hand off or settle schedule ${record.scheduleId} (agent $targetAgentId); will retry."
-                }
-                hadDeliveryFailure = true
-            }
-        }
-        if (hadDeliveryFailure) {
-            delay(100.milliseconds)
+        val now = clock.now()
+        if (!schedules.claimAndFireDue(now) && schedules.nextTriggerAt.value?.let { it <= now } == true) {
+            // All due rows may be locked by another transaction, which could roll back without notifying.
+            delay(50.milliseconds)
         }
     }
 }
 
-@OptIn(ExperimentalCoroutinesApi::class)
+/** Compatibility with the existing persistence start hook; T11a owns await timeout execution. */
+@Suppress("UNUSED_PARAMETER")
 internal fun launchCloudAwaitDeadlineRunner(
     scope: CoroutineScope,
     sessions: PostgresKodexSessionRepository,
@@ -139,48 +72,7 @@ internal fun launchCloudAwaitDeadlineRunner(
     isStopping: () -> Boolean,
     ensureAdmission: () -> Unit,
     fatal: CompletableDeferred<Throwable>,
-): Job = scope.launchRunner("cloud-await-event", isStopping, fatal) {
-    val runnerScope = this
-    val inFlight = MutableStateFlow(emptySet<AgentId>())
-    runRunnerLoop(isStopping, { error ->
-        runnerLogger.error(error) { "Cloud await deadline runner failed; will retry." }
-    }) {
-        val candidates = combine(sessions.pendingAwaitDeadlines, inFlight) { deadlines, busy ->
-            deadlines.filterKeys { it !in busy }
-        }.transformLatest { deadlines ->
-            val earliest = deadlines.values.minOfOrNull { it.timeoutAt } ?: return@transformLatest
-            val remaining = earliest - clock.now()
-            if (remaining.isPositive()) delay(remaining)
-            val now = clock.now()
-            emit(deadlines.filterValues { it.timeoutAt <= now })
-        }.first()
-        for ((agentId, expected) in candidates) {
-            inFlight.update { it + agentId }
-            runnerScope.launch {
-                try {
-                    ensureAdmission()
-                    eventBus.submitAwaitDeadline(agentId, expected)
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (error: Exception) {
-                    if (!isStopping()) {
-                        runnerLogger.warn(error) {
-                            "Could not check await_event deadline for Agent $agentId; will retry."
-                        }
-                    }
-                } finally {
-                    try {
-                        if (sessions.pendingAwaitDeadlines.value[agentId] == expected) {
-                            delay(200.milliseconds)
-                        }
-                    } finally {
-                        inFlight.update { it - agentId }
-                    }
-                }
-            }
-        }
-    }
-}
+): Job = Job().apply { complete() }
 
 private fun CoroutineScope.launchRunner(
     name: String,
