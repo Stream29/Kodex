@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -16,9 +19,13 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
 import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
 import io.github.stream29.kodex.rpc.models.TextKey
@@ -88,7 +95,7 @@ class MultiplexedBusinessHttpClientTest {
                 val frames = Channel<String>(2)
                 frames.trySend(frame(SubscriptionStreamFrame.Opened(streamRef)))
                 frames.trySend(frame(SubscriptionStreamFrame.Snapshot(
-                    sub.subId, BusinessJson.encodeToElement(route.responseSerializer, AgentStateSnapshot.AssistantMessage),
+                    sub.subId, BusinessJson.encodeToElement(route.responseSerializer, AgentStateSnapshot.AssistantFinal),
                 )))
                 return StreamingReply(200, BusinessSseContentType, request.requestId, frames)
             }
@@ -124,6 +131,16 @@ class MultiplexedBusinessHttpClientTest {
         val seenTargets = mutableListOf<String>()
         val allSubscribed = mutableListOf<BusinessSubscriptionItem>()
         val mutex = Mutex()
+        val cursor = StreamingCursor(RevertClock(4), TurnClock(8), "mux-flow", 5uL)
+        val content = listOf(
+            StreamingContentFrame.Snapshot(cursor, 7uL),
+            StreamingContentFrame.Delta(cursor, StreamingDelta.ReasoningDelta(0u, "a")),
+            StreamingContentFrame.Delta(cursor.copy(offset = 6uL), StreamingDelta.PartEnded(0u)),
+        )
+        val turnErrors = listOf(
+            TurnError("first", "resume", "turn_busy", "First error"),
+            TurnError("second", "compact", "turn_busy", "Second error"),
+        )
 
         suspend fun emitMux(frame: SubscriptionStreamFrame) {
             sseFrames.send(BusinessSse.frame(BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer(), frame))
@@ -131,6 +148,21 @@ class MultiplexedBusinessHttpClientTest {
 
         suspend fun handleItem(item: BusinessSubscriptionItem) {
             when (val routeId = item.target.routeId) {
+                StatelessAgentRoutes.streamingContent.id -> {
+                    assertEquals(cursor, BusinessJson.decode(StreamingCursor.serializer(), checkNotNull(item.target.body)))
+                    for (value in content) {
+                        val payload = BusinessJson.encodeToElement(StatelessAgentRoutes.streamingContent.responseSerializer, value)
+                        emitMux(SubscriptionStreamFrame.Snapshot(item.subId, payload))
+                    }
+                    emitMux(SubscriptionStreamFrame.SubEof(item.subId))
+                }
+                StatelessAgentRoutes.turnErrors.id -> {
+                    for (value in turnErrors) {
+                        val payload = BusinessJson.encodeToElement(StatelessAgentRoutes.turnErrors.responseSerializer, value)
+                        emitMux(SubscriptionStreamFrame.Snapshot(item.subId, payload))
+                    }
+                    emitMux(SubscriptionStreamFrame.SubEof(item.subId))
+                }
                 GlobalBusinessRoutes.getProvidersFlow.id -> emitMux(
                     SubscriptionStreamFrame.Snapshot(
                         item.subId,
@@ -149,7 +181,7 @@ class MultiplexedBusinessHttpClientTest {
                         emitMux(
                             SubscriptionStreamFrame.SubError(
                                 item.subId,
-                                BusinessError(BusinessErrorCode.AGENT_NOT_ACTIVE, item.requestId),
+                                BusinessError(BusinessErrorCode.AGENT_NOT_FOUND, item.requestId),
                             ),
                         )
                     } else {
@@ -158,7 +190,7 @@ class MultiplexedBusinessHttpClientTest {
                                 item.subId,
                                 BusinessJson.encodeToElement(
                                     AgentBusinessRoutes.getStateFlow.responseSerializer,
-                                    AgentStateSnapshot.AssistantMessage,
+                                    AgentStateSnapshot.AssistantFinal,
                                 ),
                             ),
                         )
@@ -253,7 +285,7 @@ class MultiplexedBusinessHttpClientTest {
             val err = assertFailsWith<BusinessCallException> {
                 http.snapshots(AgentBusinessRoutes.getStateFlow, BusinessParameters.Agent(badAgentId), Unit).first()
             }
-            assertEquals(BusinessErrorCode.AGENT_NOT_ACTIVE, assertIs<BusinessCallFailure.Reported>(err.failure).error.code)
+            assertEquals(BusinessErrorCode.AGENT_NOT_FOUND, assertIs<BusinessCallFailure.Reported>(err.failure).error.code)
 
             // Slow/bursty snapshot consumer conflates 200 updates + keepalive to the latest value (200L).
             assertEquals(
@@ -281,6 +313,9 @@ class MultiplexedBusinessHttpClientTest {
                 emptyList(),
                 http.snapshots(AgentBusinessRoutes.awaitAskUserAnswer, BusinessParameters.Ask(agentId, AskId(2)), Unit).toList(),
             )
+            val stateless = httpStatelessAgentBusiness(http)
+            assertEquals(content, stateless.observeStreamingContent(agentId, cursor).toList())
+            assertEquals(turnErrors, stateless.observeTurnErrors(agentId).toList())
 
             val stateSubId = mutex.withLock {
                 allSubscribed.first {
@@ -296,7 +331,7 @@ class MultiplexedBusinessHttpClientTest {
                     ),
                 ),
             )
-            assertEquals(listOf(AgentStateSnapshot.AssistantMessage, AgentStateSnapshot.UserMessage), stateWaiter.await())
+            assertEquals(listOf(AgentStateSnapshot.AssistantFinal, AgentStateSnapshot.UserMessage), stateWaiter.await())
         }
 
         val streamOpens = seenTargets.count { it == "/api/subscriptions/streams" }

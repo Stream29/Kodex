@@ -13,9 +13,6 @@ import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.OutputPart
-import io.github.stream29.kodex.rpc.models.OutputPresentation
-import io.github.stream29.kodex.rpc.models.OutputSlot
 import io.github.stream29.kodex.rpc.models.TextKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
@@ -35,11 +32,7 @@ class HttpAgentPreviewTest {
 
     @Test
     fun stateAndUtf8FollowTextRecoverFromAppliedOffsetAndPropagateTerminalError() = runTest {
-        val active = AgentStateSnapshot.ActiveOutput.Message(
-            nonce = nonce,
-            presentation = OutputPresentation.Message(null),
-            parts = listOf(OutputPart.Text(OutputSlot.MessageContent(0), textKey)),
-        )
+        val active = AgentStateSnapshot.AssistantCommentary
         val stateFrame = BusinessSse.frame(
             BusinessSseEvent.Snapshot,
             AgentBusinessRoutes.getStateFlow.responseSerializer,

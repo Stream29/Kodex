@@ -16,9 +16,8 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrAfter
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
-import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -256,12 +255,12 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("immediate second Flow creation failure releases the first subscription") {
         runTest {
             val backend = TimelineProbeImpl()
-            val rpc = object : AgentRuntimeRpc by backend {
+            val fixture = object : AgentHistoryFixture by backend {
                 override fun getLatestIndexFlow(agentId: AgentId): Flow<Int> =
                     throw IllegalArgumentException("cannot create Flow")
             }
             assertFailsWith<IllegalArgumentException> {
-                backgroundScope.rpcCachedAgentStorage(AgentId(7), rpc)
+                backgroundScope.rpcCachedAgentStorage(AgentId(7), fixture)
             }
             runCurrent()
             assertEquals(0, backend.subscriptions.value)
@@ -332,10 +331,10 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
     test("completed metadata does not leave a usable view with a permanently frozen nonce") {
         runTest {
             val backend = TimelineProbeImpl()
-            val rpc = object : AgentRuntimeRpc by backend {
+            val fixture = object : AgentHistoryFixture by backend {
                 override fun getCacheNonceFlow(agentId: AgentId): Flow<Long> = flowOf(17L)
             }
-            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), rpc)
+            val view = backgroundScope.rpcCachedAgentStorage(AgentId(7), fixture)
             runCurrent()
             assertFailsWith<CancellationException> { view.latestIndex() }
             assertEquals(0, backend.subscriptions.value)
@@ -394,7 +393,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
         }
     }
 
-    test("SessionNotActive from a query closes only the binding and never serves its cached value") {
+    test("AgentNotFound from a query closes only the binding and never serves its cached value") {
         runTest {
             val backend = TimelineProbeImpl()
             val ownerJob = SupervisorJob(backgroundScope.coroutineContext[Job])
@@ -402,8 +401,8 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
                 val owner = CoroutineScope(backgroundScope.coroutineContext + ownerJob)
                 val view = owner.rpcCachedAgentStorage(AgentId(7), backend)
                 assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
-                backend.beforeReturn = { throw SessionNotActive() }
-                assertFailsWith<SessionNotActive> { view.getIndexEntryExact(2) }
+                backend.beforeReturn = { throw AgentNotFound() }
+                assertFailsWith<AgentNotFound> { view.getIndexEntryExact(2) }
                 runCurrent()
                 assertFailsWith<CancellationException> { view.getIndexEntryExact(0) }
                 assertTrue(ownerJob.isActive)
@@ -414,7 +413,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
         }
     }
 
-    for (failure in listOf(SessionNotActive(), IllegalStateException("metadata failed"))) {
+    for (failure in listOf(AgentNotFound(), IllegalStateException("metadata failed"))) {
         test("metadata ${failure::class.simpleName} reaches its owner and invalidates the view") {
             runTest {
                 val backend = TimelineProbeImpl()
@@ -438,12 +437,12 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
         }
     }
 
-    test("real RPC invalidation rejects a late exact read and cancellation releases both subscriptions") {
-        withTimelineProbe { rpc, backend ->
+    test("invalidation rejects a late exact read and cancellation releases both subscriptions") {
+        withTimelineProbe { backend ->
             val ownerJob = Job(coroutineContext[Job])
             val owner = CoroutineScope(coroutineContext + ownerJob)
             try {
-                val view = owner.rpcCachedAgentStorage(AgentId(7), rpc)
+                val view = owner.rpcCachedAgentStorage(AgentId(7), backend)
                 backend.subscriptions.first { it == 2 }
                 assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
                 assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
@@ -469,7 +468,7 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
                 assertFailsWith<CancellationException> { view.getIndexEntryExact(0) }
                 assertEquals(
                     listOf(probeCommit("new")),
-                    rpc.getFirstCommitsIn(AgentId(7), 18, 2, 2, AgentCommitType.IndexTypes).map { it.commit },
+                    backend.getFirstCommitsIn(AgentId(7), 18, 2, 2, AgentCommitType.IndexTypes).map { it.commit },
                 )
             } finally {
                 ownerJob.cancelAndJoin()
@@ -477,25 +476,25 @@ val rpcCachedIndexVersionedTest by testSuite(testConfig = TestConfig.testScope(i
         }
     }
 
-    test("real RPC SessionNotActive fails the binding owner without closing the shared connection") {
-        withTimelineProbe { rpc, backend ->
+    test("missing agent metadata fails the binding owner without affecting fixture reads") {
+        withTimelineProbe { backend ->
             supervisorScope {
                 val ready = CompletableDeferred<ObservableKodexAgentStorage>()
                 val owner = async {
                     coroutineScope {
-                        ready.complete(rpcCachedAgentStorage(AgentId(7), rpc))
+                        ready.complete(rpcCachedAgentStorage(AgentId(7), backend))
                         awaitCancellation()
                     }
                 }
                 val view = ready.await()
                 backend.subscriptions.first { it == 2 }
                 assertEquals(probeCommit("zero"), view.getIndexEntryExact(0))
-                backend.active.value = false
-                assertFailsWith<SessionNotActive> { owner.await() }
+                backend.exists.value = false
+                assertFailsWith<AgentNotFound> { owner.await() }
                 backend.subscriptions.first { it == 0 }
                 assertFailsWith<CancellationException> { view.getIndexEntryExact(0) }
-                backend.active.value = true
-                assertEquals(17L, rpc.getCacheNonce(AgentId(7)))
+                backend.exists.value = true
+                assertEquals(17L, backend.getCacheNonce(AgentId(7)))
                 assertEquals(0, backend.subscriptions.value)
             }
         }
@@ -512,7 +511,7 @@ private suspend fun ObservableKodexAgentStorage.readUsing(method: String): Any? 
 }
 
 private suspend fun KodexAgentStorage.getIndexEntryExact(index: Int): IndexCommit? =
-    getCommitExact(index, AgentCommitType.IndexTypes)?.commit as? IndexCommit
+    getCommitExact(index, AgentCommitType.IndexTypes).firstOrNull()?.commit as? IndexCommit
 
 private suspend fun KodexAgentStorage.getIndexEntryAt(index: Int): IndexCommit {
     require(index >= 0) { "Index $index must be non-negative." }

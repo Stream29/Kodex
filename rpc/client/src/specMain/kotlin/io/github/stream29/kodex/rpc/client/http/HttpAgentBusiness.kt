@@ -18,7 +18,7 @@ public interface HttpAgentPreview {
 public expect fun httpAgentBusiness(client: BusinessHttpClient, preview: HttpAgentPreview): AgentBusiness
 
 /**
- * Use single attempts for A03/A04/A05/A07/A10/A13/A18/A33 on the HTTP domain adapter.
+ * Use single attempts for selected legacy reads on the HTTP domain adapter.
  * The built-in Session page owns recovery of these calls; other adapters retain their own behavior.
  * [onStreamHealthy] reports the route ID when a validated frame proves continued observation.
  */

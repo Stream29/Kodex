@@ -6,10 +6,8 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TokenCountDiagnostics
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrAfter
@@ -17,84 +15,73 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.openai.TokenUsage
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeout
-import kotlinx.rpc.withService
 import kotlin.test.assertEquals
 import kotlin.time.Duration.Companion.seconds
 
 val tokenCountTimelineRpcTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
-    test("sparse traversal crosses generated RPC without gap probes or extra values") {
+    test("sparse traversal reads only the last matching history entry without gap probes") {
         withTimeout(15.seconds) {
             val backend = TokenCountTestService(
                 listOf(0, 5, 10_000, 50_000).associateWith {
                     LlmRequestMeta.Usage(it.toLong())
                 },
             )
-            withInMemoryRpc(
-                registerServices = { registerService(AgentRuntimeRpc::class) { backend } },
-            ) { client ->
-                val rpc = RestoringRpcClient(client).withService<AgentRuntimeRpc>()
-                val ownerJob = Job(coroutineContext[Job])
-                try {
-                    val view = CoroutineScope(coroutineContext + ownerJob).rpcCachedAgentStorage(AgentId(7), rpc)
-                    val last = view.getLastCommitsIn(0..49_999, AgentCommitType.LlmRequestMetaTypes, limit = 1).single()
-                    assertEquals(10_000, last.index)
-                    assertEquals(1, backend.lastQueries)
-                    assertEquals(0, backend.countQueries)
-                    assertEquals(0, backend.valueQueries)
-                } finally {
-                    ownerJob.cancelAndJoin()
-                }
+            val ownerJob = Job(coroutineContext[Job])
+            try {
+                val view = CoroutineScope(coroutineContext + ownerJob).rpcCachedAgentStorage(AgentId(7), backend)
+                val last = view.getLastCommitsIn(0..49_999, AgentCommitType.LlmRequestMetaTypes, limit = 1).single()
+                assertEquals(10_000, last.index)
+                assertEquals(1, backend.lastQueries)
+                assertEquals(0, backend.countQueries)
+                assertEquals(0, backend.valueQueries)
+            } finally {
+                ownerJob.cancelAndJoin()
             }
         }
     }
 
-    test("original token snapshots cross the generated service and frontend exact cache") {
+    test("frontend exact cache preserves the original token snapshots") {
         withTimeout(15.seconds) {
             val backend = TokenCountTestService()
-            withInMemoryRpc(
-                registerServices = { registerService(AgentRuntimeRpc::class) { backend } },
-            ) { client ->
-                val rpc = RestoringRpcClient(client).withService<AgentRuntimeRpc>()
-                val nonce = rpc.getCacheNonce(AgentId(7))
-                assertEquals(5, rpc.getLatestIndex(AgentId(7)))
-                assertEquals(emptyList(), rpc.getFirstCommitsIn(AgentId(7), nonce, 4, 4, AgentCommitType.LlmRequestMetaTypes))
-                assertEquals(3, rpc.countCommitsIn(AgentId(7), nonce, 0, 5, AgentCommitType.LlmRequestMetaTypes))
-                assertEquals(
-                    backend.entries.map { IndexedAgentCommit(it.key, it.value) },
-                    rpc.getFirstCommitsIn(AgentId(7), nonce, 0, 5, AgentCommitType.LlmRequestMetaTypes),
-                )
+            val agentId = AgentId(7)
+            val types = AgentCommitType.LlmRequestMetaTypes
+            val nonce = backend.getCacheNonce(agentId)
+            assertEquals(5, backend.getLatestIndex(agentId))
+            assertEquals(emptyList(), backend.getFirstCommitsIn(agentId, nonce, 4, 4, types))
+            assertEquals(3, backend.countCommitsIn(agentId, nonce, 0, 5, types))
+            assertEquals(
+                backend.entries.map { IndexedAgentCommit(it.key, it.value) },
+                backend.getFirstCommitsIn(agentId, nonce, 0, 5, types),
+            )
 
-                val ownerJob = Job(coroutineContext[Job])
-                try {
-                    val view = CoroutineScope(coroutineContext + ownerJob).rpcCachedAgentStorage(AgentId(7), rpc)
-                    assertEquals(null, view.getCommitExact(4, AgentCommitType.LlmRequestMetaTypes)?.commit)
-                    val before = backend.exactReads
-                    for ((index, snapshot) in backend.entries) {
-                        assertEquals(snapshot, view.getCommitExact(index, AgentCommitType.LlmRequestMetaTypes)?.commit)
-                        assertEquals(snapshot, view.getCommitExact(index, AgentCommitType.LlmRequestMetaTypes)?.commit)
-                    }
-                    assertEquals(before + backend.entries.size, backend.exactReads)
-                    assertEquals<AgentCommit?>(backend.entries.getValue(2), view.getLlmRequestMetaAtOrNull(4))
-                    assertEquals(2, view.getCommitAtOrBefore(4, AgentCommitType.LlmRequestMetaTypes)?.index)
-                    assertEquals(5, view.getCommitAtOrAfter(4, AgentCommitType.LlmRequestMetaTypes)?.index)
-                    assertEquals(nonce, view.cacheNonce.value)
-                    assertEquals(5, view.latestIndex())
-                } finally {
-                    ownerJob.cancelAndJoin()
+            val ownerJob = Job(coroutineContext[Job])
+            try {
+                val view = CoroutineScope(coroutineContext + ownerJob).rpcCachedAgentStorage(agentId, backend)
+                assertEquals(emptyList(), view.getCommitExact(4, types))
+                val before = backend.exactReads
+                for ((index, snapshot) in backend.entries) {
+                    assertEquals(snapshot, view.getCommitExact(index, types).single().commit)
+                    assertEquals(snapshot, view.getCommitExact(index, types).single().commit)
                 }
-                assertEquals(
-                    listOf(IndexedAgentCommit(5, backend.entries.getValue(5))),
-                    rpc.getFirstCommitsIn(AgentId(7), nonce, 5, 5, AgentCommitType.LlmRequestMetaTypes),
-                )
+                assertEquals(before + backend.entries.size, backend.exactReads)
+                assertEquals(backend.entries.getValue(2), view.getLlmRequestMetaAtOrNull(4))
+                assertEquals(2, view.getCommitAtOrBefore(4, types)?.index)
+                assertEquals(5, view.getCommitAtOrAfter(4, types)?.index)
+                assertEquals(nonce, view.cacheNonce.value)
+                assertEquals(5, view.latestIndex())
+            } finally {
+                ownerJob.cancelAndJoin()
             }
+            assertEquals(
+                listOf(IndexedAgentCommit(5, backend.entries.getValue(5))),
+                backend.getFirstCommitsIn(agentId, nonce, 5, 5, types),
+            )
         }
     }
 }
@@ -111,12 +98,11 @@ private class TokenCountTestService(
             diagnostics = TokenCountDiagnostics(requestId = "request", turnStateReceived = true),
         ),
     ),
-) : StubAgentRuntimeRpc() {
+) : AgentHistoryFixture {
     var exactReads = 0
     var lastQueries = 0
     var countQueries = 0
     var valueQueries = 0
-    var returnedValues = 0
     private val nonce = MutableStateFlow(17L)
     private val latest = MutableStateFlow(entries.keys.maxOrNull() ?: -1)
 
@@ -153,7 +139,6 @@ private class TokenCountTestService(
             .filter { (index, commit) -> index in fromInclusive..toInclusive && commit.commitType in types }
             .map { IndexedAgentCommit(it.key, it.value) }
             .take(limit)
-            .also { if (fromInclusive != toInclusive && limit == Int.MAX_VALUE) returnedValues += it.size }
     }
 
     override suspend fun getLastCommitsIn(
@@ -170,10 +155,4 @@ private class TokenCountTestService(
             .map { IndexedAgentCommit(it.key, it.value) }
             .takeLast(limit)
     }
-
-    override suspend fun compareAndSetSettings(
-        agentId: AgentId,
-        expect: KodexAgentSettings,
-        update: KodexAgentSettings,
-    ): Boolean = false
 }

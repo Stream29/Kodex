@@ -109,6 +109,7 @@ public class BusinessHttpRoute<P, B, R> internal constructor(
     public val wait: Duration = budget.wait,
     public val recovery: BusinessRecovery = budget.recovery,
     public val domainErrors: Set<BusinessErrorCode> = emptySet(),
+    public val successStatus: Int = response.status,
 ) {
     /** Existing business compatibility marker, not a transport selector. */
     public val businessProtocol: String get() = BackendBusinessProtocol

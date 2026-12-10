@@ -2,12 +2,12 @@
 
 package io.github.stream29.kodex.rpc.browser
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.smoke.FrontendFixtureSmoke
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -44,18 +44,19 @@ class BrowserFrontendFixtureSmoke {
     @Test fun credentialTerminalStops() = runTest(timeout = 25.seconds) {
         withContext(Dispatchers.Default) {
             withCloudBrowserBusinessClient { client ->
-                val agent = BusinessParameters.Agent(AgentId(37))
                 val first = CompletableDeferred<Unit>()
                 val completion = async {
                     assertFailsWith<BusinessCallException> {
-                        client.snapshots(AgentBusinessRoutes.getStateFlow, agent, Unit).collect { first.complete(Unit) }
+                        client.snapshots(
+                            GlobalBusinessRoutes.getSessionGroupNonceFlow, Unit, BusinessRequests.SessionGroup("目录", "fixture"),
+                        ).collect { first.complete(Unit) }
                     }.failure
                 }
                 first.await()
                 logoutCloudSession(fixtureOrigin())
                 assertEquals(BusinessErrorCode.UNAUTHENTICATED, assertIs<BusinessCallFailure.Reported>(completion.await()).error.code)
                 val newQuery = assertFailsWith<BusinessCallException> {
-                    client.unary(AgentBusinessRoutes.getState, agent, Unit)
+                    client.unary(GlobalBusinessRoutes.validateDirectory, Unit, DirectoryQuery(".", ".", "fixture"))
                 }
                 assertEquals(BusinessErrorCode.UNAUTHENTICATED, assertIs<BusinessCallFailure.Reported>(newQuery.failure).error.code)
             }

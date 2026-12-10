@@ -5,12 +5,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
-import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
-import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableJob
@@ -36,37 +37,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
-
-public actual suspend fun CoroutineScope.rpcCachedAgentStorage(
-    agentId: AgentId,
-    rpc: AgentRuntimeRpc,
-): ObservableKodexAgentStorage = rpcCachedAgentStorage(
-    agentId = agentId,
-    rpc = rpc,
-    valueCacheSize = 1_024,
-    timeSource = TimeSource.Monotonic,
-)
-
-internal suspend fun CoroutineScope.rpcCachedAgentStorage(
-    agentId: AgentId,
-    rpc: AgentRuntimeRpc,
-    valueCacheSize: Int,
-    timeSource: TimeSource,
-): ObservableKodexAgentStorage = cachedAgentStorage(
-    agentId,
-    AgentHistoryReads(
-        { rpc.getCacheNonce(agentId) },
-        { rpc.getCacheNonceFlow(agentId) },
-        { rpc.getLatestIndex(agentId) },
-        { rpc.getLatestIndexFlow(agentId) },
-        { nonce, from, to, types -> rpc.countCommitsIn(agentId, nonce, from, to, types) },
-        { nonce, from, to, types, limit -> rpc.getFirstCommitsIn(agentId, nonce, from, to, types, limit) },
-        { nonce, from, to, types, limit -> rpc.getLastCommitsIn(agentId, nonce, from, to, types, limit) },
-        { nonce, ranges -> rpc.summarizeWorkIntervals(agentId, nonce, ranges) },
-    ),
-    valueCacheSize,
-    timeSource,
-)
 
 internal class AgentHistoryReads(
     val getCacheNonce: suspend () -> Long,
@@ -129,8 +99,9 @@ internal fun CoroutineScope.cachedAgentStorage(
     valueCacheSize: Int = 1_024,
     timeSource: TimeSource = TimeSource.Monotonic,
     readEpoch: (() -> Any?)?,
+    atomicHead: (() -> TimelineHead)? = null,
 ): ObservableKodexAgentStorage = RpcCachedAgentStorage(
-    agentId, reads, coroutineContext.job, nonce, latest, valueCacheSize, timeSource, readEpoch,
+    agentId, reads, coroutineContext.job, nonce, latest, valueCacheSize, timeSource, readEpoch, atomicHead,
 ).also { view ->
     coroutineContext.job.invokeOnCompletion { view.clearValues() }
     launch { nonce.collect { view.invalidateOldValues() } }
@@ -178,6 +149,7 @@ private class RpcCachedAgentStorage(
     valueCacheSize: Int,
     timeSource: TimeSource,
     private val readEpoch: (() -> Any?)?,
+    private val atomicHead: (() -> TimelineHead)?,
 ) : ObservableKodexAgentStorage {
     private val mutex = Mutex()
     private var valuesNonce: Long? = null
@@ -206,12 +178,18 @@ private class RpcCachedAgentStorage(
 
     override suspend fun cacheNonce(): Long = cached { it }
 
+    override suspend fun currentHead(): TimelineHead = cached { atomicHead?.invoke() ?: TimelineHead(RevertClock(it), latestIndexFlow.value) }
+
+    override suspend fun currentMainTrackFrontier(): MainTrackFrontier =
+        throw UnsupportedOperationException("The frontend history cache does not own the durable turn clock")
+
     override suspend fun countCommitsIn(
         range: IntRange,
         types: Set<AgentCommitType>,
+        expectedRevertClock: RevertClock?,
     ): Int {
         val epoch = readableEpoch()
-        val nonce = cached { it }
+        val nonce = cached(expectedEpoch = epoch) { requireClock(expectedRevertClock, it); it }
         val result = remote {
             reads.countCommitsIn(nonce, range.first, range.last, types)
         }
@@ -222,11 +200,15 @@ private class RpcCachedAgentStorage(
         range: IntRange,
         types: Set<AgentCommitType>,
         limit: Int,
+        expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> {
         val epoch = readableEpoch()
         val exactKey = ExactCacheKey(range.first, types).takeIf { range.first == range.last && limit > 0 }
-        val (nonce, hit) = cached(expectedEpoch = epoch) { it to exactKey?.let(values::get) }
-        if (hit != null) return hit.take(limit)
+        val (nonce, hit) = cached(expectedEpoch = epoch) {
+            requireClock(expectedRevertClock, it)
+            it to exactKey?.let(values::get)
+        }
+        if (hit != null) return hit
         val result = remote {
             reads.getFirstCommitsIn(nonce, range.first, range.last, types, limit)
         }
@@ -240,11 +222,15 @@ private class RpcCachedAgentStorage(
         range: IntRange,
         types: Set<AgentCommitType>,
         limit: Int,
+        expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> {
         val epoch = readableEpoch()
         val exactKey = ExactCacheKey(range.first, types).takeIf { range.first == range.last && limit > 0 }
-        val (nonce, hit) = cached(expectedEpoch = epoch) { it to exactKey?.let(values::get) }
-        if (hit != null) return hit.takeLast(limit)
+        val (nonce, hit) = cached(expectedEpoch = epoch) {
+            requireClock(expectedRevertClock, it)
+            it to exactKey?.let(values::get)
+        }
+        if (hit != null) return hit
         val result = remote {
             reads.getLastCommitsIn(nonce, range.first, range.last, types, limit)
         }
@@ -271,24 +257,22 @@ private class RpcCachedAgentStorage(
         types: Set<AgentCommitType>,
         limit: Int,
     ) {
-        if (limit == Int.MAX_VALUE) {
-            result.groupBy { it.index }.forEach { (idx, commits) ->
-                if (commits.isNotEmpty()) {
-                    values.put(ExactCacheKey(idx, types), commits)
-                }
-            }
-        } else if (types in SingleCommitCategorySets) {
-            result.forEach { indexed ->
-                values.put(ExactCacheKey(indexed.index, types), listOf(indexed))
+        if (limit == Int.MAX_VALUE || types in SingleCommitCategorySets) {
+            result.groupBy { it.index }.forEach { (index, commits) ->
+                values.put(ExactCacheKey(index, types), commits)
             }
         }
+    }
+
+    private fun requireClock(expected: RevertClock?, nonce: Long) {
+        if (expected != null && expected.value != nonce) throw RevertClockMismatchException(expected, RevertClock(nonce))
     }
 
     private suspend fun <R> remote(block: suspend () -> R): R = try {
         binding.read(block)
     } catch (failure: Throwable) {
-        if (failure is AgentNotActive || failure is AgentNotFound || failure is SessionNotActive) {
-            binding.cancel(CancellationException("The Agent storage owner is inactive.", failure))
+        if (failure is AgentNotFound) {
+            binding.cancel(CancellationException("The Agent no longer exists.", failure))
         }
         throw failure
     }

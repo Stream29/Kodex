@@ -15,15 +15,14 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.test.fail
 
 private const val CloudTestOrigin = "https://cloud.kodex.test"
 private val fetchOwner = Mutex()
 
-private suspend fun withCloudFetch(mode: String, block: suspend (JsAny) -> Unit) {
+internal suspend fun withBrowserFetch(install: () -> JsAny, block: suspend (JsAny) -> Unit) {
     withContext(Dispatchers.Default.limitedParallelism(1)) {
         fetchOwner.withLock {
-            val state = interceptCloudFetch(mode, BackendBusinessProtocol)
+            val state = install()
             try {
                 block(state)
             } finally {
@@ -32,6 +31,9 @@ private suspend fun withCloudFetch(mode: String, block: suspend (JsAny) -> Unit)
         }
     }
 }
+
+private suspend fun withCloudFetch(mode: String, block: suspend (JsAny) -> Unit) =
+    withBrowserFetch({ interceptCloudFetch(mode, BackendBusinessProtocol) }, block)
 
 internal val cloudBrowserTransportTest by testSuite {
     test("fetchCloudSession parses 200 authenticated, 200 unauthenticated, and 401 responses") {
@@ -92,7 +94,7 @@ internal val cloudBrowserTransportTest by testSuite {
         }
     }
 
-    test("fetchCloudSession decodes protocol mismatch and rejects invalid session payloads") {
+    test("fetchCloudSession decodes the old protocol but the compatibility gate rejects it") {
         withCloudFetch("session-protocol-mismatch") { state ->
             val status = fetchCloudSession(CloudTestOrigin)
             assertTrue(status.authenticated)
@@ -148,7 +150,7 @@ internal val cloudBrowserTransportTest by testSuite {
         if (mode === 'session-protocol-mismatch') {
             return new Response(JSON.stringify({
                 authenticated: true,
-                business_protocol: '0.10.0',
+                business_protocol: '0.14.0',
                 token_label: 'my-laptop'
             }), {status: 200});
         }

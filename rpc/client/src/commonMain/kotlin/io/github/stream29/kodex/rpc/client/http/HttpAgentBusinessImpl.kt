@@ -46,12 +46,10 @@ private class HttpAgentBusinessAdapter(
         fun <T> observe(route: BusinessHttpRoute<P.Agent, Unit, T>, id: AgentId) =
             attempts.observeOnce(route, P.Agent(id), Unit) { onStreamHealthy(route.id) }
         return object : AgentBusiness by this {
-            override suspend fun keepAgentAlive(agentId: AgentId) = attempts.unaryOnce(A.keepAgentAlive, P.Agent(agentId), Unit)
             override suspend fun getCacheNonce(agentId: AgentId) = attempts.unaryOnce(A.getCacheNonce, P.Agent(agentId), Unit)
             override fun getCacheNonceFlow(agentId: AgentId) = observe(A.getCacheNonceFlow, agentId)
             override fun getLatestIndexFlow(agentId: AgentId) = observe(A.getLatestIndexFlow, agentId)
             override fun getStateFlow(agentId: AgentId) = observe(A.getStateFlow, agentId)
-            override fun observeControls(agentId: AgentId) = observe(A.observeControls, agentId)
             override fun getRunningTurnFlow(agentId: AgentId) = observe(A.getRunningTurnFlow, agentId)
             override fun getAcpConfigOptionsFlow(agentId: AgentId) = observe(A.getAcpConfigOptionsFlow, agentId)
             override suspend fun getLastCommitsIn(
@@ -82,10 +80,10 @@ private class HttpAgentBusinessAdapter(
         )
 
     override fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot> =
-        client.snapshots(A.observeControls, P.Agent(agentId), Unit)
+        client.snapshots(io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes.controlsSnapshot, P.Agent(agentId), Unit)
 
     override suspend fun getControlResult(agentId: AgentId, commandId: String): ControlResult? =
-        client.unary(A.getControlResult, P.ControlResult(agentId, commandId), Unit)
+        error("BusinessWire 0.15 does not persist control settlements")
 
     override suspend fun getControlLease(agentId: AgentId) =
         client.unary(A.getControlLease, P.Agent(agentId), Unit)
@@ -99,7 +97,8 @@ private class HttpAgentBusinessAdapter(
     override suspend fun spawnSubagent(request: SubagentSpawnRequest) = client.unary(A.spawnSubagent, Unit, request)
     override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?) =
         client.unary(A.completeAgent, P.Agent(agentId), B.CompleteAgent(expectedInvocationId))
-    override suspend fun keepAgentAlive(agentId: AgentId) = client.unary(A.keepAgentAlive, P.Agent(agentId), Unit)
+    override suspend fun keepAgentAlive(agentId: AgentId): Unit =
+        error("BusinessWire 0.15 has no resident agent to keep alive")
 
     override suspend fun getCacheNonce(agentId: AgentId) = client.unary(A.getCacheNonce, P.Agent(agentId), Unit)
     override fun getCacheNonceFlow(agentId: AgentId) = client.snapshots(A.getCacheNonceFlow, P.Agent(agentId), Unit)

@@ -4,9 +4,9 @@ import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import kotlinx.coroutines.CoroutineScope
 
 /**
- * Uses only the current document's origin and browser-managed session Cookie, no bearer.
- * Until the no-replay gate is resolved, commands fail locally before sending: Chromium can
- * silently retransmit a buffered POST when the server closes a reused HTTP/1.1 connection.
+ * Uses the current document's origin and browser-managed session cookie, without a bearer token.
+ * Subscriptions share a multiplexed SSE connection scoped to [block]. For turn controls,
+ * HTTP 202 confirms admission only; execution is observed separately.
  */
 public expect suspend fun <R> withCloudBrowserBusinessClient(
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,

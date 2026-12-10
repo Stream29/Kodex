@@ -103,6 +103,7 @@ internal class HttpBusinessClient(
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> {
         val finite = route.recovery == BusinessRecovery.FiniteStream
         val single = route.recovery == BusinessRecovery.SingleSnapshot
+        val callerResumes = single || route == StatelessAgentRoutes.streamingContent
         require(route.response == BusinessHttpResponse.Snapshot && (finite || single || route.recovery == BusinessRecovery.RefreshSnapshot))
         return flow {
             val prepared = prepare(route, parameters, body)
@@ -110,10 +111,10 @@ internal class HttpBusinessClient(
                 try {
                     stream(route, prepared, {}) { emit(it); !single }
                 } catch (failure: BusinessTransportUnavailable) {
-                    if (single) throw BusinessCallException(BusinessCallFailure.Transient, route.id, cause = failure)
+                    if (callerResumes) throw BusinessCallException(BusinessCallFailure.Transient, route.id, cause = failure)
                     throw unconfirmedReply(route.id, failure).publicFailure()
                 } catch (failure: RejectedReply) {
-                    if (single && failure.transient && failure.error == null) {
+                    if (callerResumes && failure.transient && failure.error == null) {
                         throw failure.publicFailure(BusinessCallFailure.Transient)
                     }
                     throw failure.publicFailure()
@@ -259,7 +260,7 @@ private suspend inline fun <T> sessionAttempt(
     )
 } catch (failure: RejectedReply) {
     currentCoroutineContext().ensureActive()
-    // This path only diagnoses A03 failure; the error must not assert any command effect.
+    // A diagnostic must not assert an effect for an ambiguous command.
     val error = failure.error ?: failure.ambiguousCommandError?.copy(effect = BusinessEffect.Unknown)
     throw when {
         error != null -> BusinessCallException(BusinessCallFailure.Reported(error), route.id, failure.detail, failure.cause)
@@ -298,7 +299,7 @@ private suspend fun recoverStream(
     }
 }
 
-private fun backoff(failures: Int, jitter: Double = Random.nextDouble(0.8, 1.2)): Duration =
+internal fun backoff(failures: Int, jitter: Double = Random.nextDouble(0.8, 1.2)): Duration =
     (BusinessSseInitialBackoff * (1 shl (failures - 1)) * jitter).coerceAtMost(BusinessSseMaxBackoff)
 
 internal inline fun <T> decodeReply(label: String = "response payload", decode: () -> T): T =
@@ -314,7 +315,7 @@ private fun unconfirmedReply(routeId: String, cause: Throwable, requestId: Strin
 
 internal suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest) {
     val media = contentType?.substringBefore(';')?.trim()?.lowercase()
-    if (status == route.response.status) {
+    if (status == route.successStatus) {
         val expected = when (route.response) {
             BusinessHttpResponse.NoContent -> return
             BusinessHttpResponse.Snapshot, BusinessHttpResponse.Text -> "text/event-stream"
@@ -339,7 +340,7 @@ internal suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*
         }
         throw reportedError(route, request, this, error, committed = false)
     }
-    throw unexpectedReply(route, request, "expected HTTP ${route.response.status}")
+    throw unexpectedReply(route, request, "expected HTTP ${route.successStatus}")
 }
 
 private suspend fun BusinessHttpReply.unexpectedReply(

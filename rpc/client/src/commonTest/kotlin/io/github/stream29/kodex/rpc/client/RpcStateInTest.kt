@@ -262,44 +262,55 @@ val rpcStateInTest by testSuite(testConfig = TestConfig.testScope(isEnabled = fa
         }
     }
 
-    test("real RPC state releases its remote subscription with the owner but keeps the connection alive") {
-        withProbe { rpc, backend ->
+    test("state releases its subscription with the owner") {
+        runTest {
+            val released = CompletableDeferred<Unit>()
             val initialized = CompletableDeferred<StateFlow<Int>>()
             val owner = launch {
                 initialized.complete(rpcStateIn(
-                    get = { rpc.echo("0")!!.toInt() },
-                    getFlow = rpc::heldValues,
+                    get = { 0 },
+                    getFlow = { flow { try { emit(1); awaitCancellation() } finally { released.complete(Unit) } } },
                 ))
                 awaitCancellation()
             }
             val state = initialized.await()
             assertEquals(1, state.first { it == 1 })
-            assertFalse(backend.flowReleased.isCompleted)
+            assertFalse(released.isCompleted)
             owner.cancelAndJoin()
-            backend.flowReleased.await()
-            assertEquals("alive", rpc.echo("alive"))
+            released.await()
         }
     }
 
-    test("real restored upstream failure reaches the state owner and does not close the connection") {
-        withProbe { rpc, backend ->
+    test("upstream failure reaches the state owner and releases the subscription") {
+        runTest {
+            val firstValueReceived = CompletableDeferred<Unit>()
+            val released = CompletableDeferred<Unit>()
             supervisorScope {
                 val initialized = CompletableDeferred<StateFlow<Int>>()
                 val owner = async {
                     coroutineScope {
                         initialized.complete(rpcStateIn(
-                            get = { rpc.echo("0")!!.toInt() },
-                            getFlow = { rpc.failingValues("noMatch", failAtBinding = false) },
+                            get = { 0 },
+                            getFlow = {
+                                flow {
+                                    try {
+                                        emit(1)
+                                        firstValueReceived.await()
+                                        throw NoMatchException()
+                                    } finally {
+                                        released.complete(Unit)
+                                    }
+                                }
+                            },
                         ))
                         awaitCancellation()
                     }
                 }
                 val state = initialized.await()
                 state.first { it == 1 }
-                backend.firstValueReceived.complete(Unit)
+                firstValueReceived.complete(Unit)
                 assertFailsWith<NoMatchException> { owner.await() }
-                backend.flowReleased.await()
-                assertEquals("alive", rpc.echo("alive"))
+                released.await()
             }
         }
     }

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
@@ -17,4 +18,9 @@ public expect suspend fun CoroutineScope.httpCachedAgentStorage(
 public expect fun CoroutineScope.httpCachedAgentStorage(
     agentId: AgentId, runtime: AgentBusiness, nonce: StateFlow<Long>, latestIndex: StateFlow<Int>,
     readEpoch: () -> Any?,
+): ObservableKodexAgentStorage
+
+/** Uses the page's atomic Head; history reads remain fenced to its revert clock. */
+public expect fun CoroutineScope.httpCachedAgentStorage(
+    agentId: AgentId, client: BusinessHttpClient, head: StateFlow<TimelineHead>, readEpoch: () -> Any?,
 ): ObservableKodexAgentStorage

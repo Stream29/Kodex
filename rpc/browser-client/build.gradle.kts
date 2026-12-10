@@ -9,7 +9,6 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":app-rpc-protocol"))
-            api(project(":rpc-connection"))
             api(project(":rpc-client"))
         }
         commonMain.dependencies {

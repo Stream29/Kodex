@@ -3,12 +3,18 @@
 package io.github.stream29.kodex.rpc.browser
 
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
-import io.github.stream29.kodex.rpc.client.http.*
+import io.github.stream29.kodex.backend.http.BusinessJsonContentType
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpTransport
+import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
+import io.github.stream29.kodex.rpc.client.http.withMultiplexedBusinessHttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.await
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
@@ -26,8 +32,9 @@ private object BrowserBusinessTransport : BusinessHttpTransport {
             // Browser supplies the exact Origin and Fetch Metadata. No script-supplied Origin,
             // credentials, CORS fallback, or redirects (including same-origin method-changing ones).
             val response = fetchBusiness(
-                request.target, request.method.name, request.body, request.accept, request.protocol,
-                request.requestId, BusinessCommandNonceHeader, request.commandNonce, controller,
+                request.target, request.method.name, request.body, request.accept, BusinessJsonContentType,
+                BusinessProtocolHeader, request.protocol, request.requestId,
+                BusinessCommandNonceHeader, request.commandNonce, controller,
             ).await()
             return BrowserBusinessReply(response, controller, abortOnExit)
         } catch (failure: Exception) {
@@ -90,9 +97,9 @@ private external fun newAbortController(): JsAny
 @JsFun("(controller) => controller.abort()")
 private external fun abort(controller: JsAny)
 
-@JsFun("""(target, method, body, accept, protocol, id, nonceHeader, nonce, controller) => {
-    const headers = { Accept: accept, 'X-Kodex-Protocol': protocol, 'X-Request-ID': id };
-    if (body !== null) headers['Content-Type'] = 'application/json';
+@JsFun("""(target, method, body, accept, json, protocolHeader, protocol, id, nonceHeader, nonce, controller) => {
+    const headers = { Accept: accept, [protocolHeader]: protocol, 'X-Request-ID': id };
+    if (body !== null) headers['Content-Type'] = json;
     if (nonce !== null) headers[nonceHeader] = nonce;
     return fetch(new URL(target, window.location.origin), {
         method, headers, body, mode: 'same-origin', credentials: 'same-origin',
@@ -100,8 +107,8 @@ private external fun abort(controller: JsAny)
     });
 }""")
 private external fun fetchBusiness(
-    target: String, method: String, body: String?, accept: String, protocol: String, requestId: String,
-    nonceHeader: String, nonce: String?, controller: JsAny,
+    target: String, method: String, body: String?, accept: String, json: String,
+    protocolHeader: String, protocol: String, requestId: String, nonceHeader: String, nonce: String?, controller: JsAny,
 ): Promise<JsAny>
 
 @JsFun("(response) => response.status")

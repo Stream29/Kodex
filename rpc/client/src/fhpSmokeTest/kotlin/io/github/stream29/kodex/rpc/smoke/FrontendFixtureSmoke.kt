@@ -103,7 +103,7 @@ internal class FrontendFixtureSmoke(
             assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
             assertEquals(accepted + 1, status("accepted"))
             assertEquals(completed, status("completed"))
-            assertIs<AgentStateSnapshot.ActiveOutput.Message>(http.unary(AgentBusinessRoutes.getState, agent, Unit))
+            assertEquals(AgentStateSnapshot.AssistantCommentary, http.unary(AgentBusinessRoutes.getState, agent, Unit))
         } finally {
             command("release-work")
         }
@@ -140,20 +140,20 @@ internal class FrontendFixtureSmoke(
         try {
             val independent = CompletableDeferred<AgentStateSnapshot>()
             val otherState = launch { state.collect { independent.complete(it) } }
-            assertIs<AgentStateSnapshot.ActiveOutput.Message>(independent.await())
+            assertEquals(AgentStateSnapshot.AssistantCommentary, independent.await())
             command("eof-state")
             val samples = mutableListOf<AgentStateSnapshot>()
             state.take(2).collect {
                 samples.add(it)
                 if (samples.size == 1) {
                     command("detach-text")
-                    assertEquals(AgentStateSnapshot.AssistantMessage, http.unary(AgentBusinessRoutes.getState, agent, Unit))
+                    assertEquals(AgentStateSnapshot.AssistantFinal, http.unary(AgentBusinessRoutes.getState, agent, Unit))
                     assertIs<DirectoryValidationResult.Directory>(http.unary(GlobalBusinessRoutes.validateDirectory, Unit, directory))
                     assertTrue(otherState.isActive)
                 }
             }
-            assertEquals(nonce, assertIs<AgentStateSnapshot.ActiveOutput.Message>(samples.first()).nonce)
-            assertEquals(AgentStateSnapshot.AssistantMessage, samples.last())
+            assertEquals(AgentStateSnapshot.AssistantCommentary, samples.first())
+            assertEquals(AgentStateSnapshot.AssistantFinal, samples.last())
             assertEquals(before + 3, status("stateOpened"))
             eventually("stateReaders") { it == 1 }
             otherState.cancelAndJoin()
@@ -196,7 +196,7 @@ internal class FrontendFixtureSmoke(
             reader.cancelAndJoin()
             secondaryReader.cancelAndJoin()
             command("detach-text")
-            assertEquals(AgentStateSnapshot.AssistantMessage, state.first())
+            assertEquals(AgentStateSnapshot.AssistantFinal, state.first())
             val rejected = assertFailsWith<BusinessCallException> {
                 http.followText(output.copy(offset = 8u), { true }) { _, _ -> error("Detached field delivered text") }
             }
@@ -209,15 +209,15 @@ internal class FrontendFixtureSmoke(
     suspend fun structuredFailures() = withTimeout(20.seconds) {
         val start = status("stateOpened")
         command("before-state-error")
-        suspend fun requireInactive(block: suspend () -> Unit) {
+        suspend fun requireMissingAgent(block: suspend () -> Unit) {
             val failure = assertFailsWith<BusinessCallException> { block() }
-            assertEquals(BusinessErrorCode.AGENT_NOT_ACTIVE, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
+            assertEquals(BusinessErrorCode.AGENT_NOT_FOUND, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
         }
-        requireInactive { state.collect { error("Unexpected snapshot before refusal") } }
+        requireMissingAgent { state.collect { error("Unexpected snapshot before refusal") } }
         assertEquals(start + 1, status("stateOpened"))
         command("after-state-error")
         val seen = mutableListOf<AgentStateSnapshot>()
-        requireInactive { state.toList(seen) }
+        requireMissingAgent { state.toList(seen) }
         assertEquals(1, seen.size)
         assertEquals(start + 2, status("stateOpened"))
     }

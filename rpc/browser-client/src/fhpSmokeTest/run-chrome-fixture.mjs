@@ -105,10 +105,11 @@ try {
         } else if (msg.method === 'Runtime.bindingCalled' && msg.params.name === 'fhpExternalControl') {
             onControl(msg.params.payload).catch(() => {});
         } else if (msg.method === 'Network.requestWillBeSent' && msg.params.request.url.startsWith(`${record.url}/api/`)) {
-            const headers = Object.keys(msg.params.request.headers).map(key => key.toLowerCase());
+            const headers = new Headers(msg.params.request.headers);
             const path = new URL(msg.params.request.url).pathname;
-            requests.set(msg.params.requestId, { bearer: headers.includes('authorization'),
-                nonce: headers.includes('x-kodex-command-nonce'), command: path === '/api/agents/37/messages' });
+            requests.set(msg.params.requestId, { bearer: headers.has('authorization'),
+                nonce: headers.has('x-kodex-command-nonce'), command: path === '/api/agents/37/messages',
+                business: !path.startsWith('/api/v1/auth/'), version: headers.get('x-kodex-protocol') });
         } else if (msg.method === 'Network.responseReceived' && requests.has(msg.params.requestId)) {
             protocols.add(msg.params.response.protocol);
         }
@@ -130,7 +131,9 @@ try {
             credentials: 'same-origin', body: JSON.stringify({token: ${JSON.stringify(record.operator)}}),
             redirect: 'error'
         });
-        return r.ok && (await r.json()).authenticated === true;
+        if (!r.ok) return false;
+        const session = await r.json();
+        return session.authenticated === true && session.business_protocol === '0.15.0';
     })()`);
     if (!loggedIn) throw Error('Standalone fixture Cookie login failed');
     await send('Runtime.addBinding', { name: 'fhpExternalControl' });
@@ -198,6 +201,7 @@ try {
     }
     if ([...requests.values()].some(item => item.bearer)) throw Error('Browser unexpectedly sent a business Bearer credential');
     if ([...requests.values()].some(item => item.nonce !== item.command)) throw Error('Browser command nonce header placement mismatch');
+    if ([...requests.values()].some(item => item.business && item.version !== '0.15.0')) throw Error('Browser business protocol header mismatch');
     if (protocols.size !== 1 || !protocols.has('http/1.1')) throw Error('Expected real HTTP/1.1 exchanges');
     console.log(`ChromeHeadless business protocol: ${[...protocols].join(',')}; direct Netty origin; ${requests.size} API requests`);
     if (results.some(row => row.failure)) process.exitCode = 1;
