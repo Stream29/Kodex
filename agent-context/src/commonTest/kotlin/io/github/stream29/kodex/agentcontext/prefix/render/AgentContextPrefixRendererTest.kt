@@ -54,6 +54,7 @@ val agentContextPrefixRendererTest by testSuite {
             rendered,
         )
         assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "kodex ask")
+        assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "kodex ask create --wait")
         assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "kodex agent complete [--agent ID]")
     }
 
@@ -170,6 +171,16 @@ val agentContextPrefixRendererTest by testSuite {
         val instructions = renderToolCliInstructions(RequestUserInputMode.AskUser)
         assertContains(instructions, "`kodex agent fork --agent ID`")
         assertFalse(instructions.lineSequence().any { it.startsWith("- `kodex session ") && "fork" in it })
+    }
+
+    test("shared CLI guidance explains server dispatch, reconnect, and local image files") {
+        val shared = renderSharedKodexCliInstructions()
+        assertContains(shared, "commands and help to the Backend via `POST /cli`")
+        assertContains(shared, "caller identity from the invocation credential")
+        assertContains(shared, "automatically resumes supported long-running commands")
+        assertContains(shared, "inspect the original operation before retrying")
+        assertContains(shared, "uploads those local files and saves the returned image locally")
+        assertContains(shared, "`compact`, and `clear-pending` receipts mean accepted, not completed")
     }
 
     test("renders global and project AGENTS.md sources in discovery order") {

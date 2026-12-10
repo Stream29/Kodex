@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentcontext.skill.parseFrontmatter
 import io.github.stream29.kodex.agentcontext.skill.rank
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
 
@@ -27,21 +28,24 @@ public actual class AgentContextPrefixResolver actual constructor(
 ) {
     public actual suspend fun resolve(settings: KodexAgentSettings, agentId: AgentId?): AgentContextPrefix {
         val context = contextSettings.value
+        val cwd = settings.cwd.path
         val scan = if (remoteContextProvider == null) null else checkNotNull(
-            remoteContextProvider.invoke(agentId, settings.cwd.path, context.sources),
+            remoteContextProvider.invoke(agentId, cwd, context.sources),
         ) { "No daemon context available for agent $agentId." }
         return resolveRemotePrefix(
             context = context,
-            settings = settings,
-            agentId = agentId,
+            cwd = cwd,
+            sessionMeta = AgentSessionMeta(agentId = agentId, name = settings.name),
+            requestUserInputMode = settings.requestUserInputMode,
             scan = scan,
         )
     }
 
     private fun resolveRemotePrefix(
         context: AgentContextSettings,
-        settings: KodexAgentSettings,
-        agentId: AgentId?,
+        cwd: String,
+        sessionMeta: AgentSessionMeta,
+        requestUserInputMode: RequestUserInputMode,
         scan: RemoteContextScan?,
     ): AgentContextPrefix {
         val globalInstructions = mutableListOf<AgentsMdInstruction>()
@@ -105,15 +109,15 @@ public actual class AgentContextPrefixResolver actual constructor(
                 .thenBy { it.path.toString() },
         )
         return AgentContextPrefix(
-            cwd = scan?.qualifiedCwd?.path ?: settings.cwd.path,
+            cwd = scan?.qualifiedCwd?.path ?: cwd,
             shell = context.shell,
             agentMd = AgentsMdInstructions(
                 globalInstructions = globalInstructions,
                 projectInstructions = projectInstructions,
             ),
             availableSkills = sortedSkills,
-            sessionMeta = AgentSessionMeta(agentId = agentId, name = settings.name),
-            requestUserInputMode = settings.requestUserInputMode,
+            sessionMeta = sessionMeta,
+            requestUserInputMode = requestUserInputMode,
             offlineContext = scan as? RemoteContextScan.Offline,
             qualifiedCwd = scan?.qualifiedCwd,
         )

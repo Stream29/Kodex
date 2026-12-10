@@ -108,7 +108,7 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
     appendLine("- Use `await_event` to suspend instead of polling. For `terminal_exited`, use the opaque `terminal_id` from `exec_command` or `ref` from `kodex terminal spawn`. Add a `timeout` event with `duration_ms` to bound a wait.")
     when (mode) {
         RequestUserInputMode.AskUser -> {
-            appendLine("- `kodex ask (create | list | get)`: Create a non-blocking structured question (`--json` / `--stdin`), then wait for a response with model tool `await_event` and `{\"name\":\"Wait for the user's answer\",\"events\":[{\"type\":\"ask_user_answered\"}]}`. For a CLI wait, the `ask_user_answered` event instead requires `agent_id` and `ask_id`.")
+            appendLine("- `kodex ask (create | list | get)`: Create a non-blocking structured question (`--json` / `--stdin`), then wait with the model tool `await_event` and `{\"name\":\"Wait for the user's answer\",\"events\":[{\"type\":\"ask_user_answered\"}]}`. A shell script can instead use `kodex ask create --wait` to create and wait on one question, or `kodex event await` with `agent_id` and `ask_id` to wait on an existing question.")
             appendLine("- `kodex ask answer --agent ID ASK_ID --json JSON`: Pass through a user-provided answer; never invent one.")
         }
         RequestUserInputMode.NoQuestion -> {

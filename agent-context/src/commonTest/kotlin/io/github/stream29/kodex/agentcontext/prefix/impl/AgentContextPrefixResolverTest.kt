@@ -17,6 +17,7 @@ import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
@@ -101,6 +102,21 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         assertTrue(prefix.agentMd.globalInstructions.isEmpty())
         assertTrue(prefix.agentMd.projectInstructions.isEmpty())
         assertTrue(prefix.availableSkills.isEmpty())
+    }
+
+    test("cache routing changes do not change the resolved context") {
+        val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext()))
+        val before = settings("/daemon/project").copy(
+            name = "project-agent",
+            requestUserInputMode = RequestUserInputMode.NoQuestion,
+        )
+        val agentId = AgentId(8)
+        val prefix = resolver.resolve(before, agentId)
+        val after = before.copy(threadId = "cache-thread", windowNumber = 7)
+
+        assertEquals(prefix, resolver.resolve(after, agentId))
+        assertEquals("project-agent", prefix.sessionMeta.name)
+        assertEquals(RequestUserInputMode.NoQuestion, prefix.requestUserInputMode)
     }
 
     propertySuite(

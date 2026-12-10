@@ -21,6 +21,6 @@ public expect class AgentContextPrefixResolver(
     contextSettings: StateFlow<AgentContextSettings>,
     remoteContextProvider: (suspend (agentId: AgentId?, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
 ) {
-    /** Captures global state and resolves Agent-specific context for [settings]. */
+    /** Resolves context from cwd, name, and question policy. Provider and cache-routing state are not part of the prefix. */
     public suspend fun resolve(settings: KodexAgentSettings, agentId: AgentId?): AgentContextPrefix
 }
