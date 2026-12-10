@@ -152,7 +152,6 @@ val historyItemHeaderFactoryTest by testSuite {
                     chunkId = "chunk",
                     wallTimeSeconds = 1.0,
                     exitCode = 0,
-                    sessionId = 7,
                     originalTokenCount = 10,
                     output = "large output that must not enter the header",
                 ),
@@ -167,7 +166,7 @@ val historyItemHeaderFactoryTest by testSuite {
         assertFalse("printf" in header.toString())
         assertFalse("large output" in header.toString())
         assertEquals(
-            CommandExecutionHistoryResult.Output(exitCode = 0, sessionId = 7),
+            CommandExecutionHistoryResult.Output(exitCode = 0, sessionId = null),
             header.result,
         )
         assertEquals(12.milliseconds, header.elapsed)

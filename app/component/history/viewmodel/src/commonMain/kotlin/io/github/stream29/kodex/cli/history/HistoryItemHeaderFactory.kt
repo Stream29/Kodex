@@ -67,7 +67,7 @@ internal fun ExpandableToolCommit.toHistoryHeader(
         result = when (val result = result) {
             is StableCommandExecutionResult.Output -> CommandExecutionHistoryResult.Output(
                 exitCode = result.value.exitCode,
-                sessionId = result.value.sessionId,
+                sessionId = null,
             )
 
             is StableCommandExecutionResult.Failure -> CommandExecutionHistoryResult.Failure
