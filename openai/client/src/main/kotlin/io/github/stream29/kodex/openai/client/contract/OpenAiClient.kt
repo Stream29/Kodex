@@ -10,6 +10,8 @@ import io.github.stream29.kodex.openai.ImageGenerationRequest
 import io.github.stream29.kodex.openai.ImageResponse
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
+import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.OpenAiResponseResult
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
@@ -27,10 +29,14 @@ import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2ProtocolException
+import io.github.stream29.kodex.openai.client.OpenAiAuthenticationUnavailable
+import io.github.stream29.kodex.openai.client.modelCatalogTransportFailure
+import io.github.stream29.kodex.openai.client.reportModelCatalogDecodeFailure
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2StreamFailureException
 import io.github.stream29.kodex.openai.client.OpenAiRemoteCompactionV2StreamIncompleteException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.SerializationException
 import kotlin.time.Duration
 import kotlin.time.Instant
 
@@ -47,8 +53,18 @@ public sealed interface OpenAiModelCatalogFetchResult {
     public data class HttpFailure(
         public val statusCode: Int,
         public val retryAfter: OpenAiRetryAfter? = null,
+        public val diagnostic: OpenAiFailureDiagnostic? = null,
     ) : OpenAiModelCatalogFetchResult
-    public data class TransportFailure(public val timedOut: Boolean) : OpenAiModelCatalogFetchResult
+    /**
+     * No usable HTTP status was available. The default [OpenAiClient.fetchModelCatalog]
+     * adapter can also receive a provider error from `listModels` without its HTTP status.
+     */
+    public data class TransportFailure(
+        public val timedOut: Boolean,
+        public val detail: String? = null,
+        public val providerError: OpenAiFailureDiagnostic? = null,
+    ) : OpenAiModelCatalogFetchResult
+    /** Decode details are reported at the client boundary; this marker preserves existing consumers. */
     public data object DecodeFailure : OpenAiModelCatalogFetchResult
 }
 
@@ -87,21 +103,31 @@ public interface OpenAiClient : AutoCloseable {
      */
     public suspend fun fetchModelCatalog(
         target: ProviderTarget? = null,
-    ): OpenAiModelCatalogFetchResult = try {
-        when (val result = listModels(target)) {
-            is OpenAiResult.Success -> OpenAiModelCatalogFetchResult.Success(result.value)
-            is OpenAiResult.Failure -> OpenAiModelCatalogFetchResult.HttpFailure(statusCode = 500)
-        }
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (failure: IllegalStateException) {
-        if (failure.message?.contains("authentication", ignoreCase = true) == true) {
+    ): OpenAiModelCatalogFetchResult {
+        val text = OpenAiDiagnosticText(target?.bearerToken)
+        return try {
+            when (val result = listModels(target)) {
+                is OpenAiResult.Success -> OpenAiModelCatalogFetchResult.Success(result.value)
+                is OpenAiResult.Failure -> OpenAiModelCatalogFetchResult.TransportFailure(
+                    timedOut = false,
+                    detail = "listModels returned a provider error without an HTTP status.",
+                    providerError = OpenAiFailureDiagnostic(
+                        termination = OpenAiFailureTermination.HttpError,
+                        errorCode = (result.error.error?.code ?: result.error.code)?.let(text::clean),
+                        errorType = (result.error.error?.type ?: result.error.type)?.let(text::clean),
+                        errorMessage = result.error.messageText?.let(text::clean),
+                    ),
+                )
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: OpenAiAuthenticationUnavailable) {
             OpenAiModelCatalogFetchResult.AuthUnavailable
-        } else {
-            OpenAiModelCatalogFetchResult.TransportFailure(timedOut = false)
+        } catch (failure: SerializationException) {
+            reportModelCatalogDecodeFailure(text.summary(failure))
+        } catch (failure: Exception) {
+            modelCatalogTransportFailure(failure, text)
         }
-    } catch (_: Exception) {
-        OpenAiModelCatalogFetchResult.TransportFailure(timedOut = false)
     }
 
     /**

@@ -11,6 +11,7 @@ import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.getOrThrow
 import io.github.stream29.kodex.openai.unavailableMessage
 import kotlinx.coroutines.CancellationException
@@ -200,7 +201,7 @@ internal class CodexAccountUsageStoreImpl(
             } catch (failure: Exception) {
                 if (currentAccountKey() == accountKey) {
                     state.value = CodexAccountUsageState.Failed(
-                        message = failure.usageFailureMessage("Couldn't use the usage limit reset."),
+                        message = "Couldn't use the usage limit reset. ${openAiFailureSummary(failure, account.accessToken)}",
                         previous = previous,
                     )
                 } else {
@@ -217,7 +218,7 @@ internal class CodexAccountUsageStoreImpl(
             }
 
             try {
-                val snapshot = fetchSnapshot(target)
+                val snapshot = fetchSnapshot(target, account.accessToken)
                 if (currentAccountKey() == accountKey) {
                     snapshotAccountKey = accountKey
                     state.value = CodexAccountUsageState.Available(snapshot)
@@ -229,9 +230,8 @@ internal class CodexAccountUsageStoreImpl(
             } catch (failure: Exception) {
                 if (currentAccountKey() == accountKey) {
                     state.value = CodexAccountUsageState.Failed(
-                        message = failure.usageFailureMessage(
-                            "The reset result was received, but usage couldn't be refreshed.",
-                        ),
+                        message = "The reset result was received, but usage couldn't be refreshed. " +
+                            openAiFailureSummary(failure, account.accessToken),
                         previous = previous,
                     )
                 } else {
@@ -256,7 +256,7 @@ internal class CodexAccountUsageStoreImpl(
                 ?.takeIf { snapshotAccountKey == accountKey }
             state.value = CodexAccountUsageState.Loading(previous)
             try {
-                val snapshot = fetchSnapshot(target)
+                val snapshot = fetchSnapshot(target, account.accessToken)
                 if (source.current().matches(account, accountKey)) {
                     snapshotAccountKey = accountKey
                     state.value = CodexAccountUsageState.Available(snapshot)
@@ -268,7 +268,7 @@ internal class CodexAccountUsageStoreImpl(
             } catch (failure: Exception) {
                 if (source.current().matches(account, accountKey)) {
                     state.value = CodexAccountUsageState.Failed(
-                        message = failure.usageFailureMessage("Couldn't load Codex account usage."),
+                        message = "Couldn't load Codex account usage. ${openAiFailureSummary(failure, account.accessToken)}",
                         previous = previous,
                     )
                 } else {
@@ -278,7 +278,7 @@ internal class CodexAccountUsageStoreImpl(
         }
     }
 
-    private suspend fun fetchSnapshot(target: ProviderTarget?): CodexAccountUsageSnapshot = coroutineScope {
+    private suspend fun fetchSnapshot(target: ProviderTarget?, bearerToken: String): CodexAccountUsageSnapshot = coroutineScope {
         val usageRequest = async {
             client.getCodexAccountUsage(target = target).getOrThrow()
         }
@@ -296,15 +296,21 @@ internal class CodexAccountUsageStoreImpl(
         val usage = usageRequest.await()
         val resetCredits = resetCreditsRequest.await()
         val tokenUsage = tokenUsageRequest.await()
+        val sectionFailures = buildMap {
+            resetCredits.exceptionOrNull()?.let {
+                put(CodexAccountUsageSection.ResetCreditDetails, openAiFailureSummary(it, target?.bearerToken ?: bearerToken))
+            }
+            tokenUsage.exceptionOrNull()?.let {
+                put(CodexAccountUsageSection.TokenUsage, openAiFailureSummary(it, target?.bearerToken ?: bearerToken))
+            }
+        }
         buildAccountUsageSnapshot(
             usage = usage,
             resetCredits = resetCredits.getOrNull(),
             tokenUsage = tokenUsage.getOrNull(),
-            unavailableSections = buildSet {
-                if (resetCredits.isFailure) add(CodexAccountUsageSection.ResetCreditDetails)
-                if (tokenUsage.isFailure) add(CodexAccountUsageSection.TokenUsage)
-            },
+            unavailableSections = sectionFailures.keys,
             fetchedAt = Clock.System.now(),
+            sectionFailures = sectionFailures,
         )
     }
 
@@ -390,6 +396,7 @@ internal fun buildAccountUsageSnapshot(
     tokenUsage: CodexTokenUsageProfile?,
     unavailableSections: Set<CodexAccountUsageSection> = emptySet(),
     fetchedAt: Instant,
+    sectionFailures: Map<CodexAccountUsageSection, String> = emptyMap(),
 ): CodexAccountUsageSnapshot {
     val rateLimits = buildList {
         usage.rateLimit?.let { status ->
@@ -448,6 +455,7 @@ internal fun buildAccountUsageSnapshot(
         tokenUsage = tokenUsage?.stats?.toDomain(),
         unavailableSections = unavailableSections,
         fetchedAt = fetchedAt,
+        sectionFailures = sectionFailures,
     )
 }
 
@@ -491,12 +499,6 @@ private fun CodexRateLimitResetConsumeCode.toOutcome(): CodexRateLimitResetOutco
         CodexRateLimitResetConsumeCode.NoCredit -> CodexRateLimitResetOutcome.NoCredit
         CodexRateLimitResetConsumeCode.AlreadyRedeemed -> CodexRateLimitResetOutcome.AlreadyRedeemed
     }
-
-private fun Throwable.usageFailureMessage(fallback: String): String =
-    message
-        ?.takeIf(String::isNotBlank)
-        ?.let { detail -> "$fallback $detail" }
-        ?: fallback
 
 private fun String.toInstantOrNull(): Instant? =
     runCatching { Instant.parse(this) }.getOrNull()

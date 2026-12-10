@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertNotNull
 import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.ktor.client.HttpClient
@@ -33,7 +34,9 @@ import io.ktor.server.routing.routing
 import io.ktor.utils.io.writeFully
 import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -44,6 +47,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -274,54 +280,64 @@ val openAiNativeCioTransportTest by testSuite(compartment = { TestCompartment.Re
         }
     }
 
-    test("CIO cancellation releases an unfinished error connection") {
+    test("cancellation closes the socket of an unfinished HTTP error response") {
         coroutineScope {
-            val ready = CompletableDeferred<Unit>()
-            val continueWriting = CompletableDeferred<Unit>()
-            val closed = CompletableDeferred<Unit>()
-            val attempts = MutableStateFlow(0)
-            val server = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
-                routing {
-                    post("/responses") {
-                        attempts.update { it + 1 }
-                        call.respondBytesWriter(ContentType.Application.Json, HttpStatusCode.ServiceUnavailable) {
-                            try {
-                                writeStringUtf8("{")
-                                flush()
-                                ready.complete(Unit)
-                                continueWriting.await()
-                                while (true) {
-                                    writeFully(ByteArray(8192) { 'x'.code.toByte() })
-                                    flush()
-                                    delay(10)
-                                }
-                            } finally {
-                                closed.complete(Unit)
-                            }
+            val headersReceived = CompletableDeferred<Unit>()
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+                server.soTimeout = 5_000
+                val disconnected = async(Dispatchers.IO) {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 5_000
+                        val input = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
+                        val request = input.readLine()
+                        assertTrue(request.startsWith("POST /responses "))
+                        while (true) {
+                            if (input.readLine().isNullOrEmpty()) break
+                        }
+                        socket.getOutputStream().apply {
+                            write(
+                                ("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n" +
+                                    "Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n").toByteArray(),
+                            )
+                            flush()
+                        }
+                        // Never write the final chunk. Check the connection rather than a server writer's lifecycle.
+                        try {
+                            input.read() == -1
+                        } catch (_: SocketException) {
+                            true // A reset also releases the connection.
                         }
                     }
                 }
-            }
-            try {
-                server.startSuspend()
-                val endpoint = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}/responses"
+                val endpoint = "http://127.0.0.1:${server.localPort}/responses"
+                var attempts = 0
                 createPlatformHttpClient {
                     configureOpenAiClient(OpenAiClientConfig(baseUrl = endpoint, retry = retry))
                 }.use { client ->
                     val request = launch {
-                        client.streamResponseEvents(10_000, retry) { url(endpoint) }.toList()
+                        val observer = object : OpenAiCallObservation {
+                            override fun startAttempt(number: Int): OpenAiAttemptObservation {
+                                attempts++
+                                return object : OpenAiAttemptObservation {
+                                    override fun stage(stage: OpenAiAttemptStage) {
+                                        if (stage == OpenAiAttemptStage.ResponseHeaders) headersReceived.complete(Unit)
+                                    }
+
+                                    override fun finish(result: OpenAiAttemptResult) = Unit
+                                }
+                            }
+
+                            override fun finish(outcome: OpenAiCallOutcome, usage: TokenUsage?) = Unit
+                        }
+                        client.streamResponseEvents(10_000, retry, beginObservation = { ObservedOpenAiCall(observer) }) {
+                            url(endpoint)
+                        }.toList()
                     }
-                    withTimeout(5_000) { ready.await() }
+                    withTimeout(5_000) { headersReceived.await() }
                     request.cancelAndJoin()
                     assertTrue(request.isCancelled)
-                    continueWriting.complete(Unit)
-                    withTimeout(5_000) { closed.await() }
-                    assertEquals(1, attempts.value)
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    continueWriting.complete(Unit)
-                    server.stopSuspend()
+                    assertTrue(withTimeout(5_000) { disconnected.await() })
+                    assertEquals(1, attempts)
                 }
             }
         }

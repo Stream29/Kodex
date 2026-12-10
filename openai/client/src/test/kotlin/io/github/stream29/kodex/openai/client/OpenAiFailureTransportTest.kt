@@ -67,12 +67,14 @@ val openAiFailureTransportTest by testSuite {
         assertEquals(1, attempts)
     }
 
-    test("provider error.param is strictly allowlisted") {
+    test("provider error.param keeps unknown fields but not credential values") {
         val known = """{"error":{"param":"model","code":"invalid_request_error"}}""".httpFailureDiagnostic()
-        assertEquals("model", known?.errorParam)
-        val unknown = """{"error":{"param":"Authorization: Bearer secret","code":"invalid_request_error"}}""".httpFailureDiagnostic()
-        assertEquals(null, unknown?.errorParam)
-        assertFalse(unknown.toString().contains("Bearer secret"))
+        assertEquals("model", known.errorParam)
+        val unknown = """{"error":{"param":"new_field[0].value","code":"vendor_code"}}""".httpFailureDiagnostic()
+        assertEquals("new_field[0].value", unknown.errorParam)
+        assertEquals("vendor_code", unknown.errorCode)
+        val secret = """{"error":{"param":"Authorization: Bearer secret","code":"invalid_request_error"}}""".httpFailureDiagnostic()
+        assertFalse(secret.toString().contains("Bearer secret"))
     }
 
     test("simulated SSE moderation block retains structured provider text") {
@@ -101,7 +103,7 @@ val openAiFailureTransportTest by testSuite {
             assertFalse(failure.toString().contains("private prompt"))
             assertEquals("resp_synthetic", failure.failureDiagnostic?.responseId)
             assertEquals("nonstandard/request:id", failure.failureDiagnostic?.requestId)
-            assertEquals("Bearer access-token private prompt", failure.failureDiagnostic?.errorMessage)
+            assertEquals("Bearer [redacted] private prompt", failure.failureDiagnostic?.errorMessage)
             assertEquals("content_policy_violation", failure.failureDiagnostic?.errorCode)
         }
         assertEquals(1, attempts)
@@ -229,7 +231,7 @@ val openAiFailureTransportTest by testSuite {
             assertEquals(emptyList(), events)
             assertEquals(429, observed.last().failure?.httpStatus)
             assertEquals("req_http_3", observed.last().failure?.requestId)
-            assertEquals("Bearer access-token", observed.last().failure?.errorMessage)
+            assertEquals("Bearer [redacted]", observed.last().failure?.errorMessage)
         }
         assertEquals(3, attempts)
     }
@@ -374,7 +376,7 @@ val openAiFailureTransportTest by testSuite {
             }
             assertEquals(400, failure.status)
             assertEquals("req_preferred/nonstandard", failure.failureDiagnostic?.requestId)
-            assertEquals("Bearer access-token", failure.failureDiagnostic?.errorMessage)
+            assertEquals("Bearer [redacted]", failure.failureDiagnostic?.errorMessage)
         }
         assertEquals(1, attempts)
     }

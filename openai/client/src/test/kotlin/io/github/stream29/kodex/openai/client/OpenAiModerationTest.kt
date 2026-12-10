@@ -70,31 +70,35 @@ val openAiModerationTest by testSuite {
     }
 
     test("diagnostic projection retains supplied fields alongside fixed meanings") {
-        val sensitive = listOf(
-            "Bearer access-token", "Cookie=session-cookie", "encrypted-turn-state",
-            "complete private prompt", "private prompt", "access-token",
+        val samples = mapOf(
+            "Bearer access-token" to "Bearer [redacted]",
+            "Cookie=session-cookie" to "Cookie=[redacted]",
+            "encrypted-turn-state" to "encrypted-turn-state",
+            "complete private prompt" to "complete private prompt",
+            "private prompt" to "private prompt",
+            "access-token" to "access-token",
         )
-        for (echo in sensitive) {
+        for ((echo, expected) in samples) {
             val event = ResponsesStreamEvent.Failed(
                 FailedResponse(ResponseError(message = echo, code = echo, type = echo), id = "resp_fixture"),
             )
             val diagnostic = requireNotNull(event.toFailureDiagnostic())
             assertEquals(OpenAiFailureTermination.ResponseFailed, diagnostic.termination)
             assertEquals(null, diagnostic.reason)
-            assertEquals(echo, diagnostic.errorCode)
-            assertEquals(echo, diagnostic.errorType)
-            assertEquals(echo, diagnostic.errorMessage)
-            assertTrue(diagnostic.toString().contains(echo))
+            assertEquals(expected, diagnostic.errorCode)
+            assertEquals(expected, diagnostic.errorType)
+            assertEquals(expected, diagnostic.errorMessage)
+            assertTrue(diagnostic.toString().contains(expected))
             val incomplete = ResponsesStreamEvent.Incomplete(
                 IncompleteResponse(IncompleteDetails(echo), id = "resp_incomplete"),
             )
             assertEquals(null, incomplete.toFailureDiagnostic()?.reason)
-            assertEquals(echo, incomplete.toFailureDiagnostic()?.incompleteReason)
+            assertEquals(expected, incomplete.toFailureDiagnostic()?.incompleteReason)
             assertEquals("resp_incomplete", incomplete.toFailureDiagnostic()?.responseId)
             assertFalse(OpenAiResponseStreamIncompleteException(IncompleteDetails(echo)).message.orEmpty().contains(echo))
         }
         val safe = ResponsesStreamEvent.Failed(
-            FailedResponse(ResponseError(code = "context_length_exceeded", message = sensitive.first())),
+            FailedResponse(ResponseError(code = "context_length_exceeded", message = samples.keys.first())),
         ).toFailureDiagnostic()
         assertEquals(OpenAiFailureReason.ContextLengthExceeded, safe?.reason)
         assertEquals(
@@ -108,11 +112,11 @@ val openAiModerationTest by testSuite {
     test("HTTP reasons require exact structured string values") {
         assertEquals(
             OpenAiFailureReason.RateLimitExceeded,
-            """{"error":{"code":"rate_limit_exceeded","message":"Bearer secret"}}""".httpFailureDiagnostic()?.reason,
+            """{"error":{"code":"rate_limit_exceeded","message":"Bearer secret"}}""".httpFailureDiagnostic().reason,
         )
         assertEquals(
             OpenAiFailureReason.ContentPolicyViolation,
-            """{"error":{"code":"server_error","type":"content_policy_violation"}}""".httpFailureDiagnostic()?.reason,
+            """{"error":{"code":"server_error","type":"content_policy_violation"}}""".httpFailureDiagnostic().reason,
         )
         for (body in listOf(
             """{"error":{"code":"rate_limit_exceeded private prompt"}}""",
@@ -121,7 +125,7 @@ val openAiModerationTest by testSuite {
             "{\"error\":{\"code\":\"content_policy_violation\"",
             """{"error":{"message":"content_policy_violation"}}""",
         )) {
-            assertEquals(null, body.httpFailureDiagnostic()?.reason)
+            assertEquals(null, body.httpFailureDiagnostic().reason)
         }
     }
 

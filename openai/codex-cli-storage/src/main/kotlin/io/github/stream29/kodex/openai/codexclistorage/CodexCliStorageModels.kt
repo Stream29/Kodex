@@ -83,7 +83,7 @@ public sealed interface CodexCliMcpImportCandidate {
     public data class Unsupported(
         override val serverName: String,
         override val transport: CodexCliMcpTransportKind?,
-        /** Contains field names or a generic decode failure, never field values. */
+        /** Contains field names and validation details, never field values. */
         public val detail: String,
     ) : CodexCliMcpImportCandidate
 }

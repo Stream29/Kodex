@@ -16,6 +16,7 @@ import kotlin.time.Instant
  * @property resetCredits Available count and optional credit details.
  * @property tokenUsage Null when token activity is unavailable in this snapshot.
  * @property unavailableSections Optional sections whose fetch failed.
+ * @property sectionFailures Credential-safe diagnostics for failed optional sections.
  */
 @Serializable
 public data class CodexAccountUsageSnapshot(
@@ -24,6 +25,7 @@ public data class CodexAccountUsageSnapshot(
     public val tokenUsage: CodexAccountTokenUsage? = null,
     public val unavailableSections: Set<CodexAccountUsageSection> = emptySet(),
     public val fetchedAt: Instant,
+    public val sectionFailures: Map<CodexAccountUsageSection, String> = emptyMap(),
 )
 
 /** Optional usage sections whose failure does not invalidate the rate-limit snapshot. */

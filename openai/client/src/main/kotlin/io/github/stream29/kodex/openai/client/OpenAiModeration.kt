@@ -6,6 +6,7 @@ import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
 import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.client.contract.OpenAiDiagnosticText
 import kotlinx.io.IOException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -19,6 +20,7 @@ public class OpenAiModerationBlockedException(
     requestId: String? = null,
     responseId: String? = null,
     diagnostic: OpenAiFailureDiagnostic? = null,
+    cause: Throwable? = null,
 ) : IllegalStateException(
     when (reason) {
         OpenAiFailureReason.CyberSecurityBlocked -> "OpenAI blocked the request under its cybersecurity moderation policy."
@@ -26,6 +28,7 @@ public class OpenAiModerationBlockedException(
             "OpenAI moderation rejected the request for a content policy violation."
         else -> "OpenAI rejected the request due to a content policy or moderation block."
     },
+    cause,
 ), OpenAiFailureDiagnosticCarrier {
     override var failureDiagnostic: OpenAiFailureDiagnostic? =
         (diagnostic ?: OpenAiFailureDiagnostic(OpenAiFailureTermination.ModerationBlocked)).copy(
@@ -115,7 +118,7 @@ public fun ResponsesStreamEvent.toFailureDiagnostic(): OpenAiFailureDiagnostic? 
         incompleteReason = response.incompleteDetails?.reason,
     )
     else -> null
-}
+}?.cleanWith(OpenAiDiagnosticText())
 
 private fun Response.missingTerminalDiagnostic(): OpenAiFailureDiagnostic = OpenAiFailureDiagnostic(
     termination = OpenAiFailureTermination.MissingTerminal,
@@ -144,7 +147,8 @@ internal fun safeFailureReason(value: String?): OpenAiFailureReason? = when (val
 /** Retryable streaming transport failure with structured provider diagnostics. */
 public class OpenAiRetryableStreamException(
     public val diagnostic: OpenAiFailureDiagnostic,
-) : IOException("OpenAI streaming transport failed."), OpenAiFailureDiagnosticCarrier {
+    cause: Throwable? = null,
+) : IOException("OpenAI streaming transport failed.", cause), OpenAiFailureDiagnosticCarrier {
     override var failureDiagnostic: OpenAiFailureDiagnostic? = diagnostic
         internal set
     override var retries: Int? = null
@@ -157,7 +161,9 @@ public class OpenAiRetryableStreamException(
 public class OpenAiHttpStreamException(
     public val status: Int,
     requestId: String? = null,
-) : IllegalStateException("OpenAI streaming request failed (HTTP $status)."), OpenAiFailureDiagnosticCarrier {
+    cause: Throwable? = null,
+) : IllegalStateException("OpenAI streaming request failed (HTTP $status).", cause), OpenAiFailureDiagnosticCarrier {
+    internal var bodyLimitExceeded: Boolean = false
     override var failureDiagnostic: OpenAiFailureDiagnostic? =
         OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, httpStatus = status, requestId = requestId)
         internal set
@@ -170,7 +176,8 @@ public class OpenAiHttpStreamException(
 /** A malformed or otherwise unrecognized stream failure, with no raw payload. */
 public class OpenAiStreamException(
     httpStatus: Int? = null,
-) : IllegalStateException("OpenAI response stream failed."),
+    cause: Throwable? = null,
+) : IllegalStateException("OpenAI response stream failed.", cause),
     OpenAiFailureDiagnosticCarrier {
     override var failureDiagnostic: OpenAiFailureDiagnostic? =
         OpenAiFailureDiagnostic(

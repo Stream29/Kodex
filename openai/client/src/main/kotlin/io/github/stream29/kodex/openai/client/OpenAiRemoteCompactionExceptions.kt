@@ -7,7 +7,8 @@ import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
 /** Remote compaction emitted an invalid protocol event or output shape. */
 public class OpenAiRemoteCompactionV2ProtocolException(
     message: String,
-) : IllegalStateException(message)
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
 
 /** Remote compaction's stream closed before producing compaction output. */
 public class OpenAiRemoteCompactionV2StreamIncompleteException : IOException(

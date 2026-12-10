@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.openai.client
 
 import io.github.stream29.kodex.openai.FreeformTool
-import io.github.stream29.kodex.openai.OpenAiErrorParam
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
 import io.github.stream29.kodex.openai.ProviderTarget
@@ -10,6 +9,8 @@ import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesApiTool
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.TokenUsage
+import io.github.stream29.kodex.openai.client.contract.OpenAiDiagnosticText
+import io.github.stream29.kodex.openai.escapeOpenAiDiagnosticText
 import io.ktor.http.Headers
 import io.ktor.util.AttributeKey
 import kotlinx.coroutines.CancellationException
@@ -17,7 +18,7 @@ import java.net.URI
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
-/** JVM client observation. Neither callbacks nor their arguments carry payloads or exception text. */
+/** JVM client observation with selected provider fields and a credential-safe exception summary. */
 public fun interface OpenAiTransportObserver {
     public fun start(request: OpenAiRequestShape): OpenAiCallObservation
 }
@@ -56,7 +57,19 @@ public data class OpenAiAttemptResult(
     val oaiRequestId: String?,
     val cfRay: String?,
     val usage: TokenUsage?,
-)
+    val errorMessage: String? = null,
+    val exceptionType: String? = null,
+    val exceptionMessage: String? = null,
+) {
+    override fun toString(): String =
+        "OpenAiAttemptResult(stage=$stage, outcome=$outcome, status=$status, " +
+            "errorCode=${errorCode.escaped()}, errorType=${errorType.escaped()}, errorParam=${errorParam.escaped()}, " +
+            "requestId=${requestId.escaped()}, oaiRequestId=${oaiRequestId.escaped()}, cfRay=${cfRay.escaped()}, " +
+            "usage=$usage, errorMessage=${errorMessage.escaped()}, exceptionType=$exceptionType, " +
+            "exceptionMessage=${exceptionMessage.escaped()})"
+}
+
+private fun String?.escaped(): String? = this?.let(::escapeOpenAiDiagnosticText)
 
 public interface OpenAiCallObservation {
     public fun startAttempt(number: Int): OpenAiAttemptObservation
@@ -102,18 +115,18 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
         attempt = ObservedAttempt(observer.startAttempt(++count)).also { it.observer.stage(OpenAiAttemptStage.Send) }
     }
 
-    fun headers(status: Int, headers: Headers) {
+    fun headers(status: Int, headers: Headers, text: OpenAiDiagnosticText) {
         attempt?.let {
             it.status = status
-            it.requestId = approvedRequestId(headers["x-request-id"])
-            it.oaiRequestId = approvedRequestId(headers["x-oai-request-id"])
-            it.cfRay = headers["cf-ray"]?.takeIf(rayPattern::matches)
+            it.requestId = headers["x-request-id"]?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.oaiRequestId = headers["x-oai-request-id"]?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.cfRay = headers["cf-ray"]?.takeIf(String::isNotEmpty)?.let(text::clean)
             it.stage = OpenAiAttemptStage.ResponseHeaders
             it.observer.stage(it.stage)
         }
     }
 
-    fun event(event: ResponsesStreamEvent) {
+    fun event(event: ResponsesStreamEvent, text: OpenAiDiagnosticText) {
         val current = attempt ?: return
         if (event is ResponsesStreamEvent.Other) return
         if (current.stage == OpenAiAttemptStage.ResponseHeaders) {
@@ -127,20 +140,17 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
             }
             is ResponsesStreamEvent.Failed, is ResponsesStreamEvent.Incomplete -> {
                 current.terminal = OpenAiCallOutcome.ResponseError
-                current.diagnostic = event.toFailureDiagnostic()
+                current.diagnostic = event.toFailureDiagnostic()?.cleanWith(text)
             }
             else -> Unit
         }
     }
 
-    fun diagnostic(value: OpenAiFailureDiagnostic?) {
-        attempt?.diagnostic = value
-    }
-
-    fun endAttempt(failure: Throwable? = null) {
+    fun endAttempt(failure: Throwable? = null, text: OpenAiDiagnosticText = OpenAiDiagnosticText()) {
         val current = attempt ?: return
         attempt = null
-        val diagnostic = current.diagnostic ?: (failure as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
+        val diagnostic = (failure as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic ?: current.diagnostic
+        val exception = if (failure is OpenAiFailureDiagnosticCarrier) failure.cause ?: failure else failure
         val status = current.status ?: diagnostic?.httpStatus
         val outcome = when {
             failure is CancellationException -> OpenAiCallOutcome.Cancelled
@@ -158,15 +168,18 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
                 OpenAiAttemptStage.Termination
             } else current.stage,
             outcome, status,
-            diagnostic?.errorCode?.takeIf(safeErrors::contains),
-            diagnostic?.errorType?.takeIf(safeErrors::contains),
-            OpenAiErrorParam.allowlisted(diagnostic?.errorParam),
+            diagnostic?.errorCode,
+            diagnostic?.errorType,
+            diagnostic?.errorParam,
             current.requestId, current.oaiRequestId, current.cfRay, usage,
+            errorMessage = diagnostic?.errorMessage,
+            exceptionType = exception?.let(text::exceptionType),
+            exceptionMessage = exception?.let(text::exceptionMessage),
         ))
     }
 
-    fun finish(failure: Throwable?) {
-        endAttempt(failure)
+    fun finish(failure: Throwable?, text: OpenAiDiagnosticText = OpenAiDiagnosticText()) {
+        endAttempt(failure, text)
         val outcome = when {
             failure is CancellationException -> OpenAiCallOutcome.Cancelled
             else -> last ?: OpenAiCallOutcome.TransportError
@@ -185,14 +198,3 @@ private class ObservedAttempt(val observer: OpenAiAttemptObservation) {
     var terminal: OpenAiCallOutcome? = null
     var usage: TokenUsage? = null
 }
-
-private val requestIdPattern = Regex("""(?:req(?:uest|_oai)?_[a-zA-Z0-9_-]{1,96}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})""")
-private val rayPattern = Regex("""[0-9a-fA-F]{16}(?:-[A-Z]{3})?""")
-private fun approvedRequestId(value: String?): String? = value?.takeIf {
-    requestIdPattern.matches(it) && !it.contains("sk-", ignoreCase = true)
-}
-private val safeErrors = setOf(
-    "invalid_request_error", "rate_limit_exceeded", "server_error", "authentication_error",
-    "insufficient_quota", "context_length_exceeded", "content_policy_violation", "model_not_found",
-    "invalid_value", "unsupported_value", "missing_required_parameter", "invalid_type",
-)
