@@ -2,13 +2,14 @@ package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlin.jvm.JvmInline
 
 /**
- * Shared JSON codec for [TurnControl], [TurnLeaseState], and [TurnWakeupEvent].
+ * Shared JSON codec for [TurnControl], [TurnState], and [TurnWakeupEvent].
  *
  * Uses the same wire policy as `OpenAiJsonCodec` so embedded [AgentCommit.Steerable]
  * payloads serialize identically.
@@ -33,22 +34,9 @@ public value class TurnLeaseId(public val value: String) {
  */
 @Serializable
 public data class TurnLease(
-    public val turnId: String,
+    public val leaseId: TurnLeaseId,
     public val deadlineEpochMs: Long,
-) {
-    public val leaseId: TurnLeaseId get() = TurnLeaseId(turnId)
-}
-
-/**
- * Minimal runtime lease state for an active Turn (nullable when idle).
- */
-@Serializable
-public data class TurnLeaseState(
-    public val turnId: String,
-    public val cancelling: Boolean = false,
-) {
-    public val leaseId: TurnLeaseId get() = TurnLeaseId(turnId)
-}
+)
 
 /** Why an idle or interrupted turn is being resumed. */
 @Serializable
@@ -61,13 +49,18 @@ public enum class ResumeReason {
 }
 
 /**
- * Persistent control command queued on an Agent's Redis control channel.
+ * Command on the Agent's single FIFO. At a safe point, cancellation wins before any claim.
+ * Ordinary pending tools block leading [Steer]s; only a [Resume] which is the first non-Steer
+ * behind that prefix may pass it. Otherwise selection stays FIFO, subject to execution preconditions.
+ * A command may execute only after atomic dequeue, and is never replayed as a result of a crash.
  */
 @Serializable
 public sealed interface TurnControl {
     public val commandId: String
-    public val targetEpoch: Long?
-    public val expectedEpoch: Long? get() = targetEpoch
+
+    /** Expected durable revert clock at execution, or no epoch precondition when null. */
+    public val targetEpoch: RevertClock?
+
     /** Optional W3C trace context for the queued operation; never part of command identity. */
     public val traceparent: String? get() = null
     /** Producer wall clock for cross-process queue wait; absent for older producers. */
@@ -77,7 +70,7 @@ public sealed interface TurnControl {
     @SerialName("steer")
     public data class Steer(
         override val commandId: String,
-        override val targetEpoch: Long? = null,
+        override val targetEpoch: RevertClock? = null,
         public val events: List<AgentCommit.Steerable>,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
@@ -87,7 +80,7 @@ public sealed interface TurnControl {
     @SerialName("resume")
     public data class Resume(
         override val commandId: String,
-        override val targetEpoch: Long? = null,
+        override val targetEpoch: RevertClock? = null,
         /** A Watchdog recovery obligation; a later terminal commit supersedes it. */
         public val interruptedAtIndex: Int? = null,
         public val reason: ResumeReason = if (interruptedAtIndex != null) {
@@ -103,7 +96,7 @@ public sealed interface TurnControl {
     @SerialName("reconfigure_execution")
     public data class ReconfigureExecution(
         override val commandId: String,
-        override val targetEpoch: Long?,
+        override val targetEpoch: RevertClock?,
         public val intent: ExecutionConfigurationIntent,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
@@ -113,27 +106,36 @@ public sealed interface TurnControl {
     @SerialName("compact")
     public data class Compact(
         override val commandId: String,
-        override val targetEpoch: Long?,
+        override val targetEpoch: RevertClock?,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
 
+    /**
+     * At the safe point, storage checks [targetEpoch], truncates all tracks at [untilExclusive],
+     * advances the revert clock, and cancels outstanding await registrations in one transaction.
+     * On commit, the runner prunes the old generation of controls and parks.
+     */
     @Serializable
     @SerialName("revert")
     public data class Revert(
         override val commandId: String,
-        override val targetEpoch: Long,
+        override val targetEpoch: RevertClock,
         /** First commit index excluded from the resulting history. */
         public val untilExclusive: Int,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
 
+    /**
+     * Resolve each pending item with its native cancellation result. Completed items stay committed
+     * if a later item fails, so a subsequent request converges on the remaining items.
+     */
     @Serializable
     @SerialName("clear_pending")
     public data class ClearPending(
         override val commandId: String,
-        override val targetEpoch: Long?,
+        override val targetEpoch: RevertClock?,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
@@ -149,15 +151,6 @@ public fun TurnControl.withQueueObservation(traceparent: String?, enqueuedAtEpoc
 }
 
 /**
- * Paired raw serialized control JSON and decoded [TurnControl] so queue acknowledgements and
- * removals can perform exact byte-level CAS matching against the backing queue.
- */
-public data class TurnControlEnvelope(
-    public val raw: String,
-    public val control: TurnControl,
-)
-
-/**
  * Lightweight wakeup event payload identifying an Agent with queued work.
  */
 @Serializable
@@ -166,13 +159,13 @@ public data class TurnWakeupEvent(
 )
 
 /**
- * Watchdog lease entry claimed upon expiration, paired with the exact claim deadline score
- * required for conditional cleanup via [TurnStore.removeWatchdogIfClaimed].
+ * Exclusive Watchdog claim until [expectedDeadlineMs]. The unique [claimId] fences stale workers
+ * even if a deadline score is reused. [expiredTurn] is absent for an idle, queued-only Agent.
  */
 @Serializable
 public data class WatchdogEntry(
     public val agentId: AgentId,
     public val expectedDeadlineMs: Long,
-    public val wasCancelling: Boolean = false,
-    public val claimId: String? = null,
+    public val claimId: String,
+    public val expiredTurn: TurnState.Active?,
 )

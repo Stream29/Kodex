@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.ReasoningContext
 import io.github.stream29.kodex.openai.ReasoningSummary
 import io.github.stream29.kodex.openai.ResponseInclude
@@ -31,7 +31,7 @@ public data class ResponsesExecutionOptions(
 public data class SwitchLlmRequest(
     public val cwd: AgentCwd,
     public val providerConfig: AgentProviderConfig,
-    public val expectedEpoch: Long? = null,
+    public val expectedRevertClock: RevertClock? = null,
     public val responsesOptions: ResponsesExecutionOptions? = null,
 ) {
     init {
@@ -98,20 +98,5 @@ public interface SwitchCodec {
         target: SwitchLlmRequest,
         targetSettings: KodexAgentSettings,
         nativeCheckpointProviderId: String?,
-    ): SwitchReplayRejection? = if (canReplayDirectly(window, target)) null else SwitchReplayRejection(
-        SwitchReplayFailure.IncompatibleHistory,
-        "The target cannot replay the active history window.",
-    )
-
-    /** Legacy adapter for providers that have not implemented [validateReplay]. */
-    public suspend fun canReplayDirectly(window: List<AgentCommit>, target: SwitchLlmRequest): Boolean = false
-
-    /** Legacy adapter entry point. Never called by an explicit switch. */
-    public suspend fun repairForReplay(
-        window: List<AgentCommit>,
-        target: SwitchLlmRequest,
-    ): StableSummaryCompaction? = null
-
-    /** Legacy adapter entry point. Never called by an explicit switch. */
-    public suspend fun summarize(window: List<AgentCommit>, target: SwitchLlmRequest): StableSummaryCompaction? = null
+    ): SwitchReplayRejection?
 }

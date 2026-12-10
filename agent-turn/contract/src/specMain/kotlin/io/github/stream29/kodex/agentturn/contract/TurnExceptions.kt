@@ -14,7 +14,7 @@ public class TurnAlreadyActiveException(
     cause: Throwable? = null,
 ) : TurnStoreException(message, cause)
 
-/** Thrown when the caller's `turnId` no longer owns the active Turn (missing or evicted). */
+/** Thrown when the caller's lease no longer owns the active Turn (missing or evicted). */
 public class TurnInvalidException(
     message: String = "Turn is invalid or evicted",
     cause: Throwable? = null,
@@ -23,11 +23,5 @@ public class TurnInvalidException(
 /** Thrown when an atomic operation observes that the Turn is cancelling. */
 public class TurnCancellingException(
     message: String = "Turn is cancelling",
-    cause: Throwable? = null,
-) : TurnStoreException(message, cause)
-
-/** Thrown by [TurnStore.finishTurn] with `force = false` when queued control commands remain. */
-public class TurnHasPendingControlsException(
-    message: String = "Pending control commands remain in queue",
     cause: Throwable? = null,
 ) : TurnStoreException(message, cause)

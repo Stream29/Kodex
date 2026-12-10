@@ -71,8 +71,7 @@ public class KodexAgentDependencies(
 /** Construction seam for the composition root; execution receives only a ProviderHost. */
 public fun interface AcpProviderFactory {
     public suspend fun create(
-        state: KodexAgentState,
-        agentId: AgentId?,
+        agentId: AgentId,
         cwd: AgentCwd,
         providerConfig: AgentProviderConfig.Acp,
         dependencies: KodexAgentDependencies,

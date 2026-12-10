@@ -4,12 +4,10 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -32,7 +30,7 @@ public data class ProviderTurn(
     public val resumeReason: ResumeReason? = null,
 )
 
-/** Protocol-specific execution for one resident Agent. The runtime owns the queue and lease. */
+/** Protocol-specific transitions scoped to a Turn. The runtime owns the queue and lease. */
 public interface AgentLlmProvider {
     public val switchCodec: SwitchCodec
 
@@ -40,9 +38,9 @@ public interface AgentLlmProvider {
     public suspend fun beforeConsumeSteer(host: ProviderHost, settings: KodexAgentSettings) {}
 
     /**
-     * Executes one sampling attempt. [prefix] is lazy so a provider that supplies its own context
-     * need not resolve it. After an in-flight steer cancellation, return [RequestFinish.Continue]
-     * at a safe point without consuming the queue or recording a terminal Stop.
+     * Runs sampling with bounded, provider-owned retries and automatic compaction. [prefix] is
+     * lazy so ACP need not resolve it. On steer preemption, return [RequestFinish.Continue] at
+     * the safe point without consuming the queue. Only hand off tools once the call set is closed.
      */
     public suspend fun requestLlm(
         host: ProviderHost,
@@ -69,8 +67,6 @@ public interface AgentLlmProvider {
         onCommitted: (Int) -> Unit = {},
     ): Int
 
-    public fun supportsAutoCompaction(settings: KodexAgentSettings): Boolean
-
     /** Providers without dynamic configuration expose an empty snapshot. */
     public fun observeConfigOptions(): Flow<List<AcpConfigOption>> = flowOf(emptyList())
 
@@ -84,19 +80,12 @@ public interface AgentLlmProvider {
     public suspend fun close() {}
 }
 
-/** Output of a provider's explicit or automatic compaction, before the host commits it. */
-public data class ProviderCompaction(
-    public val checkpoint: CompactionCheckpoint,
-    /** Null clears the cursor; native in-place compaction can return the retained cursor. */
-    public val continuation: ContinuationCursor? = null,
-    public val usage: LlmRequestMeta = LlmRequestMeta.Compaction(0L),
-)
-
 /** Read-only history plus scoped, fenced operations for the active provider. */
 public interface ProviderHost {
     public val storage: KodexAgentStorage
-    /** The resume reason for this sampling attempt, or null for ordinary provider operations. */
-    public val resumeReason: ResumeReason? get() = null
+
+    /** Captures the current durable main-track frontier for a subsequent conditional write. */
+    public suspend fun currentFrontier(): MainTrackFrontier
 
     /** Rechecks cancellation and lease ownership before starting a remote operation. */
     public suspend fun requireActiveTurn()
@@ -108,33 +97,37 @@ public interface ProviderHost {
     public fun observeLeadingSteer(): Flow<Unit>
 
     /**
-     * Checks the live queue head: a non-empty, unsettled steer for the current history epoch (or
-     * with no expected epoch). A non-steer head blocks later items. Input type is irrelevant.
+     * Checks the live queue head: a nonempty steer for the current revert clock.
+     * A non-steer head blocks later items. Input type is irrelevant.
      */
     public suspend fun hasValidLeadingSteer(): Boolean
 
     /**
-     * Publishes streaming state, exposing the fixed settings snapshot, output slots, and atomic
-     * streaming writes through [StreamingTurnScope]. The host captures the owner's fence for
-     * callbacks dispatched on provider reader coroutines and rejects writes after the scope ends.
-     * On exit it restores the projection from durable history.
+     * Publishes at most one ordered output stream at [expected]. The host attaches the
+     * `(revertClock, turnClock, flowId)` identity and monotonic offsets. An old emission cannot
+     * write to a replacement stream. Closing publication does not change the durable AgentState.
      */
-    public suspend fun <T> withStreamingTurn(
-        allowEmpty: Boolean = false,
-        block: suspend StreamingTurnScope.() -> T,
+    public suspend fun <T> withStreamingOutput(
+        expected: MainTrackFrontier,
+        block: suspend ProviderStreamSink.() -> T,
     ): T
 
-    /**
-     * Runs [produce] with compaction ownership. On success atomically writes the checkpoint,
-     * next-window settings (including the selected continuation), and usage at one index.
-     */
-    public suspend fun withCompactingTurn(
-        produce: suspend (snapshotIndex: Int, settings: KodexAgentSettings) -> ProviderCompaction,
-    ): Int
+    /** Commits a batch with both durable clocks and the captured main-track position. */
+    public suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int
 
-    /** Commits one batch if both [expected] and the owning lease still match, then refreshes state. */
-    public suspend fun commit(expected: StorageFrontier, commits: List<AgentCommit>): Int
+    /**
+     * With both clocks still current, removes this exact [pending] record from the latest pending
+     * snapshot and appends [completed] in the same group. No main-track position check: a parallel
+     * completion must merge with the current snapshot, never replace it with a stale list.
+     * Null [completed] retires an orphan record that has no replayable result.
+     */
+    public suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int
 
     /** Records a provider-raised question using the host's normal ask persistence and delivery. */
     public suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry
+}
+
+/** Typed output sink scoped to the stream that produced it, not to the current output slot. */
+public fun interface ProviderStreamSink {
+    public suspend fun emit(event: AgentStreamEvent)
 }

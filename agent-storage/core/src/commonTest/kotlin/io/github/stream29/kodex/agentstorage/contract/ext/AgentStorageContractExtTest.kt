@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -12,12 +13,28 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItem
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Instant
+
+internal suspend fun MutableKodexAgentStorage.appendFixture(commit: AgentCommit): Int =
+    appendFixture(listOf(commit))
+
+internal suspend fun MutableKodexAgentStorage.appendFixture(
+    commits: List<AgentCommit>,
+    timestamp: Instant = Clock.System.now(),
+): Int {
+    val (_, frontier) = beginTurn()
+    return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits, timestamp)
+}
 
 private fun storage(): InMemoryKodexAgentStorage =
     InMemoryKodexAgentStorage(
@@ -41,38 +58,58 @@ private class CountingStorage(
 ) : KodexAgentStorage by delegate {
     var totalFetchedCommits: Int = 0
 
-    override suspend fun getFirstCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int): List<IndexedAgentCommit> =
-        delegate.getFirstCommitsIn(range, types, limit).also { totalFetchedCommits += it.size }
+    override suspend fun getFirstCommitsIn(
+        range: IntRange,
+        types: Set<AgentCommitType>,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> =
+        delegate.getFirstCommitsIn(range, types, limit, expectedRevertClock).also { totalFetchedCommits += it.size }
 
-    override suspend fun getLastCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int): List<IndexedAgentCommit> =
-        delegate.getLastCommitsIn(range, types, limit).also { totalFetchedCommits += it.size }
+    override suspend fun getLastCommitsIn(
+        range: IntRange,
+        types: Set<AgentCommitType>,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> =
+        delegate.getLastCommitsIn(range, types, limit, expectedRevertClock).also { totalFetchedCommits += it.size }
 }
 
 val agentStorageContractExtTest by testSuite {
-    test("getFirstCommitsIn and getLastCommitsIn return ascending commits within limit") {
+    test("first and last pages preserve complete matching groups and their write order") {
         val mutable = storage()
         val u1 = user("one")
         val a2 = assistant("two")
+        val u2a = user("two-a")
+        val u2b = user("two-b")
         val u3 = user("three")
-        mutable.commit(u1) // 1
-        mutable.commit(a2) // 2
-        mutable.commit(u3) // 3
+        mutable.appendFixture(u1) // 1
+        mutable.appendFixture(listOf(a2, u2a, u2b)) // 2
+        mutable.appendFixture(u3) // 3
+
+        val middle = listOf(
+            IndexedAgentCommit(2, a2),
+            IndexedAgentCommit(2, u2a, ordinal = 1),
+            IndexedAgentCommit(2, u2b, ordinal = 2),
+        )
 
         assertEquals(
-            listOf(IndexedAgentCommit(1, u1), IndexedAgentCommit(2, a2)),
+            listOf(IndexedAgentCommit(1, u1)) + middle,
             mutable.getFirstCommitsIn(0..3, AgentCommitType.IndexTypes, limit = 2),
         )
         assertEquals(
-            listOf(IndexedAgentCommit(2, a2), IndexedAgentCommit(3, u3)),
+            middle + IndexedAgentCommit(3, u3),
             mutable.getLastCommitsIn(0..3, AgentCommitType.IndexTypes, limit = 2),
         )
+        assertEquals(middle.drop(1), mutable.getCommitExact(2, setOf(AgentCommitType.UserMessage)))
+        assertEquals(5, mutable.countCommitsIn(0..3, AgentCommitType.IndexTypes))
     }
 
     test("compaction retained items stop fetching after retained token budget and skip assistant messages") {
         val mutable = storage()
         repeat(500) {
-            mutable.commit(user("x".repeat(1_000)))
-            mutable.commit(assistant("y".repeat(1_000)))
+            mutable.appendFixture(user("x".repeat(1_000)))
+            mutable.appendFixture(assistant("y".repeat(1_000)))
         }
         val counted = CountingStorage(mutable)
 
@@ -85,15 +122,15 @@ val agentStorageContractExtTest by testSuite {
 
     test("active message window starts at latest compaction point and preserves post-point events") {
         val mutable = storage()
-        mutable.commit(user("retained")) // 1
-        mutable.commit(
+        mutable.appendFixture(user("retained")) // 1
+        mutable.appendFixture(
             StableContextCompaction(
                 encryptedContent = "encrypted",
                 retainedItems = listOf(user("retained")),
             ),
         ) // 2
-        mutable.commit(user("current")) // 3
-        mutable.commit(work("current-work")) // 4
+        mutable.appendFixture(user("current")) // 3
+        mutable.appendFixture(work("current-work")) // 4
 
         val window = mutable.activeMessageWindowAt(4)
 
@@ -110,8 +147,8 @@ val agentStorageContractExtTest by testSuite {
 
     test("active message window keeps the whole history when no point exists") {
         val mutable = InMemoryKodexAgentStorage.empty()
-        mutable.commit(user("first")) // 0
-        mutable.commit(work("second")) // 1
+        mutable.appendFixture(user("first")) // 0
+        mutable.appendFixture(work("second")) // 1
 
         val window = mutable.activeMessageWindowAt(1)
 

@@ -12,7 +12,7 @@ kotlin {
         named("specMain").dependencies {
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.json)
-            api(project(":agent-storage-clean-models"))
+            api(project(":agent-storage-core"))
         }
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)

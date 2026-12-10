@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstate.contract
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import io.github.stream29.kodex.openai.MessagePhase
 
 /** Logical output slot kind for a currently streaming turn output. */
 @Serializable
@@ -14,10 +15,8 @@ public enum class AgentStreamKind {
 }
 
 /**
- * Protocol-neutral streaming output events emitted by an [AgentLlmProvider],
- * projected through FHP-07 (`ActiveTextOutputProjector` ->
- * `RedisActiveTextStore` -> `CloudActiveTextRoutes` -> `HttpOutput`), and consumed directly
- * by shared history streaming views.
+ * Typed provider output on a single ordered stream. The runtime frames these events with the
+ * stream identity and offset; a provider cannot address a different stream.
  */
 @Serializable
 public sealed interface AgentStreamEvent {
@@ -25,6 +24,7 @@ public sealed interface AgentStreamEvent {
     @SerialName("message_started")
     public data class MessageStarted(
         public val role: String = "assistant",
+        public val phase: MessagePhase? = null,
     ) : AgentStreamEvent
 
     @Serializable
@@ -99,4 +99,8 @@ public sealed interface AgentStreamEvent {
     public data class UnknownItem(
         public val diagnostic: String? = null,
     ) : AgentStreamEvent
+
+    @Serializable
+    @SerialName("part_ended")
+    public data object PartEnded : AgentStreamEvent
 }

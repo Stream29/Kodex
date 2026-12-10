@@ -1,273 +1,150 @@
 package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.map
 
-/**
- * Pure-Redis (and in-memory parity) runtime store for exclusive Turn leases, persistent
- * per-Agent control channels, atomic wakeup delivery, active-lease observation, and Watchdog
- * lease reconciliation.
- */
+/** Atomic runtime lease, single FIFO, and notifications. Durable business effects live in storage. */
 public interface TurnStore : AutoCloseable {
     /**
-     * Atomically claims the unique active Turn slot for [agentId] with [turnId] and registers
-     * the initial Watchdog lease deadline.
-     *
-     * @throws TurnAlreadyActiveException if another Turn is already active for [agentId].
+     * Atomically acquires the unique Agent slot in the running phase, with no durable turn clock
+     * bound yet, registers the Watchdog deadline, and clears the pending wakeup marker.
+     * @throws TurnAlreadyActiveException if the slot is owned by a live lease.
      */
-    public suspend fun startTurn(
+    public suspend fun startTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease
+
+    /**
+     * Extends the exact active lease and its Watchdog deadline, without changing its state.
+     * @throws TurnInvalidException if the lease no longer owns the slot.
+     */
+    public suspend fun heartbeatTurn(agentId: AgentId, leaseId: TurnLeaseId): TurnLease
+
+    /**
+     * Releases the exact lease and disarms Watchdog only if the FIFO is empty. With queued work
+     * returns `false` and keeps the lease. An enqueue after release is responsible for its wakeup.
+     * @throws TurnInvalidException if the lease no longer owns the slot.
+     * @throws TurnCancellingException if Stop already won; use [releaseAndWake] for cleanup.
+     */
+    public suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean
+
+    /**
+     * Releases the exact lease. If running normally, outstanding work is atomically re-armed and
+     * a wakeup requested; otherwise Watchdog is disarmed. A cancelling lease parks its untouched
+     * FIFO without scheduling another run. An unexpected worker loss instead lets the lease expire.
+     * @throws TurnInvalidException if the lease no longer owns the slot.
+     */
+    public suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId)
+
+    /**
+     * Compare-and-set of the complete live state, including lease identity, without extending the
+     * lease's TTL. The lease ID must be unchanged. The durable turn clock may bind once, from null
+     * to the value returned by storage's `beginTurn`; it may not be cleared or replaced. A changed
+     * state, cancellation, or loss of the lease returns `false` without writing. Cancellation may
+     * only be set by [signalCancel]; a worker losing the lease must stop accepting callbacks.
+     */
+    public suspend fun transitionTurnState(
         agentId: AgentId,
-        turnId: String,
-    ): TurnLease
+        expected: TurnState.Active,
+        next: TurnState.Active,
+    ): Boolean
+
+    public suspend fun getTurnState(agentId: AgentId): TurnState
+
+    /** Subscribe before reading current state; publish idle on release/eviction and refetch on reconnect. */
+    public fun subscribeTurnState(agentId: AgentId): Flow<TurnState>
 
     /**
-     * Extends the Watchdog lease deadline for the active Turn owning [turnId].
-     *
-     * @throws TurnInvalidException if [turnId] no longer owns the active Turn.
+     * Atomically changes the observed lease to cancelling. Null represents an idle observation:
+     * never cancel a newly acquired lease. Does not mutate the FIFO, renew the lease, or wake work.
+     * This operation and [dequeueHead] share the same ordering: if cancellation wins, no new
+     * command can be removed; a command already removed is not requeued.
      */
-    public suspend fun heartbeatTurn(
+    public suspend fun signalCancel(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
+
+    /**
+     * In one atomic operation, check/record the fingerprint ([canonicalIdentity]) in a bounded TTL
+     * deduplication window, append new work, increment the FIFO version, publish the mutation,
+     * and request an Agent-coalesced wakeup/arm Watchdog if idle. Within the window, the same
+     * command ID and fingerprint return [ControlAdmission.Accepted] without another append, even
+     * after dequeue, and still request any needed wake for outstanding work. A different
+     * fingerprint for that ID returns [ControlAdmission.PayloadConflict] without changing state.
+     */
+    public suspend fun enqueueControl(agentId: AgentId, control: TurnControl): ControlAdmission
+
+    /**
+     * Takes a candidate observation under the exact active lease. This does not reserve or remove
+     * the command. Null means no eligible candidate; lease loss or cancellation are distinct.
+     * @throws TurnInvalidException if the lease no longer owns the slot.
+     * @throws TurnCancellingException if the lease is cancelling.
+     */
+    public suspend fun claimHead(
         agentId: AgentId,
-        turnId: String,
-    ): TurnLease
-
-    /** Returns the current [TurnLeaseState] for [agentId], or `null` if idle. */
-    public suspend fun getTurnState(agentId: AgentId): TurnLeaseState?
-
-    /** Returns the set of [AgentId]s that currently have an active Turn lease. */
-    public suspend fun listActiveAgentIds(): Set<AgentId>
+        leaseId: TurnLeaseId,
+        selection: ControlSelection = ControlSelection.Head,
+    ): ControlClaim?
 
     /**
-     * Subscribes to [TurnLeaseState] changes for [agentId], emitting the current state (`null` when idle)
-     * immediately and subsequent transitions as they occur.
+     * Under the exact live, non-cancelling lease, atomically checks the FIFO version and the
+     * selected command ID, removes that command, increments the version, and notifies observers.
+     * A changed version or candidate returns `false`; reload the snapshot before retrying.
+     * Only a successful removal permits execution. A crash before removal leaves work queued;
+     * a crash after removal may leave the effect unknown and does not permit replay.
+     * @throws TurnInvalidException if the lease no longer owns the slot.
+     * @throws TurnCancellingException if the lease is cancelling.
      */
-    public fun subscribeTurnState(agentId: AgentId): Flow<TurnLeaseState?>
+    public suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean
+
+    public suspend fun listControlsWithVersion(agentId: AgentId): ControlsSnapshot
 
     /**
-     * Subscribes to the set of [AgentId]s holding an active Turn lease (including `cancelling` leases,
-     * excluding queued-only Watchdog members). Uses subscribe-before-read and retains the last valid
-     * snapshot across transient read failures.
+     * Subscribe before reading the initial FIFO and version in one snapshot. Emit full snapshots;
+     * each mutation advances the version, even when notifications coalesce. Refetch on reconnect
+     * or a version gap. Emptying or expiring the FIFO must not reuse an observable version.
      */
-    public fun subscribeActiveTurnAgents(): Flow<Set<AgentId>>
+    public fun subscribeControls(agentId: AgentId): Flow<ControlsSnapshot>
 
     /**
-     * Atomically validates and appends [control] to [agentId]'s persistent control queue
-     * (idempotent by [TurnControl.commandId]), publishes `controls_events`, and arms the Watchdog
-     * and ensures a wakeup is queued when idle. Returns the exact raw JSON string in the queue.
+     * After durable Revert, atomically remove queued commands targeting [oldRevertClock] or
+     * earlier, preserving unscoped and newer commands. Return removals in FIFO order, publish
+     * one new version if anything changed, and retain admission deduplication. A stale command
+     * arriving after pruning is still fenced by its target clock at execution.
      */
-    public suspend fun enqueueControl(
-        agentId: AgentId,
-        control: TurnControl,
-    ): String
+    public suspend fun pruneControls(agentId: AgentId, oldRevertClock: RevertClock): List<TurnControl>
 
-    /** Clears the queued wakeup marker before inspecting the lease and queues for a received wakeup. */
+    public suspend fun publishTurnError(agentId: AgentId, error: TurnError)
+
+    /** Live only, no initial or reconnect replay. Subscribe before submitting a control. */
+    public fun subscribeTurnErrors(agentId: AgentId): Flow<TurnError>
+
+    /**
+     * Atomically merge and notify only a strictly newer Head, ordered by revert clock first and
+     * index second. A new revert clock wins even if its index is lower. Durable storage is the
+     * authority; a delayed publication cannot regress the notification state.
+     */
+    public suspend fun publishHead(agentId: AgentId, head: TimelineHead)
+
+    /** Subscribe before reading the latest published Head, if any; resync on reconnect. */
+    public fun subscribeHead(agentId: AgentId): Flow<TimelineHead>
+
+    /** Clear the coalescing marker before checking work at the wakeup consumer. */
     public suspend fun clearPendingWakeup(agentId: AgentId) {}
 
-    /** Admits a pending command or reports a conflicting identity. Check durable results before and after admission. */
-    public suspend fun submitControl(agentId: AgentId, control: TurnControl): ControlAdmission {
-        val admitted = TurnControlJson.decodeFromString(TurnControl.serializer(), enqueueControl(agentId, control))
-        return if (admitted.canonicalIdentity() == control.canonicalIdentity()) {
-            ControlAdmission.Accepted
-        } else {
-            ControlAdmission.PayloadConflict
-        }
-    }
-
-    public fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot> =
-        subscribeControls(agentId).map { queue -> ControlQueueSnapshot(queue.map { it.control }) }
-
-    public suspend fun peekHead(agentId: AgentId): TurnControlEnvelope? = peekControl(agentId)
-
-    /** Checks ownership and reads the head without removing it. Cancelling leases cannot claim new work. */
-    public suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId): TurnControlEnvelope?
-
-    /** Checks ownership and reads only the contiguous Steer prefix. */
-    public suspend fun claimLeadingSteers(agentId: AgentId, leaseId: TurnLeaseId): List<TurnControlEnvelope>
-
-    /** Acknowledges the exact head after durable settlement, including while the owner is cancelling. */
-    public suspend fun ackHead(agentId: AgentId, leaseId: TurnLeaseId, commandId: String): Boolean
-
     /**
-     * A null [expectedLeaseId] represents an idle observation. A changed lease is never cancelled.
-     * With [StopInputPolicy.CancelQueuedUserInputs], already queued user-only inputs move to the
-     * Stop settlement list. Later input stays in FIFO.
-     */
-    public suspend fun stop(
-        agentId: AgentId,
-        expectedLeaseId: TurnLeaseId?,
-        inputPolicy: StopInputPolicy = StopInputPolicy.Preserve,
-    ): StopResult
-
-    /** Oldest Stop-scoped input awaiting durable settlement, accessible to current and recovery owners. */
-    public suspend fun peekStoppedInput(agentId: AgentId, leaseId: TurnLeaseId): TurnControlEnvelope?
-
-    /** Remove a Stop-scoped input only after checking its durable result or recording cancellation. */
-    public suspend fun ackStoppedInput(agentId: AgentId, leaseId: TurnLeaseId, commandId: String): Boolean
-
-    /** Leaves the lease in place if either queue has work. Enqueue after release publishes its own wakeup. */
-    public suspend fun releaseIfIdle(agentId: AgentId, leaseId: TurnLeaseId): TurnReleaseResult
-
-    /** Releases the exact lease, also when cancelling, and atomically wakes outstanding work. */
-    public suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId): TurnReleaseResult
-
-    /**
-     * Atomically appends [control] to [agentId]'s control queue ONLY if no active Turn exists
-     * (idempotent by [TurnControl.commandId]), arming Watchdog and ensuring a wakeup is queued.
-     * Returns `true` if enqueued (or already present by `commandId`), `false` if a Turn is active.
-     */
-    public suspend fun enqueueControlIfIdle(
-        agentId: AgentId,
-        control: TurnControl,
-    ): Boolean
-
-    /**
-     * Atomically records a non-FIFO schedule trigger receipt [receiptKey] (outside `:controls` so
-     * `consumeSteer` and `revert` never interact with it) and enqueues [control] if [receiptKey]
-     * was not already recorded, ensuring a wakeup is queued when idle. Returns `true` if newly recorded and enqueued,
-     * `false` if [receiptKey] was already recorded.
-     */
-    public suspend fun enqueueScheduleTriggerIfNotRecorded(
-        agentId: AgentId,
-        receiptKey: String,
-        control: TurnControl.Steer,
-    ): Boolean {
-        enqueueControl(agentId, control)
-        return true
-    }
-
-    /** Removes a previously recorded schedule trigger receipt after conditional PG settlement. */
-    public suspend fun clearScheduleTriggerReceipt(
-        agentId: AgentId,
-        receiptKey: String,
-    ) {}
-
-    /**
-     * Marks an active Turn as `cancelling = true`. When [expectedTurnId] is non-null, verifies
-     * atomically that the active lease owns [expectedTurnId].
-     * Returns `true` if a transition from `cancelling = false` to `true` occurred, `false` otherwise.
-     */
-    public suspend fun signalCancel(
-        agentId: AgentId,
-        expectedTurnId: String? = null,
-    ): Boolean
-
-    /**
-     * Atomically releases the active Turn owned by [turnId] and updates its Watchdog entry.
-     *
-     * When [force] is `false`:
-     * - fails with [TurnCancellingException] if the lease is marked `cancelling == true`
-     * - fails with [TurnHasPendingControlsException] if any control commands remain queued
-     *
-     * When [force] is `true`:
-     * - releases the lease even if `cancelling == true` or controls remain queued
-     * - if controls remain queued, atomically re-arms the Watchdog ZSET score and emits a wakeup
-     *
-     * @throws TurnInvalidException if [turnId] does not own the active Turn.
-     * @throws TurnCancellingException if [force] is `false` and the lease is cancelling.
-     * @throws TurnHasPendingControlsException if [force] is `false` and the control queue is non-empty.
-     */
-    public suspend fun finishTurn(
-        agentId: AgentId,
-        turnId: String,
-        force: Boolean = false,
-    )
-
-    /**
-     * Releases a normally completed [turnId] and atomically wakes queued controls for a new Turn.
-     * Like non-forced [finishTurn], rejects a Stop that already marked this lease as cancelling.
-     */
-    public suspend fun finishTurnAndWake(agentId: AgentId, turnId: String)
-
-    /**
-     * Releases [turnId] and makes its Watchdog entry immediately claimable, even without controls.
-     * The Watchdog decides from durable state whether to resume; this operation queues no command.
-     *
-     * @throws TurnInvalidException if [turnId] does not own the active Turn.
-     * @throws TurnCancellingException if an explicit Stop already marked the lease as cancelling.
-     */
-    public suspend fun releaseTurnForRecovery(agentId: AgentId, turnId: String)
-
-    /** Returns the head (oldest) control command without removing it, or `null` if empty. */
-    public suspend fun peekControl(agentId: AgentId): TurnControlEnvelope?
-
-    /** Returns a non-destructive FIFO snapshot of all queued control commands. */
-    public suspend fun listControls(agentId: AgentId): List<TurnControlEnvelope>
-
-    /** Projects all pending [TurnControl.Steer] events from [listControls] in FIFO order. */
-    public suspend fun listPendingSteers(agentId: AgentId): List<AgentCommit.Steerable> =
-        listControls(agentId).flatMap { envelope ->
-            (envelope.control as? TurnControl.Steer)?.events.orEmpty()
-        }
-
-    /**
-     * Subscribes to mutations of [agentId]'s control queue, emitting the current FIFO snapshot
-     * immediately and updated snapshots on every queue mutation.
-     */
-    public fun subscribeControls(agentId: AgentId): Flow<List<TurnControlEnvelope>>
-
-    /** Subscribes to FIFO pending [TurnControl.Steer] events projected from [subscribeControls]. */
-    public fun subscribePendingSteers(agentId: AgentId): Flow<List<AgentCommit.Steerable>> =
-        subscribeControls(agentId).map { controls ->
-            controls.flatMap { envelope ->
-                (envelope.control as? TurnControl.Steer)?.events.orEmpty()
-            }
-        }
-
-    /**
-     * Atomically pops the head of [agentId]'s control queue ONLY if its raw JSON equals [expectedRaw].
-     * Returns `true` if popped, `false` otherwise.
-     */
-    public suspend fun ackControlHead(
-        agentId: AgentId,
-        expectedRaw: String,
-    ): Boolean
-
-    /**
-     * Atomically removes the first queued control item whose raw JSON equals [targetRaw].
-     * Returns `true` if removed, `false` otherwise.
-     */
-    public suspend fun removeControlMatching(
-        agentId: AgentId,
-        targetRaw: String,
-    ): Boolean
-
-    /**
-     * Atomically removes one occurrence of each raw item in [targetsRaw] and publishes a single
-     * queue-change notification if any item was removed. Returns the total count removed.
-     */
-    public suspend fun removeControlsBatch(
-        agentId: AgentId,
-        targetsRaw: List<String>,
-    ): Int
-
-    /**
-     * Atomically drops queued control commands with `targetEpoch != null && targetEpoch <= maxEpoch`
-     * using lossless decimal comparison, preserving null-epoch and newer-epoch commands.
-     * Returns the dropped commands in FIFO order.
-     */
-    public suspend fun pruneControls(
-        agentId: AgentId,
-        maxEpoch: Long,
-    ): List<TurnControlEnvelope>
-
-    /** Atomically drains and returns all queued control commands for [agentId] in FIFO order. */
-    public suspend fun clearControls(agentId: AgentId): List<TurnControlEnvelope>
-
-    /** Reports whether [agentId]'s control queue currently contains at least one command. */
-    public suspend fun hasPendingControls(agentId: AgentId): Boolean
-
-    /**
-     * Atomically claims up to [limit] expired Watchdog entries, extends their score to `now + claimTtl`,
-     * evicts their dead Turn keys, and publishes idle & active-lease updates. Expired cancelling
-     * leases with no queued controls are removed without a recovery claim.
+     * Atomically reserve up to [limit] due Watchdog entries by changing the claim ID and moving
+     * their deadline to a short recovery TTL. Recheck expiry in that same operation: never evict
+     * a live or renewed lease. Evict expired leases and notify idle, retaining their state in the
+     * claim so recovery can distinguish explicit Stop and emit the evicted turn's stopped edge.
+     * An abandoned claim becomes eligible again when its recovery TTL expires.
      */
     public suspend fun claimExpiredWatchdog(limit: Int = 64): List<WatchdogEntry>
 
     /**
-     * Atomically wakes an idle Agent with work under this exact Watchdog claim. With no
-     * [recovery], neither queue is changed. An interrupted-inference marker is appended after
-     * existing work, unless Stop settlement or a Resume for the same epoch already covers it.
+     * Under this exact unexpired claim and with no active lease, atomically request a coalesced
+     * wakeup for queued work. Optionally append a RecoveryAfterDisconnect [recovery] through the
+     * same deduplication and versioning rules, after existing FIFO entries, unless a Resume for
+     * that revert clock already covers it. Never wake or add recovery for an explicit Stop.
+     * Returns `false` when there is no work to wake, the claim is stale, or a new lease exists.
      */
     public suspend fun wakeWatchdogWorkIfClaimed(
         entry: WatchdogEntry,
@@ -275,30 +152,18 @@ public interface TurnStore : AutoCloseable {
     ): Boolean
 
     /**
-     * Atomically removes [entry] from the Watchdog set ONLY if no active Turn exists for
-     * [WatchdogEntry.agentId], both work queues are empty, AND its current score
-     * still equals [WatchdogEntry.expectedDeadlineMs] under the same claim identity.
+     * Under this exact unexpired claim and with no active lease, disarm Watchdog if the queue is
+     * empty or the expired lease was explicitly stopped. Do not mutate the FIFO or its version.
+     * New admission of work for an idle Agent must supersede a claim to park it.
      */
     public suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean
 
     /**
-     * For a missing or terminal Agent, atomically discards queued controls and pending Stop
-     * settlements and disarms Watchdog. A live Turn or a changed Watchdog claim leaves state
-     * untouched and returns `false`. Does not publish a wakeup or delete durable receipts.
+     * For a missing or terminal Agent, under this exact unexpired claim and with no active lease,
+     * atomically discard queued work and disarm Watchdog. Notify observers if the FIFO changed.
+     * Do not wake work or clear bounded deduplication markers. A stale claim changes nothing.
      */
     public suspend fun discardWatchdogWorkIfClaimed(entry: WatchdogEntry): Boolean
-
-    /**
-     * Discards queued work for a terminal Agent without waiting for a Watchdog claim.
-     * Preserves receipts and leaves any active Turn and its work untouched.
-     */
-    public suspend fun discardTerminalWorkIfIdle(agentId: AgentId)
-
-    /**
-     * Atomically deletes all TurnStore state (lease, controls, watchdog entry) for a deleted Agent
-     * and publishes idle / active-lease updates.
-     */
-    public suspend fun deleteAgentState(agentId: AgentId)
 
     public override fun close()
 }

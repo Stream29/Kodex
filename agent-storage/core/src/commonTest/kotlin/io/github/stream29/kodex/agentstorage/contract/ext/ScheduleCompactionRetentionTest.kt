@@ -22,27 +22,26 @@ val scheduleCompactionRetentionTest by testSuite {
         val storage = InMemoryKodexAgentStorage.empty()
         val first = StableSubagentCreatedEvent(AgentId(71), "Review", "First task")
         val second = StableSubagentCreatedEvent(AgentId(72), "Verify", "Second task")
-        val firstIndex = storage.commit(first)
-        val i0 = storage.commit(StableSubagentCompletedEvent(AgentId(71)))
+        val firstIndex = storage.appendFixture(first)
+        val i0 = storage.appendFixture(StableSubagentCompletedEvent(AgentId(71)))
         val firstCheckpoint = storage.buildCompactionRetainedItems(i0)
         assertEquals(listOf<CompactionRetainedItem>(first.copy(prompt = "")), firstCheckpoint)
         assertEquals(first, storage.getFirstCommitsIn(firstIndex..firstIndex, setOf(first.commitType), 1).single().commit)
-        storage.commit(StableContextCompaction(encryptedContent = "first", retainedItems = firstCheckpoint))
-        storage.commit(second)
-        val i1 = storage.commit(StableSubagentCompletedEvent(AgentId(72)))
+        storage.appendFixture(listOf(StableContextCompaction(encryptedContent = "first", retainedItems = firstCheckpoint), second))
+        val i1 = storage.appendFixture(StableSubagentCompletedEvent(AgentId(72)))
         val retained = storage.buildCompactionRetainedItems(i1)
         assertEquals(listOf<CompactionRetainedItem>(first.copy(prompt = ""), second.copy(prompt = "")), retained)
-        val i2 = storage.commit(StableContextCompaction(encryptedContent = "second", retainedItems = retained))
+        val i2 = storage.appendFixture(StableContextCompaction(encryptedContent = "second", retainedItems = retained))
         assertEquals(retained, storage.buildCompactionRetainedItems(i2))
     }
 
     test("a creation notice is charged against the same retention budget") {
         val storage = InMemoryKodexAgentStorage.empty()
         val spawn = StableSubagentCreatedEvent(AgentId(73))
-        storage.commit(spawn)
+        storage.appendFixture(spawn)
         val prefix = "schedule #2 fired: "
         val fillsBudget = StableScheduleEvent(2, "x".repeat(256_000 - prefix.length))
-        val index = storage.commit(fillsBudget)
+        val index = storage.appendFixture(fillsBudget)
         assertEquals(listOf<CompactionRetainedItem>(fillsBudget), storage.buildCompactionRetainedItems(index))
     }
 
@@ -50,38 +49,38 @@ val scheduleCompactionRetentionTest by testSuite {
         val storage = InMemoryKodexAgentStorage.empty()
         val first = StableScheduleEvent(1, "")
         val second = StableScheduleEvent(2, "next task")
-        storage.commit(first)
-        storage.commit(
+        storage.appendFixture(first)
+        storage.appendFixture(
             StableAwait(
                 "await", null,
                 AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(37)), name = "Wait for fixture"),
                 StableAwaitEventResult.Failure("fixture"),
             ),
         )
-        storage.commit(StableTerminalExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0))
+        storage.appendFixture(StableTerminalExitedEvent(37, name = "Run fixture", command = "fixture", exitCode = 0))
         val acpStop = StableTurnAborted(TurnAbortReason.NonMessageStop, "Done", "fixture_stop")
-        val acpIndex = storage.commit(acpStop)
+        val acpIndex = storage.appendFixture(acpStop)
         val retained = storage.buildCompactionRetainedItems(acpIndex)
         assertEquals(listOf<CompactionRetainedItem>(first), retained)
-        storage.commit(StableContextCompaction(encryptedContent = "first checkpoint", retainedItems = retained))
-        val secondIndex = storage.commit(second)
+        storage.appendFixture(StableContextCompaction(encryptedContent = "first checkpoint", retainedItems = retained))
+        val secondIndex = storage.appendFixture(second)
         val repeated = storage.buildCompactionRetainedItems(secondIndex)
         assertEquals(listOf<CompactionRetainedItem>(first, second), repeated)
-        val checkpoint = storage.commit(StableContextCompaction(encryptedContent = "second checkpoint", retainedItems = repeated))
+        val checkpoint = storage.appendFixture(StableContextCompaction(encryptedContent = "second checkpoint", retainedItems = repeated))
         assertEquals(repeated, storage.buildCompactionRetainedItems(checkpoint))
         assertEquals(acpStop, storage.getFirstCommitsIn(acpIndex..acpIndex, setOf(acpStop.commitType), 1).single().commit)
     }
 
     test("the schedule's full model input is charged to the 64000 token budget") {
         val storage = InMemoryKodexAgentStorage.empty()
-        storage.commit(StableScheduleEvent(1, "older"))
+        storage.appendFixture(StableScheduleEvent(1, "older"))
         val prefix = "schedule #2 fired: "
         val exact = StableScheduleEvent(2, "x".repeat(256_000 - prefix.length))
         assertEquals(
             listOf<CompactionRetainedItem>(exact),
-            storage.buildCompactionRetainedItems(storage.commit(exact)),
+            storage.buildCompactionRetainedItems(storage.appendFixture(exact)),
         )
         val overBudget = exact.copy(description = exact.description + "x")
-        assertEquals(emptyList(), storage.buildCompactionRetainedItems(storage.commit(overBudget)))
+        assertEquals(emptyList(), storage.buildCompactionRetainedItems(storage.appendFixture(overBudget)))
     }
 }

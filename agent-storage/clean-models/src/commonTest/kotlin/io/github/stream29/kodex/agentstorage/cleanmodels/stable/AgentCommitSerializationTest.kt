@@ -45,7 +45,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val agentCommitSerializationTest by testSuite {
-    test("all 36 commit types round-trip wireName, SerialName, and AgentCommitFamily") {
+    test("all commit types round-trip wireName, SerialName, and AgentCommitFamily") {
         val expected = mapOf(
             AgentCommitType.UserMessage to ("user_message" to AgentCommitFamily.Index),
             AgentCommitType.AssistantMessageCommentary to ("assistant_message_commentary" to AgentCommitFamily.Index),
@@ -83,8 +83,9 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.AskUserSnapshot to ("ask_user_snapshot" to AgentCommitFamily.AskUser),
             AgentCommitType.Continuation to ("continuation" to AgentCommitFamily.Continuation),
             AgentCommitType.ContinuationInvalid to ("continuation_invalid" to AgentCommitFamily.Continuation),
+            AgentCommitType.Retry to ("retry" to AgentCommitFamily.Observation),
+            AgentCommitType.Error to ("error" to AgentCommitFamily.Observation),
         )
-        assertEquals(36, AgentCommitType.entries.size)
         assertEquals(AgentCommitType.entries.toSet(), expected.keys)
         for ((type, spec) in expected) {
             val (wireName, family) = spec
@@ -314,7 +315,7 @@ val agentCommitSerializationTest by testSuite {
         }
     }
 
-    test("all agent commit families including S0 new types round-trip cleanly") {
+    test("agent commit payloads and indexed ordinals round-trip cleanly") {
         val sampleArgs = RequestUserInputArgs(
             questions = listOf(
                 RequestUserInputQuestion(id = "q1", header = "H", question = "Continue?", isMultiSelect = true),
@@ -408,13 +409,15 @@ val agentCommitSerializationTest by testSuite {
                 revertClock = 2L,
             ),
             StableContinuationInvalid(reason = "switch_llm"),
+            StableRetry(attempt = 2, message = "provider temporarily unavailable"),
+            StableError(message = "retry budget exhausted"),
         )
         for ((idx, commit) in commits.withIndex()) {
             val payload = commit.encodePayloadJson()
             assertEquals(commit, commit.commitType.decodePayloadJson(payload))
             val polymorphic = OpenAiJsonCodec.encodeToString(AgentCommit.serializer(), commit)
             assertEquals(commit, OpenAiJsonCodec.decodeFromString(AgentCommit.serializer(), polymorphic))
-            val indexed = IndexedAgentCommit(idx, commit)
+            val indexed = IndexedAgentCommit(idx / 2, commit, ordinal = idx % 2)
             val wire = OpenAiJsonCodec.encodeToString(IndexedAgentCommit.serializer(), indexed)
             assertEquals(indexed, OpenAiJsonCodec.decodeFromString(IndexedAgentCommit.serializer(), wire))
         }

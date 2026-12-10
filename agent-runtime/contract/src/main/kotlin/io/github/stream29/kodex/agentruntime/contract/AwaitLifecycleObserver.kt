@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentruntime.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlinx.coroutines.flow.Flow
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -24,11 +26,13 @@ public interface AwaitLifecycleObserver {
 
     public data class Agent(
         public val running: Boolean,
-        public val cacheNonce: Long,
+        public val revertClock: RevertClock,
+        /** Latest durable turn; stop events must be keyed on this clock, not on revertClock. */
+        public val turnClock: TurnClock,
     ) {
         /** A supplied previous nonce requires the target to stop on a newer history. */
         public fun hasStopped(expectedCacheNonce: Long?): Boolean =
-            !running && (expectedCacheNonce == null || cacheNonce > expectedCacheNonce)
+            !running && (expectedCacheNonce == null || revertClock.value > expectedCacheNonce)
     }
 }
 

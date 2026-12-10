@@ -1,17 +1,19 @@
 package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitFamily
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Clock
@@ -48,27 +50,6 @@ public data class WorkIntervalSummary(
 )
 
 /**
- * Optimistic concurrency frontier for one agent's persisted commit log.
- *
- * [epoch] maps to the storage's monotonic `cacheNonce` (incremented on destructive reverts),
- * and [latestIndex] is the greatest persisted commit index (`-1` when empty).
- */
-public data class StorageFrontier(
-    public val epoch: Long,
-    public val latestIndex: Int,
-)
-
-/**
- * Thrown when a conditional storage mutation (`commitIfAt` or `revertIfAt`) observes a durable
- * frontier different from [expected].
- */
-public class StorageFrontierMismatchException(
-    public val expected: StorageFrontier,
-    public val actual: StorageFrontier,
-    message: String = "Storage frontier mismatch: expected $expected, actual $actual.",
-) : IllegalStateException(message)
-
-/**
  * Persisted commit history for one agent thread.
  *
  * Exposes atomic index-level and type-filtered query primitives directly over
@@ -83,50 +64,61 @@ public interface KodexAgentStorage {
     public val agentId: AgentId?
         get() = null
 
-    /** Returns the greatest state index stored in this storage, or `-1` when empty. */
-    public suspend fun latestIndex(): Int
+    /** Reads the revert clock and greatest commit index from the same storage snapshot. */
+    public suspend fun currentHead(): TimelineHead
 
-    /** Returns the current cache identity; appends preserve it and destructive reverts change it. */
-    public suspend fun cacheNonce(): Long
+    /** Reads both durable clocks and the main-track position without acquiring or advancing a turn. */
+    public suspend fun currentMainTrackFrontier(): MainTrackFrontier
 
-    /**
-     * Returns the current optimistic concurrency frontier `(cacheNonce, latestIndex)`.
-     */
-    public suspend fun currentFrontier(): StorageFrontier =
-        StorageFrontier(epoch = cacheNonce(), latestIndex = latestIndex())
+    /** Returns the greatest commit index, or `-1` when empty. */
+    public suspend fun latestIndex(): Int = currentHead().headIndex
+
+    /** Returns the cache identity. Use [currentHead] if the index is also needed. */
+    public suspend fun cacheNonce(): Long = currentHead().revertClock.value
 
     /**
      * Returns the number of commits stored in [range] whose type is in [types],
      * without decoding commit payloads.
+     *
+     * If provided, [expectedRevertClock] must match in the same storage snapshot as the count,
+     * including when no records match; otherwise throws [RevertClockMismatchException].
      */
     public suspend fun countCommitsIn(
         range: IntRange,
         types: Set<AgentCommitType> = AgentCommitType.All,
+        expectedRevertClock: RevertClock? = null,
     ): Int
 
     /**
-     * Returns the earliest [limit] commits in [range] whose type is in [types],
-     * ordered ascending by index and [AgentCommitType] ordinal.
+     * Returns all matching records from the earliest [limit] distinct matching index groups
+     * in [range]. Filters by [types] before choosing groups and orders results by `(index, ordinal)`.
+     * The limit never truncates the matching records within a group.
+     *
+     * If provided, [expectedRevertClock] must match in the same storage snapshot as the read,
+     * including when no records match; otherwise throws [RevertClockMismatchException].
      */
     public suspend fun getFirstCommitsIn(
         range: IntRange,
         types: Set<AgentCommitType> = AgentCommitType.All,
         limit: Int = Int.MAX_VALUE,
+        expectedRevertClock: RevertClock? = null,
     ): List<IndexedAgentCommit>
 
     /**
-     * Returns the latest [limit] commits in [range] whose type is in [types],
-     * ordered ascending by index and [AgentCommitType] ordinal.
+     * Like [getFirstCommitsIn], but selects the latest [limit] matching index groups.
+     * Records are still returned in ascending `(index, ordinal)` order.
      */
     public suspend fun getLastCommitsIn(
         range: IntRange,
         types: Set<AgentCommitType> = AgentCommitType.All,
         limit: Int = Int.MAX_VALUE,
+        expectedRevertClock: RevertClock? = null,
     ): List<IndexedAgentCommit>
 
     /**
      * Summarizes [AgentCommitType.WorkTypes] commits across multiple [ranges] in one batch
      * without decoding work payloads, returning one [WorkIntervalSummary] per input range.
+     * [WorkIntervalSummary.itemCount] counts records, not index groups.
      */
     public suspend fun summarizeWorkIntervals(
         ranges: List<WorkIntervalRange>,
@@ -159,116 +151,146 @@ public interface KodexAgentStorage {
 
 /** Mutable form of [KodexAgentStorage]. */
 public interface MutableKodexAgentStorage : KodexAgentStorage {
-    /** Allocates the next state index (`latestIndex() + 1`) and atomically persists [commit]. */
-    public suspend fun commit(commit: AgentCommit): Int =
-        commit(listOf(commit), Clock.System.now())
-
-    /** Allocates the next state index (`latestIndex() + 1`) and atomically persists [commit] with creation [timestamp]. */
-    public suspend fun commit(
-        commit: AgentCommit,
-        timestamp: Instant,
-    ): Int = commit(listOf(commit), timestamp)
+    /** Advances the durable turn clock and returns the head and new frontier in the same operation. */
+    public suspend fun beginTurn(): Pair<TimelineHead, MainTrackFrontier>
 
     /**
-     * Allocates the next state index (`latestIndex() + 1`) and atomically persists
-     * all [commits] at that shared index with the current clock timestamp.
+     * Persists [commits] at index `0` iff the timeline is empty, without starting a turn.
+     * The supplied [expectedRevertClock] must still be current.
+     *
+     * @throws IllegalStateException if the timeline is not empty.
+     * @throws RevertClockMismatchException if the timeline generation changed.
      */
-    public suspend fun commit(commits: List<AgentCommit>): Int =
-        commit(commits, Clock.System.now())
-
-    /**
-     * Allocates the next state index (`latestIndex() + 1`) and atomically persists
-     * all [commits] at that shared index with creation [timestamp].
-     */
-    public suspend fun commit(
+    public suspend fun commitInitial(
+        expectedRevertClock: RevertClock,
         commits: List<AgentCommit>,
         timestamp: Instant,
+    )
+
+    /**
+     * Atomically checks the revert and turn clocks and, when supplied, [mainTrackIndex], then
+     * appends [commits] at `actual.headIndex + 1`. Assign zero-based ordinals in the supplied order.
+     * A batch containing any non-AskUser record advances the main-track index. A write with
+     * `null` for [mainTrackIndex] still checks both clocks; use [settlePendingIfAt] for parallel
+     * completions that must merge into the current pending snapshot.
+     *
+     * @throws RevertClockMismatchException if the timeline generation changed.
+     * @throws MainTrackFrontierMismatchException if the turn or supplied main-track index changed.
+     */
+    public suspend fun commitIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex?,
+        commits: List<AgentCommit>,
+        timestamp: Instant = Clock.System.now(),
     ): Int
 
     /**
-     * Removes every commit across all types at or after [untilExclusive].
+     * Checks both clocks, reads the latest pending snapshot under the write lock, and removes
+     * exactly the matching [pending] record. The updated snapshot precedes [completed] at the
+     * same new index (`actual.headIndex + 1`). Other pending records remain untouched even if
+     * the main track advanced. An absent or replaced record is rejected without a write.
+     * Null [completed] is for an orphan record without a replayable tool result.
+     *
+     * @throws PendingRecordMismatchException if the record no longer matches the snapshot.
      */
-    public suspend fun revert(untilExclusive: Int)
+    public suspend fun settlePendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        pending: PendingRecord,
+        completed: AgentCommit.CompletedTool?,
+        timestamp: Instant = Clock.System.now(),
+    ): Int
 
     /**
-     * Atomically persists [commits] at `expected.latestIndex + 1` with the current clock timestamp
-     * only if the current durable frontier equals [expected].
+     * Retains records through [commitIndex] (inclusive; `-1` leaves an empty timeline).
+     * Atomically checks both durable clocks, advances the revert clock even when no records
+     * are deleted, and returns the new head. Durable waiters invalidated by the revert are
+     * cleared in the same transaction where applicable.
      *
-     * @throws StorageFrontierMismatchException if the current frontier does not match [expected].
+     * @throws RevertClockMismatchException if the timeline generation changed.
+     * @throws MainTrackFrontierMismatchException if the expected turn is no longer current.
      */
-    public suspend fun commitIfAt(
-        expected: StorageFrontier,
-        commits: List<AgentCommit>,
-    ): Int = commitIfAt(expected, commits, Clock.System.now())
+    public suspend fun revertTo(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock,
+        commitIndex: Int,
+    ): TimelineHead
+
+    /** Atomically allocates an AskId and writes an AskUser snapshot without moving the main track. */
+    public suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        timestamp: Instant = Clock.System.now(),
+        deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
+        expectedRevertClock: RevertClock? = null,
+    ): AskUserEntry
 
     /**
-     * Atomically persists [commits] at `expected.latestIndex + 1` with creation [timestamp]
-     * only if the current durable frontier equals [expected].
+     * Records a first answer in the parallel AskUser track, without moving the main track.
+     * The snapshot read, answer validation and write are atomic.
      *
-     * @throws StorageFrontierMismatchException if the current frontier does not match [expected].
+     * @throws AskUserEntryNotFound if [askId] does not exist.
+     * @throws AskUserAlreadyAnswered if [askId] already has an answer.
      */
-    public suspend fun commitIfAt(
-        expected: StorageFrontier,
-        commits: List<AgentCommit>,
-        timestamp: Instant,
-    ): Int {
-        val actual = currentFrontier()
-        if (actual != expected) {
-            throw StorageFrontierMismatchException(expected, actual)
-        }
-        return commit(commits, timestamp)
-    }
-
-    /**
-     * Atomically reverts every commit at or after [untilExclusive] only if the current durable
-     * `cacheNonce` equals [expectedEpoch], returning the new incremented epoch (`expectedEpoch + 1`).
-     *
-     * @throws StorageFrontierMismatchException if the current epoch does not equal [expectedEpoch].
-     */
-    public suspend fun revertIfAt(expectedEpoch: Long, untilExclusive: Int): Long {
-        val actual = currentFrontier()
-        if (actual.epoch != expectedEpoch) {
-            throw StorageFrontierMismatchException(
-                expected = StorageFrontier(epoch = expectedEpoch, latestIndex = actual.latestIndex),
-                actual = actual,
-            )
-        }
-        revert(untilExclusive)
-        return cacheNonce()
-    }
+    public suspend fun answerAskUser(
+        askId: AskId,
+        response: RequestUserInputResponse,
+        timestamp: Instant = Clock.System.now(),
+        expectedRevertClock: RevertClock? = null,
+    ): AskUserEntry
 }
 
-/** Validates that [commits] is non-empty and contains at most one commit per timeline family. */
+/** Thrown when answering a question absent from the current AskUser snapshot. */
+public class AskUserEntryNotFound(askId: AskId) : IllegalArgumentException("Unknown ask_user askId: $askId")
+
+/** Thrown when answering a question that already has an answer. */
+public class AskUserAlreadyAnswered(askId: AskId) : IllegalStateException("ask_user #$askId has already been answered.")
+
+/** A parallel completion attempted to settle a record no longer present in the pending snapshot. */
+public class PendingRecordMismatchException : IllegalStateException("The pending record is no longer current.")
+
+/** Validates a non-empty batch with at most one snapshot, checkpoint or continuation per role. */
 public fun validateCommitBatch(commits: List<AgentCommit>) {
     require(commits.isNotEmpty()) { "Commit batch must not be empty." }
-    val seenFamilies = HashSet<AgentCommitFamily>(commits.size)
+    val singletons = HashSet<AgentCommitType>()
     for (commit in commits) {
-        val family = commit.commitType.family
-        require(seenFamilies.add(family)) {
-            "Duplicate commit family '$family' in single commit batch: ${commits.map { it.commitType.wireName }}"
+        val key = when (val type = commit.commitType) {
+            AgentCommitType.SettingsSnapshot,
+            AgentCommitType.UnstableSnapshot,
+            AgentCommitType.AskUserSnapshot,
+            -> type
+
+            in AgentCommitType.ContinuationTypes -> AgentCommitType.Continuation
+            in AgentCommitType.CompactionCheckpointTypes -> AgentCommitType.CompactionReplay
+            else -> continue
+        }
+        require(singletons.add(key)) {
+            "More than one '${key.wireName}' role in the same commit batch."
         }
     }
 }
 
 /**
  * Returns all commits stored in [range] whose type is in [types],
- * ordered ascending by index and [AgentCommitType] ordinal.
+ * ordered ascending by `(index, ordinal)`.
  */
 public suspend fun KodexAgentStorage.getCommitsIn(
     range: IntRange,
     types: Set<AgentCommitType> = AgentCommitType.All,
-): List<IndexedAgentCommit> = getFirstCommitsIn(range, types, limit = Int.MAX_VALUE)
+    expectedRevertClock: RevertClock? = null,
+): List<IndexedAgentCommit> =
+    getFirstCommitsIn(range, types, expectedRevertClock = expectedRevertClock)
 
 /**
- * Returns the first [IndexedAgentCommit] stored at exact [index] whose type is in [types], or `null`.
+ * Returns every matching record at [index], in ascending ordinal order.
  */
 public suspend fun KodexAgentStorage.getCommitExact(
     index: Int,
     types: Set<AgentCommitType> = AgentCommitType.All,
-): IndexedAgentCommit? {
+    expectedRevertClock: RevertClock? = null,
+): List<IndexedAgentCommit> {
     require(index >= 0) { "Index $index must be non-negative." }
-    if (types.isEmpty()) return null
-    return getFirstCommitsIn(index..index, types, limit = 1).firstOrNull()
+    return getFirstCommitsIn(index..index, types, limit = 1, expectedRevertClock = expectedRevertClock)
 }
 
 /**

@@ -4,6 +4,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 
 /**
@@ -16,13 +18,13 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
  */
 public actual suspend fun KodexAgentStorage.activeMessageWindowAt(
     index: Int,
+    expectedRevertClock: RevertClock?,
 ): List<AgentCommit> {
     require(index >= 0) { "Index $index must be non-negative." }
-    val contextStart = getLastCommitsIn(0..index, AgentCommitType.CompactionCheckpointTypes, limit = 1)
-        .lastOrNull()
-        ?.index ?: 0
-    return getCommitsIn(contextStart..index, AgentCommitType.CleanEventTypes)
-        .map { it.commit }
+    val revertClock = expectedRevertClock ?: currentHead().revertClock
+    val point = getLastCommitsIn(0..index, AgentCommitType.CompactionCheckpointTypes, 1, revertClock).lastOrNull()
+    return getCommitsIn((point?.index ?: 0)..index, AgentCommitType.CleanEventTypes, revertClock)
+        .mapNotNull { if (point == null || it.index > point.index || it.ordinal >= point.ordinal) it.commit else null }
 }
 
 public actual suspend fun KodexAgentStorage.latestActiveContinuation(
@@ -30,20 +32,23 @@ public actual suspend fun KodexAgentStorage.latestActiveContinuation(
     throughIndex: Int,
 ): StableContinuation? {
     if (throughIndex < 0) return null
-    val contextStart = getLastCommitsIn(0..throughIndex, AgentCommitType.CompactionCheckpointTypes, limit = 1)
-        .lastOrNull()
-        ?.index ?: 0
-    val latest = getLastCommitsIn(contextStart..throughIndex, AgentCommitType.ContinuationTypes, limit = 1)
-        .lastOrNull()
-        ?: return null
-    val continuation = latest.commit as? StableContinuation ?: return null
-    if (continuation.revertClock != revertClock) return null
-    if (latest.index < throughIndex) {
-        val superseded = countCommitsIn(
-            (latest.index + 1)..throughIndex,
-            AgentCommitType.ContinuationInvalidatingTypes,
-        ) > 0
-        if (superseded) return null
+    val expected = RevertClock(revertClock)
+    try {
+        val contextStart = getLastCommitsIn(0..throughIndex, AgentCommitType.CompactionCheckpointTypes, 1, expected)
+            .lastOrNull()
+            ?.index ?: 0
+        val latest = getLastCommitsIn(contextStart..throughIndex, AgentCommitType.ContinuationTypes, 1, expected)
+            .lastOrNull() ?: return null
+        val continuation = latest.commit as? StableContinuation ?: return null
+        if (continuation.revertClock != revertClock) return null
+        if (latest.index < throughIndex && countCommitsIn(
+                (latest.index + 1)..throughIndex,
+                AgentCommitType.ContinuationInvalidatingTypes,
+                expected,
+            ) > 0
+        ) return null
+        return continuation
+    } catch (_: RevertClockMismatchException) {
+        return null
     }
-    return continuation
 }

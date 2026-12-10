@@ -24,22 +24,34 @@ public enum class AgentCommitFamily {
     Unstable,
     AskUser,
     Continuation,
+    Observation,
+}
+
+/** Orthogonal tracks in the persisted agent timeline. */
+@Serializable
+public enum class AgentCommitTrack {
+    @SerialName("H_state")
+    State,
+
+    @SerialName("H_meta")
+    Meta,
+
+    @SerialName("P")
+    Pending,
+
+    @SerialName("A")
+    AskUser,
+
+    @SerialName("O")
+    Observation;
+
+    /** A batch containing any such record replaces the active provider display stream. */
+    public val invalidatesDisplayStream: Boolean
+        get() = this != AskUser && this != Observation
 }
 
 /**
- * Authoritative dormant/stable phase derived from the latest phase-bearing commit.
- *
- * Single source of truth shared by `KodexAgentStateImpl.stateAt`, `CloudAwaitEventSources.readDormantState`,
- * and `inspectPostgresAgentSnapshot`.
- */
-public enum class StableCommitPhase {
-    UserMessage,
-    AssistantMessage,
-    ToolCompleted,
-}
-
-/**
- * Fine-grained persisted commit discriminator matching `agent_commits.type` (exact 36 entries).
+ * Fine-grained persisted commit discriminator matching `agent_commits.type`.
  */
 @Serializable
 public enum class AgentCommitType(
@@ -152,57 +164,21 @@ public enum class AgentCommitType(
     Continuation("continuation", AgentCommitFamily.Continuation),
 
     @SerialName("continuation_invalid")
-    ContinuationInvalid("continuation_invalid", AgentCommitFamily.Continuation);
+    ContinuationInvalid("continuation_invalid", AgentCommitFamily.Continuation),
 
-    /**
-     * Authoritative mapping from persisted commit type to stable agent phase,
-     * or `null` for non-phase commits (metadata, reasoning, compaction checkpoints, developer/subagent-created).
-     */
-    public fun toStableCommitPhase(): StableCommitPhase? =
-        when (this) {
-            UserMessage,
-            AgentMessage,
-            EventAskUser,
-            EventSchedule,
-            EventSubagentCompleted,
-            EventTerminalExited,
-            -> StableCommitPhase.UserMessage
+    @SerialName("retry")
+    Retry("retry", AgentCommitFamily.Observation),
 
-            AssistantMessageCommentary,
-            AssistantMessageFinal,
-            TurnAborted,
-            -> StableCommitPhase.AssistantMessage
+    @SerialName("error")
+    Error("error", AgentCommitFamily.Observation);
 
-            ToolAwaitEvent,
-            PlanUpdate,
-            AcpPlanUpdate,
-            ToolCommandExecution,
-            ToolPatch,
-            ToolReadMedia,
-            ToolSetCwd,
-            FallbackJsonTool,
-            AcpToolCall,
-            ToolInvalidCall,
-            ToolServerSearch,
-            ToolHostedWebSearch,
-            ToolHostedImageGeneration,
-            -> StableCommitPhase.ToolCompleted
-
-            DeveloperMessage,
-            EventSubagentCreated,
-            Reasoning,
-            CompactionReplay,
-            SummaryCompaction,
-            LlmRequestMetaUsage,
-            LlmRequestMetaInitialization,
-            LlmRequestMetaCompaction,
-            LlmRequestMetaResponse,
-            SettingsSnapshot,
-            UnstableSnapshot,
-            AskUserSnapshot,
-            Continuation,
-            ContinuationInvalid,
-            -> null
+    public val track: AgentCommitTrack
+        get() = when (family) {
+            AgentCommitFamily.Index, AgentCommitFamily.Work -> AgentCommitTrack.State
+            AgentCommitFamily.Settings, AgentCommitFamily.Continuation -> AgentCommitTrack.Meta
+            AgentCommitFamily.Unstable -> AgentCommitTrack.Pending
+            AgentCommitFamily.AskUser -> AgentCommitTrack.AskUser
+            AgentCommitFamily.LlmRequestMeta, AgentCommitFamily.Observation -> AgentCommitTrack.Observation
         }
 
     public companion object {
@@ -222,9 +198,6 @@ public enum class AgentCommitType(
             AssistantMessageFinal,
             TurnAborted,
         )
-
-        public val StatePhaseCommitTypes: Set<AgentCommitType> =
-            entries.filter { it.toStableCommitPhase() != null }.toSet()
 
         public val TurnStartBoundaryTypes: Set<AgentCommitType> = setOf(
             UserMessage,
@@ -335,22 +308,27 @@ public sealed interface AgentCommit {
             is AskUserSnapshot -> AgentCommitType.AskUserSnapshot
             is StableContinuation -> AgentCommitType.Continuation
             is StableContinuationInvalid -> AgentCommitType.ContinuationInvalid
+            is StableRetry -> AgentCommitType.Retry
+            is StableError -> AgentCommitType.Error
         }
 }
 
 /**
- * One [AgentCommit] paired with its logical storage [index] and creation [createdAt] timestamp.
+ * One [AgentCommit] at a logical storage [index], with its zero-based write order [ordinal] in
+ * that index group and creation [createdAt] timestamp.
  */
 @Serializable
 public data class IndexedAgentCommit(
     public val index: Int,
     public val commit: AgentCommit,
     public val createdAt: Instant = Instant.DISTANT_PAST,
+    public val ordinal: Int = 0,
 ) {
     public override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is IndexedAgentCommit) return false
         if (index != other.index) return false
+        if (ordinal != other.ordinal) return false
         if (commit != other.commit) return false
         if (createdAt != Instant.DISTANT_PAST && other.createdAt != Instant.DISTANT_PAST && createdAt != other.createdAt) {
             return false
@@ -360,6 +338,7 @@ public data class IndexedAgentCommit(
 
     public override fun hashCode(): Int {
         var result = index
+        result = 31 * result + ordinal
         result = 31 * result + commit.hashCode()
         return result
     }
@@ -392,6 +371,8 @@ public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
         is UnstableSnapshot -> json.encodeToString(UnstableEventListSerializer, events)
         is AskUserSnapshot -> json.encodeToString(AskUserEntryListSerializer, entries)
         is ContinuationCommit -> json.encodeToString(ContinuationCommit.serializer(), this)
+        is StableRetry -> json.encodeToString(StableRetry.serializer(), this)
+        is StableError -> json.encodeToString(StableError.serializer(), this)
     }
 
 /**
@@ -417,6 +398,8 @@ public fun AgentCommitType.decodePayloadJson(
         AgentCommitType.AskUserSnapshot -> AskUserSnapshot(json.decodeFromString(AskUserEntryListSerializer, payloadJson))
         AgentCommitType.Continuation -> json.decodeFromString(StableContinuation.serializer(), payloadJson)
         AgentCommitType.ContinuationInvalid -> json.decodeFromString(StableContinuationInvalid.serializer(), payloadJson)
+        AgentCommitType.Retry -> json.decodeFromString(StableRetry.serializer(), payloadJson)
+        AgentCommitType.Error -> json.decodeFromString(StableError.serializer(), payloadJson)
         else -> error("Unhandled AgentCommitType: $this")
     }
     require(decoded.commitType == this) {

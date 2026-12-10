@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
  *
  * Backend and frontend implementations have separate caches. The backend owns
  * [cacheNonce]; the frontend observes it to invalidate its cache and old read bindings.
+ * Use [currentHead] for a coherent generation/index pair instead of combining these flows.
  */
 public interface ObservableKodexAgentStorage : KodexAgentStorage {
     /**

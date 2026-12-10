@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstate.contract.AgentState
 
 /**
  * An atomic operation cannot start or commit from [currentState].
@@ -10,5 +10,5 @@ import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
  */
 public class KodexAgentStateInvalidTransitionException(
     operation: String,
-    public val currentState: KodexAgentStateValue,
+    public val currentState: AgentState,
 ) : IllegalStateException("Cannot $operation while agent state is $currentState.")

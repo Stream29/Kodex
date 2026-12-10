@@ -13,7 +13,6 @@ kotlin {
             dependencies {
                 api(libs.kotlinx.coroutines.core)
                 api(project(":agent-storage-clean-models"))
-                api(project(":agent-turn-contract"))
                 api(project(":openai-models"))
             }
         }

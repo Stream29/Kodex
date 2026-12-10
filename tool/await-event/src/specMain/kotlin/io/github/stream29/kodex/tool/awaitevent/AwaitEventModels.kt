@@ -26,10 +26,6 @@ public data class AwaitEventArguments(
     public val terminalIds: Set<EnvironmentTerminalRef>
         get() = events.filterIsInstance<AwaitEventInput.TerminalExited>().mapNotNullTo(linkedSetOf()) { it.terminalId }
 
-    /** Only present in records written before terminal references were unified. */
-    public val legacyTerminalIds: Set<Int>
-        get() = events.filterIsInstance<AwaitEventInput.TerminalExited>().mapNotNullTo(linkedSetOf()) { it.sessionId }
-
     public val timeoutDelay: Duration?
         get() = events.filterIsInstance<AwaitEventInput.Timeout>()
             .minOfOrNull { it.durationMillis }

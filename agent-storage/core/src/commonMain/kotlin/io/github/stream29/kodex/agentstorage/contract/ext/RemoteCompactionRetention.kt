@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEv
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.StepStatus
@@ -30,16 +31,19 @@ private const val ApproximateCharactersPerToken: Int = 4
  */
 public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
     upToIndex: Int,
+    expectedRevertClock: RevertClock?,
 ): List<CompactionRetainedItem> {
     require(upToIndex >= 0) { "Index $upToIndex must be non-negative." }
 
+    val revertClock = expectedRevertClock ?: currentHead().revertClock
     val previousPoint = getLastCommitsIn(
         range = 0..upToIndex,
         types = AgentCommitType.CompactionCheckpointTypes,
         limit = 1,
+        expectedRevertClock = revertClock,
     ).lastOrNull()
     val previousCompaction = previousPoint?.commit as? CompactionCheckpoint
-    val lowerBound = (previousPoint?.index ?: -1) + 1
+    val lowerBound = previousPoint?.index ?: 0
 
     var usedTokens = 0L
     val retainedReversed = mutableListOf<CompactionRetainedItem>()
@@ -55,16 +59,18 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
     }
 
     var upperBound = upToIndex
-    var batchSize = 32
+    var groupsPerPage = 32
     while (upperBound >= lowerBound) {
         val page = getLastCommitsIn(
             range = lowerBound..upperBound,
             types = AgentCommitType.CompactionRetainedTypes,
-            limit = batchSize,
+            limit = groupsPerPage,
+            expectedRevertClock = revertClock,
         )
         if (page.isEmpty()) break
-        for (i in page.indices.reversed()) {
-            val item = page[i].commit as CompactionRetainedItem
+        for (record in page.asReversed()) {
+            if (previousPoint != null && record.index == previousPoint.index && record.ordinal <= previousPoint.ordinal) break
+            val item = record.commit as? CompactionRetainedItem ?: continue
             if (!tryRetain(item)) {
                 retainedReversed.reverse()
                 return retainedReversed
@@ -73,7 +79,7 @@ public actual suspend fun KodexAgentStorage.buildCompactionRetainedItems(
         val oldestFetchedIndex = page.first().index
         if (oldestFetchedIndex <= lowerBound) break
         upperBound = oldestFetchedIndex - 1
-        if (batchSize < 512) batchSize *= 2
+        if (groupsPerPage < 512) groupsPerPage *= 2
     }
 
     if (previousCompaction != null) {

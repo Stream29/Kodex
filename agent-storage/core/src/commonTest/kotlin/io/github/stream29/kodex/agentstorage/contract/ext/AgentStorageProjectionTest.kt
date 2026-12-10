@@ -35,9 +35,9 @@ val agentStorageProjectionTest by testSuite {
             cwd = AgentCwd("test-env", "."),
             runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
         )
-        storage.commit(listOf(prior, settings), stamp)
-        storage.commit(listOf(point, settings, LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0)), stamp)
-        val end = storage.commit(
+        storage.appendFixture(listOf(prior, settings), stamp)
+        storage.appendFixture(listOf(point, settings, LlmRequestMeta.Response(totalTokens = 5L, elapsedNanoseconds = 1_000_000L, outputTokens = 0)), stamp)
+        val end = storage.appendFixture(
             listOf(after, UnstableSnapshot(emptyList()), AskUserSnapshot(emptyList())),
             stamp,
         )
@@ -56,11 +56,11 @@ val agentStorageProjectionTest by testSuite {
             cursor = ContinuationCursor.Acp("acp-1", AgentCwd("env-1", "/repo"), "ext-1"),
             revertClock = clock1,
         )
-        val idx0 = storage.commit(listOf(settings, cont1), stamp)
+        val idx0 = storage.appendFixture(listOf(settings, cont1), stamp)
         assertEquals(cont1, storage.latestActiveContinuation(clock1, idx0))
 
         // Non-model commits and user input do not invalidate the continuation.
-        val idx1 = storage.commit(
+        val idx1 = storage.appendFixture(
             listOf(
                 StableUserMessage(listOf(ContentItem.InputText("next"))),
                 UnstableSnapshot(emptyList()),
@@ -75,7 +75,7 @@ val agentStorageProjectionTest by testSuite {
         assertNull(storage.latestActiveContinuation(clock1 + 1L, idx1))
 
         // Subsequent model output invalidates the continuation.
-        val idx2 = storage.commit(
+        val idx2 = storage.appendFixture(
             listOf(StableAssistantMessage(listOf(ContentItem.OutputText("reply")), phase = MessagePhase.FinalAnswer)),
             stamp,
         )
@@ -86,14 +86,15 @@ val agentStorageProjectionTest by testSuite {
             cursor = ContinuationCursor.Acp("acp-1", AgentCwd("env-1", "/repo"), "ext-2"),
             revertClock = clock1,
         )
-        val idx3 = storage.commit(listOf(cont2), stamp)
+        val idx3 = storage.appendFixture(listOf(cont2), stamp)
         assertEquals(cont2, storage.latestActiveContinuation(clock1, idx3))
 
-        val idx4 = storage.commit(listOf(settings, StableContinuationInvalid("switch_llm")), stamp)
+        val idx4 = storage.appendFixture(listOf(settings, StableContinuationInvalid("switch_llm")), stamp)
         assertNull(storage.latestActiveContinuation(clock1, idx4))
 
         // Compaction checkpoint with same-index continuation preserves it; without continuation clears it.
         val idx5 = storage.appendCompaction(
+            expected = storage.beginTurn().second,
             output = StableSummaryCompaction("compact"),
             timestamp = stamp,
             nextWindowId = "w2",
@@ -103,6 +104,7 @@ val agentStorageProjectionTest by testSuite {
         assertEquals(cont2, storage.latestActiveContinuation(clock1, idx5))
 
         val idx6 = storage.appendCompaction(
+            expected = storage.beginTurn().second,
             output = StableSummaryCompaction("compact2"),
             timestamp = stamp,
             nextWindowId = "w3",

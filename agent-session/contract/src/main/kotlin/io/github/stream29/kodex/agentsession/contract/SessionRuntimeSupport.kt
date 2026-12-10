@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentsession.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -42,6 +44,7 @@ public class SessionResidencyTable(
     private val origin: TimeMark,
     private val onTurnActiveRenewal: suspend () -> Unit,
     private val turnRenewalInterval: () -> Duration,
+    private val turnStore: TurnStore,
 ) {
     private val openRoots = linkedMapOf<AgentId, DetachedSessionHandle>()
     private val mutableOpenSessions = MutableStateFlow<Map<AgentId, KodexAgentSession>>(emptyMap())
@@ -80,13 +83,14 @@ public class SessionResidencyTable(
         publishOpenSessionsLocked()
 
         handle.renewalJob = scope.launch {
-            session.runtime.runningTurn.collectLatest { turn ->
-                if (turn != null) {
+            turnStore.subscribeTurnState(agentId).collectLatest { turn ->
+                if (turn is TurnState.Active) {
                     while (true) {
+                        val current = turnStore.getTurnState(agentId) as? TurnState.Active
+                        if (current?.leaseId != turn.leaseId) return@collectLatest
                         val renewed = mutex.withLock {
                             if (openRoots[agentId] !== handle ||
-                                session.coroutineContext[Job]?.isActive != true ||
-                                session.runtime.runningTurn.value !== turn
+                                session.coroutineContext[Job]?.isActive != true
                             ) {
                                 false
                             } else {
@@ -112,9 +116,10 @@ public class SessionResidencyTable(
                     if (remaining.isPositive()) {
                         delay(remaining)
                     }
+                    val activeTurn = turnStore.getTurnState(agentId) is TurnState.Active
                     val expired = mutex.withLock {
                         if (openRoots[agentId] !== handle) return@launch
-                        if (session.runtime.runningTurn.value != null || session.runtime.shouldHoldResidency()) {
+                        if (activeTurn || session.runtime.unifiedExecToolClient.hasActiveResidencyClaim) {
                             renewLocked(handle)
                             false
                         } else if (handle.deadline > origin.elapsedNow()) {

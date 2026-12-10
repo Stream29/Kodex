@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJso
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -27,7 +28,8 @@ val awaitEventCompatibilityTest by testSuite {
                 """{"type":"await_event_tool_event","call_id":"fixture","arguments":$args,"result":{"type":"output","value":{"timestamp":"2026-12-06T00:00:00Z"}}}""",
             ))
             assertEquals(pending.arguments, stable.arguments)
-            assertEquals(if (legacy) setOf(7) else emptySet(), pending.arguments.legacyTerminalIds)
+            val target = assertIs<AwaitEventInput.TerminalExited>(pending.arguments.events.single())
+            assertEquals(if (legacy) 7 else null, target.sessionId)
             assertEquals(if (legacy) emptySet() else setOf(ref), pending.arguments.terminalIds)
             assertEquals(stable, stableType.decodePayloadJson(stable.encodePayloadJson()))
             assertEquals(pending, OpenAiJsonCodec.decodeFromString(
