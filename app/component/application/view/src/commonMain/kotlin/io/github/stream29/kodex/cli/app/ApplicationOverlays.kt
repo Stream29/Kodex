@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
@@ -227,9 +228,10 @@ public actual fun ApplicationSidebarOverlaysContent(
             LaunchedEffect(menu, valid) { if (!valid) state.dismissMenu(menu) }
             if (valid) {
                 val canEdit = if (tab == null) false else {
+                    val coreSync by agent.coreSync.collectAsState()
                     val running by agent.running.collectAsState()
                     val runtime by agent.state.collectAsState()
-                    runtime.canEditHistory(running)
+                    coreSync == AgentCoreSyncState.Ready && runtime.canEditHistory(running)
                 }
                 fun isCurrent(): Boolean = currentAgent === agent && currentVisibility(menu.side) && origin.isPlaced &&
                     origin.target.isCurrent() &&

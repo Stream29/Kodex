@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlResult
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDialog
+import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
@@ -145,13 +146,17 @@ val httpFrontendAcpTest by testSuite {
         }
     }
 
-    test("ACP runner sessions disable canRevertAndFork on history views, reject revert/fork, and rename via renameSession") {
+    test("ACP runner sessions enable canRevertAndFork on history views, allow revert/fork, and rename via renameSession") {
         withExecutionFixture(AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client"))) { agent, fixture ->
-            assertFalse(agent.history.canRevertAndFork.value)
-            assertFalse(agent.historyIndex.canRevertAndFork.value)
-            assertFailsWith<IllegalStateException> { agent.requestHistoryRevert(1, 1L) }
-            assertFailsWith<IllegalStateException> { agent.forkHistory(1, 1L) }
-            assertFailsWith<IllegalStateException> { agent.revertHistory(1, 1L) }
+            assertTrue(agent.history.canRevertAndFork.value)
+            assertTrue(agent.historyIndex.canRevertAndFork.value)
+            val requestId = agent.requestHistoryRevert(1, 1L)
+            assertEquals(AgentHistoryActionState.ConfirmRevert(requestId, 1, 1L), agent.historyAction.value)
+            agent.dismissHistoryRevert(requestId)
+            assertEquals(AgentId(99), agent.forkHistory(1, 1L))
+            assertEquals(listOf(1 to 1L), fixture.forkedAt)
+            agent.revertHistory(1, 1L)
+            assertEquals(listOf(1 to 1L), fixture.revertedAt)
             agent.rename("Renamed ACP")
             assertEquals(listOf("Renamed ACP"), fixture.renamedTo)
         }
@@ -253,6 +258,8 @@ val httpFrontendAcpTest by testSuite {
 
 private class ExecutionFixture {
     val renamedTo = mutableListOf<String>()
+    val forkedAt = mutableListOf<Pair<Int, Long>>()
+    val revertedAt = mutableListOf<Pair<Int, Long>>()
     val commands = mutableListOf<TurnControl.ReconfigureExecution>()
     val targets = mutableListOf<ReconfigureAgentExecutionRequest>()
     val controls = MutableStateFlow(ControlQueueSnapshot(emptyList()))
@@ -340,6 +347,16 @@ private suspend fun withExecutionFixture(
                         .takeLast(req.limit)
                 }
                 Agent.summarizeWorkIntervals -> emptyList<WorkIntervalSummary>()
+                Global.forkAgentHistory -> {
+                    val req = body as BusinessRequests.HistoryBoundary
+                    fixture.forkedAt += req.untilExclusive to req.expectedCacheNonce
+                    AgentId(99)
+                }
+                Agent.revertHistory -> {
+                    val req = body as BusinessRequests.HistoryBoundary
+                    fixture.revertedAt += req.untilExclusive to req.expectedCacheNonce
+                    Unit
+                }
                 Agent.renameSession -> {
                     val req = body as BusinessRequests.RenameSession
                     fixture.renamedTo += req.name

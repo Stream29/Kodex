@@ -10,6 +10,7 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 
+/** History editing uses the same sync and runtime checks for every runner. */
 public expect fun canEditHistory(
     coreSync: AgentCoreSyncState, runner: AgentRunnerSettings, state: AgentStateValue, running: Boolean,
 ): Boolean

@@ -8,9 +8,10 @@ import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.cli.agent.canEditHistory
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
+@Suppress("UNUSED_PARAMETER")
 public actual fun canEditHistory(
     coreSync: AgentCoreSyncState, runner: AgentRunnerSettings, state: AgentStateValue, running: Boolean,
-): Boolean = coreSync == AgentCoreSyncState.Ready && runner !is AgentRunnerSettings.Acp && state.canEditHistory(running)
+): Boolean = coreSync == AgentCoreSyncState.Ready && state.canEditHistory(running)
 
 @Composable
 public actual fun AgentPageContent(

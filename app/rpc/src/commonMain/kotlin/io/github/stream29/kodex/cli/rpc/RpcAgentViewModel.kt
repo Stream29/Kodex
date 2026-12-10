@@ -226,9 +226,7 @@ internal class RpcAgentViewModel(
     override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local)
     override val tokenCount: StateFlow<Long?> = binding.tokenCount.projectState { it?.totalTokens }
     override val latestResponseTpsSample = binding.latestResponseTpsSample
-    private val canRevertAndFork: StateFlow<Boolean> = binding.settings.projectState {
-        it.runner !is AgentRunnerSettings.Acp
-    }
+    private val canRevertAndFork: StateFlow<Boolean> = MutableStateFlow(true)
     private val mutableLifecycle = MutableStateFlow<AgentLifecycleState>(AgentLifecycleState.Open)
     override val lifecycle = mutableLifecycle.asStateFlow()
     override val composer: ComposerViewModel = createRpcComposerViewModel(
@@ -363,9 +361,6 @@ internal class RpcAgentViewModel(
         owner.ensureActive()
         binding.ensureActive()
         binding.commandEpoch()
-        check(binding.settings.value.runner !is AgentRunnerSettings.Acp) {
-            "History revert and fork are unavailable for ACP sessions."
-        }
         check(!binding.running.value) { "The Agent is running." }
         check(binding.state.value !is AgentStateValue.RequestResponse &&
             binding.state.value != AgentStateValue.Compacting &&

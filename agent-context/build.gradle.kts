@@ -21,5 +21,8 @@ kotlin {
         commonMain.dependencies {
             implementation(libs.kotlinx.datetime)
         }
+        commonTest.dependencies {
+            implementation(project(":utils-test-model-dsl"))
+        }
     }
 }

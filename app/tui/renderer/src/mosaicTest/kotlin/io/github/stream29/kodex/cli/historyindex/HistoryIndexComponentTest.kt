@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.historyindex
 
+import io.github.stream29.kodex.cli.app.canEditHistory
 import io.github.stream29.kodex.cli.app.mosaicIndexHover
 import io.github.stream29.kodex.cli.app.mosaicIndexMenu
 import io.github.stream29.kodex.cli.app.rememberMosaicIndexOverlayRenderer
@@ -24,8 +25,11 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryDetail
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
@@ -38,6 +42,7 @@ import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -129,8 +134,11 @@ val historyIndexRendererTest by testSuite {
         }
     }
 
-    test("editable keyboard menu runs the supplied action before its owner dismisses") {
+    test("ACP Index menu hides history edits while running or syncing and admits an idle revert") {
         val vm = RenderIndex(listOf(entry(7, "Full message body").copy(editableUserText = "Original text")))
+        val runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client"))
+        var running by mutableStateOf(false)
+        var coreSync by mutableStateOf(AgentCoreSyncState.Ready)
         var visible by mutableStateOf(false)
         val events = mutableListOf<String>()
         runMosaicTest {
@@ -147,7 +155,7 @@ val historyIndexRendererTest by testSuite {
                         HistoryIndexMenuContent(
                             if (visible) request else null,
                             rememberMosaicIndexOverlayRenderer(0, 0),
-                            canEdit = true,
+                            canEdit = canEditHistory(coreSync, runner, AgentStateValue.UserMessage, running),
                             edit = { command, target, text ->
                                 assertTrue(visible)
                                 assertSame(vm, target.viewModel)
@@ -171,6 +179,17 @@ val historyIndexRendererTest by testSuite {
             assertFalse("Revert to here" in snapshotNow())
             assertEquals(listOf(HistoryIndexCommand.Revert.name), events)
             assertTrue(vm.scrolled.isEmpty())
+
+            fun assertReadOnly(menu: String) {
+                assertTrue("Go to" in menu, menu)
+                assertFalse("Revert to here" in menu || "Revert and edit" in menu || "Fork from here" in menu, menu)
+            }
+            running = true
+            visible = true
+            assertReadOnly(awaitContaining("Go to"))
+            coreSync = AgentCoreSyncState.Reconnecting
+            running = false
+            assertReadOnly(snapshotNow())
         }
     }
 

@@ -181,7 +181,7 @@ public interface AgentHistoryViewModel : AutoCloseable {
     public val environmentNames: StateFlow<Map<String, String>>
         get() = defaultHistoryEnvironmentNamesState()
 
-    /** Whether Revert / Edit / Fork actions are permitted for this Agent's runner (`false` for ACP). */
+    /** Whether this binding supports Revert / Edit / Fork, independent of current runtime availability. */
     public val canRevertAndFork: StateFlow<Boolean>
         get() = defaultHistoryCanRevertAndForkState()
 

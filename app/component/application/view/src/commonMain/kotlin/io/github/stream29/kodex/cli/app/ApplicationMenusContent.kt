@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
@@ -99,7 +100,8 @@ internal fun ApplicationViewModel.isSelectedHistoryAgent(tab: AgentTabViewModel,
     navigation.value.selectedTab === tab && tab.agent.value === agent &&
         agent.lifecycle.value == AgentLifecycleState.Open && popup.value == ApplicationPopupState.Closed
 
-internal fun AgentViewModel.canEditBoundHistory(): Boolean = state.value.canEditHistory(running.value)
+internal fun AgentViewModel.canEditBoundHistory(): Boolean =
+    coreSync.value == AgentCoreSyncState.Ready && state.value.canEditHistory(running.value)
 
 internal suspend fun ApplicationViewModel.editHistory(
     tab: AgentTabViewModel, agent: AgentViewModel, index: Int, generation: Long,

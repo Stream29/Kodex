@@ -300,4 +300,5 @@ moduleTree("utils") {
         module("system")
     }
     module("terminal-text")
+    module("test-model-dsl")
 }

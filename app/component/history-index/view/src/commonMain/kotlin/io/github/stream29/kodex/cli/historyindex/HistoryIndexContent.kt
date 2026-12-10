@@ -120,8 +120,8 @@ public actual fun HistoryIndexMenuContent(
     if (!valid) return
     val currentAdmission by rememberUpdatedState(admit)
     val currentEdit by rememberUpdatedState(edit)
-    val runnerCanEdit = target.viewModel.canRevertAndFork.collectAsState().value
-    val effectiveCanEdit = canEdit && runnerCanEdit
+    val canRevertAndFork = target.viewModel.canRevertAndFork.collectAsState().value
+    val effectiveCanEdit = canEdit && canRevertAndFork
     val editable by rememberUpdatedState(effectiveCanEdit)
     var mounted by remember(current) { mutableStateOf(false) }
     DisposableEffect(current) {

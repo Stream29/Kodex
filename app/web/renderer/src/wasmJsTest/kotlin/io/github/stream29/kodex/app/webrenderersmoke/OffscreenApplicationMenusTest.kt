@@ -14,6 +14,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
@@ -305,6 +307,7 @@ val offscreenApplicationMenusTest by testSuite {
     } }
     test("actual History origin delivers captured edit boundary and invalidates when its row unmounts") { runtimeScene { _, runtime, owner ->
         val actual = pageAgent("menu", runtime, owner)
+        actual.settings.value = actual.settings.value.copy(runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client")))
         val reverted = mutableListOf<Pair<Int, Long>>()
         val agent = object : AgentViewModel by actual {
             override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long) {
@@ -364,7 +367,9 @@ val offscreenApplicationMenusTest by testSuite {
             customMenus = true
             scene.settle { true }
             scene.contextText("History menu")
-            scene.settle { scene.hasText("Revert and edit") }
+            scene.settle {
+                scene.hasText("Revert to here") && scene.hasText("Revert and edit") && scene.hasText("Fork from here")
+            }
             assertFalse(scene.hasText(selectionAction), "The History menu must own a secondary press on selectable text.")
             assertEquals(2, scene.semanticsOwnerCount(), "Only the scene and its History menu should be present.")
             val first = assertNotNull(opening)
@@ -376,6 +381,15 @@ val offscreenApplicationMenusTest by testSuite {
             scene.settle { reverted.size == 1 && opening == null && actual.composer.state.value.text == "History menu" }
             assertSame(first, lastAdmitted)
             assertEquals(listOf(1 to first.generation), reverted)
+            scene.contextDescription("History entry 1")
+            scene.settle { opening != null && scene.hasText("Fork from here") }
+            actual.coreSync.value = AgentCoreSyncState.Reconnecting
+            scene.settle {
+                opening == null && !scene.hasText("Revert to here") && !scene.hasText("Revert and edit") &&
+                    !scene.hasText("Fork from here")
+            }
+            actual.coreSync.value = AgentCoreSyncState.Ready
+            scene.settle { scene.hasDescription("History entry 1") }
             scene.contextDescription("History entry 1")
             scene.settle { opening != null && scene.hasText("Fork from here") }
             sourceMounted = false
@@ -395,6 +409,7 @@ val offscreenApplicationMenusTest by testSuite {
     } }
     test("revert confirmation keeps exact request id and cancels stale or unmounted requests") { runtimeScene { _, runtime, owner ->
         val actual = pageAgent("confirmation", runtime, owner)
+        actual.settings.value = actual.settings.value.copy(runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client")))
         val action = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
         val dismissed = mutableListOf<Long>()
         val confirmed = mutableListOf<Long>()
@@ -418,6 +433,8 @@ val offscreenApplicationMenusTest by testSuite {
             val generation = actual.history.historyItems.value.generation
             action.value = AgentHistoryActionState.ConfirmRevert(11, 2, generation)
             scene.settle { scene.overlayTextFocused("Cancel") }
+            assertTrue(scene.hasText("Keep the selected entry and rewind conversation history and continuation state to that point."))
+            assertTrue(scene.hasText("This cannot be undone. Filesystem and terminal side effects are not rolled back."))
             scene.key(Key.Tab)
             scene.settle { scene.overlayTextFocused("Revert") }
             scene.key(Key.Enter)

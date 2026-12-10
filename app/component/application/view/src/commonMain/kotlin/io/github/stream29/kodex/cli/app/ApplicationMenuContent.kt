@@ -156,7 +156,10 @@ public actual fun AgentHistoryRevertContent(agent: AgentViewModel?, renderer: Ap
     key(ConfirmationKey(agent, confirm.requestId)) {
         renderer.RevertConfirmation(
             "Revert history to here?",
-            listOf("Keep the selected history entry and remove everything after it.", "This cannot be undone."),
+            listOf(
+                "Keep the selected entry and rewind conversation history and continuation state to that point.",
+                "This cannot be undone. Filesystem and terminal side effects are not rolled back.",
+            ),
             "Cancel", "Revert",
             onCancel = { agent.dismissHistoryRevert(confirm.requestId) },
             onConfirm = {

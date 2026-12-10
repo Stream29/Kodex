@@ -100,7 +100,7 @@ public interface HistoryIndexDependencies {
      * triggers replacement rescan even at the same index. Other Agent state is not required.
      */
     public val externalWrite: StateFlow<Boolean>
-    /** Whether Revert / Edit / Fork actions are permitted for this Agent's runner (`false` for ACP). */
+    /** Whether this binding supports Revert / Edit / Fork, independent of current runtime availability. */
     public val canRevertAndFork: StateFlow<Boolean>
         get() = defaultHistoryIndexCanRevertAndForkState()
     /**
@@ -121,7 +121,7 @@ public interface HistoryIndexDependencies {
 public interface HistoryIndexViewModel : AutoCloseable {
     /** Sparse oldest-first projection. Initial empty value is not proof that scanning succeeded. */
     public val window: StateFlow<HistoryIndexWindow>
-    /** Whether Revert / Edit / Fork actions are permitted for this Agent's runner (`false` for ACP). */
+    /** Whether this binding supports Revert / Edit / Fork, independent of current runtime availability. */
     public val canRevertAndFork: StateFlow<Boolean>
         get() = defaultHistoryIndexCanRevertAndForkState()
     /** False after close or owner cancellation; retained window is no longer actionable. */

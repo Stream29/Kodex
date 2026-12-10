@@ -11,6 +11,11 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
@@ -31,7 +36,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val offscreenApplicationOverlaysTest by testSuite {
-    test("Index mutating actions use the selected binding and recheck a retained callback before admission") { offscreenTest {
+    test("ACP Index mutating actions require a ready idle binding and recheck retained callbacks") { offscreenTest {
         val firstIndex = IndexRenderFixture(listOf(3))
         val otherIndex = IndexRenderFixture(listOf(3))
         firstIndex.window.value = firstIndex.window.value.copy(entries = firstIndex.window.value.entries.map {
@@ -41,6 +46,11 @@ val offscreenApplicationOverlaysTest by testSuite {
         val first = object : SidebarTestAgent(historyIndex = firstIndex) {
             override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.Empty)
             override val running = MutableStateFlow(false)
+            override val coreSync = MutableStateFlow(AgentCoreSyncState.Ready)
+            override val settings = MutableStateFlow(KodexAgentSettings(
+                cwd = AgentCwd("local", "."),
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client")),
+            ))
             override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): AgentId {
                 requests += untilExclusive to expectedGeneration
                 return AgentId(81)
@@ -72,16 +82,28 @@ val offscreenApplicationOverlaysTest by testSuite {
             )
         }
         try {
+            fun hasAllEdits() =
+                scene.hasText("Revert to here") && scene.hasText("Revert and edit") && scene.hasText("Fork from here")
+            fun hasOnlyNavigation() =
+                scene.hasText("Go to") && !scene.hasText("Revert to here") && !scene.hasText("Revert and edit") &&
+                    !scene.hasText("Fork from here")
             scene.settle { scene.hasDescription("History index 3") }
             scene.contextDescription("History index 3")
-            scene.settle { scene.hasText("Fork from here") && scene.hasText("Revert and edit") }
+            scene.settle { hasAllEdits() }
             val runningStaleFork = actions.single { it.label == "Fork from here" }.onClick
             first.running.value = true
             runningStaleFork() // Before recomposition, admission must consult the actual Agent state.
-            scene.settle { scene.hasText("Go to") && !scene.hasText("Fork from here") }
+            scene.settle { hasOnlyNavigation() }
             assertTrue(requests.isEmpty())
             first.running.value = false
-            scene.settle { scene.hasText("Fork from here") }
+            scene.settle { hasAllEdits() }
+            val syncingStaleFork = actions.single { it.label == "Fork from here" }.onClick
+            first.coreSync.value = AgentCoreSyncState.Reconnecting
+            syncingStaleFork()
+            scene.settle { hasOnlyNavigation() }
+            assertTrue(requests.isEmpty())
+            first.coreSync.value = AgentCoreSyncState.Ready
+            scene.settle { hasAllEdits() }
             val selectionStaleFork = actions.single { it.label == "Fork from here" }.onClick
             app.selectTab(otherTab)
             selectionStaleFork()

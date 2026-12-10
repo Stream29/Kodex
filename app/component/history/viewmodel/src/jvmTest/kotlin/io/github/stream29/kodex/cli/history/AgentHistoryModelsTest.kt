@@ -837,7 +837,7 @@ val agentHistoryModelsTest by testSuite {
         }
     }
 
-    test("projects summary compaction, ACP plan update, turn aborted, and ACP canRevertAndFork gating") {
+    test("ACP history supports revert and fork and projects summary compaction, plan update, and turn aborted") {
         coroutineScope {
             val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies())
             val runtime = repository.open(repository.create(AgentCwd("env-test", "."), AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))).runtime
@@ -856,10 +856,9 @@ val agentHistoryModelsTest by testSuite {
                 source = AgentHistorySource(runtime.storage, runtime.latestIndex, runtime.state),
                 ownerScope = supervisorChildScope(),
                 running = MutableStateFlow(false),
-                canRevertAndFork = MutableStateFlow(false),
             )
             try {
-                assertFalse(model.canRevertAndFork.value)
+                assertTrue(model.canRevertAndFork.value)
                 model.awaitReady(itemCount = 3, hasOlder = false)
                 val window = model.historyItems.value
                 val turnStatus = assertIs<TurnStatusHistoryItemViewModel>(window[0])

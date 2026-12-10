@@ -5,7 +5,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
@@ -15,7 +14,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-val redisUtilsTest by testSuite(compartment = { TestCompartment.RealTime }) {
+val redisUtilsTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("redactRedisUri redacts credentials in userinfo and query params") {
         assertEquals(
             "redis://***@localhost:6379/0",
@@ -38,13 +37,18 @@ val redisUtilsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         assertFalse(text.contains("store-secret"))
     }
 
-    test("RedisLuaScript computes deterministic 40-char lowercase SHA-1") {
-        val script = RedisLuaScript("return 1")
-        assertEquals(40, script.sha1.length)
-        assertTrue(script.sha1.all { it in '0'..'9' || it in 'a'..'f' })
-        assertEquals(script.sha1, RedisLuaScript("return 1").sha1)
+    // Independent fixed digests for exactly these UTF-8 bytes (no trailing newline).
+    test("RedisLuaScript agrees with the ASCII SHA-1 vector") {
+        assertEquals("e0e1f9fabfc9d4800c877a703b823ac0578ff8db", RedisLuaScript("return 1").sha1)
     }
 
+    test("RedisLuaScript agrees with the Unicode UTF-8 SHA-1 vector") {
+        assertEquals("8bf0b9c25445d0c9e09e354378f9640b22da991e", RedisLuaScript("return \"你好🙂\"").sha1)
+    }
+}
+
+// The reconnect signal is consumed on the bus's Dispatchers.IO supervisor.
+val redisPubSubBusTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("RedisPubSubBus reference-counts subscribe/unsubscribe on a single connection") {
         val fake = FakePubSubHandle()
         val openCalls = AtomicInteger(0)
@@ -59,6 +63,7 @@ val redisUtilsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val firstEntered = CompletableDeferred<Unit>()
             val releaseFirst = CompletableDeferred<Unit>()
             val firstReceived = CompletableDeferred<RedisPubSubEvent>()
+            val secondEntered = CompletableDeferred<Unit>()
             val secondReceived = CompletableDeferred<RedisPubSubEvent>()
 
             val first = async {
@@ -77,14 +82,12 @@ val redisUtilsTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
             val second = async {
                 bus.withSubscription("ch:a") { ch ->
+                    secondEntered.complete(Unit)
                     secondReceived.complete(ch.receive())
                 }
             }
-            // Wait until second subscriber attaches.
-            withTimeout(1_000L) {
-                while (bus.activeSubscriberCount < 2) delay(5L)
-            }
-            // Still only 1 wire SUBSCRIBE call.
+            secondEntered.await()
+            assertEquals(2, bus.activeSubscriberCount)
             assertEquals(1, fake.subscribeCalls.size)
 
             fake.emitMessage("ch:a", "hello")
@@ -133,6 +136,9 @@ val redisUtilsTest by testSuite(compartment = { TestCompartment.RealTime }) {
         }
     }
 
+}
+
+val redisPubSubRecoveryTest by testSuite {
     test("RedisPubSubBus rebuilds connection with new generation and reinstalls active subscriptions on wire timeout") {
         val handles = CopyOnWriteArrayList<FakePubSubHandle>()
         val bus = RedisPubSubBus(
@@ -158,11 +164,17 @@ val redisUtilsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             assertEquals(1, handles.size)
             val gen1 = bus.currentGeneration
 
-            // Stall next subscribe on handle 0 so a new channel subscribe times out and forces rebuild.
-            handles[0].stallSubscribe.set(true)
-            assertFailsWith<TimeoutCancellationException> {
-                bus.withSubscription("ch:stall") { }
+            // Observe the second wire SUBSCRIBE entering an unconfirmed gate; the bus's virtual
+            // wire timeout cancels that wait and forces a new generation.
+            val stalled = SubscribeGate()
+            handles[0].subscribeGate = stalled
+            val timeout = async {
+                assertFailsWith<TimeoutCancellationException> {
+                    bus.withSubscription("ch:stall") { error("wire SUBSCRIBE never confirmed") }
+                }
             }
+            assertEquals(listOf("ch:stall"), stalled.entered.await())
+            timeout.await()
 
             // Connection should have been rebuilt with generation incremented and ch:keep reinstalled.
             assertTrue(bus.currentGeneration > gen1)
@@ -179,11 +191,42 @@ val redisUtilsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             bus.close()
         }
     }
+
+    test("a late message callback from the retired generation cannot reach the active subscriber") {
+        val old = FakePubSubHandle()
+        val current = FakePubSubHandle()
+        val connections = listOf(old, current).iterator()
+        val bus = RedisPubSubBus(openConnection = { connections.next() })
+        try {
+            bus.withSubscription("ch:keep") { subscriber ->
+                val retiredGeneration = bus.currentGeneration
+                old.closeAsync()
+                bus.withSubscription("ch:keep") {
+                    assertTrue(bus.currentGeneration > retiredGeneration)
+                    assertEquals(listOf(listOf("ch:keep")), current.subscribeCalls)
+
+                    // Fake handles retain callbacks to model an event already queued when the
+                    // old listener was removed. Delivery to the channel is synchronous.
+                    old.emitMessage("ch:keep", "late")
+                    assertTrue(subscriber.tryReceive().isFailure, "retired callback delivered a message")
+                    current.emitMessage("ch:keep", "current")
+                    assertEquals(RedisPubSubEvent.Message("current"), subscriber.tryReceive().getOrThrow())
+                }
+            }
+        } finally {
+            bus.close()
+        }
+    }
+}
+
+private class SubscribeGate {
+    val entered = CompletableDeferred<List<String>>()
+    val confirmation = CompletableDeferred<Unit>()
 }
 
 private class FakePubSubHandle : RedisPubSubConnectionHandle {
     private val open = AtomicBoolean(true)
-    val stallSubscribe = AtomicBoolean(false)
+    var subscribeGate: SubscribeGate? = null
     val subscribeCalls = CopyOnWriteArrayList<List<String>>()
     val unsubscribeCalls = CopyOnWriteArrayList<List<String>>()
 
@@ -197,8 +240,9 @@ private class FakePubSubHandle : RedisPubSubConnectionHandle {
         get() = open.get()
 
     override suspend fun subscribe(vararg channels: String) {
-        if (stallSubscribe.get()) {
-            delay(10_000L)
+        subscribeGate?.let { gate ->
+            gate.entered.complete(channels.toList())
+            gate.confirmation.await()
         }
         subscribeCalls.add(channels.toList())
     }
