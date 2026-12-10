@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessMaxUrlBytes
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO as ClientCIO
@@ -22,11 +23,13 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO as ServerCIO
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.request.receiveText
+import io.ktor.server.request.uri
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
@@ -45,6 +48,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
@@ -54,8 +58,15 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
-internal suspend fun <T> withDesktopTestBackend(routes: Route.() -> Unit, block: suspend (String) -> T): T {
+internal suspend fun <T> withDesktopTestBackend(
+    routes: Route.() -> Unit,
+    recordRequest: ((String) -> Unit)? = null,
+    block: suspend (String) -> T,
+): T {
     val upstream = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
+        if (recordRequest != null) {
+            intercept(ApplicationCallPipeline.Plugins) { recordRequest(context.request.uri) }
+        }
         routing {
             get("/api/v1/auth/session") {
                 check(call.request.headers[HttpHeaders.Authorization] == "Bearer fixture-token")
@@ -84,12 +95,84 @@ private const val FuturePath = "/api/future-probe"
 private const val FutureEvent = "event: future\ndata: {\"ready\":true}\n\n"
 
 val desktopGenericRelayTest by testSuite {
+    test("same-origin browser can relay 0.15 controls but never forwards CLI paths") {
+        withContext(Dispatchers.Default) {
+            val upstreamRequests = MutableStateFlow<List<String>>(emptyList())
+            val controlPath = "/api/agents/37/turn/resume"
+            val controlBody = """{"commandId":"resume-37","targetEpoch":null}"""
+            val receipt = """{"commandId":"resume-37"}"""
+            withDesktopTestBackend(
+                routes = {
+                    postRoute(controlPath) {
+                        check(call.request.headers[HttpHeaders.Authorization] == "Bearer fixture-token")
+                        check(call.request.headers[BusinessProtocolHeader] == "0.15.0")
+                        check(call.receiveText() == controlBody)
+                        call.respondText(receipt, ContentType.Application.Json, HttpStatusCode.Accepted)
+                    }
+                },
+                recordRequest = { uri -> upstreamRequests.update { it + uri } },
+            ) { backend ->
+                HttpClient(ClientCIO) { followRedirects = false }.use { browser ->
+                    withCloudDesktopFrontendHost(backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
+                        val origin = launch.substringBefore(DesktopRelayLaunchRoute)
+                        val cookie = launchDesktopTestSession(browser, launch)
+                        fun HttpRequestBuilder.admit() {
+                            header(HttpHeaders.Cookie, cookie)
+                            header(HttpHeaders.Origin, origin)
+                        }
+                        fun HttpRequestBuilder.control(protocol: String) {
+                            header(BusinessProtocolHeader, protocol)
+                            contentType(ContentType.Application.Json)
+                            setBody(controlBody)
+                        }
+                        val beforeControl = upstreamRequests.value
+                        assertTrue("/api/v1/auth/session" in beforeControl)
+                        val accepted = browser.post(origin + controlPath) { admit(); control("0.15.0") }
+                        assertEquals(HttpStatusCode.Accepted, accepted.status)
+                        assertEquals(ContentType.Application.Json, accepted.contentType()?.withoutParameters())
+                        assertEquals(receipt, accepted.bodyAsText())
+                        val afterControl = beforeControl + controlPath
+                        assertEquals(afterControl, upstreamRequests.value)
+
+                        val obsolete = browser.post(origin + controlPath) { admit(); control("0.14.0") }
+                        assertEquals(HttpStatusCode.Forbidden, obsolete.status)
+                        assertEquals(afterControl, upstreamRequests.value, "0.14.0 POST reached upstream")
+
+                        val cliTargets = listOf(
+                            "/api/cli", "/api/cli/download", "/api/CLI", "/api/ClI/download", "/API/cli/download",
+                            "/api/%63li", "/api/c%6Ci/download", "/api/cli%2fdownload", "/%61pi/cli",
+                            "/cli", "/cli/download", "/CLI", "/%63li/download",
+                        )
+                        for (target in cliTargets) {
+                            for (verb in listOf(HttpMethod.Get, HttpMethod.Post)) {
+                                val response = browser.request(origin + target) {
+                                    method = verb
+                                    admit()
+                                    if (verb == HttpMethod.Post) control("0.15.0")
+                                }
+                                assertTrue(
+                                    response.status == HttpStatusCode.Forbidden || response.status == HttpStatusCode.NotFound,
+                                    "$verb $target returned ${response.status}",
+                                )
+                                assertEquals(afterControl, upstreamRequests.value, "$verb $target reached upstream")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     test("unregistered JSON and SSE paths and existing bodyless commands pass through one relay") {
         withContext(Dispatchers.Default) {
             assertFalse(BusinessRoutes.all.any { it.pathTemplate == FuturePath })
             val visits = MutableStateFlow(0)
             val reservedVisits = MutableStateFlow(0)
             val nonces = MutableStateFlow<List<String?>>(emptyList())
+            val subscriptionFrames = listOf(
+                "event: snapshot\ndata: {\"revision\":1}\n\n",
+                "event: snapshot\ndata: {\"revision\":2}\n\n",
+            )
             withDesktopTestBackend({
                 route(FuturePath) {
                     get {
@@ -117,7 +200,7 @@ val desktopGenericRelayTest by testSuite {
                     }
                     postRoute {
                         visits.value++
-                        check(call.request.headers["X-Kodex-Protocol"] == BackendBusinessProtocol)
+                        check(call.request.headers[BusinessProtocolHeader] == BackendBusinessProtocol)
                         check(call.receiveText() == """{"future":true}""")
                         if (call.request.headers[HttpHeaders.Accept] == "text/event-stream") {
                             call.respondText(FutureEvent, ContentType.Text.EventStream)
@@ -133,7 +216,12 @@ val desktopGenericRelayTest by testSuite {
                 }
                 postRoute("/api/subscriptions/streams") {
                     check(call.receiveText() == """{"subscriptions":[]}""")
-                    call.respondText(FutureEvent, ContentType.Text.EventStream)
+                    call.respondBytesWriter(ContentType.Text.EventStream) {
+                        for (frame in subscriptionFrames) {
+                            writeStringUtf8(frame)
+                            flush()
+                        }
+                    }
                 }
                 route("/api/v1/{reserved...}") {
                     handle { reservedVisits.value++; call.respond(HttpStatusCode.InternalServerError) }
@@ -150,7 +238,7 @@ val desktopGenericRelayTest by testSuite {
                         }
                         fun HttpRequestBuilder.json(body: String = """{"future":true}""") {
                             admit()
-                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            header(BusinessProtocolHeader, BackendBusinessProtocol)
                             contentType(ContentType.Application.Json)
                             setBody(body)
                         }
@@ -185,14 +273,14 @@ val desktopGenericRelayTest by testSuite {
                             json(); header(HttpHeaders.ContentEncoding, "gzip")
                         })
                         assertLocal(HttpStatusCode.UnsupportedMediaType, browser.post(future) {
-                            admit(); header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            admit(); header(BusinessProtocolHeader, BackendBusinessProtocol)
                             contentType(ContentType.Text.Plain); setBody("unexpected")
                         })
                         assertLocal(HttpStatusCode.Forbidden, browser.post(future) {
-                            admit(); header("X-Kodex-Protocol", "different")
+                            admit(); header(BusinessProtocolHeader, "different")
                         })
                         assertLocal(HttpStatusCode.Forbidden, browser.post(future) {
-                            json(); header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            json(); header(BusinessProtocolHeader, BackendBusinessProtocol)
                         })
                         for (nonce in listOf("", "one,two")) {
                             assertLocal(HttpStatusCode.BadRequest, browser.get(future) {
@@ -218,14 +306,15 @@ val desktopGenericRelayTest by testSuite {
                         assertEquals("""{"forwarded":true}""", write.bodyAsText())
                         assertLocal(HttpStatusCode.NoContent, browser.post("$origin/api/sessions/37/archive") {
                             admit()
-                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            header(BusinessProtocolHeader, BackendBusinessProtocol)
                         })
                         val realPostSse = browser.post("$origin/api/subscriptions/streams") {
                             json("""{"subscriptions":[]}""")
                             header(HttpHeaders.Accept, "text/event-stream")
                         }
                         assertLocal(HttpStatusCode.OK, realPostSse)
-                        assertEquals(FutureEvent, realPostSse.bodyAsText())
+                        assertEquals(ContentType.Text.EventStream, realPostSse.contentType()?.withoutParameters())
+                        assertEquals(subscriptionFrames.joinToString(""), realPostSse.bodyAsText())
                         for (stream in listOf(
                             browser.get("$future?mode=sse") { admit(); header(HttpHeaders.Accept, "text/event-stream") },
                             browser.post(future) { json(); header(HttpHeaders.Accept, "text/event-stream") },

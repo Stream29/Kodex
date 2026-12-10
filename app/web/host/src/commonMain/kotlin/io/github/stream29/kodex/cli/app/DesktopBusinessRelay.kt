@@ -1,9 +1,13 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessHttpClientDeadlineGrace
 import io.github.stream29.kodex.backend.http.BusinessHttpConnectTimeout
+import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessMaxUrlBytes
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.ktor.client.HttpClient
@@ -19,7 +23,9 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.install
 import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.request.receiveChannel
@@ -56,13 +62,12 @@ private const val ErrorBytes = 16 * 1024
 internal const val DesktopBusinessMaxBodyBytes = 16 * 1024 * 1024
 private val UnaryBudget = 15.minutes + BusinessHttpClientDeadlineGrace
 private val SseIdle = 45.seconds
-private const val ProtocolHeader = "X-Kodex-Protocol"
 private val DesktopJson = ContentType.Application.Json.withParameter("charset", "utf-8")
 private val DesktopSse = ContentType.Text.EventStream.withParameter("charset", "utf-8")
 private val RequestId = Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 // Deliberately not a data class: never include the credential in a diagnostic string.
-internal class DesktopBusinessUpstream(val baseUrl: String, val token: String, val businessProtocol: String)
+internal class DesktopBusinessUpstream(val baseUrl: String, val token: String)
 
 internal fun newDesktopUpstreamHttpClient(): HttpClient = createPlatformHttpClient {
     followRedirects = false
@@ -77,19 +82,31 @@ private val EngineDecompressions = AttributeKey<MutableList<String>>("Decompress
 internal val HttpResponse.engineDecompressions: List<String>
     get() = call.attributes.getOrNull(EngineDecompressions).orEmpty()
 
+internal fun Application.installDesktopCliBlock(secureResponse: ApplicationCall.() -> Unit) {
+    intercept(ApplicationCallPipeline.Plugins) {
+        if (isDesktopCliPath(context.request.uri.substringBefore('?'))) {
+            context.secureResponse()
+            context.respond(HttpStatusCode.Forbidden)
+            finish()
+        }
+    }
+}
+
 internal fun Route.installDesktopBusinessRoutes(
     shared: HttpClient,
     newClient: () -> HttpClient,
     secureResponse: ApplicationCall.() -> Unit,
     authorize: suspend ApplicationCall.() -> DesktopBusinessUpstream?,
 ) {
-    route("/api/{business...}") {
+    route("$BusinessHttpPrefix/{business...}") {
         install(HttpRequestLifecycle) { cancelCallOnClose = true }
         handle {
             call.secureResponse()
             val uri = call.request.uri
             val path = uri.substringBefore('?')
-            if (path == "/api" || path == "/api/" || isDesktopAuthPath(path) || isDesktopLocalStatePath(path)) {
+            if (path == BusinessHttpPrefix || path == "$BusinessHttpPrefix/" ||
+                isDesktopAuthPath(path) || isDesktopLocalStatePath(path)
+            ) {
                 call.respond(HttpStatusCode.NotFound)
                 return@handle
             }
@@ -110,8 +127,8 @@ internal fun Route.installDesktopBusinessRoutes(
             }
             val upstream = call.authorize() ?: return@handle
             val headers = call.request.headers
-            val protocol = headers.getAll(ProtocolHeader)?.singleOrNull()
-            if (post && protocol != upstream.businessProtocol) {
+            val protocol = headers.getAll(BusinessProtocolHeader)?.singleOrNull()
+            if (post && protocol != BackendBusinessProtocol) {
                 call.respond(HttpStatusCode.Forbidden)
                 return@handle
             }
@@ -153,7 +170,7 @@ internal fun Route.installDesktopBusinessRoutes(
                         headers.getAll(HttpHeaders.XRequestId)?.singleOrNull()?.takeIf(RequestId::matches)?.let {
                             header(HttpHeaders.XRequestId, it)
                         }
-                        protocol?.let { header(ProtocolHeader, it) }
+                        protocol?.let { header(BusinessProtocolHeader, it) }
                         nonces?.single()?.let { header(BusinessCommandNonceHeader, it) }
                         if (post && (input.isNotEmpty() || headers.contains(HttpHeaders.ContentType))) {
                             contentType(DesktopJson)
@@ -181,6 +198,23 @@ private val PathSegment = Regex("(?:[A-Za-z0-9_~.!$&'()*+,=:@-]|$EncodedByte)+")
 private val QueryField = Regex("(?:[A-Za-z0-9_~.!$'()*+,;:@/?-]|$EncodedByte)+=" +
     "(?:[A-Za-z0-9_~.!$'()*+,;=:@/?-]|$EncodedByte)*")
 private val ForbiddenPathEncoding = Regex("%(?:2f|5c|2e|25)", RegexOption.IGNORE_CASE)
+private val CliPathEscape = Regex("%(?:25)*([0-9a-fA-F]{2})")
+
+/** Reserve the CLI namespace even when the router or another HTTP layer decodes the path. */
+private fun isDesktopCliPath(path: String): Boolean {
+    val decoded = if ('%' !in path) path else CliPathEscape.replace(path) {
+        it.groupValues[1].toInt(16).toChar().toString()
+    }
+    val segments = decoded.splitToSequence('/', '\\').filter { it.isNotEmpty() }.iterator()
+    if (!segments.hasNext()) return false
+    val first = segments.next().substringBefore(';')
+    val namespace = if (first.equals(BusinessHttpPrefix.removePrefix("/"), ignoreCase = true) && segments.hasNext()) {
+        segments.next().substringBefore(';')
+    } else {
+        first
+    }
+    return namespace.equals("cli", ignoreCase = true)
+}
 
 private fun isDesktopAuthPath(path: String): Boolean =
     path.equals("/api/v1", ignoreCase = true) || path.startsWith("/api/v1/", ignoreCase = true)
@@ -189,11 +223,11 @@ private fun isDesktopAuthPath(path: String): Boolean =
  * names, types and multiplicity are the upstream's responsibility, not the desktop's. */
 internal fun isDesktopBusinessTarget(uri: String): Boolean {
     val path = uri.substringBefore('?')
-    if (!path.startsWith("/api/") || ".." in path || ForbiddenPathEncoding.containsMatchIn(path)) return false
-    val segments = path.removePrefix("/api/").split('/')
+    if (!path.startsWith("$BusinessHttpPrefix/") || ".." in path || ForbiddenPathEncoding.containsMatchIn(path)) return false
+    val segments = path.removePrefix("$BusinessHttpPrefix/").split('/')
     if (segments.any { it == "." || !PathSegment.matches(it) }) return false
     val decodedPath = path.decodeTargetComponent() ?: return false
-    if (isDesktopAuthPath(decodedPath) || isDesktopLocalStatePath(decodedPath) ||
+    if (isDesktopCliPath(decodedPath) || isDesktopAuthPath(decodedPath) || isDesktopLocalStatePath(decodedPath) ||
         decodedPath.any { it <= ' ' || it == '\u007f' || it in "\\#?;" }
     ) {
         return false
@@ -276,7 +310,8 @@ private suspend fun ApplicationCall.relayBusinessResponse(
         val mediaType = upstream.getAll(HttpHeaders.ContentType)?.singleOrNull()
         // In particular, never forward Location, Set-Cookie, Authorization, other origin's
         // policies, transfer framing, or a redirect response body. Status descriptions are local.
-        val success = status == HttpStatusCode.OK || status == HttpStatusCode.NoContent
+        val success = status == HttpStatusCode.OK || status == HttpStatusCode.NoContent ||
+            status.value == BusinessControlAcceptedStatus
         val error = status.value in 400..599
         val encodings = upstream.getAll(HttpHeaders.ContentEncoding).orEmpty() + reply.response.engineDecompressions
         if ((!success && !error) || (encodings.isNotEmpty() && encodings != listOf("identity"))) {

@@ -74,8 +74,6 @@ private class RelayBackend(backendUrl: String, token: String, backendLabel: Stri
     val sessionUrl = "${endpoint.httpBaseUrl}/api/v1/auth/session"
 }
 
-private class VerifiedRelayBackend(val backend: RelayBackend, val businessProtocol: String)
-
 internal fun frontendAssetPath(path: String): Boolean =
     path.isNotEmpty() &&
         !path.startsWith('/') &&
@@ -124,7 +122,7 @@ private fun parseUpstreamSessionObject(body: String): JsonObject {
         ?: error("Upstream session response is not a valid JSON object.")
 }
 
-private fun validatePreflightSession(root: JsonObject): String {
+private fun validatePreflightSession(root: JsonObject) {
     val authenticated = (root["authenticated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
     if (authenticated == false) throw DesktopFrontendAuthenticationRequiredException(
         "Cloud backend rejected host authentication.",
@@ -136,10 +134,9 @@ private fun validatePreflightSession(root: JsonObject): String {
             "Cloud backend business protocol (${protocol ?: "missing"}) is incompatible with this client ($BackendBusinessProtocol).",
         )
     }
-    return protocol
 }
 
-private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBackend): VerifiedRelayBackend {
+private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBackend) {
     val response = withContext(Dispatchers.Default) {
         try {
             http.clientRequest(backend.sessionUrl) {
@@ -161,7 +158,7 @@ private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBacken
     check(response.status.value in 200..299) {
         "Cloud backend preflight failed (HTTP ${response.status.value})."
     }
-    return VerifiedRelayBackend(backend, validatePreflightSession(parseUpstreamSessionObject(response.bodyAsText())))
+    validatePreflightSession(parseUpstreamSessionObject(response.bodyAsText()))
 }
 
 private fun mergeHostManagedSessionJson(
@@ -211,7 +208,7 @@ private suspend fun <R> withDesktopRelay(
     require(ticket != sessionSecret) { "Desktop host launch ticket and session secret must differ." }
     val relayLaunchRoute = if (connectOptions == null) DesktopRelayLaunchRoute else DesktopConnectRelayPath
     val relayLaunchPath = "$relayLaunchRoute?ticket=$ticket"
-    val relayBackend = MutableStateFlow<VerifiedRelayBackend?>(null)
+    val relayBackend = MutableStateFlow<RelayBackend?>(null)
     val connectSecrets = connectOptions?.let {
         List(3) { newSecret() }.also { secrets ->
             require(secrets.all(SecretHexPattern::matches) && (secrets + ticket + sessionSecret).toSet().size == 5) {
@@ -244,9 +241,9 @@ private suspend fun <R> withDesktopRelay(
             relayLaunchPath = relayLaunchPath,
             activateRelay = { endpoint, token ->
                 val backend = RelayBackend(endpoint, token, parseNormalizedBackendEndpoint(endpoint).authority)
-                val verified = preflightRelayBackend(probeHttp, backend)
+                preflightRelayBackend(probeHttp, backend)
                 connectOptions.login.save(backend.endpoint.httpBaseUrl, backend.token)
-                relayBackend.value = verified
+                relayBackend.value = backend
             },
         )
     } else {
@@ -261,6 +258,7 @@ private suspend fun <R> withDesktopRelay(
     fun ApplicationCall.effectivePort(): Int = resolvedPort.takeIf { it > 0 } ?: request.local.localPort
 
     val engine = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+        installDesktopCliBlock { desktopSecurityHeaders(effectivePort()) }
         routing {
             connect?.installRoutes(this) { effectivePort() }
             route("$DesktopLocalStatePath/{localState...}") {
@@ -276,7 +274,7 @@ private suspend fun <R> withDesktopRelay(
                         call.respondDesktopJson(HttpStatusCode.Forbidden, desktopErrorJson("Loopback request rejected."))
                         return@handle
                     }
-                    val backend = relayBackend.value?.backend
+                    val backend = relayBackend.value
                     if (backend == null || !call.hasValidDesktopSession(sessionSecret)) {
                         call.respondDesktopJson(HttpStatusCode.Unauthorized, desktopErrorJson("Desktop host session required."))
                         return@handle
@@ -302,9 +300,7 @@ private suspend fun <R> withDesktopRelay(
                         respondDesktopJson(HttpStatusCode.Unauthorized, desktopErrorJson("Desktop host session required."))
                         null
                     } else {
-                        DesktopBusinessUpstream(
-                            backend.backend.endpoint.httpBaseUrl, backend.backend.token, backend.businessProtocol,
-                        )
+                        DesktopBusinessUpstream(backend.endpoint.httpBaseUrl, backend.token)
                     }
                 }
             }
@@ -366,7 +362,7 @@ private suspend fun <R> withDesktopRelay(
                     )
                     return@get
                 }
-                val backend = relayBackend.value?.backend
+                val backend = relayBackend.value
                 if (backend == null || !call.hasValidDesktopSession(sessionSecret)) {
                     call.respondDesktopJson(
                         HttpStatusCode.Unauthorized,
@@ -476,7 +472,7 @@ private suspend fun <R> withDesktopRelay(
                     call.respondText("Not found.", status = HttpStatusCode.NotFound)
                     return@asset
                 }
-                val backend = relayBackend.value?.backend
+                val backend = relayBackend.value
                 if (backend == null || !call.hasValidDesktopSession(sessionSecret)) {
                     call.respondDesktopJson(HttpStatusCode.Forbidden, desktopErrorJson("Desktop host session required."))
                     return@asset
@@ -491,7 +487,10 @@ private suspend fun <R> withDesktopRelay(
     var primary: Throwable? = null
     try {
         // With configured credentials, preflight before listening or opening the window.
-        if (configuredBackend != null) relayBackend.value = preflightRelayBackend(probeHttp, configuredBackend)
+        if (configuredBackend != null) {
+            preflightRelayBackend(probeHttp, configuredBackend)
+            relayBackend.value = configuredBackend
+        }
         engine.startSuspend()
         val port = engine.engine.resolvedConnectors().single().port
         resolvedPort = port

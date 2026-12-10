@@ -485,7 +485,7 @@ val cloudDesktopFrontendHostTest by testSuite {
     test("startup preflight rejects unauthenticated and wrong protocol before launching") {
         withContext(Dispatchers.Default) {
         val behavior = UpstreamBehavior(
-            sessionProtocol = MutableStateFlow("0.0.1"),
+            sessionProtocol = MutableStateFlow("0.14.0"),
         )
         withFakeUpstreamCloudBackend(behavior) { upstreamUrl ->
             var launched = false
