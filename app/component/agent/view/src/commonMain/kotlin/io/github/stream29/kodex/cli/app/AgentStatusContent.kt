@@ -29,7 +29,8 @@ public actual fun AgentRuntimeStatusContent(
     environment: EnvironmentDescriptor?,
     coreSync: AgentCoreSyncState?,
 ) {
-    val resolvedEnvironmentId = environmentId.trim()
+    val pending = viewModel.pendingWorkspace.collectAsState().value
+    val resolvedEnvironmentId = pending?.environmentId ?: environmentId.trim()
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
     val sync = coreSync ?: viewModel.coreSync.collectAsState().value
     renderer.Frame(
@@ -51,7 +52,8 @@ public actual fun AgentRuntimeStatusContent(
                 }
             }
             renderer.Configuration(viewModel.runtimeConfiguration)
-            renderer.Workspace(descriptor?.displayName, settings.cwd.path, descriptor?.status, onBrowseWorkingDirectory)
+            renderer.Workspace(descriptor?.displayName ?: pending?.environmentId,
+                pending?.path ?: settings.cwd.path, descriptor?.status, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },
     )

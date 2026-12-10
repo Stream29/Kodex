@@ -26,10 +26,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
-import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
+import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTargetOption
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -58,8 +56,7 @@ val newSessionScreenTest by testSuite {
                 EnvironmentCapabilities(), EnvironmentStatus.Offline,
             )
             val draft = object : NewSessionViewModel by fixture.newSession() {
-                override val workspace = MutableStateFlow(NewSessionWorkspace("", "/work"))
-                override val workspaceTargets = MutableStateFlow(emptyList<WorkspaceTargetOption>())
+                override val submissionBlock = MutableStateFlow<String?>(SelectProviderToSend)
                 override val environments = MutableStateFlow(listOf(daemon))
                 override val daemonRegistrationCommand = "kodex daemon register --backend-url https://example.test --env-id workshop"
             }
@@ -83,11 +80,11 @@ val newSessionScreenTest by testSuite {
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 assertEquals(0, submissions)
                 draft.environments.value = listOf(daemon.copy(status = EnvironmentStatus.Online))
-                val workshop = WorkspaceTarget.BuiltIn(daemon.environmentId.value)
-                draft.workspaceTargets.value = listOf(WorkspaceTargetOption(workshop, "Workshop", online = true))
-                val noSelection = awaitNewSessionSnapshot("online, selection pending") { "Select an online workspace" in it }
-                assertFalse("retained prompt" in noSelection)
-                draft.workspace.value = NewSessionWorkspace(workshop, "/work")
+                val noSelection = awaitNewSessionSnapshot("online, provider selection pending") { SelectProviderToSend in it }
+                assertContains(noSelection, "retained prompt")
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
+                assertEquals(0, submissions)
+                draft.submissionBlock.value = null
                 awaitNewSessionSnapshot("editor resumes with retained draft") { "retained prompt" in it }
                 assertEquals("retained prompt", draft.composer.state.value.text)
                 assertEquals(0, submissions)
@@ -298,7 +295,7 @@ val newSessionScreenTest by testSuite {
             draft.composer.update("not submitted", 4)
             val cwd = Path(fixture.rpc.root, "retained-cwd").toString()
             draft.updateWorkingDirectory(cwd)
-            draft.settings.first { it.cwd == cwd }
+            draft.settings.first { it.cwd?.path == cwd }
             var visible by mutableStateOf(true)
             runMosaicTest {
                 setContentAndSnapshot {
@@ -325,7 +322,7 @@ val newSessionScreenTest by testSuite {
                 assertContains(snapshot, "not submitted")
                 assertSame(draft, fixture.newSession())
                 assertEquals(4, draft.composer.state.value.cursorOffset)
-                assertEquals(cwd, draft.settings.value.cwd)
+                assertEquals(cwd, draft.settings.value.cwd?.path)
                 sendKeyEvent(KeyboardEvent(codepoint = 'X'.code))
                 awaitSnapshot()
                 assertEquals("not Xsubmitted", draft.composer.state.value.text)

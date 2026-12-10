@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
@@ -129,7 +130,7 @@ val runtimeConfigurationViewModelTest by testSuite {
             val controls = vm.controls.value
             assertEquals(2, controls.size)
             val cascade = assertIs<RuntimeMenuControl.Cascade>(controls[0])
-            assertEquals("responses_model", cascade.id)
+            assertEquals(RuntimeMenuControl.ProviderModelId, cascade.id)
             assertEquals("ChatGPT Plus / current retained-custom flex", cascade.triggerLabel)
             assertFalse('\u00B7' in cascade.triggerLabel)
             assertEquals(listOf("ChatGPT Plus", "Code4AI"), cascade.roots.map { it.label })
@@ -170,7 +171,7 @@ val runtimeConfigurationViewModelTest by testSuite {
         }
     }
 
-    test("empty provider catalog falls back to 3-level model cascade and retains effort without correction") {
+    test("empty provider catalog retains applied Responses values without offering an unbound selection") {
         runTest {
             val deps = RuntimePorts()
             val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
@@ -183,15 +184,8 @@ val runtimeConfigurationViewModelTest by testSuite {
             )
             val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first())
             assertEquals("current high", cascade.triggerLabel)
-            val modelBranch = assertIs<RuntimeMenuOption.Branch>(cascade.roots.single())
-            assertEquals("current", modelBranch.label)
-            val effortBranch = assertIs<RuntimeMenuOption.Branch>(modelBranch.children().single())
-            assertEquals("high", effortBranch.label)
-            val tierLeaf = assertIs<RuntimeMenuOption.Leaf>(effortBranch.children().single())
-            assertEquals(
-                RuntimeMenuSelection.ResponsesModel(null, OpenAiModelId("current"), ReasoningEffort.High, ServiceTier.Default),
-                tierLeaf.selection,
-            )
+            assertFalse(cascade.enabled)
+            assertTrue(cascade.roots.isEmpty())
             vm.close()
         }
     }
@@ -233,16 +227,60 @@ val runtimeConfigurationViewModelTest by testSuite {
         }
     }
 
-    test("ACP runner projects dynamic AcpConfigOption pickers with overrides and dispatches updates") {
+    test("provider roots combine Responses and only ACP clients for the effective environment") {
         runTest {
             val deps = RuntimePorts()
+            deps.runner.value = (deps.runner.value as RuntimeRunnerConfiguration.Responses).copy(providerId = "empty")
+            deps.providerCatalog.value = listOf(
+                providerEntry("same-id", "Responses", models = listOf(info("model", listOf(ReasoningEffort.High)))),
+                providerEntry("empty", "Empty"),
+            )
+            deps.acpClients.value = listOf(
+                client("elsewhere", environmentId = "other"),
+                client("same-id", defaults = mapOf("mode" to "default")),
+                client("offline", online = false, options = listOf(select("model", "model", "sonnet", "opus"))),
+            )
+            val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
+            val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first())
+            assertEquals(RuntimeMenuControl.ProviderModelId, cascade.id)
+            assertEquals(listOf("Responses", "Empty (no models)", "same-id", "offline (offline)"), cascade.roots.map { it.label })
+            assertEquals(4, cascade.roots.map { it.key }.distinct().size)
+            assertFalse(cascade.roots[1].enabled)
+            val direct = assertIs<RuntimeMenuOption.Leaf>(cascade.roots[2])
+            assertTrue(direct.enabled)
+            val selection = RuntimeMenuSelection.AcpConfiguration("same-id", mapOf("mode" to "default"))
+            assertEquals(selection, direct.selection)
+            assertEquals(RuntimeConfigurationResult.Applied, vm.select(direct.selection))
+            assertEquals(listOf(selection), deps.acpSelections)
+            assertFalse(cascade.roots[3].enabled)
+            assertIs<RuntimeMenuControl.Picker>(vm.controls.value[1])
+
+            deps.effectiveEnvironmentId.value = "other"
+            runCurrent()
+            assertEquals(
+                listOf("Responses", "Empty (no models)", "elsewhere"),
+                assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first()).roots.map { it.label },
+            )
+            deps.acpClients.value = emptyList()
+            runCurrent()
+            assertEquals(2, assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first()).roots.size)
+        }
+    }
+
+    test("active ACP folds live options model first and submits one complete leaf in declared order") {
+        runTest {
+            val deps = RuntimePorts()
+            deps.providerCatalog.value = listOf(providerEntry("relay", "Relay", models = listOf(info("gpt", emptyList()))))
+            deps.acpClients.value = listOf(
+                client("claude-code", name = "Claude Code", options = listOf(select("stale", "model", "stale"))),
+            )
             deps.runner.value = RuntimeRunnerConfiguration.Acp(
                 clientConfigId = "claude-code",
-                clientName = "Claude Code",
-                configOverrides = mapOf("mode" to "accept-edits"),
+                configOverrides = mapOf("mode" to "accept-edits", "retained" to "override"),
                 configOptions = listOf(
+                    select("mode", "mode", "plan", "accept-edits"),
                     AcpConfigOption(
-                        id = "model",
+                        id = "model-id",
                         name = "Model",
                         category = "model",
                         type = "select",
@@ -252,17 +290,8 @@ val runtimeConfigurationViewModelTest by testSuite {
                             AcpConfigChoice("opus", "Claude Opus", "Deep reasoning"),
                         ),
                     ),
-                    AcpConfigOption(
-                        id = "mode",
-                        name = "Mode",
-                        category = "mode",
-                        type = "select",
-                        currentValue = "plan",
-                        options = listOf(
-                            AcpConfigChoice("plan", "Plan"),
-                            AcpConfigChoice("accept-edits", "Accept Edits"),
-                        ),
-                    ),
+                    select("effort", "thought_level", "high", "low"),
+                    select("empty", null, "ignored").copy(options = emptyList()),
                     AcpConfigOption(
                         id = "info",
                         name = "Protocol",
@@ -272,44 +301,123 @@ val runtimeConfigurationViewModelTest by testSuite {
                 ),
             )
             val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
-            runCurrent()
-
-            assertTrue(vm.state.value.providerOptions.isEmpty())
+            assertEquals(listOf("relay"), vm.state.value.providerOptions.map { it.providerId })
             assertTrue(vm.state.value.modelOptions.isEmpty())
-            val controls = vm.controls.value
-            assertEquals(3, controls.size)
+            val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
+            assertEquals("Claude Code / Claude Sonnet accept-edits high", cascade.triggerLabel)
+            val root = assertIs<RuntimeMenuOption.Branch>(cascade.roots.last())
+            assertTrue(root.selected)
+            assertEquals("sonnet", root.initialChildKey)
+            val modelBranches = root.children()
+            assertEquals(listOf("Claude Sonnet", "Claude Opus"), modelBranches.map { it.label })
+            assertEquals(listOf(true, false), modelBranches.map { it.selected })
+            val model = assertIs<RuntimeMenuOption.Branch>(modelBranches.last())
+            assertEquals("accept-edits", model.initialChildKey)
+            val modeBranches = model.children()
+            assertEquals(listOf("plan", "accept-edits"), modeBranches.map { it.label })
+            assertTrue(modeBranches.none { it.selected })
+            val mode = assertIs<RuntimeMenuOption.Branch>(modeBranches.first())
+            assertEquals("high", mode.initialChildKey)
+            val leaves = mode.children()
+            assertEquals(listOf("high", "low"), leaves.map { it.label })
+            val selection = RuntimeMenuSelection.AcpConfiguration(
+                "claude-code", mapOf("model-id" to "opus", "mode" to "plan", "effort" to "low", "retained" to "override"),
+            )
+            assertEquals(selection, assertIs<RuntimeMenuOption.Leaf>(leaves.last()).selection)
+            val activeModel = assertIs<RuntimeMenuOption.Branch>(modelBranches.first())
+            val activeMode = assertIs<RuntimeMenuOption.Branch>(activeModel.children().last())
+            assertTrue(activeMode.children().first().selected)
+            assertEquals(
+                RuntimeMenuSelection.AcpConfiguration(
+                    "claude-code", mapOf("mode" to "accept-edits", "effort" to "low", "retained" to "override"),
+                ),
+                assertIs<RuntimeMenuOption.Leaf>(activeMode.children().last()).selection,
+            )
+            assertTrue(deps.acpSelections.isEmpty())
+            val rejection = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "busy")
+            deps.result = RuntimeConfigurationResult.Rejected(rejection, "busy")
+            assertSame(deps.result, vm.select(selection))
+            assertEquals(listOf(selection), deps.acpSelections)
+            assertTrue(deps.acpUpdates.isEmpty())
+            vm.close()
+            assertEquals(RuntimeConfigurationResult.Closed, vm.select(selection))
+            assertEquals(1, deps.acpSelections.size)
+        }
+    }
 
-            val modelPicker = assertIs<RuntimeMenuControl.Picker>(controls[0])
-            assertEquals("acp:model", modelPicker.id)
-            assertEquals("Model: Claude Sonnet", modelPicker.triggerLabel)
-            assertTrue(modelPicker.enabled)
-            assertEquals(listOf(true, false), modelPicker.choices.map { it.selected })
-            assertEquals(2, modelPicker.toMenuOptions().size)
+    test("Unselected prompts and can dispatch either cached ACP or Responses without an optimistic write") {
+        runTest {
+            val deps = RuntimePorts()
+            deps.effectiveEnvironmentId.value = ""
+            val pending = RuntimeRunnerConfiguration.Unselected("pending")
+            deps.runner.value = pending
+            deps.acpClients.value = listOf(
+                client("wrong-host"),
+                client("cached", environmentId = "pending", defaults = mapOf("mode" to "act"),
+                    options = listOf(select("mode", null, "plan", "act"))),
+            )
+            deps.providerCatalog.value = listOf(providerEntry("relay", "Relay", models = listOf(info("gpt", emptyList()))))
+            val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
+            val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
+            assertTrue(cascade.enabled)
+            assertTrue(cascade.warning)
+            assertEquals("Select provider", cascade.triggerLabel)
+            assertEquals(listOf("Relay", "cached"), cascade.roots.map { it.label })
+            assertTrue(cascade.roots.none { it.selected })
 
-            val modePicker = assertIs<RuntimeMenuControl.Picker>(controls[1])
-            assertEquals("acp:mode", modePicker.id)
-            assertEquals("Mode: Accept Edits", modePicker.triggerLabel)
-            assertEquals(listOf(false, true), modePicker.choices.map { it.selected })
+            val acpRoot = assertIs<RuntimeMenuOption.Branch>(cascade.roots.last())
+            assertEquals("act", acpRoot.initialChildKey)
+            val acp = assertIs<RuntimeMenuOption.Leaf>(acpRoot.children().first())
+            assertEquals(RuntimeConfigurationResult.Applied, vm.select(acp.selection))
+            assertEquals(listOf(RuntimeMenuSelection.AcpConfiguration("cached", mapOf("mode" to "plan"))), deps.acpSelections)
+            val provider = assertIs<RuntimeMenuOption.Branch>(cascade.roots.first())
+            val model = assertIs<RuntimeMenuOption.Branch>(provider.children().single())
+            val effort = assertIs<RuntimeMenuOption.Branch>(model.children().single())
+            val tier = assertIs<RuntimeMenuOption.Leaf>(effort.children().single())
+            assertEquals(RuntimeConfigurationResult.Applied, vm.select(tier.selection))
+            assertEquals(listOf(ModelTuple("relay", OpenAiModelId("gpt"), ReasoningEffort.None, ServiceTier.Default)), deps.tuples)
+            assertEquals(pending, vm.state.value.runner)
 
-            val infoPicker = assertIs<RuntimeMenuControl.Picker>(controls[2])
-            assertEquals("Protocol: acp-v1", infoPicker.triggerLabel)
-            assertFalse(infoPicker.enabled)
-            assertTrue(infoPicker.choices.isEmpty())
-
-            vm.select(modelPicker.choices[1].selection)
-            assertEquals(listOf("model" to "opus"), deps.acpUpdates)
-
-            // Unavailable ACP client surfaces a disabled notice control.
-            deps.runner.value = RuntimeRunnerConfiguration.Acp(
-                clientConfigId = "deleted-client",
-                unavailableReason = ExecutionUnavailableReason.AcpClientUnavailable("deleted-client"),
+            deps.runner.value = RuntimeRunnerConfiguration.Responses(
+                "relay", OpenAiModelId("gpt"), ReasoningEffort.None, ServiceTier.Default, RequestUserInputMode.NoQuestion,
             )
             runCurrent()
-            val unavailable = assertIs<RuntimeMenuControl.Picker>(vm.controls.value.single())
-            assertFalse(unavailable.enabled)
-            assertEquals("ACP client unavailable (deleted-client)", unavailable.triggerLabel)
+            val selected = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first())
+            assertFalse(selected.warning)
+            assertTrue(selected.roots.first().selected)
+            assertIs<RuntimeMenuControl.Picker>(vm.controls.value.last())
+        }
+    }
 
-            vm.close()
+    test("ACP trigger distinguishes probing, failure, offline, and broken binding without hiding recovery choices") {
+        runTest {
+            val deps = RuntimePorts()
+            deps.providerCatalog.value = listOf(providerEntry("relay", "Relay", models = listOf(info("gpt", emptyList()))))
+            deps.acpClients.value = listOf(client("agy", name = "Antigravity"))
+            val runner = RuntimeRunnerConfiguration.Acp(clientConfigId = "agy")
+            deps.runner.value = runner
+            val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
+            assertEquals("Antigravity", vm.controls.value.single().triggerLabel)
+            deps.runner.value = runner.copy(probingOptions = true)
+            runCurrent()
+            assertEquals("Antigravity (Loading options…)", vm.controls.value.single().triggerLabel)
+            deps.runner.value = runner.copy(probeError = "probe failed")
+            runCurrent()
+            assertEquals("Antigravity (Options unavailable)", vm.controls.value.single().triggerLabel)
+            deps.runner.value = runner.copy(online = false)
+            runCurrent()
+            val offline = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
+            assertEquals("Antigravity (offline)", offline.triggerLabel)
+            assertFalse(offline.roots.last().enabled)
+
+            deps.acpClients.value = listOf(client("agy", environmentId = "other", name = "Antigravity"))
+            deps.runner.value = runner
+            runCurrent()
+            val unavailable = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
+            assertEquals("ACP client unavailable (agy)", unavailable.triggerLabel)
+            assertTrue(unavailable.warning)
+            assertTrue(unavailable.enabled)
+            assertEquals(listOf("Relay"), unavailable.roots.map { it.label })
         }
     }
 
@@ -467,9 +575,12 @@ private class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseable {
         ),
     )
     override val providerCatalog = MutableStateFlow(emptyList<ProviderCatalogEntry>())
+    override val effectiveEnvironmentId = MutableStateFlow("local")
+    override val acpClients = MutableStateFlow(emptyList<AcpClientConfig>())
     val tuples = mutableListOf<ModelTuple>()
     val modes = mutableListOf<RequestUserInputMode>()
     val acpUpdates = mutableListOf<Pair<String, String>>()
+    val acpSelections = mutableListOf<RuntimeMenuSelection.AcpConfiguration>()
     var gate: CompletableDeferred<Unit>? = null
     var failure: Throwable? = null
     var result: RuntimeConfigurationResult = RuntimeConfigurationResult.Applied
@@ -501,6 +612,16 @@ private class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseable {
         waitForReceipt()
     }
 
+    override suspend fun selectAcpConfiguration(
+        clientConfigId: String,
+        configOverrides: Map<String, String>,
+    ): RuntimeConfigurationResult {
+        failure?.let { throw it }
+        acpSelections += RuntimeMenuSelection.AcpConfiguration(clientConfigId, configOverrides)
+        waitForReceipt()
+        return result
+    }
+
     private suspend fun waitForReceipt() {
         try {
             gate?.await()
@@ -517,6 +638,23 @@ private class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseable {
 }
 
 private fun Throwable.originalFailure(): Throwable = generateSequence(this) { it.cause }.last()
+
+private fun client(
+    id: String,
+    environmentId: String = "local",
+    name: String = id,
+    online: Boolean = true,
+    defaults: Map<String, String> = emptyMap(),
+    options: List<AcpConfigOption> = emptyList(),
+): AcpClientConfig = AcpClientConfig(
+    id = id, name = name, environmentId = environmentId, command = id, online = online,
+    defaults = defaults, cachedConfigOptions = options, updatedAt = Instant.parse("2026-12-08T00:00:00Z"),
+)
+
+private fun select(id: String, category: String?, vararg values: String): AcpConfigOption = AcpConfigOption(
+    id = id, name = id, category = category, currentValue = values.first(),
+    options = values.map { AcpConfigChoice(it, it) },
+)
 
 private fun info(name: String, efforts: List<ReasoningEffort>, vararg tiers: ServiceTier): ModelInfo =
     ModelInfo(

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -8,9 +10,45 @@ import io.github.stream29.kodex.openai.ServiceTier
 
 public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): List<RuntimeMenuControl> {
     if (state.closed) return emptyList()
-    return when (val runner = state.runner) {
-        is RuntimeRunnerConfiguration.Responses -> projectResponsesControls(state, runner)
-        is RuntimeRunnerConfiguration.Acp -> projectAcpControls(runner)
+    val runner = state.runner
+    val responses = runner as? RuntimeRunnerConfiguration.Responses
+    val acp = runner as? RuntimeRunnerConfiguration.Acp
+    val environmentId = state.effectiveEnvironmentId.ifEmpty {
+        (runner as? RuntimeRunnerConfiguration.Unselected)?.environmentId.orEmpty()
+    }
+    val clients = state.acpClients.filter { environmentId.isNotEmpty() && it.environmentId == environmentId }
+    val activeClient = clients.firstOrNull { it.id == acp?.clientConfigId }
+    val acpUnavailable = acp?.unavailableReason != null ||
+        (acp != null && environmentId.isNotEmpty() && activeClient == null)
+    val acpOffline = acp != null && (!acp.online || activeClient?.online == false)
+    val triggerLabel = when (runner) {
+        is RuntimeRunnerConfiguration.Responses -> formatResponsesTriggerLabel(
+            providerLabel = state.providerOptions.firstOrNull { it.providerId == runner.providerId }?.label,
+            showProviderPrefix = state.providerOptions.size > 1,
+            model = runner.model,
+            reasoning = runner.reasoning,
+            tier = runner.tier,
+            unavailableReason = runner.unavailableReason,
+        )
+        is RuntimeRunnerConfiguration.Acp -> acpTriggerLabel(runner, activeClient, acpUnavailable, acpOffline)
+        is RuntimeRunnerConfiguration.Unselected -> "Select provider"
+    }
+    val roots = buildList {
+        state.providerOptions.forEach { add(buildResponsesRoot(it, responses)) }
+        clients.forEach { client ->
+            add(buildAcpRoot(client, acp?.takeIf { it.clientConfigId == client.id }))
+        }
+    }
+    return buildList {
+        add(RuntimeMenuControl.Cascade(
+            id = RuntimeMenuControl.ProviderModelId,
+            fieldLabel = "Provider / Model",
+            triggerLabel = triggerLabel,
+            roots = roots,
+            warning = runner is RuntimeRunnerConfiguration.Unselected || responses?.unavailableReason != null ||
+                acpUnavailable || acpOffline || acp?.probeError != null,
+        ))
+        if (responses != null) add(questionsControl(responses.requestUserInputMode))
     }
 }
 
@@ -47,116 +85,65 @@ public actual fun formatRequestUserInputModeLabel(mode: RequestUserInputMode): S
     RequestUserInputMode.NoQuestion -> "no question"
 }
 
-private fun projectResponsesControls(
-    state: RuntimeConfigurationState,
-    runner: RuntimeRunnerConfiguration.Responses,
-): List<RuntimeMenuControl> {
-    val providerLabel = state.providerOptions.firstOrNull { it.providerId == runner.providerId }?.label
-    val showProviderPrefix = state.providerOptions.size > 1 || runner.unavailableReason != null
-    val triggerLabel = formatResponsesTriggerLabel(
-        providerLabel = providerLabel,
-        showProviderPrefix = showProviderPrefix,
-        model = runner.model,
-        reasoning = runner.reasoning,
-        tier = runner.tier,
-        unavailableReason = runner.unavailableReason,
+private fun buildResponsesRoot(
+    provider: RuntimeConfigurationProviderOption,
+    responses: RuntimeRunnerConfiguration.Responses?,
+): RuntimeMenuOption.Branch {
+    val current = responses?.takeIf { it.providerId == provider.providerId }
+    val first = provider.models.firstOrNull()
+    return RuntimeMenuOption.Branch(
+        key = provider.providerId,
+        label = if (first == null) "${provider.label} (no models)" else provider.label,
+        selected = current != null,
+        initialChildKey = current?.model?.takeIf { model -> provider.models.any { it.model == model } }
+            ?: first?.model ?: provider.providerId,
+        children = { buildModelBranches(provider.providerId, provider.models, current) },
+        enabled = first != null,
     )
-    val roots = if (state.providerOptions.isNotEmpty()) {
-        state.providerOptions.map { providerOption ->
-            val isCurrentProvider = providerOption.providerId == runner.providerId
-            if (providerOption.models.isEmpty()) {
-                RuntimeMenuOption.Leaf(
-                    key = providerOption.providerId,
-                    label = "${providerOption.label} (no models)",
-                    selected = isCurrentProvider,
-                    selection = RuntimeMenuSelection.ResponsesModel(
-                        providerId = providerOption.providerId,
-                        model = runner.model,
-                        effort = runner.reasoning,
-                        tier = runner.tier,
-                    ),
-                    enabled = false,
-                )
-            } else {
-                val initialModelKey = runner.model.takeIf {
-                    isCurrentProvider && providerOption.models.any { option -> option.model == it }
-                } ?: providerOption.models.first().model
-                RuntimeMenuOption.Branch(
-                    key = providerOption.providerId,
-                    label = providerOption.label,
-                    selected = isCurrentProvider,
-                    initialChildKey = initialModelKey,
-                    children = {
-                        buildModelBranches(
-                            providerId = providerOption.providerId,
-                            isCurrentProvider = isCurrentProvider,
-                            modelOptions = providerOption.models,
-                            runner = runner,
-                        )
-                    },
-                )
-            }
-        }
-    } else {
-        buildModelBranches(
-            providerId = runner.providerId,
-            isCurrentProvider = true,
-            modelOptions = state.modelOptions,
-            runner = runner,
-        )
-    }
-    val modelControl = RuntimeMenuControl.Cascade(
-        id = "responses_model",
-        fieldLabel = "Runtime model",
-        triggerLabel = triggerLabel,
-        roots = roots,
-        enabled = roots.isNotEmpty(),
-    )
-    val questionsControl = RuntimeMenuControl.Picker(
+}
+
+private fun questionsControl(current: RequestUserInputMode): RuntimeMenuControl.Picker =
+    RuntimeMenuControl.Picker(
         id = "questions_mode",
         fieldLabel = "Questions",
-        triggerLabel = formatRequestUserInputModeLabel(runner.requestUserInputMode),
+        triggerLabel = formatRequestUserInputModeLabel(current),
         choices = RequestUserInputMode.entries.map { mode ->
             RuntimePickerChoice(
                 key = mode.name,
                 label = formatRequestUserInputModeLabel(mode),
-                selected = mode == runner.requestUserInputMode,
+                selected = mode == current,
                 selection = RuntimeMenuSelection.QuestionsMode(mode),
             )
         },
         enabled = true,
     )
-    return listOf(modelControl, questionsControl)
-}
 
 private fun buildModelBranches(
-    providerId: String?,
-    isCurrentProvider: Boolean,
+    providerId: String,
     modelOptions: List<RuntimeConfigurationModelOption>,
-    runner: RuntimeRunnerConfiguration.Responses,
+    current: RuntimeRunnerConfiguration.Responses?,
 ): List<RuntimeMenuOption> = modelOptions.map { option ->
     val model = option.model
-    val isCurrentModel = isCurrentProvider && model == runner.model
+    val currentModel = current?.takeIf { it.model == model }
     RuntimeMenuOption.Branch(
         key = model,
         label = model.value,
-        selected = isCurrentModel,
-        initialChildKey = runner.reasoning.takeIf { isCurrentModel && it in option.efforts } ?: option.efforts.first(),
+        selected = currentModel != null,
+        initialChildKey = currentModel?.reasoning?.takeIf { it in option.efforts } ?: option.efforts.first(),
         children = {
             option.efforts.map { effort ->
-                val isCurrentEffort = isCurrentModel && effort == runner.reasoning
+                val currentEffort = currentModel?.takeIf { it.reasoning == effort }
                 RuntimeMenuOption.Branch(
                     key = effort,
                     label = effort.wireName,
-                    selected = isCurrentEffort,
-                    initialChildKey = runner.tier.takeIf { isCurrentEffort && it in option.tiers }
-                        ?: ServiceTier.Default,
+                    selected = currentEffort != null,
+                    initialChildKey = currentEffort?.tier?.takeIf { it in option.tiers } ?: option.tiers.first(),
                     children = {
                         option.tiers.map { tier ->
                             RuntimeMenuOption.Leaf(
                                 key = tier,
                                 label = tier.label(),
-                                selected = isCurrentEffort && tier == runner.tier,
+                                selected = tier == currentEffort?.tier,
                                 selection = RuntimeMenuSelection.ResponsesModel(
                                     providerId = providerId,
                                     model = model,
@@ -172,47 +159,94 @@ private fun buildModelBranches(
     )
 }
 
-private fun projectAcpControls(runner: RuntimeRunnerConfiguration.Acp): List<RuntimeMenuControl> {
-    val unavailable = runner.unavailableReason
-    if (unavailable != null) {
-        return listOf(
-            RuntimeMenuControl.Picker(
-                id = "acp_unavailable",
-                fieldLabel = "ACP client",
-                triggerLabel = "ACP client unavailable (${unavailable.clientConfigId})",
-                choices = emptyList(),
-                enabled = false,
-            ),
+private data class AcpClientMenuKey(val id: String)
+
+private fun buildAcpRoot(client: AcpClientConfig, active: RuntimeRunnerConfiguration.Acp?): RuntimeMenuOption {
+    val key = AcpClientMenuKey(client.id)
+    val online = client.online && active?.online != false
+    val options = if (online) acpOptions(client, active) else emptyList()
+    val overrides = active?.configOverrides ?: client.defaults
+    if (!online || options.isEmpty()) {
+        return RuntimeMenuOption.Leaf(
+            key = key,
+            label = if (online) client.name else "${client.name} (offline)",
+            selected = active != null,
+            selection = RuntimeMenuSelection.AcpConfiguration(client.id, overrides),
+            enabled = online,
         )
     }
-    return runner.configOptions.map { option ->
-        val effectiveValue = runner.configOverrides[option.id] ?: option.currentValue
-        val displayValue = option.options.firstOrNull { it.value == effectiveValue }?.name?.takeIf(String::isNotBlank)
-            ?: effectiveValue
-        val triggerLabel = if (displayValue.isBlank()) option.name else "${option.name}: $displayValue"
-        val editable = option.type == "select" && option.options.isNotEmpty()
-        val choices = if (editable) {
-            option.options.map { choice ->
-                RuntimePickerChoice(
-                    key = choice.value,
-                    label = choice.name.ifBlank { choice.value },
-                    selected = choice.value == effectiveValue,
-                    selection = RuntimeMenuSelection.AcpOption(option.id, choice.value),
-                    description = choice.description,
-                )
-            }
+    return RuntimeMenuOption.Branch(
+        key = key,
+        label = client.name,
+        selected = active != null,
+        initialChildKey = options.first().preferredChoice(client, active),
+        children = { buildAcpChoices(client, active, options, 0, overrides, active != null) },
+    )
+}
+
+private fun buildAcpChoices(
+    client: AcpClientConfig,
+    active: RuntimeRunnerConfiguration.Acp?,
+    options: List<AcpConfigOption>,
+    index: Int,
+    overrides: Map<String, String>,
+    selectedPath: Boolean,
+): List<RuntimeMenuOption> {
+    val option = options[index]
+    val currentValue = option.effectiveValue(client, active)
+    val nextChoice = options.getOrNull(index + 1)?.preferredChoice(client, active)
+    return option.options.map { choice ->
+        val selected = selectedPath && choice.value == currentValue
+        val label = choice.name.ifBlank { choice.value }
+        val updated = if (active != null && choice.value == currentValue) overrides else overrides + (option.id to choice.value)
+        if (nextChoice == null) {
+            RuntimeMenuOption.Leaf(
+                key = choice.value,
+                label = label,
+                selected = selected,
+                selection = RuntimeMenuSelection.AcpConfiguration(client.id, updated),
+                description = choice.description,
+            )
         } else {
-            emptyList()
+            RuntimeMenuOption.Branch(
+                key = choice.value,
+                label = label,
+                selected = selected,
+                initialChildKey = nextChoice,
+                children = { buildAcpChoices(client, active, options, index + 1, updated, selected) },
+            )
         }
-        RuntimeMenuControl.Picker(
-            id = "acp:${option.id}",
-            fieldLabel = option.name,
-            triggerLabel = triggerLabel,
-            choices = choices,
-            category = option.category,
-            enabled = editable,
-        )
     }
+}
+
+private fun acpOptions(client: AcpClientConfig?, active: RuntimeRunnerConfiguration.Acp?): List<AcpConfigOption> =
+    active?.configOptions.orEmpty().ifEmpty { client?.cachedConfigOptions.orEmpty() }
+        .filter { it.type == "select" && it.options.isNotEmpty() }
+        .sortedBy { it.category != "model" }
+
+private fun AcpConfigOption.effectiveValue(client: AcpClientConfig?, active: RuntimeRunnerConfiguration.Acp?): String =
+    active?.configOverrides?.get(id)
+        ?: if (active?.configOptions?.isNotEmpty() == true) currentValue else client?.defaults?.get(id) ?: currentValue
+
+private fun AcpConfigOption.preferredChoice(client: AcpClientConfig, active: RuntimeRunnerConfiguration.Acp?): String =
+    effectiveValue(client, active).takeIf { value -> options.any { it.value == value } } ?: options.first().value
+
+private fun acpTriggerLabel(
+    runner: RuntimeRunnerConfiguration.Acp,
+    client: AcpClientConfig?,
+    unavailable: Boolean,
+    offline: Boolean,
+): String {
+    if (unavailable) return "ACP client unavailable (${runner.clientConfigId})"
+    val name = runner.clientName ?: client?.name ?: runner.clientConfigId
+    if (offline) return "$name (offline)"
+    if (runner.probingOptions) return "$name (Loading options…)"
+    if (runner.probeError != null) return "$name (Options unavailable)"
+    val summary = acpOptions(client, runner).map { option ->
+        val value = option.effectiveValue(client, runner)
+        option.options.firstOrNull { it.value == value }?.name?.ifBlank { value } ?: value
+    }.filter(String::isNotBlank)
+    return if (summary.isEmpty()) name else "$name / ${summary.joinToString(" ")}"
 }
 
 private fun ServiceTier.label(): String = when (this) {

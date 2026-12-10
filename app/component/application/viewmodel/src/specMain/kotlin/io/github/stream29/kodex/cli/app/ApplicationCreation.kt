@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
+import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
@@ -28,6 +29,7 @@ public expect fun createApplicationViewModel(
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog? = null,
     schedules: SchedulesCatalogPort? = null,
+    subagents: SubagentsCatalogPort? = null,
 ): ApplicationViewModel
 
 /**
@@ -43,4 +45,5 @@ public expect fun createApplicationViewModel(
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog? = null,
     schedules: SchedulesCatalogPort? = null,
+    subagents: SubagentsCatalogPort? = null,
 ): ApplicationViewModel

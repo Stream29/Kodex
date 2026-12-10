@@ -12,7 +12,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
-import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
@@ -23,8 +23,9 @@ import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
 import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
-import io.github.stream29.kodex.app.workingdirectory.createTargetDirectoryViewModel
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
@@ -37,22 +38,23 @@ import io.github.stream29.kodex.openai.ModelInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
 import kotlin.test.*
 
 val offscreenNewSessionTest by testSuite {
-    test("one Hero submits both kinds and Select directory commits target and cwd together without losing the draft") {
+    test("one Hero submits both kinds and Select directory commits only the workspace without losing the draft") {
         runtimeScene { ports, runtime, owner ->
             val agent = pageAgent("unified-draft", runtime, owner)
-            val builtIn = WorkspaceTarget.BuiltIn("desktop-id")
-            val remote = WorkspaceTarget.AcpClient("remote", "laptop-id")
-            val location = MutableStateFlow(NewSessionWorkspace(builtIn, "/project"))
+            val builtIn = "desktop-id"
+            val remote = "laptop-id"
+            val location = MutableStateFlow(AgentCwd(builtIn, "/project"))
             val builtInResult = object : NavigationSession(42, "Created locally", NavigationAgent()) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
             }.also { it.rootAgent.value = null }
             val acpResult = object : NavigationSession(43, "Created via ACP", NavigationAgent()) {
                 override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
             }.also { it.rootAgent.value = null }
-            val commits = mutableListOf<NewSessionWorkspace>()
+            val commits = mutableListOf<AgentCwd>()
             val nativePrompts = mutableListOf<String>()
             val acpSubmissions = mutableListOf<Triple<String, Map<String, String>, String>>()
             val submittedRevisions = mutableListOf<Long>()
@@ -85,45 +87,75 @@ val offscreenNewSessionTest by testSuite {
                 override suspend fun delete(rootAgentId: AgentId): Nothing = error("Unexpected delete")
                 override suspend fun shutdown() = Unit
             }
+            val submission = Mutex()
             val draft = object : NewSessionDraftPort {
                 override val settings = MutableStateFlow(NewSessionDraftSettings(
-                    cwd = agent.settings.value.cwd,
-                    providerConfig = KodexNewSessionSettings().providerConfig,
+                    cwd = location.value,
+                    providerSelection = DraftProviderSelection.Selected(
+                        when (val config = agent.settings.value.runner.providerConfig) {
+                            is AgentProviderConfig.Acp -> config
+                            is AgentProviderConfig.Responses -> config.toSelection()
+                        },
+                    ),
                 ))
                 override val composer = agent.composer
-                override val workspace = location
+                override val providerCatalog = ports.providerCatalog
+                override val environmentId = MutableStateFlow(builtIn)
                 override val environments = MutableStateFlow(listOf(
                     newSessionEnvironment("desktop-id", EnvironmentStatus.Online, "Desktop"),
                     newSessionEnvironment("laptop-id", EnvironmentStatus.Online, "Laptop"),
                     newSessionEnvironment("offline", EnvironmentStatus.Offline, "Offline host"),
                 ))
-                override suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?) {
-                    val pair = NewSessionWorkspace(target, assertNotNull(directory))
+                override fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
+                    val pair = AgentCwd(environmentId, path)
                     commits += pair
                     location.value = pair
+                    environmentId.let { this.environmentId.value = it }
+                    settings.value = settings.value.copy(cwd = pair,
+                        providerSelection = if (settings.value.providerConfig is AgentProviderConfig.Acp) {
+                            DraftProviderSelection.Unselected
+                        } else settings.value.providerSelection)
                 }
                 override suspend fun <F> editDefaults(select: (KodexNewSessionSettings) -> F,
                     replace: (KodexNewSessionSettings) -> KodexNewSessionSettings) = error("Unexpected defaults edit")
                 override fun updateWorkingDirectory(path: String) = error("Use the atomic workspace action")
-                override suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T? {
-                    val input = composer.state.value
-                    if (input.revision != expectedRevision || input.text.isEmpty()) return null
-                    nativePrompts += input.text
-                    finishBuiltInSubmit.await()
-                    composer.clear(expectedRevision)
-                    return open(builtInResult.agentId)
+                override fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig) {
+                    check(settings.value.cwd == expectedCwd)
+                    settings.value = settings.value.copy(
+                        providerSelection = DraftProviderSelection.Selected(
+                            when (configuration) {
+                                is AgentProviderConfig.Acp -> configuration
+                                is AgentProviderConfig.Responses -> configuration.toSelection()
+                            },
+                        ),
+                    )
                 }
-                override suspend fun <T> submitAcp(
+                override suspend fun <T> submit(
                     expectedRevision: Long,
-                    clientConfigId: String,
-                    configOverrides: Map<String, String>,
+                    canUseAcp: (AgentCwd, AgentProviderConfig.Acp) -> Boolean,
                     open: suspend (AgentId) -> T,
                 ): T? {
-                    val input = composer.state.value
-                    if (input.revision != expectedRevision || input.text.isEmpty()) return null
-                    acpSubmissions += Triple(clientConfigId, configOverrides, input.text)
-                    composer.clear(expectedRevision)
-                    return open(acpResult.agentId)
+                    if (!submission.tryLock()) return null
+                    try {
+                        val input = composer.state.value
+                        if (input.revision != expectedRevision || input.text.isEmpty()) return null
+                        val snapshot = settings.value
+                        val cwd = snapshot.cwd ?: return null
+                        val selected = snapshot.providerConfig ?: return null
+                        val result = if (selected is AgentProviderConfig.Acp) {
+                            if (!canUseAcp(cwd, selected)) return null
+                            acpSubmissions += Triple(selected.clientConfigId, selected.configOverrides, input.text)
+                            acpResult.agentId
+                        } else {
+                            nativePrompts += input.text
+                            finishBuiltInSubmit.await()
+                            builtInResult.agentId
+                        }
+                        composer.clear(expectedRevision)
+                        return open(result)
+                    } finally {
+                        submission.unlock()
+                    }
                 }
                 override fun close() = Unit
             }
@@ -131,26 +163,25 @@ val offscreenNewSessionTest by testSuite {
                 { _, _ -> draft },
                 MutableStateFlow(ports.providerCatalog.value.flatMap { it.models }),
                 registry,
-                { _, _ -> runtime },
                 owner,
                 acpPort,
             ).create(NewSessionViewModelArguments())
             model.composer.update("", 0)
             val settings = RootSettingsFixture(owner)
-            val settingsRequests = mutableListOf<SettingsPage>()
             val app = object : NavigationApplication(emptyList()) {
                 override val newSession = model
                 override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
                 override suspend fun openWorkingDirectoryPopup(target: ExecutionSettingsEditor): ApplicationPopupState.WorkingDirectory {
                     assertSame(model, target)
                     val current = location.value
-                    val picker = createTargetDirectoryViewModel(current.selectedTarget, current.directory, model.workspaceTargets,
-                        { path, env -> newSessionWebPicker(owner, path, env) }, model::selectWorkspace)
+                    val picker = createWorkspaceDirectoryViewModel(
+                        current.environmentId, current.path, model.environments, true,
+                        { path, env -> newSessionWebPicker(owner, path, env) }, model::updateEnvironmentAndDirectory,
+                    )
                     return ApplicationPopupState.WorkingDirectory(picker).also { popup.value = it }
                 }
                 override suspend fun openSettingsPopup(target: PersistedSessionViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings {
                     assertNull(target)
-                    settingsRequests += initialPage
                     return ApplicationPopupState.Settings(null, settings.root).also { popup.value = it }
                 }
                 override fun dismissPopup(expected: ApplicationPopupState.Open) = popup.compareAndSet(expected, ApplicationPopupState.Closed)
@@ -172,15 +203,16 @@ val offscreenNewSessionTest by testSuite {
                 }
             }
             val localTrigger = "Working directory: Desktop: /project"
-            val remoteTrigger = "Working directory: Laptop (Remote client): /laptop-id/home/review"
+            val remoteTrigger = "Working directory: Laptop: /laptop-id/home/review"
             fun hasBuiltInOptions() = scene.nodes().any { node ->
-                node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it.startsWith("Runtime model: ") }
+                node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { it.startsWith("Provider / Model: ") }
             }
             suspend fun openLocalChoices() {
                 scene.clickDescription(localTrigger)
                 scene.settle { scene.hasDescription("Target environment: Desktop") && scene.hasText("Select directory") }
                 scene.clickDescription("Target environment: Desktop")
-                scene.settle { scene.hasText("Laptop (Remote client)") && scene.hasText("Desktop (Spare) (offline)") }
+                scene.settle { scene.hasText("Laptop") && scene.hasText("Offline host (offline)") }
+                assertFalse(scene.hasText("Laptop (Remote client)"))
             }
             try {
                 scene.settle {
@@ -228,52 +260,51 @@ val offscreenNewSessionTest by testSuite {
                 assertFalse(scene.hasText("New ACP"))
                 assertFalse(scene.hasText("Laptop (Remote client)"))
 
-                val onlineWorkspace = location.value
-                location.value = NewSessionWorkspace(WorkspaceTarget.BuiltIn("offline"), "/offline")
+                val onlineSnapshot = draft.settings.value
+                draft.settings.value = onlineSnapshot.copy(providerSelection = DraftProviderSelection.Unselected)
+                scene.settle { scene.hasText(SelectProviderToSend) && scene.hasDescription("Provider / Model: Select provider") }
                 afterToggle.submit()
-                scene.settle { editor.current == null && scene.hasText("Select an online workspace to send.") }
                 assertEquals(listOf(emptyRevision, builtInRev, builtInRev), submittedRevisions)
                 assertEquals(beforeToggle, model.composer.state.value)
-                location.value = onlineWorkspace
+                draft.settings.value = onlineSnapshot
                 scene.settle { scene.hasDescription(localTrigger) && scene.hasText("Draft: $input") }
 
                 openLocalChoices()
-                scene.click("Desktop (Spare) (offline)")
+                scene.click("Offline host (offline)")
                 assertTrue(scene.hasDescription("Target environment: Desktop"))
-                scene.click("Desktop (Local client)")
-                scene.settle { scene.hasDescription("Target environment: Desktop (Local client)") &&
-                    scene.hasText("Desktop (Local client):/project") }
+                scene.click("Laptop")
+                scene.settle { scene.hasDescription("Target environment: Laptop") && scene.hasText("Laptop:/laptop-id/home") }
                 assertTrue(commits.isEmpty())
                 scene.click("Cancel")
                 scene.settle { !scene.hasText("Select directory") && scene.hasDescription(localTrigger) }
 
                 openLocalChoices()
-                scene.click("Manage ACP clients in Settings…")
-                scene.settle { settingsRequests == listOf(SettingsPage.Providers) && !scene.hasText("Select directory") }
-                app.dismissPopup(assertIs<ApplicationPopupState.Settings>(app.popup.value))
-                scene.settle { scene.hasText("Draft: $input") && scene.semanticsOwnerCount() == 1 }
-                openLocalChoices()
-                scene.click("Laptop (Remote client)")
-                scene.settle { scene.hasText("review/") && scene.hasText("Laptop (Remote client):/laptop-id/home") }
+                scene.click("Laptop")
+                scene.settle { scene.hasText("review/") && scene.hasText("Laptop:/laptop-id/home") }
                 assertTrue(commits.isEmpty())
                 scene.key(Key.R)
                 scene.settle { scene.hasText("Filter: r") }
                 scene.key(Key.Enter)
-                scene.settle { scene.hasText("Laptop (Remote client):/laptop-id/home/review") && scene.hasText("Filter: type letters") }
+                scene.settle { scene.hasText("Laptop:/laptop-id/home/review") && scene.hasText("Filter: type letters") }
                 assertTrue(commits.isEmpty())
                 scene.click("Select")
-                scene.settle { scene.hasDescription(remoteTrigger) && scene.hasText("Loading client options…") }
-                assertEquals(listOf(NewSessionWorkspace(remote, "/laptop-id/home/review")), commits)
+                scene.settle { scene.hasDescription(remoteTrigger) && hasBuiltInOptions() }
+                assertEquals(listOf(AgentCwd(remote, "/laptop-id/home/review")), commits)
                 assertTrue(scene.hasText("Draft: $input"))
-                assertFalse(hasBuiltInOptions())
+                val runtimeLabel = scene.nodes().flatMap {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+                }.first { it.startsWith("Provider / Model: ") }
+                scene.clickDescription(runtimeLabel)
+                scene.settle { scene.hasText("Remote client") }
+                assertFalse(scene.hasText("Local client"))
+                scene.click("Remote client")
+                scene.settle { scene.hasDescription("Provider / Model: Remote client (Loading options…)") }
                 assertEquals("Online", scene.descriptionNode(remoteTrigger).config.getOrNull(SemanticsProperties.StateDescription))
                 probe.complete(newSessionAcpOptions)
-                scene.settle { scene.hasDescription("Model: Fast") && scene.hasDescription("Style: Brief") }
-                scene.clickDescription("Style: Brief")
-                scene.settle { scene.hasDescription("Style: Full") }
-                scene.clickDescription("Style: Full")
+                scene.settle { scene.hasDescription("Provider / Model: Remote client / Fast Brief") }
+                model.runtimeConfiguration.select(RuntimeMenuSelection.AcpConfiguration("remote", mapOf("model" to "fast", "style" to "full")))
                 scene.settle("ACP style override") {
-                    model.acpConfiguration.value?.configOverrides == mapOf("style" to "full")
+                    scene.hasDescription("Provider / Model: Remote client / Fast Full")
                 }
                 val acpDraft = assertNotNull(editor.current)
                 assertEquals(SubmitKey.CtrlEnter, acpDraft.submitKey)
@@ -281,7 +312,7 @@ val offscreenNewSessionTest by testSuite {
                 scene.settle("ACP editor callback") { submittedRevisions.size == 4 }
                 scene.settle("ACP submission") { acpSubmissions.isNotEmpty() }
                 scene.settle("ACP tab opens") { scene.hasText("Created via ACP") && !scene.hasText("Start a new session") }
-                assertEquals(listOf(Triple("remote", mapOf("style" to "full"), input)), acpSubmissions)
+                assertEquals(listOf(Triple("remote", mapOf("model" to "fast", "style" to "full"), input)), acpSubmissions)
                 assertEquals(listOf(emptyRevision, builtInRev, builtInRev, acpRev), submittedRevisions)
             } finally {
                 scene.close()

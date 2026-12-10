@@ -14,6 +14,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
+import io.github.stream29.kodex.app.application.contract.SubagentGroupKind
+import io.github.stream29.kodex.app.application.contract.SubagentsCatalogEvent
+import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
+import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
@@ -24,9 +29,7 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
@@ -38,14 +41,176 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlin.test.*
 import kotlin.time.Instant
 
 class UnifiedApplicationViewModelTest {
+    @Test
+    fun subagentsGroupAndNavigateWithoutOpeningUnselectedRows() = runTest {
+        val root = AgentId(1)
+        val child = AgentId(3)
+        val settings = subagentSettings()
+        val rootTab = FakePersistedSession(root, settings)
+        val childTab = FakeAgentTab(child, settings)
+        val registry = FakeSessionRegistry(mapOf(root to rootTab), mapOf(root to rootTab, child to childTab))
+        val port = TestSubagentsPort { id ->
+            when (id) {
+                root -> SubagentsSnapshot(
+                    listOf(
+                        subagent(8, name = "Work", completed = true),
+                        subagent(6, name = "Work", status = TaskSessionStatus.Running),
+                        subagent(4, status = TaskSessionStatus.AwaitingEvent),
+                        subagent(2, name = " ", status = TaskSessionStatus.AwaitingReply),
+                        subagent(7, status = TaskSessionStatus.Idle),
+                        subagent(3, name = "Work", status = TaskSessionStatus.Running, completed = true),
+                        subagent(10, parent = 3),
+                    ), null,
+                )
+                else -> SubagentsSnapshot(listOf(subagent(10, parent = 3)), subagent(1, parent = null, name = "Main"))
+            }
+        }
+        val vm = sidebarApplication(registry, port, backgroundScope)
+        try {
+            val sidebar = assertNotNull(vm.subagentsSidebar)
+            sidebar.setVisible(true)
+            runCurrent()
+            assertEquals(SubagentsSidebarState.Draft, sidebar.state.value)
+            assertTrue(port.reads.isEmpty())
+            vm.openSession(root)
+            runCurrent()
+            val ready = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
+            assertEquals(SubagentGroupKind.entries, ready.groups.map { it.kind })
+            assertNull(ready.parent)
+            assertEquals("Agent #2", ready.groups[0].rows.single().title)
+            assertEquals(listOf("Work #3", "Work #6"), ready.groups[1].rows.map { it.title })
+            assertTrue(ready.groups[1].rows.first().completedBadge)
+            assertFalse(ready.groups.last().rows.single().completedBadge)
+            assertEquals("Work", ready.groups.last().rows.single().title)
+            assertEquals(listOf(rootTab), vm.navigation.value.builtInTabs)
+            assertFalse(sidebar.activate(ready, AgentId(10)))
+            assertTrue(sidebar.activate(ready, child))
+            runCurrent()
+            assertSame(childTab, vm.navigation.value.selectedTab)
+            assertEquals(root, vm.navigation.value.parentAgentIds[child])
+            val next = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
+            assertEquals("Main", next.parent?.title)
+            assertEquals(AgentId(10), next.groups.single().rows.single().agentId)
+            assertTrue(sidebar.activate(next, root))
+            assertSame(rootTab, vm.navigation.value.selectedTab)
+            assertEquals(2, vm.navigation.value.builtInTabs.size)
+        } finally {
+            vm.shutdown()
+        }
+    }
+
+    @Test
+    fun subagentsDiscardLateReadsOnSwitchCloseAndReconnectAndAllowRetry() = runTest {
+        val first = AgentId(1)
+        val second = AgentId(2)
+        val one = FakePersistedSession(first, subagentSettings())
+        val two = FakePersistedSession(second, subagentSettings())
+        val registry = FakeSessionRegistry(mapOf(first to one, second to two))
+        val blocked = CompletableDeferred<SubagentsSnapshot>()
+        val refreshing = CompletableDeferred<SubagentsSnapshot>()
+        var firstAttempt = true
+        var fail = true
+        var reconnecting = false
+        val port = TestSubagentsPort { id ->
+            when {
+                id == first && firstAttempt -> {
+                    firstAttempt = false
+                    withContext(NonCancellable) { blocked.await() }
+                }
+                fail -> error("Read failed")
+                reconnecting -> withContext(NonCancellable) { refreshing.await() }
+                else -> SubagentsSnapshot(emptyList(), null)
+            }
+        }
+        val vm = sidebarApplication(registry, port, backgroundScope)
+        try {
+            val sidebar = assertNotNull(vm.subagentsSidebar)
+            vm.openSession(first)
+            runCurrent()
+            assertTrue(port.reads.isEmpty())
+            sidebar.setVisible(true)
+            runCurrent()
+            assertEquals(SubagentsSidebarState.Loading, sidebar.state.value)
+            vm.openSession(second)
+            runCurrent()
+            assertEquals(SubagentsSidebarState.Failed, sidebar.state.value)
+            blocked.complete(SubagentsSnapshot(listOf(subagent(9)), null))
+            runCurrent()
+            assertEquals(SubagentsSidebarState.Failed, sidebar.state.value)
+            fail = false
+            sidebar.retry()
+            runCurrent()
+            assertEquals(SubagentsSidebarState.Ready(second, null, emptyList()), sidebar.state.value)
+            reconnecting = true
+            port.frames.emit(SubagentsCatalogEvent.Refresh)
+            runCurrent()
+            port.frames.emit(SubagentsCatalogEvent.Disconnected)
+            runCurrent()
+            assertEquals(SubagentsSidebarState.Failed, sidebar.state.value)
+            reconnecting = false
+            port.frames.emit(SubagentsCatalogEvent.Refresh)
+            runCurrent()
+            assertEquals(SubagentsSidebarState.Ready(second, null, emptyList()), sidebar.state.value)
+            refreshing.complete(SubagentsSnapshot(listOf(subagent(9, parent = 2)), null))
+            runCurrent()
+            assertEquals(SubagentsSidebarState.Ready(second, null, emptyList()), sidebar.state.value)
+            sidebar.setVisible(false)
+            runCurrent()
+            assertEquals(SubagentsSidebarState.Closed, sidebar.state.value)
+            assertEquals(0, port.frames.subscriptionCount.value)
+        } finally {
+            blocked.cancel()
+            refreshing.cancel()
+            vm.shutdown()
+        }
+    }
+
+    @Test
+    fun subagentsReleaseAnUnadoptedTabWhenPanelClosesDuringActivation() = runTest {
+        val root = AgentId(1)
+        val child = AgentId(3)
+        val rootTab = FakePersistedSession(root, subagentSettings())
+        val childTab = FakeAgentTab(child, subagentSettings())
+        val opening = CompletableDeferred<AgentTabViewModel>()
+        val released = mutableListOf<AgentTabViewModel>()
+        val registry = object : PersistedSessionViewModelRegistry by FakeSessionRegistry(mapOf(root to rootTab)) {
+            override suspend fun openAgent(agentId: AgentId): AgentTabViewModel = opening.await()
+            override suspend fun releaseAgent(target: AgentTabViewModel) { released += target }
+        }
+        val vm = sidebarApplication(registry, TestSubagentsPort { SubagentsSnapshot(listOf(subagent(3)), null) }, backgroundScope)
+        try {
+            vm.openSession(root)
+            val sidebar = assertNotNull(vm.subagentsSidebar)
+            sidebar.setVisible(true)
+            runCurrent()
+            val ready = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
+            val result = async { sidebar.activate(ready, child) }
+            runCurrent()
+            sidebar.setVisible(false)
+            opening.complete(childTab)
+            assertFalse(result.await())
+            assertSame(childTab, released.single())
+            assertSame(rootTab, vm.navigation.value.selectedTab)
+        } finally {
+            opening.cancel()
+            vm.shutdown()
+        }
+    }
+
     @Test
     fun newSessionPropagatesProviderCatalogModelConfigAndUnifiedAcpSubmission() = runTest {
         val env = EnvironmentDescriptor(
@@ -71,10 +236,13 @@ class UnifiedApplicationViewModelTest {
             currentValue = "plan",
             options = listOf(AcpConfigChoice("plan", "Plan"), AcpConfigChoice("code", "Code")),
         )
+        var clients = listOf(client, client.copy(id = "offline", name = "Offline client", online = false),
+            client.copy(id = "other-host", environmentId = "env-2"))
+        val probes = mutableListOf<Pair<String, String>>()
         val acpPort = object : NewSessionAcpClientsPort {
-            override suspend fun listClientConfigs() = listOf(client)
+            override suspend fun listClientConfigs() = clients
             override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String) =
-                client.copy(cachedConfigOptions = listOf(probedOption))
+                client.copy(cachedConfigOptions = listOf(probedOption)).also { probes += clientConfigId to cwd }
         }
         val providerEntry = ProviderCatalogEntry(
             provider = ProviderSummary(
@@ -104,41 +272,47 @@ class UnifiedApplicationViewModelTest {
             createDraft = { _, _ -> draft },
             models = MutableStateFlow(emptyList()),
             sessions = registry,
-            createRuntimeConfiguration = { _, _ -> FakeRuntimeConfiguration() },
             scope = backgroundScope,
             acpClients = acpPort,
         )
         val newSession = factory.create(NewSessionViewModelArguments(initialWorkingDirectory = "/repo", initialEnvironmentId = "env-1"))
         try {
             runCurrent()
-            assertTrue(newSession.supportsAcp)
             assertEquals(listOf(providerEntry), newSession.providerCatalog.value)
 
-            newSession.updateModelConfiguration("prov-1", OpenAiModelId("gpt-5.4"), ReasoningEffort.High, ServiceTier.Fast)
-            assertEquals("prov-1", (draft.defaults.providerConfig as AgentProviderSelection.Responses).providerId)
-            assertEquals(OpenAiModelId("gpt-5.4"), (draft.defaults.providerConfig as AgentProviderSelection.Responses).model)
-            assertEquals(ReasoningEffort.High, (draft.defaults.providerConfig as AgentProviderSelection.Responses).reasoningEffort)
-            assertEquals(ServiceTier.Fast, (draft.defaults.providerConfig as AgentProviderSelection.Responses).serviceTier)
-
-            val acpTarget = WorkspaceTarget.AcpClient("acp-1", "env-1")
-            newSession.selectWorkspace(acpTarget, "/repo")
+            val runtime = newSession.runtimeConfiguration
+            runtime.updateModelConfiguration("prov-1", OpenAiModelId("gpt-5.4"), ReasoningEffort.High, ServiceTier.Fast)
+            assertEquals(AgentProviderSelection.Responses("prov-1", OpenAiModelId("gpt-5.4"), ReasoningEffort.High, ServiceTier.Fast),
+                newSession.settings.value.providerConfig)
+            assertNull((draft.defaults.providerConfig as AgentProviderSelection.Responses).providerId)
+            newSession.updateWorkingDirectory("/repo")
+            assertTrue(probes.isEmpty())
+            runtime.select(RuntimeMenuSelection.AcpConfiguration("acp-1", emptyMap()))
             runCurrent()
-            assertEquals(listOf(probedOption), newSession.acpConfiguration.value?.configOptions)
-            newSession.setAcpConfigOverride(acpTarget, "mode", "code")
+            assertEquals(listOf("acp-1" to "/repo"), probes)
+            assertEquals(listOf(probedOption), assertIs<RuntimeRunnerConfiguration.Acp>(runtime.state.value.runner).configOptions)
+            runtime.select(RuntimeMenuSelection.AcpConfiguration("acp-1", mapOf("mode" to "code")))
 
             val revision = newSession.composer.update("hello acp")
+            clients = clients.map { it.copy(online = false) }
+            newSession.refreshAcpClients()
+            runCurrent()
+            assertContains(assertNotNull(newSession.submissionBlock.value), SelectProviderToSend)
+            assertNull(newSession.submit(revision))
+            assertEquals("hello acp", newSession.composer.state.value.text)
+            clients = clients.map { if (it.id == "acp-1") it.copy(online = true) else it }
+            newSession.refreshAcpClients()
+            runCurrent()
             val created = newSession.submit(revision)
             assertSame(openedSession, created)
-            assertEquals("acp-1", draft.lastAcpClientId)
-            assertEquals(mapOf("mode" to "code"), draft.lastAcpOverrides)
-            assertEquals(emptyMap(), newSession.acpConfiguration.value?.configOverrides)
+            assertEquals(AgentProviderConfig.Acp("acp-1", mapOf("mode" to "code")), draft.lastProvider)
         } finally {
             newSession.close()
         }
     }
 
     @Test
-    fun openAgentWorkingDirectoryPopupUpgradesRootAgentToTargetDirectoryAndReconfiguresExecution() = runTest {
+    fun openAgentWorkingDirectoryPopupStagesAnIncompatibleAcpMoveAndReopensAtTheStagedWorkspace() = runTest {
         val env = EnvironmentDescriptor(
             environmentId = EnvironmentId("env-1"),
             displayName = "Local",
@@ -179,14 +353,7 @@ class UnifiedApplicationViewModelTest {
             agentId = AgentId(1),
             initialSettings = KodexAgentSettings(
                 cwd = AgentCwd("env-1", "/workspace"),
-                runner = AgentRunnerSettings.Responses(
-                    AgentProviderConfig.Responses(
-                        providerId = "prov-existing",
-                        model = OpenAiModelId("gpt-5.4"),
-                        reasoningEffort = ReasoningEffort.Medium,
-                        serviceTier = ServiceTier.Default,
-                    ),
-                ),
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp-1", mapOf("mode" to "code"))),
             ),
         )
         val childTab = FakeAgentTab(
@@ -206,7 +373,6 @@ class UnifiedApplicationViewModelTest {
                 createDraft = { _, _ -> draft },
                 models = MutableStateFlow(emptyList()),
                 sessions = registry,
-                createRuntimeConfiguration = { _, _ -> FakeRuntimeConfiguration() },
                 scope = backgroundScope,
                 acpClients = acpPort,
             ),
@@ -225,45 +391,92 @@ class UnifiedApplicationViewModelTest {
 
             val popup = assertNotNull(vm.openAgentWorkingDirectoryPopup(target))
             runCurrent()
-            assertTrue(listCalls > beforeCalls, "Opening root agent workspace picker refreshes ACP workspace targets.")
-            val picker = assertIs<TargetDirectoryViewModel>(popup.viewModel)
-            assertEquals(WorkspaceTarget.BuiltIn("env-1"), picker.draft.value.selectedTarget)
-
-            // Switch from BuiltIn -> ACP client
-            val acpTarget = WorkspaceTarget.AcpClient("acp-1", "env-1")
-            picker.chooseTarget(acpTarget)
-            assertTrue(picker.select(picker.draft.value, "/acp-cwd"))
+            assertEquals(beforeCalls, listCalls, "Browsing does not refresh the ACP catalog.")
+            val picker = assertIs<WorkspaceDirectoryViewModel>(popup.viewModel)
+            assertEquals("env-1", picker.draft.value.environmentId)
+            assertEquals(listOf("env-1", "env-2"), picker.environments.value.map { it.environmentId.value })
+            picker.chooseEnvironment("env-2")
+            assertEquals("env-2", picker.draft.value.environmentId)
+            assertTrue(picker.select(picker.picker, "/incompatible"))
+            assertEquals(AgentCwd("env-2", "/incompatible"), agent.pendingWorkspace.value)
+            assertEquals(AgentCwd("env-1", "/workspace"), agent.settings.value.cwd)
+            val reopened = assertNotNull(vm.openAgentWorkingDirectoryPopup(target))
+            val returnPicker = assertIs<WorkspaceDirectoryViewModel>(reopened.viewModel)
+            assertEquals("env-2", returnPicker.draft.value.environmentId)
+            returnPicker.chooseEnvironment("env-1")
+            assertTrue(returnPicker.select(returnPicker.picker, "/acp-cwd"))
+            assertNull(agent.pendingWorkspace.value)
             assertEquals("env-1", agent.reconfiguredEnvironmentId)
             assertEquals("/acp-cwd", agent.reconfiguredCwd)
-            assertEquals(AgentProviderConfig.Acp("acp-1"), agent.reconfiguredRunner)
-
-            // Now runner is ACP; reopen picker and switch back to BuiltIn
-            val popup2 = assertNotNull(vm.openAgentWorkingDirectoryPopup(target))
-            val picker2 = assertIs<TargetDirectoryViewModel>(popup2.viewModel)
-            assertEquals(acpTarget, picker2.draft.value.selectedTarget)
-            picker2.chooseTarget(WorkspaceTarget.BuiltIn("env-1"))
-            assertTrue(picker2.select(picker2.draft.value, "/builtin-cwd"))
-            assertEquals("/builtin-cwd", agent.reconfiguredCwd)
-            val responses = assertIs<AgentProviderConfig.Responses>(agent.reconfiguredRunner)
-            assertEquals("prov-default", responses.providerId)
-            assertEquals(OpenAiModelId("gpt-5.4"), responses.model)
-            assertEquals(ReasoningEffort.High, responses.reasoningEffort)
-            assertEquals(ServiceTier.Fast, responses.serviceTier)
+            assertEquals(AgentProviderConfig.Acp("acp-1", mapOf("mode" to "code")), agent.reconfiguredRunner)
 
             // The child can select its own host without changing the root's configuration.
             val openedChild = vm.openAgent(AgentId(2))
             val childAgent = assertNotNull(openedChild.agent.value)
             val childPopup = assertNotNull(vm.openAgentWorkingDirectoryPopup(AgentPageActionTarget(openedChild, childAgent) { true }))
-            val childPicker = assertIs<TargetDirectoryViewModel>(childPopup.viewModel)
-            childPicker.chooseTarget(WorkspaceTarget.BuiltIn("env-2"))
-            assertTrue(childPicker.select(childPicker.draft.value, "/remote-child"))
+            val childPicker = assertIs<WorkspaceDirectoryViewModel>(childPopup.viewModel)
+            childPicker.chooseEnvironment("env-2")
+            assertTrue(childPicker.select(childPicker.picker, "/remote-child"))
             assertEquals(AgentCwd("env-2", "/remote-child"), childAgent.settings.value.cwd)
-            assertEquals(AgentCwd("env-1", "/builtin-cwd"), agent.settings.value.cwd)
+            assertEquals("test-provider", assertIs<AgentProviderConfig.Responses>(childAgent.settings.value.runner.providerConfig).providerId)
+            assertEquals(AgentCwd("env-1", "/acp-cwd"), agent.settings.value.cwd)
         } finally {
             vm.shutdown()
         }
     }
 }
+
+private fun subagentSettings() = KodexAgentSettings(
+    cwd = AgentCwd("env-1", "/repo"),
+    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model"))),
+)
+
+private fun subagent(
+    id: Int, parent: Int? = 1, name: String? = null, status: TaskSessionStatus = TaskSessionStatus.Idle,
+    completed: Boolean = false,
+) = SubagentSummary(
+    AgentId(id), parent?.let(::AgentId), AgentId(1), name, subagentSettings().cwd,
+    subagentSettings().runner.providerConfig, status, status == TaskSessionStatus.Running, completed, null, true,
+)
+
+private class TestSubagentsPort(private val load: suspend (AgentId) -> SubagentsSnapshot) : SubagentsCatalogPort {
+    val frames = MutableSharedFlow<SubagentsCatalogEvent>()
+    val reads = mutableListOf<AgentId>()
+    override fun changes() = frames.onSubscription { emit(SubagentsCatalogEvent.Refresh) }
+    override suspend fun read(agentId: AgentId): SubagentsSnapshot {
+        reads += agentId
+        return load(agentId)
+    }
+}
+
+private fun sidebarApplication(
+    registry: PersistedSessionViewModelRegistry,
+    port: SubagentsCatalogPort,
+    scope: kotlinx.coroutines.CoroutineScope,
+) = createApplicationViewModel(
+    sessions = registry,
+    newSessionFactory = DefaultNewSessionViewModelFactory(
+        createDraft = { _, _ ->
+            FakeDraftPort(MutableStateFlow(listOf(EnvironmentDescriptor(
+                environmentId = EnvironmentId("env-1"),
+                displayName = "Local",
+                osPlatform = OsPlatform.Macos,
+                hostname = "local",
+                capabilities = EnvironmentCapabilities(),
+                status = EnvironmentStatus.Online,
+            ))))
+        },
+        models = MutableStateFlow(emptyList()),
+        sessions = registry,
+        scope = scope,
+    ),
+    settingsFactory = SettingsViewModelFactory { error("Unused") },
+    loginFactory = OpenAiLoginViewModelFactory { error("Unused") },
+    createDirectoryPicker = { path, envId -> FakeDirectoryPicker(path, envId) },
+    newSessionArguments = NewSessionViewModelArguments(initialWorkingDirectory = "/repo", initialEnvironmentId = "env-1"),
+    ownerScope = scope,
+    subagents = port,
+)
 
 private class FakeDirectoryPicker(
     initialPath: String,
@@ -337,15 +550,15 @@ private class FakeDraftPort(
     var defaults = initialDefaults
     override val composer = FakeComposer()
     override val environmentId = MutableStateFlow(environments.value.firstOrNull()?.environmentId?.value.orEmpty())
-    override val workspace = MutableStateFlow(NewSessionWorkspace(WorkspaceTarget.BuiltIn(environmentId.value), "/workspace"))
+    private var cwd = AgentCwd(environmentId.value, "/workspace")
+    private var provider: AgentProviderSelection? = null
     private val mutableSettings = MutableStateFlow(project())
     override val settings = mutableSettings.asStateFlow()
-    var lastAcpClientId: String? = null
-    var lastAcpOverrides: Map<String, String>? = null
+    var lastProvider: AgentProviderSelection? = null
 
     private fun project() = io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
-        cwd = AgentCwd(environmentId.value, workspace.value.directory),
-        providerConfig = defaults.providerConfig,
+        cwd = cwd,
+        providerSelection = provider?.let { DraftProviderSelection.Selected(it) } ?: DraftProviderSelection.Unselected,
         requestUserInputMode = defaults.requestUserInputMode,
     )
 
@@ -358,29 +571,28 @@ private class FakeDraftPort(
     }
 
     override fun updateWorkingDirectory(path: String) {
-        workspace.value = workspace.value.copy(directory = path)
+        cwd = cwd.copy(path = path)
         mutableSettings.value = project()
     }
 
-    override suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?) {
-        workspace.value = NewSessionWorkspace(target, directory ?: workspace.value.directory)
-        environmentId.value = target.environmentId
+
+    override fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig) {
+        check(expectedCwd == cwd)
+        provider = when (configuration) {
+            is AgentProviderConfig.Acp -> configuration
+            is AgentProviderConfig.Responses -> configuration.toSelection()
+        }
         mutableSettings.value = project()
     }
 
-    override suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T? {
-        composer.clear(expectedRevision)
-        return open(AgentId(1))
-    }
-
-    override suspend fun <T> submitAcp(
+    override suspend fun <T> submit(
         expectedRevision: Long,
-        clientConfigId: String,
-        configOverrides: Map<String, String>,
+        canUseAcp: (AgentCwd, AgentProviderConfig.Acp) -> Boolean,
         open: suspend (AgentId) -> T,
     ): T? {
-        lastAcpClientId = clientConfigId
-        lastAcpOverrides = configOverrides
+        val selected = provider ?: return null
+        if (selected is AgentProviderConfig.Acp && !canUseAcp(cwd, selected)) return null
+        lastProvider = selected
         composer.clear(expectedRevision)
         return open(AgentId(42))
     }
@@ -391,6 +603,7 @@ private class FakeDraftPort(
 private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
     private val mutableSettings = MutableStateFlow(initialSettings)
     override val settings = mutableSettings.asStateFlow()
+    override val pendingWorkspace = MutableStateFlow<AgentCwd?>(null)
     override val models = MutableStateFlow<List<ModelInfo>>(emptyList())
     override val composer = FakeComposer()
     override val history: AgentHistoryViewModel get() = error("Unused")
@@ -427,6 +640,23 @@ private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
         environmentId.value = targetCwd.environmentId
         workspace.value = targetCwd
         return updated
+    }
+
+    override suspend fun updateWorkspace(
+        expectedEnvironmentId: String,
+        expectedWorkingDirectory: String,
+        targetEnvironmentId: String,
+        targetWorkingDirectory: String,
+    ): AgentCwd {
+        val current = settings.value
+        check((pendingWorkspace.value ?: current.cwd) == AgentCwd(expectedEnvironmentId, expectedWorkingDirectory))
+        val target = AgentCwd(targetEnvironmentId, targetWorkingDirectory)
+        if (current.runner is AgentRunnerSettings.Acp && targetEnvironmentId != current.cwd.environmentId) {
+            pendingWorkspace.value = target
+            return target
+        }
+        pendingWorkspace.value = null
+        return reconfigureExecution(target, current.runner.providerConfig).cwd
     }
 
     override suspend fun updateModel(model: OpenAiModelId) = Unit

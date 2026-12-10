@@ -55,7 +55,7 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     createClient = { applicationClient() }, createLoginClient = { ApplicationLoginClient },
                 ) {
                     assertFalse(Fs.exists(Path(home, "missing-agents")))
-                    assertEquals(Fs.resolve(home).toString(), it.viewModel.newSession.settings.value.cwd.path)
+                    assertEquals(Fs.resolve(home).toString(), it.viewModel.newSession.settings.value.cwd?.path)
                     "rendered"
                 }
                 assertEquals("rendered", value)
@@ -84,7 +84,8 @@ val kodexApplicationContextSettingsTest by testSuite(compartment = { TestCompart
                     assertFalse(Fs.exists(Path(home, "settings.frontend.cli.yml")))
                     assertEquals(
                         "configured-model",
-                        assertIs<AgentProviderSelection.Responses>(it.viewModel.newSession.settings.value.providerConfig).model.value,
+                        assertIs<AgentProviderSelection.Responses>(
+                            it.viewModel.newSession.settings.value.providerConfig).model.value,
                     )
                     assertEquals(NewLineKey.Enter, it.newLineKey.value)
                     assertEquals(null, it.sidebarSettings.state.value.activeLeft)

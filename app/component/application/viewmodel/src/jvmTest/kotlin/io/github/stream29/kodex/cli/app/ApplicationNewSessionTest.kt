@@ -36,7 +36,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertNull(vm.navigation.value.selectedSession)
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             assertNotNull(vm.tasksCatalog)
-            assertNull(singleton.acpConfiguration.value)
+            assertIs<AgentProviderSelection.Responses>(singleton.settings.value.providerConfig)
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             repeat(3) { vm.openNewSession() }
             assertNull(vm.submitNewSession(singleton.composer.state.value.revision))
@@ -56,7 +56,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             Fs.createDirectories(cwdPath)
             val cwd = Fs.resolve(cwdPath).toString()
             singleton.updateWorkingDirectory(cwd)
-            singleton.settings.first { it.cwd.path == cwd }
+            singleton.settings.first { it.cwd?.path == cwd }
             composer.update(" \n unsent draft \n ", 4)
             val input = composer.state.value
             vm.selectTab(tab)
@@ -65,13 +65,13 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertSame(composer, singleton.composer)
             assertSame(configuration, singleton.runtimeConfiguration)
             assertEquals(input, composer.state.value)
-            assertEquals(cwd, singleton.settings.value.cwd.path)
+            assertEquals(cwd, singleton.settings.value.cwd?.path)
             val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
             assertSame(created, vm.navigation.value.selectedSession)
             assertEquals(listOf(tab, created), vm.navigation.value.builtInTabs)
             assertEquals(cwd, created.settings.value.cwd.path)
             assertEquals("", composer.state.value.text)
-            singleton.settings.first { it.cwd.path == Fs.resolve(home).toString() }
+            singleton.settings.first { it.cwd?.path == Fs.resolve(home).toString() }
             assertEquals(ComposerLifecycle.Open, composer.state.value.lifecycle)
             assertFalse(configuration.state.value.closed)
         }
@@ -88,7 +88,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val target = Fs.resolve(targetPath).toString()
             val originalCwd = root.settings.value.cwd
             vm.openNewSession(cwd = target)
-            draft.settings.first { it.cwd.path == target }
+            draft.settings.first { it.cwd?.path == target }
             assertSame(draft, vm.newSession)
             assertEquals(input, draft.composer.state.value)
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
@@ -97,7 +97,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             val created = assertNotNull(vm.submitNewSession(input.revision)).builtInSession()
             assertEquals(target, created.settings.value.cwd.path)
             // The same draft resets to the launch directory, not the selected group's directory.
-            draft.settings.first { it.cwd.path == Fs.resolve(home).toString() }
+            draft.settings.first { it.cwd?.path == Fs.resolve(home).toString() }
         }
     }
     test("selecting a sidebar group prefills both environment and cwd, then resets to the last daemon's home") {
@@ -134,7 +134,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
 
                 vm.openNewSession("remote-linux", target)
                 assertEquals("remote-linux", draft.environmentId.value)
-                draft.settings.first { it.cwd.path == target }
+                draft.settings.first { it.cwd?.path == target }
                 assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
 
                 // Opening directory picker for the draft forwards the draft's selected remote environmentId!
@@ -148,11 +148,11 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                 assertEquals(target, created.settings.value.cwd.path)
 
                 assertEquals("remote-linux", draft.environmentId.value)
-                draft.settings.first { it.cwd.path == "/home/remote-linux" }
+                draft.settings.first { it.cwd?.path == "/home/remote-linux" }
 
                 vm.openNewSession("remote-mac")
                 assertEquals("remote-mac", draft.environmentId.value)
-                draft.settings.first { it.cwd.path == "/home/remote-mac" }
+                draft.settings.first { it.cwd?.path == "/home/remote-mac" }
             } finally {
                 vm.shutdown()
             }

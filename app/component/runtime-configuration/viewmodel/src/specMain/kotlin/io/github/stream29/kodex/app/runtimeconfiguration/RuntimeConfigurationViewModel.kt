@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -10,6 +11,7 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -45,9 +47,16 @@ public sealed interface RuntimeRunnerConfiguration {
         public val clientConfigId: String,
         public val clientName: String? = null,
         public val configOverrides: Map<String, String> = emptyMap(),
+        /** Active or probed options; an empty list falls back to the client's cached options. */
         public val configOptions: List<AcpConfigOption> = emptyList(),
         public val unavailableReason: ExecutionUnavailableReason.AcpClientUnavailable? = null,
+        public val probingOptions: Boolean = false,
+        public val probeError: String? = null,
+        public val online: Boolean = true,
     ) : RuntimeRunnerConfiguration
+
+    /** Frontend-only state while the owner waits for a valid provider for this environment. */
+    public data class Unselected(public val environmentId: String) : RuntimeRunnerConfiguration
 }
 
 /** Outcome of a configuration command. Transport failures and cancellation still propagate. */
@@ -72,19 +81,27 @@ public sealed interface RuntimeConfigurationResult {
  * Writes transform the owner's latest complete settings, preserving cwd, thread and all unrelated
  * fields. Model configuration is one atomic 4-field update (`providerId`, `model`, `effort`, `tier`),
  * routing cross-provider switches through `reconfigureAgentExecution` in the host adapter when
- * needed. Mode and ACP config options are independent field updates. These suspend operations run
+ * needed. ACP configuration selects a client and its overrides together; mode and the legacy
+ * single-option ACP command are independent field updates. These suspend operations run
  * in the caller, not a durable application/owner queue. Failure reporting remains with the existing
  * host/adapter; ports do not expose raw RPC or stores.
  */
 public interface RuntimeConfigurationDependencies {
     public val runner: StateFlow<RuntimeRunnerConfiguration>
     public val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
+    /** Pending workspace environment when present, otherwise the current workspace environment. */
+    public val effectiveEnvironmentId: StateFlow<String>
+        get() = MutableStateFlow("")
+    /** Catalog with online status accounting for both the client and its host environment. */
+    public val acpClients: StateFlow<List<AcpClientConfig>>
+        get() = MutableStateFlow(emptyList())
     /** Queue projection is independent of the applied runner/settings timeline. */
     public val executionConfigurationQueued: StateFlow<Boolean>
-        get() = kotlinx.coroutines.flow.MutableStateFlow(false)
+        get() = MutableStateFlow(false)
 
     /**
-     * Updates the explicit Responses tuple once, without capability correction or a new running-state lock.
+     * Selects the explicit Responses tuple once from any runner state, without capability correction
+     * or a new running-state lock.
      * @throws IllegalStateException The bound owner is stale, closed or unavailable.
      * @throws kotlinx.coroutines.CancellationException The caller or target wait was cancelled.
      * @throws Exception The bound owner's update failed; propagate the existing failure unchanged.
@@ -95,6 +112,12 @@ public interface RuntimeConfigurationDependencies {
         effort: ReasoningEffort,
         tier: ServiceTier,
     ): RuntimeConfigurationResult
+
+    /** Selects the ACP client and its overrides once, including any workspace staged by the owner. */
+    public suspend fun selectAcpConfiguration(
+        clientConfigId: String,
+        configOverrides: Map<String, String>,
+    ): RuntimeConfigurationResult = throw UnsupportedOperationException("ACP provider selection is not bound to this owner.")
 
     /**
      * Updates only questions mode on the bound owner's latest settings.
@@ -141,14 +164,12 @@ public data class RuntimeConfigurationProviderOption(
 /**
  * Pure projection of runner configuration and multi-provider catalog, plus local lifecycle.
  *
- * For [RuntimeRunnerConfiguration.Responses]:
  * - [providerOptions] lists LLM-capable providers in catalog order (distinct by provider ID, first wins).
  * - Each provider's [RuntimeConfigurationProviderOption.models] is distinct by slug in first-occurrence order;
- *   for the currently bound provider, the current model is always included if missing from its catalog.
- * - [modelOptions] reflects the active provider's models (or the current model alone when no providers exist).
- * For [RuntimeRunnerConfiguration.Acp]:
- * - [providerOptions] and [modelOptions] are empty; dynamic controls project directly from
- *   [RuntimeRunnerConfiguration.Acp.configOptions] and [RuntimeRunnerConfiguration.Acp.configOverrides].
+ *   for the currently bound provider, the current model is included in a nonempty catalog even if unlisted.
+ * - [modelOptions] reflects the active Responses provider's models (or the current Responses model alone
+ *   when the binding is absent from the catalog). Otherwise it is empty.
+ * - Only clients in [acpClients] matching [effectiveEnvironmentId] are eligible for the provider menu.
  *
  * [closed] freezes the last projection and emits no menu controls.
  */
@@ -158,6 +179,8 @@ public data class RuntimeConfigurationState(
     public val modelOptions: List<RuntimeConfigurationModelOption> = emptyList(),
     public val closed: Boolean = false,
     public val executionConfigurationQueued: Boolean = false,
+    public val effectiveEnvironmentId: String = "",
+    public val acpClients: List<AcpClientConfig> = emptyList(),
 ) {
     /** Active Responses tuple when [runner] is [RuntimeRunnerConfiguration.Responses], otherwise null. */
     public val responsesConfiguration: RuntimeConfiguration?

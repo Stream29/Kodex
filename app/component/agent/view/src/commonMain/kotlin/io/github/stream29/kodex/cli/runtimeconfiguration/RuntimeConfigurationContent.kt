@@ -81,6 +81,7 @@ public actual fun runtimeConfigurationMenu(
                 triggerLabel = control.triggerLabel,
                 roots = options.map { it.toEntry(onSelect) },
                 enabled = control.enabled,
+                warning = (control as? RuntimeMenuControl.Cascade)?.warning == true,
             )
         },
     )
@@ -92,13 +93,15 @@ private fun RuntimeMenuOption.toEntry(onSelect: (RuntimeMenuSelection) -> Unit):
         label = label,
         selected = selected,
         initialChildKey = initialChildKey,
+        enabled = enabled,
         children = { children().map { it.toEntry(onSelect) } },
     )
     is RuntimeMenuOption.Leaf -> RuntimeMenuEntry.Command(
         key = key,
         label = label,
         selected = selected,
-        onSelect = { onSelect(selection) },
+        enabled = enabled,
+        onSelect = { if (enabled) onSelect(selection) },
     )
 }
 

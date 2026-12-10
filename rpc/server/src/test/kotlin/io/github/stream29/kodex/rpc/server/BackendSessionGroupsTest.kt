@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -11,6 +12,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -28,6 +30,7 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.produceIn
@@ -44,6 +47,36 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("subagent query preserves running and completed independently without opening the child") {
+        lateinit var persistence: InMemoryBackendPersistence
+        withServices(onPersistenceCreated = { persistence = it }) { services, _ ->
+            val repository = services.sessionRepository
+            val cwd = AgentCwd(FixtureDaemonId, ".")
+            val provider = AgentProviderConfig.Acp("test")
+            val root = repository.create(cwd, provider)
+            val child = persistence.createChild(root, cwd, provider).agentId
+            withInMemoryRpc(services::register) { raw ->
+                val global = RestoringRpcClient(raw).withService<GlobalRpc>()
+                assertEquals(root, global.listSubagents(child).parent?.agentId)
+                assertTrue(global.listSubagents(child).children.isEmpty())
+                assertFailsWith<AgentNotFound> { global.listSubagents(AgentId(Int.MAX_VALUE)) }
+                repository.turnStore.startTurn(child, "subagent-read")
+                assertEquals(root, persistence.markChildCompleted(child))
+                with(global.listSubagents(root).children.single()) {
+                    assertTrue(running && completed)
+                    assertEquals(TaskSessionStatus.Running, status)
+                }
+                repository.turnStore.finishTurn(child, "subagent-read", force = true)
+                with(global.listSubagents(root).children.single()) {
+                    assertTrue(completed)
+                    assertFalse(running)
+                    assertEquals(TaskSessionStatus.Idle, status)
+                }
+                assertTrue(repository.openSessions.value.isEmpty())
+            }
+        }
+    }
+
     test("two independent RPC clients share committed group changes and retain Session addressing") {
         withServices { services, _ ->
             val home = services.settings.contextSettings.value.kodexHome

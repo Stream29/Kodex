@@ -23,7 +23,6 @@ import io.github.stream29.kodex.cli.components.verticalScroll
 import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import kotlin.io.encoding.Base64
 
 @Composable
@@ -49,23 +48,9 @@ public actual fun NewSessionScreen(
         }
         return
     }
-    val workspace = viewModel.workspace?.collectAsState()?.value
-    val selectedId = workspace?.environmentId ?: viewModel.environmentId.collectAsState().value
-    val target = workspace?.selectedTarget ?: WorkspaceTarget.BuiltIn(selectedId)
-    val targets by viewModel.workspaceTargets.collectAsState()
-    val selectedOnline = targets.firstOrNull { it.target == target }?.online ?: (target is WorkspaceTarget.BuiltIn &&
-        environments.any { it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId })
-    if (!selectedOnline) {
-        val scroll = remember { ScrollState() }
-        Box(modifier = Modifier.width(columns).height(rows).clipToBounds(), contentAlignment = Alignment.Center) {
-            Column(Modifier.width(groupWidth).verticalScroll(scroll)) {
-                Text("Select an online workspace to continue.", textStyle = TuiTheme.typography.supporting)
-                statusBar(groupWidth)
-            }
-        }
-        return
-    }
-    val statusRows = statusBarRows(groupWidth).coerceAtLeast(0)
+    val block by viewModel.submissionBlock.collectAsState()
+    val blockLines = block?.wrapToTerminalWidth(groupWidth).orEmpty()
+    val statusRows = statusBarRows(groupWidth).coerceAtLeast(0) + blockLines.size
     val title = "Start a new session"
     val description = "Describe a task to work on together."
     // Leave an extra row for word wrapping at narrow widths.
@@ -76,7 +61,7 @@ public actual fun NewSessionScreen(
     val bordered = groupWidth >= 5 && rows >= statusRows + 3
     val borderRows = if (bordered) 2 else 0
     val showTitle = rows >= statusRows + 1 + borderRows + titleRows
-    val showDescription = showTitle && rows >= statusRows + 1 + borderRows + titleRows + descriptionRows
+    val showDescription = block == null && showTitle && rows >= statusRows + 1 + borderRows + titleRows + descriptionRows
     val editorRows = (rows - statusRows - (if (showTitle) titleRows else 0) -
         (if (showDescription) descriptionRows else 0) - borderRows).coerceAtLeast(1)
     val scroll = remember { ScrollState() }
@@ -86,12 +71,12 @@ public actual fun NewSessionScreen(
             if (showTitle) Text(title, textStyle = TuiTheme.typography.title)
             if (showDescription) Text(description, textStyle = TuiTheme.typography.supporting)
             val submit: (Long) -> Unit = { revision ->
-                if ((viewModel.workspace?.value?.selectedTarget ?: WorkspaceTarget.BuiltIn(viewModel.environmentId.value)) == target &&
-                    selectedOnline) onSubmit(revision)
+                if (viewModel.submissionBlock.value == null) onSubmit(revision)
             }
             NewSessionDraft(viewModel.composer, newLineKey, submit, maximumEditorLines = editorRows) { content ->
                 Box(Modifier.width(groupWidth).newSessionComposerBorder(bordered, borderColor)) { content() }
             }
+            blockLines.forEach { Text(it, textStyle = TuiTheme.typography.supporting) }
             statusBar(groupWidth)
         }
     }

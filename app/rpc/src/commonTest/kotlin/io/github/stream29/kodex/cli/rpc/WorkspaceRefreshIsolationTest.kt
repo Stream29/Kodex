@@ -23,9 +23,10 @@ import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
-import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
+import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
+import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
@@ -107,14 +108,16 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
         val http = WorkspaceFaultHttpClient(AgentCwd("local", "/local"), defaults)
         withFrontendApplication(httpFrontendServices(http)) { app ->
             val draft = app.viewModel.newSession
-            val target = WorkspaceTarget.AcpClient("remote-acp", "remote")
+            val clientConfigId = "remote-acp"
             withTimeout(5.seconds) {
-                draft.acpConfiguration.first { it?.target == target && it.online }
+                draft.runtimeConfiguration.state.first { (it.runner as? RuntimeRunnerConfiguration.Acp)?.online == true }
             }
             assertEquals("remote", draft.environmentId.value)
-            assertEquals(defaults.providerConfig, draft.settings.first { it.providerConfig == defaults.providerConfig }.providerConfig)
+            assertEquals(DraftProviderSelection.Selected(AgentProviderConfig.Acp("remote-acp", mapOf("mode" to "review"))),
+                draft.settings.value.providerSelection)
             draft.updateWorkingDirectory("/remote/project")
-            draft.setAcpConfigOverride(target, "mode", "code")
+            withTimeout(5.seconds) { draft.settings.first { it.cwd?.path == "/remote/project" } }
+            draft.runtimeConfiguration.select(RuntimeMenuSelection.AcpConfiguration(clientConfigId, mapOf("mode" to "code")))
             assertNotNull(app.viewModel.submitNewSession(draft.composer.update("first ACP message")))
             assertEquals(
                 SessionSpawnRequest(AgentCwd("remote", "/remote/project"), AgentProviderConfig.Acp("remote-acp", mapOf("mode" to "code"))),
@@ -122,6 +125,124 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             )
             assertEquals(1, http.count("G45"))
             assertEquals(listOf(ContentItem.InputText("first ACP message")), http.submittedContent)
+        }
+    }
+
+    test("draft drops incompatible ACP without creating, then retains an explicit Responses choice across moves") {
+        val http = WorkspaceFaultHttpClient(AgentCwd("local", "/local"), KodexNewSessionSettings(
+            defaultEnvironmentId = "remote", providerConfig = AgentProviderConfig.Acp("remote-acp"),
+        ))
+        withFrontendApplication(httpFrontendServices(http)) { app ->
+            val draft = app.viewModel.newSession
+            val revision = draft.composer.update("keep this prompt")
+            draft.updateEnvironmentAndDirectory("local", "/local/project")
+            withTimeout(5.seconds) {
+                draft.settings.first { it.cwd == AgentCwd("local", "/local/project") && it.providerSelection == DraftProviderSelection.Unselected }
+                draft.submissionBlock.first { it == SelectProviderToSend }
+            }
+            assertNull(draft.submit(revision))
+            assertEquals(0, http.count("G45"))
+            assertEquals("keep this prompt", draft.composer.state.value.text)
+            val provider = AgentProviderConfig.Responses("test-provider", OpenAiModelId("gpt-6.2-sol"))
+            draft.updateModelConfiguration(provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier)
+            draft.updateEnvironmentAndDirectory("remote", "/remote/project")
+            withTimeout(5.seconds) {
+                draft.settings.first { it.cwd == AgentCwd("remote", "/remote/project") && it.providerConfig == provider.toSelection() }
+            }
+            assertNotNull(draft.submit(revision))
+            assertEquals(SessionSpawnRequest(AgentCwd("remote", "/remote/project"), provider.toSelection()), http.spawnRequest)
+        }
+    }
+
+    test("active ACP stages without writes, retains on rejection, and atomically applies a valid provider") {
+        val original = AgentCwd("local", "/workspace")
+        val acp = AgentProviderConfig.Acp("local-acp")
+        val http = WorkspaceFaultHttpClient(original, initialRunner = AgentRunnerSettings.fresh(acp))
+        withFrontendApplication(httpFrontendServices(http)) { app ->
+            val tab = app.viewModel.openSession(WorkspaceTestSessionId)
+            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            val initial = assertNotNull(agent.workspace.value)
+            val staged = AgentCwd("remote", "/staged")
+            assertEquals(staged, agent.updateWorkspace(initial.environmentId, initial.path, staged.environmentId, staged.path))
+            assertEquals(staged, agent.pendingWorkspace.value)
+            assertEquals(initial, agent.workspace.value)
+            assertEquals(acp, agent.settings.value.runner.providerConfig)
+            assertEquals(0, http.count("A38"))
+            withTimeout(5.seconds) {
+                agent.runtimeConfiguration.state.first { it.runner == RuntimeRunnerConfiguration.Unselected("remote") }
+                agent.composer.state.first { !it.submitEnabled }
+            }
+            val message = listOf(ContentItem.InputText("keep"))
+            assertEquals(SelectProviderToSend, assertFailsWith<IllegalStateException> { agent.submit(message) }.message)
+            assertNull(http.submittedContent)
+
+            val selection = RuntimeMenuSelection.ResponsesModel(
+                "test-provider", OpenAiModelId("new-model"), ReasoningEffort.High, ServiceTier.Fast,
+            )
+            http.a38Handler = { ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy) }
+            assertIs<RuntimeConfigurationResult.Rejected>(agent.runtimeConfiguration.select(selection))
+            assertEquals(staged, agent.pendingWorkspace.value)
+            http.a38Handler = { request ->
+                assertEquals(staged, request.targetCwd)
+                val provider = assertIs<AgentProviderConfig.Responses>(request.targetProviderConfig)
+                assertEquals(selection.model, provider.model)
+                ReconfigureAgentExecutionResult.Updated(http.latestIndexFlow.value, staged, AgentRunnerSettings.fresh(provider))
+            }
+            assertEquals(RuntimeConfigurationResult.Applied, agent.runtimeConfiguration.select(selection))
+            assertEquals(2, http.count("A38"))
+            assertEquals(staged, agent.workspace.value)
+            assertNull(agent.pendingWorkspace.value)
+            withTimeout(5.seconds) { agent.composer.state.first { it.submitEnabled } }
+        }
+    }
+
+    test("active ACP uses A42 only for a single option and drops staging on a confirmed external workspace change") {
+        val initial = AgentCwd("local", "/workspace")
+        val provider = AgentProviderConfig.Acp("local-acp", mapOf("mode" to "review"))
+        val http = WorkspaceFaultHttpClient(
+            initial, KodexNewSessionSettings(defaultEnvironmentId = "local", providerConfig = provider),
+            initialRunner = AgentRunnerSettings.fresh(provider),
+        )
+        withFrontendApplication(httpFrontendServices(http)) { app ->
+            val agent = assertIs<RpcAgentViewModel>(app.viewModel.openAgent(WorkspaceTestChildId).agent.value)
+            val runtime = agent.runtimeConfiguration
+            withTimeout(5.seconds) { runtime.state.first { (it.runner as? RuntimeRunnerConfiguration.Acp)?.online == true } }
+            assertEquals(RuntimeConfigurationResult.Applied,
+                runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", mapOf("mode" to "code"))))
+            assertEquals(1, http.count("A42"))
+            assertEquals(BusinessRequests.SetAcpConfigOption("mode", "code"), http.lastAcpOption)
+            assertEquals(0, http.count("A38"))
+            val multiple = mapOf("mode" to "code", "model" to "fast")
+            http.a38Handler = { request ->
+                assertEquals(initial, request.targetCwd)
+                assertEquals(AgentProviderConfig.Acp("local-acp", multiple), request.targetProviderConfig)
+                ReconfigureAgentExecutionResult.Updated(http.latestIndexFlow.value, initial,
+                    AgentRunnerSettings.fresh(request.targetProviderConfig))
+            }
+            assertEquals(RuntimeConfigurationResult.Applied,
+                runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", multiple)))
+            assertEquals(1, http.count("A42"))
+            assertEquals(1, http.count("A38"))
+
+            val staged = AgentCwd("remote", "/staged")
+            agent.updateWorkspace(initial.environmentId, initial.path, staged.environmentId, staged.path)
+            assertEquals(staged, agent.pendingWorkspace.value)
+            assertFailsWith<IllegalStateException> {
+                runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", multiple))
+            }
+            assertEquals(staged, agent.pendingWorkspace.value)
+            assertEquals(1, http.count("A38"))
+            val external = initial.copy(path = "/external")
+            http.commitWorkspace(external, AgentRunnerSettings.fresh(provider))
+            withTimeout(5.seconds) {
+                agent.workspace.first { it == external }
+                agent.pendingWorkspace.first { it == null }
+                agent.composer.state.first { it.submitEnabled }
+            }
+            agent.updateWorkspace(external.environmentId, external.path, staged.environmentId, staged.path)
+            assertEquals(staged, agent.pendingWorkspace.value)
+            agent.close()
+            assertNull(agent.pendingWorkspace.value)
         }
     }
 
@@ -216,29 +337,29 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
             val target = AgentPageActionTarget(tab, agent) { root.navigation.value.selectedTab === tab }
             val popup = assertNotNull(root.openAgentWorkingDirectoryPopup(target))
-            val picker = assertIs<TargetDirectoryViewModel>(popup.viewModel)
+            val picker = assertIs<WorkspaceDirectoryViewModel>(popup.viewModel)
 
             val busyMessage = "Cannot reconfigure execution while a turn is running."
             http.a38Handler = { ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, busyMessage) }
-            assertEquals(false, picker.select(picker.draft.value, "/busy"))
+            assertEquals(false, picker.select(picker.picker, "/busy"))
             assertEquals(busyMessage, picker.draft.value.error)
             assertEquals(original, agent.workspace.value)
             assertSame(popup, root.popup.value)
 
             val unexpected = IllegalStateException("Workspace transport failure")
             http.a38Handler = { throw unexpected }
-            assertEquals(false, picker.select(picker.draft.value, "/failure"))
+            assertEquals(false, picker.select(picker.picker, "/failure"))
             assertEquals(unexpected.message, picker.draft.value.error)
 
             val cancellation = CancellationException("Workspace submission cancelled")
             http.a38Handler = { throw cancellation }
-            val observed = assertFailsWith<CancellationException> { picker.select(picker.draft.value, "/cancelled") }
+            val observed = assertFailsWith<CancellationException> { picker.select(picker.picker, "/cancelled") }
             assertSame(cancellation, generateSequence(observed as Throwable) { it.cause }.last())
             assertEquals(false, picker.draft.value.submitting)
             assertSame(popup, root.popup.value)
 
             http.a38Handler = null
-            assertTrue(picker.select(picker.draft.value, "/confirmed"))
+            assertTrue(picker.select(picker.picker, "/confirmed"))
             assertEquals(AgentCwd("local", "/confirmed"), agent.workspace.value)
             assertEquals(4, http.count("A38"))
         }
@@ -789,7 +910,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             // 3. Open directory popup while Synced, then become Unsynced BEFORE confirming -> confirm is rejected cleanly & ZERO A36!
             val pageTarget = AgentPageActionTarget(tab1, agent1) { root.navigation.value.selectedTab === tab1 }
             val popup = assertNotNull(root.openAgentWorkingDirectoryPopup(pageTarget))
-            val workspacePopup = assertIs<TargetDirectoryViewModel>(popup.viewModel)
+            val workspacePopup = assertIs<WorkspaceDirectoryViewModel>(popup.viewModel)
             withTimeout(5.seconds) {
                 workspacePopup.picker.state.first { it.loadState is DirectoryPickerLoadState.Ready }
             }
@@ -798,7 +919,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) {
                 agent1.workspaceSyncState.first { it is AgentWorkspaceSyncState.Unsynced }
             }
-            assertEquals(false, workspacePopup.select(workspacePopup.draft.value, "/w3-edited"))
+            assertEquals(false, workspacePopup.select(workspacePopup.picker, "/w3-edited"))
             assertTrue(workspacePopup.isActive)
             assertEquals(
                 "Workspace is unsynced. Retry workspace sync before changing the working directory.",
@@ -967,6 +1088,9 @@ private sealed interface G39Behavior {
 private class WorkspaceFaultHttpClient(
     private val initialWorkspace: AgentCwd,
     private val defaults: KodexNewSessionSettings = KodexNewSessionSettings(),
+    initialRunner: AgentRunnerSettings = AgentRunnerSettings.Responses(
+        AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("gpt-6.2-sol")),
+    ),
 ) : BusinessHttpClient {
     private val localEnv = EnvironmentDescriptor(
         EnvironmentId("local"), "local", OsPlatform.Linux, "local",
@@ -981,12 +1105,14 @@ private class WorkspaceFaultHttpClient(
         private set
     var submittedContent: List<ContentItem>? = null
         private set
+    var lastAcpOption: BusinessRequests.SetAcpConfigOption? = null
+        private set
     private val settingsCommit = IndexedAgentCommit(
         0,
         KodexAgentSettings(
             cwd = AgentCwd(initialWorkspace.environmentId, initialWorkspace.path),
             name = "Workspace Session",
-            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("gpt-6.2-sol"))),
+            runner = initialRunner,
         ),
         ts,
     )
@@ -1077,7 +1203,7 @@ private class WorkspaceFaultHttpClient(
             G.listAcpClientConfigs -> (defaults.providerConfig as? AgentProviderConfig.Acp)?.let {
                 listOf(AcpClientConfig(
                     id = it.clientConfigId,
-                    name = "Remote ACP",
+                    name = "Fixture ACP",
                     environmentId = requireNotNull(defaults.defaultEnvironmentId),
                     command = "fixture",
                     cachedConfigOptions = listOf(AcpConfigOption("mode", "Mode", currentValue = "review")),
@@ -1131,6 +1257,11 @@ private class WorkspaceFaultHttpClient(
                         compacted = false,
                     )
                 }
+            }
+            A.setAcpConfigOption -> {
+                val option = body as BusinessRequests.SetAcpConfigOption
+                lastAcpOption = option
+                emptyList<AcpConfigOption>()
             }
             A.compareAndSetWorkspace -> {
                 val req = body as BusinessRequests.CompareAndSet<AgentCwd>

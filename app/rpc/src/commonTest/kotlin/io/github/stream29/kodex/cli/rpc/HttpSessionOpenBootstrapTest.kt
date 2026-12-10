@@ -15,6 +15,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
+import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -48,6 +49,7 @@ import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
@@ -75,6 +77,27 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("Subagents uses the selected Agent and refreshes on catalog frames only while visible") {
+        val http = GatedSessionHttp()
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = "/workspace") { app ->
+            val root = app.viewModel
+            val sidebar = assertNotNull(root.subagentsSidebar)
+            sidebar.setVisible(true)
+            assertEquals(SubagentsSidebarState.Draft, sidebar.state.value)
+            assertEquals(emptyList(), http.subagentReads.value)
+            root.openSession(SessionAId)
+            withTimeout(5.seconds) {
+                sidebar.state.first { it is SubagentsSidebarState.Ready }
+                assertEquals(listOf(SessionAId), http.subagentReads.value)
+                http.catalogNonce.value++
+                http.subagentReads.first { it.size == 2 }
+                sidebar.setVisible(false)
+                http.catalogNonce.value++
+                assertEquals(SubagentsSidebarState.Closed, sidebar.state.value)
+                assertEquals(listOf(SessionAId, SessionAId), http.subagentReads.value)
+            }
+        }
+    }
     test("an open tab keeps its Agent, History and Composer while a background core generation resynchronizes") {
         val http = GatedSessionHttp()
         withFrontendApplication(httpFrontendServices(http), workingDirectory = "/workspace") { app ->
@@ -544,6 +567,8 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
     private val enteredRoutesState = MutableStateFlow<List<String>>(emptyList())
     val enteredRoutes: List<String> get() = enteredRoutesState.value
     val nonceFlow = MutableStateFlow(100L)
+    val catalogNonce = MutableStateFlow(1L)
+    val subagentReads = MutableStateFlow<List<AgentId>>(emptyList())
     var mismatchFirstSettingsRead = false
     val mismatchTriggered = CompletableDeferred<Unit>()
     private val activeStreamsState = MutableStateFlow(0)
@@ -650,6 +675,10 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
                 environmentId = "local",
             )
             G.unarchiveSession -> Unit
+            G.listSubagents -> {
+                subagentReads.update { it + (parameters as BusinessParameters.Agent).agentId }
+                SubagentsSnapshot(emptyList(), null)
+            }
             G.listEnvironmentTerminals -> listOf(terminalSummary)
             A.keepAgentAlive -> Unit
             A.submit -> Unit
@@ -681,10 +710,7 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
         if (isAgentStream) activeStreamsState.update { it + 1 }
         try {
             when (route) {
-                G.unifiedSessionCatalogNonce -> {
-                    emit(1L as R)
-                    awaitCancellation()
-                }
+                G.unifiedSessionCatalogNonce -> catalogNonce.collect { emit(it as R) }
                 A.getCacheNonceFlow -> if ((parameters as BusinessParameters.Agent).agentId == SessionAId) {
                     nonceFlow.collect { emit(it as R) }
                 } else emit(100L as R)

@@ -5,7 +5,6 @@ import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewMode
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.app.session.contract.AcpNewSessionConfiguration
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 
 /** Shared draft status order, borrowing the exact configuration child; geometry stays in the renderer. */
@@ -25,13 +24,7 @@ public expect fun NewSessionStatusContent(
     renderer: AgentStatusRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
-    acpOptions: @Composable (AcpNewSessionConfiguration, onOverride: (String, String?) -> Unit) -> Unit =
-        { configuration, _ -> NewSessionAcpOptionSummary(configuration) },
 ): Unit
-
-/** Minimal read-only presentation; renderers can install their own editable controls in the slot. */
-@Composable
-public expect fun NewSessionAcpOptionSummary(configuration: AcpNewSessionConfiguration): Unit
 
 /** The argument is logical columns, never an unconverted renderer pixel width. */
 public expect suspend fun resizeApplicationSidebar(

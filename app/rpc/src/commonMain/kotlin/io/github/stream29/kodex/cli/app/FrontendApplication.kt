@@ -120,6 +120,7 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
             schedules = RpcSchedulesCatalog(globalBusinessViewPort(global), catalog, context.rpcReconnectNotifications()),
+            subagents = RpcSubagentsSidebar(global::listSubagents, global::unifiedSessionCatalogNonce, context.rpcReconnectNotifications()),
         )
     }
 
@@ -296,6 +297,7 @@ private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendA
             recentEnvironment = recentEnvironment.orEmpty(),
             reportFrontendError = services.global::reportFrontendError,
             schedules = RpcSchedulesCatalog(services.global, reads, notifications),
+            subagents = RpcSubagentsSidebar(services.global::listSubagents, services.global::unifiedSessionCatalogNonce, notifications),
         )
     }
 
@@ -354,6 +356,7 @@ private suspend fun <R> assembleFrontendApplication(
             supervisedScope,
             sessionGroups = binding.sessionGroups,
             schedules = binding.schedules,
+            subagents = binding.subagents,
         )
         application = root
         supervisedScope.launch(start = CoroutineStart.UNDISPATCHED) {

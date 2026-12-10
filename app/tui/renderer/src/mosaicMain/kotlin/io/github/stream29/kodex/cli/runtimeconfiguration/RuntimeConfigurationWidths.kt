@@ -1,25 +1,28 @@
 package io.github.stream29.kodex.cli.runtimeconfiguration
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.cli.components.buttonWidth
 
 internal fun runtimeConfigurationButtonWidths(
     configuration: RuntimeConfiguration,
-): List<Int> = listOf(
-    buttonWidth(
-        runtimeConfigurationLabel(
+): List<Int> = runtimeConfigurationButtonWidths(
+    RuntimeConfigurationState(
+        runner = RuntimeRunnerConfiguration.Responses(
+            providerId = configuration.providerId,
             model = configuration.model,
             reasoning = configuration.reasoning,
             tier = configuration.tier,
+            requestUserInputMode = configuration.requestUserInputMode,
         ),
     ),
-    buttonWidth(runtimeRequestUserInputModeLabel(configuration.requestUserInputMode)),
 )
 
 internal fun runtimeConfigurationButtonWidths(
@@ -52,5 +55,10 @@ internal fun runtimeConfigurationButtonWidths(settings: NewSessionDraftSettings)
             requestUserInputMode = settings.requestUserInputMode,
             providerId = runner.providerId,
         ))
-        else -> emptyList()
+        is AgentProviderConfig.Acp -> runtimeConfigurationButtonWidths(RuntimeConfigurationState(
+            runner = RuntimeRunnerConfiguration.Acp(runner.clientConfigId, configOverrides = runner.configOverrides),
+        ))
+        null -> runtimeConfigurationButtonWidths(RuntimeConfigurationState(
+            runner = RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty()),
+        ))
     }

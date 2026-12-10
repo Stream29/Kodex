@@ -278,13 +278,6 @@ private class StubSessionSettingsViewModel(
     override fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode) = Unit
     override fun selectAcpClient(expectedRevision: Long, clientConfigId: String) = Unit
     override fun updateAcpConfigOption(expectedRevision: Long, optionId: String, value: String) = Unit
-    override fun switchRunnerToResponses(
-        expectedRevision: Long,
-        environmentId: String,
-        providerId: String?,
-        model: OpenAiModelId?,
-    ) = Unit
-    override fun switchRunnerToAcp(expectedRevision: Long, clientConfigId: String) = Unit
     override fun reconfigureExecution(
         expectedRevision: Long,
         targetCwd: AgentCwd,
@@ -311,6 +304,8 @@ private class StubNewSessionSettingsViewModel(
         NewSessionSettingsState(revision = 0, settings = defaults, modelOptions = listOf((defaults.providerConfig as AgentProviderSelection.Responses).model)),
     )
     override val operationFailure = MutableStateFlow(false)
+    override fun selectAcpClient(expectedRevision: Long, clientConfigId: String) = Unit
+    override fun hidePage() = Unit
     override fun updateProvider(expectedRevision: Long, providerId: String?) = Unit
     override fun updateModel(expectedRevision: Long, model: OpenAiModelId) = Unit
     override fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort) = Unit

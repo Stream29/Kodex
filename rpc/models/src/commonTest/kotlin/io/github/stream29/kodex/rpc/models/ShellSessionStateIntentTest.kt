@@ -41,7 +41,7 @@ val shellSessionStateIntentTest by testSuite {
     test("SessionSpawnRequest preserves cwd and provider overrides; DirectoryQuery retains its environment") {
         val spawn = SessionSpawnRequest(
             cwd = AgentCwd("env-macbook-pro", "/work/root/sub"),
-            providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture")),
+            providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture")).toSelection(),
         )
         val encoded = Json.encodeToString(SessionSpawnRequest.serializer(), spawn)
         assertEquals(

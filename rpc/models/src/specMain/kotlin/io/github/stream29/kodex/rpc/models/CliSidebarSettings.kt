@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.cli.settings.ToolWindowId
+import io.github.stream29.kodex.cli.settings.ToolWindowPreferenceSerializer
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.serialization.Serializable
 
@@ -12,7 +13,9 @@ import kotlinx.serialization.Serializable
  */
 @Serializable
 public data class CliSidebarSettings(
+    @Serializable(with = ToolWindowPreferenceSerializer::class)
     public val activeLeft: ToolWindowId? = null,
+    @Serializable(with = ToolWindowPreferenceSerializer::class)
     public val activeRight: ToolWindowId? = null,
 ) {
     init {

@@ -438,6 +438,6 @@ private class RenderBrowser(path: String) : DirectoryPickerViewModel {
     override fun retry() = Unit
     override fun updateFilter(query: String) { state.value = state.value.copy(filterQuery = query) }
     override fun clearFilter() { updateFilter("") }
-    override fun confirm() { output.trySend(DirectoryPickerEffect.DirectorySelected(state.value.currentDirectory)) }
+    override fun confirm() { output.trySend(DirectoryPickerEffect.DirectorySelected("${state.value.currentDirectory}/Alpha")) }
     override fun close() { closes++; output.close() }
 }

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
@@ -87,11 +88,11 @@ internal fun RuntimeCascadeMenu(
     val panels = columns.indices.map { level ->
         key(state.path.take(level)) { remember { CascadePanel() } }
     }
-    val columnKeys = columns.map { entries -> entries.map { it.key } }
+    val columnKeys = columns.map { entries -> entries.filter { it.enabled }.map { it.key } }
     var focused by remember { mutableStateOf<CascadeFocus?>(null) }
     var requested by remember { mutableStateOf<CascadeFocus?>(null) }
     fun focusInitial(level: Int, preferred: Any? = null) {
-        val entries = state.entries(level)
+        val entries = state.entries(level).filter { it.enabled }
         val entry = entries.firstOrNull { it.key == preferred }
             ?: entries.firstOrNull { it.selected } ?: entries.firstOrNull()
         requested = entry?.let { CascadeFocus(state.path.take(level), it.key) }
@@ -143,7 +144,7 @@ internal fun RuntimeCascadeMenu(
         val current = focused
         if (requested == null && (current == null ||
                 current.parents != state.path.take(current.parents.size) ||
-                state.entries(current.parents.size).none { it.key == current.key })) {
+                state.entries(current.parents.size).none { it.key == current.key && it.enabled })) {
             focusInitial(state.path.size)
         }
     }
@@ -173,6 +174,7 @@ internal fun RuntimeCascadeMenu(
         }
         requested = null
     }
+    val noFocusableRows = columnKeys.all { it.isEmpty() }
     EditorPopup(
         popupPositionProvider = position,
         onDismissRequest = { dismiss(false) },
@@ -184,6 +186,13 @@ internal fun RuntimeCascadeMenu(
         NavigationBackHandler(
             rememberNavigationEventState(NavigationEventInfo.None), onBackCompleted = ::back,
         )
+        val fallbackFocus = remember { FocusRequester() }
+        LaunchedEffect(noFocusableRows) {
+            if (noFocusableRows) {
+                withFrameNanos { }
+                fallbackFocus.requestFocus()
+            }
+        }
         val hitRegions = remember { CascadeHitRegions() }
         SubcomposeLayout(
             Modifier.onPreviewKeyEvent { event ->
@@ -191,13 +200,16 @@ internal fun RuntimeCascadeMenu(
                 refreshInput()
                 if (!state.isOpen) { revision++; return@onPreviewKeyEvent true }
                 val level = focused?.parents?.size?.coerceAtMost(state.path.size) ?: 0
-                val entries = state.entries(level)
-                val index = entries.indexOfFirst { it.key == focused?.key }.coerceAtLeast(0)
+                val entries = state.entries(level).filter { it.enabled }
+                val index = entries.indexOfFirst { it.key == focused?.key }
                 when (event.key) {
                     Key.Escape, Key.DirectionLeft -> back()
                     Key.DirectionDown, Key.DirectionUp, Key.Tab, Key.MoveHome, Key.MoveEnd -> {
                         val next = RuntimeCascadeGeometry.focusIndex(
-                            entries.size, index, event.key, event.isShiftPressed,
+                            entries.size,
+                            if (index < 0 && (event.key == Key.DirectionUp || event.isShiftPressed)) 0 else index,
+                            event.key,
+                            event.isShiftPressed,
                         )
                         if (next != null) requested = CascadeFocus(state.path.take(level), entries[next].key)
                     }
@@ -210,7 +222,7 @@ internal fun RuntimeCascadeMenu(
                     else -> return@onPreviewKeyEvent false
                 }
                 true
-            }.pointerInput(state) {
+            }.focusRequester(fallbackFocus).focusable(noFocusableRows).pointerInput(state) {
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -308,6 +320,8 @@ private fun CascadeSurface(
                     key(entry.key) {
                         val requester = panel.requesters.getOrPut(entry.key) { FocusRequester() }
                         val eventTarget = target(entry.key)?.takeIf { it.generation == generation }
+                        val textColor = if (entry.enabled) LocalContentColor.current
+                            else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                         var itemFocused by remember { mutableStateOf(false) }
                         Row(
                             modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp)
@@ -315,10 +329,11 @@ private fun CascadeSurface(
                                 itemFocused = it.isFocused
                                 if (it.isFocused) onFocus(entry.key)
                             }.border(
-                                1.dp, if (itemFocused) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                1.dp, if (itemFocused && entry.enabled) MaterialTheme.colorScheme.primary else Color.Transparent,
                                 MaterialTheme.shapes.extraSmall,
                             ).selectable(
                                 selected = entry.selected,
+                                enabled = entry.enabled,
                                 role = Role.Button,
                                 onClick = { eventTarget?.let(onActivate) },
                             ).semantics {
@@ -328,15 +343,19 @@ private fun CascadeSurface(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (entry.selected) {
-                                Text("✓", modifier = Modifier.width(16.dp))
+                                Text("✓", modifier = Modifier.width(16.dp), color = textColor)
                             } else {
                                 Spacer(Modifier.width(16.dp))
                             }
-                            Text(entry.label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                entry.label, modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.labelLarge, color = textColor,
+                            )
                             if (entry is RuntimeMenuEntry.Branch) {
                                 Text(
                                     if (entry.key == expandedKey) "▸" else "›",
                                     modifier = Modifier.width(14.dp),
+                                    color = textColor,
                                 )
                             }
                         }
@@ -436,7 +455,7 @@ internal class RuntimeCascadeMenuState {
         if (!isOpen || level !in 0..path.size) return emptyList()
         var entries = roots
         for (key in path.take(level)) {
-            val branch = entries.filterIsInstance<RuntimeMenuEntry.Branch>().firstOrNull { it.key == key }
+            val branch = entries.filterIsInstance<RuntimeMenuEntry.Branch>().firstOrNull { it.key == key && it.enabled }
                 ?: return emptyList()
             entries = branch.children()
         }
@@ -444,14 +463,14 @@ internal class RuntimeCascadeMenuState {
     }
 
     fun target(level: Int, key: Any): Target? {
-        if (entries(level).none { it.key == key }) return null
+        if (entries(level).none { it.key == key && it.enabled }) return null
         return Target(generation, path.take(level), key)
     }
 
     fun resolve(target: Target): RuntimeMenuEntry? {
         if (!isOpen || !enabled || target.generation != generation ||
             target.path.size > path.size || target.path != path.take(target.path.size)) return null
-        return entries(target.path.size).firstOrNull { it.key == target.key }
+        return entries(target.path.size).firstOrNull { it.key == target.key && it.enabled }
     }
 
     fun accepts(target: Target): Boolean = resolve(target) != null
@@ -485,7 +504,8 @@ internal class RuntimeCascadeMenuState {
         val result = mutableListOf<Any>()
         var entries = roots
         for (key in candidate) {
-            val branch = entries.filterIsInstance<RuntimeMenuEntry.Branch>().firstOrNull { it.key == key } ?: break
+            val branch = entries.filterIsInstance<RuntimeMenuEntry.Branch>().firstOrNull { it.key == key && it.enabled }
+                ?: break
             result += key
             entries = branch.children()
         }

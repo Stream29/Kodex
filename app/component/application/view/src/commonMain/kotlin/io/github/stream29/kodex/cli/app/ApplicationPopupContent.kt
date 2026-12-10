@@ -3,8 +3,6 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
-import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
 import io.github.stream29.kodex.cli.settings.McpSettingsEffects
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -48,15 +46,6 @@ public actual fun ApplicationPopupContent(
             is ApplicationPopupState.Login -> renderer.Login(popup.viewModel) { viewModel.dismissPopup(popup) }
             is ApplicationPopupState.WorkingDirectory -> renderer.Directory(
                 popup.viewModel,
-                onManageAcpClients = if (popup.viewModel is TargetDirectoryViewModel && viewModel.newSession.supportsAcp) ({
-                    scope.launch {
-                        if (viewModel.popup.value === popup) {
-                            try { viewModel.openSettingsPopup(null, SettingsPage.Providers) }
-                            catch (cancelled: CancellationException) { throw cancelled }
-                            catch (failure: Exception) { report(failure) }
-                        }
-                    }
-                }) else null,
                 onClose = { viewModel.dismissPopup(popup) },
             )
         }

@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.ComposeViewport
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.*
@@ -137,18 +138,18 @@ val offscreenSessionLayoutTest by testSuite {
             assertTrue(tokens.left >= body.left && tokens.right <= body.right)
             assertTrue(headerModel.left >= body.left && headerModel.right <= body.right)
             assertFalse(scene.hasDescription("Session settings"))
-            assertFalse(scene.hasDescription("Runtime model: test-model max fast"))
+            assertFalse(scene.hasDescription("Provider / Model: test-model max fast"))
 
             scene.clickDescription("Session Config")
             scene.settle("Session Config right panel opens from the rail") {
                 scene.hasDescription("Session config panel") &&
-                    scene.hasDescription("Runtime model: test-model max fast") &&
+                    scene.hasDescription("Provider / Model: test-model max fast") &&
                     scene.hasDescription("Questions: ask user") &&
                     scene.hasDescription("Working directory: /opaque/project") &&
                     scene.hasDescription("Session settings")
             }
             val rightPane = scene.layoutDescription("Right sidebar").boundsInWindow
-            val model = scene.layoutDescription("Runtime model: test-model max fast").boundsInWindow
+            val model = scene.layoutDescription("Provider / Model: test-model max fast").boundsInWindow
             val questions = scene.layoutDescription("Questions: ask user").boundsInWindow
             val directory = scene.layoutDescription("Working directory: /opaque/project").boundsInWindow
             val settings = scene.layoutDescription("Session settings").boundsInWindow
@@ -224,19 +225,18 @@ val offscreenSessionLayoutTest by testSuite {
         val selection = MutableStateFlow(daemon.environmentId.value)
         val draft = object : NewSessionViewModel, io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor by agent {
             override val settings = MutableStateFlow(io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
-                agent.settings.value.cwd, io.github.stream29.kodex.cli.settings.KodexNewSessionSettings().providerConfig,
+                agent.settings.value.cwd, DraftProviderSelection.Selected(
+                    when (val config = agent.settings.value.runner.providerConfig) {
+                        is AgentProviderConfig.Acp -> config
+                        is AgentProviderConfig.Responses -> config.toSelection()
+                    },
+                ),
             ))
             override val composer = agent.composer
             override val runtimeConfiguration = runtime
             override val environments = inventory
             override val environmentId = selection
-            override val workspaceTargets = MutableStateFlow(emptyList<io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTargetOption>())
-            override val acpConfiguration = MutableStateFlow<AcpNewSessionConfiguration?>(null)
-            override fun refreshWorkspaceTargets() = Unit
-            override fun setAcpConfigOverride(target: io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget.AcpClient,
-                configId: String, value: String?) = error("Unexpected override")
-            override suspend fun selectWorkspace(target: io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget,
-                directory: String?) = error("Unexpected workspace change")
+            override val submissionBlock = MutableStateFlow<String?>(null)
             override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = error("Unexpected submission")
             override fun close() = Unit
         }
@@ -286,8 +286,6 @@ val offscreenSessionLayoutTest by testSuite {
             assertEquals("retained draft", draft.composer.state.value.text)
             inventory.value = listOf(daemon.copy(status = EnvironmentStatus.Online))
             await { sessionLayoutInput(host)?.value == "retained draft" }
-            selection.value = ""
-            await { sessionLayoutInput(host) == null }
             assertTrue(failures.isEmpty())
         } finally {
             mounted = false

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.runtimeconfiguration
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.openai.ModelInfo
@@ -33,6 +34,7 @@ private class DefaultRuntimeConfigurationViewModel(
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
     private val initial = project(
         dependencies.runner.value, dependencies.providerCatalog.value, dependencies.executionConfigurationQueued.value,
+        dependencies.effectiveEnvironmentId.value, dependencies.acpClients.value,
     )
     private val mutableState = MutableStateFlow(initial)
     private val mutableControls = MutableStateFlow(projectRuntimeMenuControls(initial))
@@ -47,6 +49,8 @@ private class DefaultRuntimeConfigurationViewModel(
                 dependencies.runner,
                 dependencies.providerCatalog,
                 dependencies.executionConfigurationQueued,
+                dependencies.effectiveEnvironmentId,
+                dependencies.acpClients,
                 ::project,
             )
                 .collect { projected ->
@@ -75,6 +79,9 @@ private class DefaultRuntimeConfigurationViewModel(
             is RuntimeMenuSelection.AcpOption -> submit {
                 dependencies.updateAcpConfigOption(selection.configId, selection.value)
                 RuntimeConfigurationResult.Applied
+            }
+            is RuntimeMenuSelection.AcpConfiguration -> submit {
+                dependencies.selectAcpConfiguration(selection.clientConfigId, selection.configOverrides)
             }
         }
 
@@ -123,64 +130,52 @@ private fun project(
     runner: RuntimeRunnerConfiguration,
     providerCatalog: List<ProviderCatalogEntry>,
     executionConfigurationQueued: Boolean,
-): RuntimeConfigurationState = when (runner) {
-    is RuntimeRunnerConfiguration.Acp -> RuntimeConfigurationState(
-        runner = runner,
-        providerOptions = emptyList(),
-        modelOptions = emptyList(),
-        executionConfigurationQueued = executionConfigurationQueued,
-    )
-    is RuntimeRunnerConfiguration.Responses -> {
-        val llmProviders = providerCatalog
-            .filter { ProviderCapability.Llm in it.provider.capabilities }
-            .distinctBy { it.provider.id }
-        val providerOptions = llmProviders.map { entry ->
-            val includeCurrentModel = entry.provider.id == runner.providerId
+    effectiveEnvironmentId: String,
+    acpClients: List<AcpClientConfig>,
+): RuntimeConfigurationState {
+    val responses = runner as? RuntimeRunnerConfiguration.Responses
+    val providerOptions = providerCatalog
+        .filter { ProviderCapability.Llm in it.provider.capabilities }
+        .distinctBy { it.provider.id }
+        .map { entry ->
             RuntimeConfigurationProviderOption(
                 providerId = entry.provider.id,
                 label = entry.provider.label,
                 protocol = entry.provider.protocol,
                 models = projectModelOptions(
                     models = entry.models,
-                    currentModel = runner.model,
-                    currentReasoning = runner.reasoning,
-                    includeCurrentModel = includeCurrentModel,
+                    currentModel = responses?.takeIf { it.providerId == entry.provider.id && entry.models.isNotEmpty() }?.model,
+                    fallbackReasoning = responses?.reasoning ?: ReasoningEffort.None,
                 ),
                 health = entry.provider.health,
             )
         }
-        val activeModelOptions = providerOptions.firstOrNull { it.providerId == runner.providerId }?.models
-            ?: listOf(RuntimeConfigurationModelOption(
-                model = runner.model,
-                efforts = listOf(runner.reasoning),
-                tiers = listOf(runner.tier),
-            ))
-        RuntimeConfigurationState(
-            runner = runner,
-            providerOptions = providerOptions,
-            modelOptions = activeModelOptions,
-            executionConfigurationQueued = executionConfigurationQueued,
-        )
-    }
+    val activeModelOptions = responses?.let {
+        providerOptions.firstOrNull { provider -> provider.providerId == it.providerId }?.models?.takeIf { it.isNotEmpty() }
+            ?: listOf(RuntimeConfigurationModelOption(it.model, listOf(it.reasoning), listOf(it.tier)))
+    }.orEmpty()
+    return RuntimeConfigurationState(
+        runner = runner,
+        providerOptions = providerOptions,
+        modelOptions = activeModelOptions,
+        executionConfigurationQueued = executionConfigurationQueued,
+        effectiveEnvironmentId = effectiveEnvironmentId,
+        acpClients = acpClients,
+    )
 }
 
 private fun projectModelOptions(
     models: List<ModelInfo>,
-    currentModel: OpenAiModelId,
-    currentReasoning: ReasoningEffort,
-    includeCurrentModel: Boolean,
+    currentModel: OpenAiModelId?,
+    fallbackReasoning: ReasoningEffort,
 ): List<RuntimeConfigurationModelOption> {
-    val slugs = if (includeCurrentModel) {
-        (models.map(ModelInfo::slug) + currentModel).distinct()
-    } else {
-        models.map(ModelInfo::slug).distinct()
-    }
+    val slugs = (models.map(ModelInfo::slug) + listOfNotNull(currentModel)).distinct()
     return slugs.map { slug ->
         val info = models.firstOrNull { it.slug == slug }
         RuntimeConfigurationModelOption(
             model = slug,
             efforts = info?.supportedReasoningLevels?.map { it.effort }.orEmpty()
-                .ifEmpty { listOf(currentReasoning) },
+                .ifEmpty { listOf(fallbackReasoning) },
             tiers = info?.availableServiceTiers().orEmpty().ifEmpty { listOf(ServiceTier.Default) },
         )
     }

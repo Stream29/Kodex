@@ -116,13 +116,13 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(tmpDir, persisted.settings.value.cwd.path)
             assertEquals("later text", first.composer.state.value.text)
             assertEquals(later, first.composer.state.value.revision)
-            first.settings.first { it.cwd.path == tmpDir }
+            first.settings.first { it.cwd?.path == tmpDir }
             val message = readFirstUserMessage(persisted.agentId)
             assertEquals(listOf(ContentItem.InputText("captured text")), message.content)
             assertNull(application.submitNewSession(original))
             assertNotNull(application.submitNewSession(later))
             assertEquals("", first.composer.state.value.text)
-            first.settings.first { it.cwd.path == backend.root.toString() }
+            first.settings.first { it.cwd?.path == backend.root.toString() }
             assertEquals(2, application.navigation.value.tabs.size)
         }
     }
@@ -135,7 +135,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             Fs.createDirectories(chosenPath)
             val chosen = Fs.resolve(chosenPath).toString()
             first.updateWorkingDirectory(chosen)
-            first.settings.first { it.cwd.path == chosen }
+            first.settings.first { it.cwd?.path == chosen }
             val renderer = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(revision) }
             gate.entered.await()
             renderer.cancelAndJoin()
@@ -145,7 +145,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val navigation = application.navigation.first { it.tabs.size == 1 }
             assertSame(navigation.builtInTabs.single(), navigation.selectedTab)
             assertEquals("", first.composer.state.value.text)
-            first.settings.first { it.cwd.path == backend.root.toString() }
+            first.settings.first { it.cwd?.path == backend.root.toString() }
             assertEquals(1, backend.services.global.getSessionCatalog(true).size)
             assertEquals(0, first.closes)
             assertTrue(reports.value.isEmpty())
@@ -190,7 +190,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertSame(snapshot, application.navigation.value)
             assertSame(popup, application.popup.value)
             assertEquals("do not replay", first.composer.state.value.text)
-            first.settings.first { it.cwd.path == chosen }
+            first.settings.first { it.cwd?.path == chosen }
             assertEquals(1, backend.services.global.getSessionCatalog(true).size)
             assertEquals(1, first.submissions)
             assertEquals(0, first.closes)

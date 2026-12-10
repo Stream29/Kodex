@@ -68,7 +68,7 @@ internal fun ComposeToolWindowRail(
     ) {
         val ordered = when (side) {
             ToolWindowSide.Left -> listOf(ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules)
-            ToolWindowSide.Right -> listOf(ToolWindowId.SessionConfig, ToolWindowId.HistoryIndex, ToolWindowId.TerminalSessions)
+            ToolWindowSide.Right -> listOf(ToolWindowId.SessionConfig, ToolWindowId.HistoryIndex, ToolWindowId.Subagents, ToolWindowId.TerminalSessions)
         }
         for (id in ordered) {
             val label = when (id) {
@@ -77,6 +77,7 @@ internal fun ComposeToolWindowRail(
                 ToolWindowId.Schedules -> "Schedules"
                 ToolWindowId.SessionConfig -> "Session Config"
                 ToolWindowId.HistoryIndex -> "History Index"
+                ToolWindowId.Subagents -> "Subagents"
                 ToolWindowId.TerminalSessions -> "Terminal"
             }
             val icon = when (id) {
@@ -85,6 +86,7 @@ internal fun ComposeToolWindowRail(
                 ToolWindowId.Schedules -> ToolWindowIcon.Schedules
                 ToolWindowId.SessionConfig -> ToolWindowIcon.SessionConfig
                 ToolWindowId.HistoryIndex -> ToolWindowIcon.History
+                ToolWindowId.Subagents -> ToolWindowIcon.Subagents
                 ToolWindowId.TerminalSessions -> ToolWindowIcon.Terminal
             }
             val itemModifier = itemFocusRequester(id)?.let { Modifier.focusRequester(it) } ?: Modifier
@@ -180,6 +182,13 @@ internal fun ToolWindowTooltip(
 }
 
 internal enum class ToolWindowIcon(val vector: ImageVector) {
+    Subagents(toolWindowVector("Subagents") {
+        moveTo(2f, 2f); lineTo(7f, 2f); lineTo(7f, 7f); lineTo(2f, 7f); close()
+        moveTo(4.5f, 7f); lineTo(4.5f, 15.5f); lineTo(12f, 15.5f)
+        moveTo(4.5f, 10f); lineTo(12f, 10f)
+        moveTo(12f, 7.5f); lineTo(17f, 7.5f); lineTo(17f, 12.5f); lineTo(12f, 12.5f); close()
+        moveTo(12f, 13f); lineTo(17f, 13f); lineTo(17f, 18f); lineTo(12f, 18f); close()
+    }),
     Sessions(toolWindowVector("Sessions") {
         moveTo(2f, 5f); lineTo(8f, 5f); lineTo(10f, 7f); lineTo(18f, 7f)
         lineTo(18f, 16f); lineTo(2f, 16f); close()

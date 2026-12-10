@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.session.contract
 
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
@@ -10,48 +9,32 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTargetOption
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import kotlinx.coroutines.flow.StateFlow
 
 /** Editable creation inputs, not a committed Agent settings snapshot. */
 public data class NewSessionDraftSettings(
-    public val cwd: AgentCwd,
-    public val providerConfig: AgentProviderSelection,
+    public val cwd: AgentCwd?,
+    public val providerSelection: DraftProviderSelection,
     public val requestUserInputMode: RequestUserInputMode = RequestUserInputMode.AskUser,
-)
-
-/** Paired location from one committed New Session draft revision. */
-public data class NewSessionWorkspace(
-    public val selectedTarget: WorkspaceTarget,
-    public val directory: String,
 ) {
-    public constructor(environmentId: String, directory: String) : this(WorkspaceTarget.BuiltIn(environmentId), directory)
-    public val environmentId: String get() = selectedTarget.environmentId
+    public val providerConfig: AgentProviderSelection?
+        get() = (providerSelection as? DraftProviderSelection.Selected)?.configuration
 }
 
-public data class AcpNewSessionConfiguration(
-    public val target: WorkspaceTarget.AcpClient,
-    public val configOptions: List<AcpConfigOption> = emptyList(),
-    public val configOverrides: Map<String, String> = emptyMap(),
-    public val defaults: Map<String, String> = emptyMap(),
-    public val probingOptions: Boolean = false,
-    public val probeError: String? = null,
-    public val online: Boolean = false,
-) {
-    public fun effectiveValue(option: AcpConfigOption): String =
-        configOverrides[option.id] ?: defaults[option.id] ?: option.currentValue
+/** Frontend only; only a selected provider can be used to create a Session. */
+public sealed interface DraftProviderSelection {
+    public data class Selected(public val configuration: AgentProviderSelection) : DraftProviderSelection
+    public data object Unselected : DraftProviderSelection
 }
+
+public const val SelectProviderToSend: String = "Select a provider to send."
 
 /**
  * Application-owned, reusable New Session surface, independent of persisted tabs.
  *
- * Only Composer, selected execution environment, and working directory are local drafts. The four
- * model configuration fields read and edit the shared backend New Session defaults; settings is
- * their read-only projection with the local directory. Selecting another surface or unmounting the
- * renderer closes nothing. The Application closes this child at shutdown, without closing borrowed
- * global/session services.
+ * The Composer and working location are local drafts. An explicit provider choice also belongs
+ * to the draft; until then it follows applicable defaults. Unmounting the renderer closes nothing.
  */
 public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
     public val settings: StateFlow<NewSessionDraftSettings>
@@ -61,17 +44,9 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
     /** Currently selected daemon identifier, or empty when none is available. */
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()
-    public val workspace: StateFlow<NewSessionWorkspace>?
-        get() = null
-    public val workspaceTargets: StateFlow<List<WorkspaceTargetOption>>
-    /** Whether this frontend can manage registered ACP profiles, even when none exist yet. */
-    public val supportsAcp: Boolean get() = false
-    public val acpConfiguration: StateFlow<AcpNewSessionConfiguration?>
-    public fun refreshWorkspaceTargets()
-    public fun setAcpConfigOverride(target: WorkspaceTarget.AcpClient, configId: String, value: String?)
-
-    /** Commits one pair. Null directory selects the current path on the same daemon or its default on a different daemon. */
-    public suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?)
+    /** Why sending is currently unavailable, or null when the draft can be sent. */
+    public val submissionBlock: StateFlow<String?>
+    public fun refreshAcpClients(): Unit = Unit
     /** Live inventory of execution environments from the connected Backend. */
     public val environments: StateFlow<List<EnvironmentDescriptor>>
         get() = defaultSessionCatalogEnvironmentsState()

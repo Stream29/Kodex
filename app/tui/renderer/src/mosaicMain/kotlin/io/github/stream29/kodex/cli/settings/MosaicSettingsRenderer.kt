@@ -243,8 +243,13 @@ internal class MosaicSettingsRenderer(
                     projection.options.forEach { option ->
                         TuiPopupMenuItem(
                             key = option.key, selected = option.key == projection.selectedKey,
-                            enabled = projection.enabled,
-                            onClick = { if (projection.enabled) projection.onSelect(option.key) },
+                            enabled = projection.enabled && option.enabled,
+                            onClick = {
+                                val latest = binding.projection.value
+                                if (latest.enabled && latest.options.any { it.key == option.key && it.enabled }) {
+                                    latest.onSelect(option.key)
+                                }
+                            },
                         ) { Text(option.label) }
                     }
                 }

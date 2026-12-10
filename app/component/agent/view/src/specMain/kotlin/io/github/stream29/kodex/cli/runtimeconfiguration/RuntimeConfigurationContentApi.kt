@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.runtimeconfiguration
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.openai.*
 
@@ -11,6 +12,7 @@ public sealed interface RuntimeMenuEntry {
     public val key: Any
     public val label: String
     public val selected: Boolean
+    public val enabled: Boolean
 
     /** Children are evaluated only for an opened level, avoiding a catalog-wide Cartesian product. */
     public data class Branch(
@@ -18,38 +20,47 @@ public sealed interface RuntimeMenuEntry {
         override val label: String,
         override val selected: Boolean,
         public val initialChildKey: Any,
+        override val enabled: Boolean = true,
         public val children: () -> List<RuntimeMenuEntry>,
-    ) : RuntimeMenuEntry
+    ) : RuntimeMenuEntry {
+        public constructor(key: Any, label: String, selected: Boolean, initialChildKey: Any, items: () -> List<RuntimeMenuEntry>) :
+            this(key, label, selected, initialChildKey, true, items)
+    }
 
     /** Only a leaf admits a command; branch navigation and dismissal never write. */
     public data class Command(
         override val key: Any,
         override val label: String,
         override val selected: Boolean,
+        override val enabled: Boolean = true,
         public val onSelect: () -> Unit,
-    ) : RuntimeMenuEntry
+    ) : RuntimeMenuEntry {
+        public constructor(key: Any, label: String, selected: Boolean, action: () -> Unit) :
+            this(key, label, selected, true, action)
+    }
 }
 
-/** One rendered runtime control trigger (Responses cascade, Questions picker, or ACP dynamic option). */
+/** One rendered runtime control trigger (provider cascade or Questions picker). */
 public data class RuntimeMenuControlEntry(
     public val id: String,
     public val fieldLabel: String,
     public val triggerLabel: String,
     public val roots: List<RuntimeMenuEntry>,
     public val enabled: Boolean = true,
+    public val warning: Boolean = false,
 )
 
 public data class RuntimeConfigurationMenu(
     public val controls: List<RuntimeMenuControlEntry>,
 ) {
     public val modelLabel: String
-        get() = controls.firstOrNull { it.id == "model" }?.triggerLabel.orEmpty()
+        get() = controls.firstOrNull { it.id == RuntimeMenuControl.ProviderModelId }?.triggerLabel.orEmpty()
     public val models: List<RuntimeMenuEntry>
-        get() = controls.firstOrNull { it.id == "model" }?.roots.orEmpty()
+        get() = controls.firstOrNull { it.id == RuntimeMenuControl.ProviderModelId }?.roots.orEmpty()
     public val modeLabel: String
-        get() = controls.firstOrNull { it.id == "questions" }?.triggerLabel.orEmpty()
+        get() = controls.firstOrNull { it.id == "questions_mode" }?.triggerLabel.orEmpty()
     public val modes: List<RuntimeMenuEntry>
-        get() = controls.firstOrNull { it.id == "questions" }?.roots.orEmpty()
+        get() = controls.firstOrNull { it.id == "questions_mode" }?.roots.orEmpty()
 }
 
 /**

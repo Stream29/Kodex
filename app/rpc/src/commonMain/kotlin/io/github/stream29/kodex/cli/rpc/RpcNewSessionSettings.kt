@@ -78,8 +78,6 @@ private class RpcNewSessionDefaultsDependencies(
         { it.copy(providerConfig = replace(it.providerConfig as AgentProviderSelection.Responses)) },
     )
 
-    override fun admitProvider(expected: String?, requested: String?) =
-        admitResponses(expected, { it.providerId }, { it.copy(providerId = requested) })
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) =
         admitResponses(expected, { it.model }, { it.copy(model = requested) })
     override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) =

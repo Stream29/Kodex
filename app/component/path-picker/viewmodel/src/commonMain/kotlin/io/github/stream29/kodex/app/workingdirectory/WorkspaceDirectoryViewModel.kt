@@ -46,7 +46,14 @@ private class DefaultWorkspaceDirectoryViewModel(
             previous.environmentId == environmentId || !isOnline(environmentId)
         ) return
         // Resolve the new daemon's home on that daemon. Never pass it the old host's path.
-        val next = createPicker("~", environmentId)
+        val next = try {
+            createPicker("~", environmentId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            mutableDraft.value = previous.copy(error = failure.message ?: "Could not browse this environment.")
+            return
+        }
         mutableDraft.value = WorkspaceDirectoryDraft(environmentId, next)
         previous.picker.close()
     }

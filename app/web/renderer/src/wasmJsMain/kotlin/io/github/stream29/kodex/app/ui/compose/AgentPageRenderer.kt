@@ -213,7 +213,12 @@ private class ComposeAgentPageScope(
             variant = ComposerCardVariant.Docked,
             focusHandle = composerFocus,
             editor = {
-                ComposerContent(viewModel, newLineKey, autoFocus = autoFocus)
+                Column {
+                    ComposerContent(viewModel, newLineKey, autoFocus = autoFocus)
+                    if (inputs.providerSelectionRequired) {
+                        Text(io.github.stream29.kodex.app.session.contract.SelectProviderToSend, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
             },
             trailingAction = if (coreReady) {
                 {
@@ -225,7 +230,7 @@ private class ComposeAgentPageScope(
                             onClick = { onCancel?.invoke() },
                         )
                     } else {
-                        val canSend = composerState.submitEnabled &&
+                        val canSend = !inputs.providerSelectionRequired && composerState.submitEnabled &&
                             composerState.text.isNotEmpty() &&
                             composerState.submission !is ComposerSubmissionState.Submitting
                         ComposerPrimaryActionButton(

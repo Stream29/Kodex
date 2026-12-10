@@ -7,7 +7,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.app.settings.contract.NewSessionSettingsViewModel
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.settings.KnownReasoningEfforts
-import io.github.stream29.kodex.cli.settings.choiceLabel
+import io.github.stream29.kodex.cli.settings.ProviderChoice
 import io.github.stream29.kodex.cli.settings.settingsLabel
 import io.github.stream29.kodex.openai.*
 
@@ -17,12 +17,14 @@ public actual fun NewSessionDefaultsContent(
     renderer: SettingsRenderer,
 ) {
     val state = viewModel.state.collectAsState().value
+    DisposableEffect(viewModel) { onDispose(viewModel::hidePage) }
     key(viewModel) {
         UiColumn {
             renderer.Section("Model behavior") {
                 val responses = state.settings.providerConfig as? AgentProviderSelection.Responses
-                val acpId = (state.settings.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId
-                val environmentId = state.settings.defaultEnvironmentId
+                val unselected = state.pendingEnvironment != null
+                val acpId = (state.settings.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId.takeUnless { unselected }
+                val environmentId = state.effectiveEnvironmentId
                 renderer.Choice(
                     fieldKey = DefaultsChoiceField.DefaultEnvironment.name,
                     label = "Default environment",
@@ -40,53 +42,23 @@ public actual fun NewSessionDefaultsContent(
                     },
                     selectedKey = environmentId.orEmpty(),
                     onSelect = { viewModel.updateDefaultEnvironment(state.revision, it.ifEmpty { null }) },
-                    enabled = state.active && responses != null,
-                    supportingText = if (acpId != null) "Set by the selected ACP client." else null,
-                )
-                renderer.Choice(
-                    fieldKey = DefaultsChoiceField.DefaultRunner.name,
-                    label = "Default runner",
-                    options = buildList {
-                        add(UiChoiceOption("", "Responses"))
-                        for (client in state.acpClients) {
-                            val host = client.environmentName.ifBlank { client.environmentId }
-                            add(UiChoiceOption(client.id, "${client.name} ($host)"))
-                        }
-                        if (acpId != null && state.acpClients.none { it.id == acpId }) {
-                            add(UiChoiceOption(acpId, "Unavailable ($acpId)"))
-                        }
-                    },
-                    selectedKey = acpId.orEmpty(),
-                    onSelect = { viewModel.updateDefaultAcpClient(state.revision, it.ifEmpty { null }) },
                     enabled = state.active,
                     supportingText = null,
                 )
+                renderer.ProviderChoice(
+                    fieldKey = DefaultsChoiceField.Provider.name,
+                    providers = state.providerOptions,
+                    acpClients = state.acpClients,
+                    responsesId = responses?.providerId,
+                    acpId = acpId,
+                    unselected = unselected,
+                    boundUnavailable = state.selectedProviderUnavailable,
+                    enabled = state.active,
+                    selectResponses = { viewModel.updateProvider(state.revision, it) },
+                    selectAcp = { viewModel.selectAcpClient(state.revision, it) },
+                    selectAutomatic = responses?.let { { viewModel.updateProvider(state.revision, null) } },
+                )
                 if (responses != null) {
-                    val selectedProviderId = responses.providerId
-                    val providerChoices = buildList {
-                        add(UiChoiceOption("", "Default (unselected)"))
-                        state.providerOptions.forEach { provider ->
-                            add(UiChoiceOption(provider.id, provider.choiceLabel()))
-                        }
-                        if (selectedProviderId != null && state.selectedProviderUnavailable) {
-                            add(UiChoiceOption(selectedProviderId, "Unavailable ($selectedProviderId)"))
-                        }
-                    }
-                    renderer.Choice(
-                        fieldKey = DefaultsChoiceField.Provider.name,
-                        label = "Provider",
-                        options = providerChoices,
-                        selectedKey = selectedProviderId.orEmpty(),
-                        onSelect = { selected ->
-                            viewModel.updateProvider(state.revision, selected.takeIf(String::isNotBlank))
-                        },
-                        enabled = state.active,
-                        supportingText = if (state.selectedProviderUnavailable) {
-                            "Selected provider is unavailable. Choose another provider."
-                        } else {
-                            null
-                        },
-                    )
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.Model.name,
                         label = "Model",

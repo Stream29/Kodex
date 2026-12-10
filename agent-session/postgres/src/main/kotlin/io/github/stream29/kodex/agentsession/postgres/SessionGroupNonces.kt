@@ -59,10 +59,15 @@ internal class SessionGroupNonces {
      * A root turn transition always invalidates its row's observed page. Heads only refresh
      * when a group's aggregate running state changes.
      */
-    fun runningChanged(running: Map<AgentId, AgentCwd>) {
+    fun runningChanged(running: Map<AgentId, AgentCwd>, catalogRunningChanged: Boolean = false) {
         state.update { before ->
-            before.advance(mutatedGroups = emptySet(), running = running, invalidateAllObservedPages = false)
+            val next = before.advance(mutatedGroups = emptySet(), running = running, invalidateAllObservedPages = false)
+            if (next === before && catalogRunningChanged) before.copy(epoch = before.epoch + 1) else next
         }
+    }
+
+    fun invalidateCatalog() {
+        state.update { it.copy(epoch = it.epoch + 1) }
     }
 
     /** Called after canonical reread during server `resync()`; invalidates heads and ALL observed pages. */

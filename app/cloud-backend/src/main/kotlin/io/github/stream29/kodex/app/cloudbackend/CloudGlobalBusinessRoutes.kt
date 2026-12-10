@@ -17,7 +17,7 @@ import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 
 /**
- * Registers all Global business HTTP/SSE routes (G1–G105) onto [CloudBusinessRoutes].
+ * Registers Global business HTTP/SSE routes onto [CloudBusinessRoutes].
  */
 internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices) {
     // Selection never waits for the independently cancellable enumeration request.
@@ -46,6 +46,10 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.listTaskSessions) { _, b ->
         requireCatalogOperator()
         legacy.global.listTaskSessions(b)
+    }
+    unary(G.listSubagents) { p, _ ->
+        requireCatalogOperator()
+        globalOutcome { legacy.global.listSubagents(p.agentId) }
     }
 
     unary(G.listDeviceTokens) { _, _ -> legacy.global.listDeviceTokens() }

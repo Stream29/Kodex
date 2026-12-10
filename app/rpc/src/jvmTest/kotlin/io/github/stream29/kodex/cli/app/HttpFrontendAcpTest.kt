@@ -13,7 +13,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDialog
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as Agent
@@ -95,9 +95,10 @@ val httpFrontendAcpTest by testSuite {
             try {
                 assertTrue(sessions.state.first { it.groups != null }.groups.orEmpty().isEmpty())
                 assertEquals(4, tasks.state.first { it.groups != null }.groups?.size)
-                val targets = root.newSession.workspaceTargets.first { it.isNotEmpty() }
-                assertEquals(WorkspaceTarget.AcpClient(profile.id, profile.environmentId), targets.single().target)
-                assertEquals(false, targets.single().online)
+                val directory = root.openWorkingDirectoryPopup(root.newSession)
+                val picker = assertIs<WorkspaceDirectoryViewModel>(directory.viewModel)
+                assertTrue(picker.environments.value.isEmpty())
+                assertTrue(root.dismissPopup(directory))
             } finally {
                 observeSessions.cancelAndJoin()
                 observeTasks.cancelAndJoin()

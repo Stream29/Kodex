@@ -85,6 +85,43 @@ private suspend fun pgFixture(block: suspend CoroutineScope.(PostgresDatabase) -
 }
 
 val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("subagent neighborhood reads direct Responses and ACP children and immediate parent without opening") {
+        pgFixture { db ->
+            testKodexAgentDependencies().use { dependencies ->
+                PostgresKodexSessionRepository(db, dependencies).use { repo ->
+                    val cwd = AgentCwd(TestDaemonId, "/parent")
+                    val root = repo.create(cwd, Provider)
+                    assertEquals(emptyList(), assertNotNull(repo.readAgentNeighborhood(root)).children)
+                    val rootOwner = repo.open(root)
+                    rootOwner.runtime.modify { it.initialize(settings("parent", cwd)) }
+                    repo.closeSession(root)
+                    val childCwd = AgentCwd(TestDaemonId, "/child")
+                    val child = repo.createChild(root, childCwd, Provider)
+                    val acpProvider = AgentProviderConfig.Acp("profile", mapOf("mode" to "review"))
+                    val acp = repo.createChild(root, cwd, acpProvider)
+                    val grandchild = repo.createChild(child.agentId, cwd, Provider)
+                    assertEquals(root, repo.markChildCompleted(child.agentId))
+                    val rootView = assertNotNull(repo.readAgentNeighborhood(root))
+                    assertNull(rootView.parent)
+                    assertEquals(listOf(acp.agentId, child.agentId), rootView.children.map { it.identity.agentId })
+                    val children = rootView.children.associateBy { it.identity.agentId }
+                    assertEquals(acpProvider, children.getValue(acp.agentId).providerConfig)
+                    assertEquals(childCwd, children.getValue(child.agentId).cwd)
+                    assertTrue(children.getValue(child.agentId).identity.completed)
+                    assertFalse(children.getValue(acp.agentId).identity.completed)
+                    val nested = assertNotNull(repo.readAgentNeighborhood(child.agentId))
+                    assertEquals(listOf(grandchild), nested.children.map { it.identity })
+                    assertEquals("parent", nested.parent?.name)
+                    assertEquals(root, nested.parent?.identity?.agentId)
+                    assertNotNull(nested.parent?.updatedAt)
+                    assertEquals(child.agentId, repo.readAgentNeighborhood(grandchild.agentId)?.parent?.identity?.agentId)
+                    assertNull(repo.readAgentNeighborhood(AgentId(Int.MAX_VALUE)))
+                    assertTrue(repo.openSessions.value.isEmpty())
+                }
+            }
+        }
+    }
+
     test("workspace switch commits settings, binding and both group invalidations without replacing the owner") {
         pgFixture { db ->
             testKodexAgentDependencies().use { dependencies ->

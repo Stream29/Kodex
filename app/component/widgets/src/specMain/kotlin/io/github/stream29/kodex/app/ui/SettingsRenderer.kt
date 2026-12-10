@@ -3,7 +3,11 @@ package io.github.stream29.kodex.app.ui
 import androidx.compose.runtime.Composable
 
 /** A stable renderer selection key and its display label; never an RPC address or mutable setting. */
-public data class UiChoiceOption(public val key: String, public val label: String)
+public data class UiChoiceOption(
+    public val key: String,
+    public val label: String,
+    public val enabled: Boolean = true,
+)
 
 /**
  * Settings field presentation only. The shared page owns field order, options and command wiring.

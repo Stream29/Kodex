@@ -3,32 +3,28 @@
 package io.github.stream29.kodex.cli.newsession
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
-import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.app.session.contract.*
-import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTargetOption
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.sync.Mutex
 
 public actual class DefaultNewSessionViewModelFactory actual constructor(
     private val createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     private val models: StateFlow<List<ModelInfo>>,
     private val sessions: PersistedSessionViewModelRegistry,
-    private val createRuntimeConfiguration: (NewSessionViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
     private val scope: CoroutineScope,
     private val acpClients: NewSessionAcpClientsPort?,
 ) : NewSessionViewModelFactory {
     actual override fun create(arguments: NewSessionViewModelArguments): NewSessionViewModel =
-        DefaultNewSessionViewModel(arguments, createDraft, models, sessions, createRuntimeConfiguration, scope, acpClients)
+        DefaultNewSessionViewModel(arguments, createDraft, models, sessions, scope, acpClients)
 }
 
 private class DefaultNewSessionViewModel(
@@ -36,120 +32,132 @@ private class DefaultNewSessionViewModel(
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     override val models: StateFlow<List<ModelInfo>>,
     private val sessions: PersistedSessionViewModelRegistry,
-    createRuntimeConfiguration: (NewSessionViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
     scope: CoroutineScope,
-    private val acpClients: NewSessionAcpClientsPort?,
+    private val acpPort: NewSessionAcpClientsPort?,
 ) : NewSessionViewModel {
     private val owner = Job(requireNotNull(scope.coroutineContext[Job]) {
         "New Session requires an explicit frontend owner."
     })
     private val local = CoroutineScope(scope.coroutineContext + owner)
-    private val draft: NewSessionDraftPort = createDraft(arguments, local)
-    override val settings: StateFlow<NewSessionDraftSettings> = draft.settings
-    override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = draft.providerCatalog
-    override val environmentId: StateFlow<String> = draft.environmentId
-    override val workspace: StateFlow<NewSessionWorkspace>? = draft.workspace
-    override val environments: StateFlow<List<EnvironmentDescriptor>> = draft.environments
-    override val daemonRegistrationCommand: String = daemonRegistrationCommand(arguments.backendUrl)
-    override val runtimeConfiguration: RuntimeConfigurationViewModel =
-        createRuntimeConfiguration(this, local)
-    override val composer: ComposerViewModel = draft.composer
+    private val draft = createDraft(arguments, local)
+    override val settings = draft.settings
+    override val providerCatalog = draft.providerCatalog
+    override val environmentId = draft.environmentId
+    override val environments = draft.environments
+    override val composer = draft.composer
+    override val daemonRegistrationCommand = daemonRegistrationCommand(arguments.backendUrl)
+
     private val clients = MutableStateFlow<List<AcpClientConfig>>(emptyList())
-    private val requests = MutableStateFlow(0L)
-    private val configuration = MutableStateFlow<AcpNewSessionConfiguration?>(null)
-    private val submission = Mutex()
-    override val acpConfiguration = configuration.asStateFlow()
-    override val supportsAcp: Boolean get() = acpClients != null
-    override val workspaceTargets = combine(environments, clients, ::targets)
-        .stateIn(local, SharingStarted.Eagerly, targets(environments.value, clients.value))
+    private val refresh = MutableStateFlow(0L)
+
+    private data class ProbeTarget(val cwd: AgentCwd, val clientId: String)
+    private data class Probe(val target: ProbeTarget, val result: Result<AcpClientConfig>? = null)
+    private val probe = MutableStateFlow<Probe?>(null)
+
+    private val onlineClients = combine(clients, environments, ::withEnvironmentStatus)
+        .stateIn(local, SharingStarted.Eagerly, withEnvironmentStatus(clients.value, environments.value))
+    private val menuClients = combine(onlineClients, settings, probe) { configs, settings, probe ->
+        val result = probe?.takeIf { it.target == probeTarget(settings) }?.result?.getOrNull()
+        if (result == null) configs else configs.map { client ->
+            if (client.id == result.id && client.environmentId == result.environmentId) {
+                client.copy(cachedConfigOptions = result.cachedConfigOptions, defaults = result.defaults)
+            } else client
+        }
+    }.stateIn(local, SharingStarted.Eagerly, onlineClients.value)
+
+    override val submissionBlock = combine(settings, onlineClients, environments, ::submissionBlock)
+        .stateIn(local, SharingStarted.Eagerly, submissionBlock(settings.value, onlineClients.value, environments.value))
+
+    private val runner = combine(settings, menuClients, probe, ::projectRunner)
+        .stateIn(local, SharingStarted.Eagerly, projectRunner(settings.value, menuClients.value, null))
+
+    override val runtimeConfiguration = createRuntimeConfigurationViewModel(
+        object : RuntimeConfigurationDependencies {
+            override val runner = this@DefaultNewSessionViewModel.runner
+            override val providerCatalog = this@DefaultNewSessionViewModel.providerCatalog
+            override val effectiveEnvironmentId = environmentId
+            override val acpClients = menuClients
+
+            override suspend fun updateModelConfiguration(
+                providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier,
+            ): RuntimeConfigurationResult {
+                this@DefaultNewSessionViewModel.updateModelConfiguration(providerId, model, effort, tier)
+                return RuntimeConfigurationResult.Applied
+            }
+
+            override suspend fun selectAcpConfiguration(
+                clientConfigId: String, configOverrides: Map<String, String>,
+            ): RuntimeConfigurationResult {
+                val cwd = settings.value.cwd
+                val config = AgentProviderConfig.Acp(clientConfigId, configOverrides)
+                check(cwd != null && canUseAcp(cwd, config)) { "Select an online ACP provider for this workspace." }
+                draft.selectProvider(cwd, config)
+                return RuntimeConfigurationResult.Applied
+            }
+
+            override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) =
+                this@DefaultNewSessionViewModel.updateRequestUserInputMode(mode)
+
+            override suspend fun updateAcpConfigOption(configId: String, value: String) {
+                val provider = settings.value.providerConfig as? AgentProviderConfig.Acp
+                    ?: error("Select an ACP provider first.")
+                selectAcpConfiguration(provider.clientConfigId, provider.configOverrides + (configId to value))
+            }
+        },
+        local,
+    )
 
     init {
         owner.invokeOnCompletion { close() }
-        if (acpClients != null) {
+        if (acpPort != null) {
             local.launch {
-                requests.collectLatest {
+                refresh.collectLatest {
                     try {
-                        val current = acpClients.listClientConfigs()
+                        val current = acpPort.listClientConfigs()
                         ensureActive()
                         clients.value = current
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
-                        // A failed refresh must not keep stale ACP choices eligible for creation.
+                        // A failed refresh must not leave stale clients eligible to send.
                         clients.value = emptyList()
                     }
                 }
             }
-            workspace?.let { selected ->
-                local.launch {
-                    combine(selected, clients, environments) { location, configs, inventory ->
-                        val target = location.selectedTarget as? WorkspaceTarget.AcpClient
-                        val client = target?.let { choice ->
-                            configs.firstOrNull { it.id == choice.clientConfigId && it.environmentId == choice.environmentId }
+            local.launch {
+                combine(settings, onlineClients, refresh) { settings, configs, revision ->
+                    val target = probeTarget(settings)
+                    target?.takeIf { configTarget ->
+                        configs.any { it.id == configTarget.clientId && it.environmentId == configTarget.cwd.environmentId &&
+                            it.online && it.cachedConfigOptions.isEmpty() }
+                    }?.let { it to revision }
+                }.distinctUntilChanged().collectLatest { request ->
+                    if (request == null) {
+                        probe.value = null
+                    } else {
+                        val (target) = request
+                        probe.value = Probe(target)
+                        val result = try {
+                            Result.success(acpPort.probeClientConfigOptions(target.clientId, target.cwd.path))
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            Result.failure(failure)
                         }
-                        location to client?.copy(online = client.online && inventory.isOnline(location.environmentId))
-                    }.distinctUntilChanged().collectLatest { (location, client) ->
-                        val target = location.selectedTarget as? WorkspaceTarget.AcpClient
-                        if (target == null) {
-                            configuration.value = null
-                            return@collectLatest
-                        }
-                        val probe = client?.online == true && client.cachedConfigOptions.isEmpty() && location.directory.isNotBlank()
-                        configuration.update { previous ->
-                            AcpNewSessionConfiguration(
-                                target, client?.cachedConfigOptions.orEmpty(),
-                                previous?.takeIf { it.target == target }?.configOverrides
-                                    ?: defaultAcpOverrides(target),
-                                client?.defaults.orEmpty(), probe, online = client?.online == true,
-                            )
-                        }
-                        if (probe) {
-                            try {
-                                val options = acpClients.probeClientConfigOptions(client.id, location.directory).cachedConfigOptions
-                                ensureActive()
-                                configuration.update { it?.copy(configOptions = options, probingOptions = false) }
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (failure: Exception) {
-                                configuration.update {
-                                    it?.copy(probingOptions = false, probeError = failure.message ?: "Could not load ACP options.")
-                                }
-                            }
-                        }
+                        ensureActive()
+                        if (target == probeTarget(settings.value)) probe.value = Probe(target, result)
                     }
                 }
             }
         }
     }
 
-    override fun refreshWorkspaceTargets() = requests.update { it + 1 }
-
-    override fun setAcpConfigOverride(target: WorkspaceTarget.AcpClient, configId: String, value: String?) {
-        if (workspace?.value?.selectedTarget != target || configId.isBlank()) return
-        configuration.update { current ->
-            if (current?.target != target) current
-            else current.copy(configOverrides = if (value == null) current.configOverrides - configId
-                else current.configOverrides + (configId to value))
-        }
-    }
-
-    override suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?) {
-        owner.ensureActive()
-        if (target is WorkspaceTarget.AcpClient) {
-            check(isOnline(target)) { "The selected ACP client is not online." }
-        }
-        draft.selectWorkspace(target, directory)
-    }
-
-    private fun isOnline(target: WorkspaceTarget.AcpClient) =
-        environments.value.isOnline(target.environmentId) && clients.value.any {
-            it.id == target.clientConfigId && it.environmentId == target.environmentId && it.online
+    private fun canUseAcp(cwd: AgentCwd, config: AgentProviderConfig.Acp): Boolean =
+        environments.value.isOnline(cwd.environmentId) && clients.value.any {
+            it.id == config.clientConfigId && it.environmentId == cwd.environmentId && it.online
         }
 
-    private fun defaultAcpOverrides(target: WorkspaceTarget.AcpClient): Map<String, String> =
-        (settings.value.providerConfig as? AgentProviderConfig.Acp)
-            ?.takeIf { it.clientConfigId == target.clientConfigId && settings.value.cwd.environmentId == target.environmentId }
-            ?.configOverrides.orEmpty()
+    override fun refreshAcpClients() = refresh.update { it + 1 }
 
     override suspend fun updateModel(model: OpenAiModelId): Unit =
         draft.editResponses({ it.model }, { it.copy(model = model) })
@@ -157,8 +165,7 @@ private class DefaultNewSessionViewModel(
         draft.updateWorkingDirectory(workingDirectory)
     override suspend fun updateEnvironmentAndDirectory(environmentId: String, workingDirectory: String): Unit =
         draft.updateEnvironmentAndDirectory(environmentId, workingDirectory)
-    override suspend fun selectEnvironment(environmentId: String): Unit =
-        draft.selectEnvironment(environmentId)
+    override suspend fun selectEnvironment(environmentId: String): Unit = draft.selectEnvironment(environmentId)
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
         draft.editResponses({ it.reasoningEffort }, { it.copy(reasoningEffort = reasoningEffort) })
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit =
@@ -170,59 +177,72 @@ private class DefaultNewSessionViewModel(
             { Triple(it.model, it.reasoningEffort, it.serviceTier) },
             { it.copy(model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier) },
         )
+
     override suspend fun updateModelConfiguration(
-        providerId: String?,
-        model: OpenAiModelId,
-        reasoningEffort: ReasoningEffort,
-        serviceTier: ServiceTier,
-    ): Unit = draft.editResponses(
-        { it },
-        { it.copy(providerId = providerId, model = model, reasoningEffort = reasoningEffort, serviceTier = serviceTier) },
-    )
-    override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? {
-        owner.ensureActive()
-        if (!submission.tryLock()) return null
-        try {
-            val location = workspace?.value
-            val target = location?.selectedTarget
-            if (target !is WorkspaceTarget.AcpClient) {
-                return draft.submit(expectedRevision, sessions::open)
-            }
-            if (acpClients == null) return null
-            val input = composer.state.value
-            if (input.lifecycle != ComposerLifecycle.Open || input.revision != expectedRevision ||
-                input.text.isEmpty() || location.directory.isBlank() || !isOnline(target)) return null
-            val config = configuration.value?.takeIf { it.target == target }
-            val created = draft.submitAcp(
-                expectedRevision = expectedRevision,
-                clientConfigId = target.clientConfigId,
-                configOverrides = config?.configOverrides ?: defaultAcpOverrides(target),
-                open = sessions::open,
-            ) ?: return null
-            currentCoroutineContext().ensureActive()
-            owner.ensureActive()
-            configuration.compareAndSet(config, config?.copy(configOverrides = defaultAcpOverrides(target)))
-            return created
-        } finally {
-            submission.unlock()
+        providerId: String?, model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier,
+    ) {
+        if (providerId == null) {
+            updateModelConfiguration(model, reasoningEffort, serviceTier)
+        } else {
+            draft.selectProvider(settings.value.cwd, AgentProviderConfig.Responses(providerId, model, reasoningEffort, serviceTier))
         }
     }
+
+    override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? {
+        owner.ensureActive()
+        return draft.submit(expectedRevision, ::canUseAcp, sessions::open)
+    }
+
     override fun close() { runtimeConfiguration.close(); draft.close(); owner.cancel() }
+
+    private fun probeTarget(settings: NewSessionDraftSettings): ProbeTarget? {
+        val provider = settings.providerConfig as? AgentProviderConfig.Acp ?: return null
+        return settings.cwd?.let { ProbeTarget(it, provider.clientConfigId) }
+    }
+
+    private fun projectRunner(
+        settings: NewSessionDraftSettings, configs: List<AcpClientConfig>, probe: Probe?,
+    ): RuntimeRunnerConfiguration = when (val provider = settings.providerConfig) {
+        null -> RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty())
+        is AgentProviderSelection.Responses -> RuntimeRunnerConfiguration.Responses(
+            provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier, settings.requestUserInputMode,
+        )
+        is AgentProviderConfig.Acp -> {
+            val client = configs.firstOrNull { it.id == provider.clientConfigId && it.environmentId == settings.cwd?.environmentId }
+            val currentProbe = probe?.takeIf { it.target == probeTarget(settings) }
+            RuntimeRunnerConfiguration.Acp(
+                clientConfigId = provider.clientConfigId,
+                clientName = client?.name,
+                configOverrides = provider.configOverrides,
+                configOptions = client?.let { config ->
+                    config.cachedConfigOptions.map { option ->
+                        config.defaults[option.id]?.let { option.copy(currentValue = it) } ?: option
+                    }
+                }.orEmpty(),
+                unavailableReason = if (client == null) ExecutionUnavailableReason.AcpClientUnavailable(provider.clientConfigId) else null,
+                probingOptions = currentProbe != null && currentProbe.result == null,
+                probeError = currentProbe?.result?.exceptionOrNull()?.let { it.message ?: "Could not load ACP options." },
+                online = client?.online == true,
+            )
+        }
+    }
 }
+
+private fun withEnvironmentStatus(clients: List<AcpClientConfig>, environments: List<EnvironmentDescriptor>) =
+    clients.map { it.copy(online = it.online && environments.isOnline(it.environmentId)) }
 
 private fun List<EnvironmentDescriptor>.isOnline(id: String) =
     any { it.environmentId.value == id && it.status == EnvironmentStatus.Online }
 
-private fun targets(environments: List<EnvironmentDescriptor>, clients: List<AcpClientConfig>): List<WorkspaceTargetOption> =
-    environments.map { environment ->
-        WorkspaceTargetOption(WorkspaceTarget.BuiltIn(environment.environmentId.value),
-            environment.displayName.ifBlank { environment.hostname.ifBlank { environment.environmentId.value } },
-            environment.status == EnvironmentStatus.Online)
-    }.let { builtIn ->
-        val byEnvironment = builtIn.associateBy { it.target.environmentId }
-        builtIn + clients.map { client ->
-            val env = byEnvironment[client.environmentId]
-            WorkspaceTargetOption(WorkspaceTarget.AcpClient(client.id, client.environmentId),
-                "${env?.label ?: client.environmentId} (${client.name})", client.online && env?.online == true)
-        }
-    }
+private fun submissionBlock(
+    settings: NewSessionDraftSettings, clients: List<AcpClientConfig>, environments: List<EnvironmentDescriptor>,
+): String? {
+    val provider = settings.providerConfig ?: return SelectProviderToSend
+    val cwd = settings.cwd
+    if (cwd == null) return "Select an online workspace to send."
+    if (provider is AgentProviderConfig.Acp && clients.none {
+            it.id == provider.clientConfigId && it.environmentId == cwd.environmentId && it.online
+        }) return "The selected ACP provider is offline or unavailable. $SelectProviderToSend"
+    if (!environments.isOnline(cwd.environmentId)) return "Select an online workspace to send."
+    return null
+}

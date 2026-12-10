@@ -94,6 +94,7 @@ public actual fun SessionSidebar(
     onResizeStart: (Int) -> Unit,
     onResize: (Int) -> Unit,
     onResizeEnd: (Int) -> Unit,
+    bodyOverride: (@Composable (Int, Int) -> Unit)?,
 ) {
     val hoverModifier = if (onHoverChanged == null) Modifier else Modifier.onPointerHover(
         onPointerEnter = { onHoverChanged(true) },
@@ -102,6 +103,10 @@ public actual fun SessionSidebar(
     SessionSidebarFrame(
         side, columns, rows, hoverModifier, resizable, onResizeStart, onResize, onResizeEnd,
     ) { contentColumns ->
+        if (bodyOverride != null) {
+            bodyOverride(contentColumns, rows)
+            return@SessionSidebarFrame
+        }
         SessionSidebarContent(
             side = side,
             content = content,
@@ -311,7 +316,7 @@ private data class SessionSidebarDragStart(
 )
 
 @Composable
-private fun SessionSidebarHeader(
+internal fun SessionSidebarHeader(
     label: String,
     columns: Int,
     onToggleExpanded: () -> Unit,

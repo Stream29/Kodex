@@ -11,6 +11,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
+import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
@@ -127,8 +129,6 @@ val sessionSettingsComponentViewModelTest by testSuite {
             val acpClientB = acpClientA.copy(
                 id = "acp-claude",
                 name = "claude-code",
-                environmentId = "env-mac",
-                environmentName = "macbook-pro",
                 defaults = mapOf("mode" to "code"),
             )
             val source = SettingsSource(
@@ -158,8 +158,7 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 vm.updateAcpConfigOption(7, "model", "gemini-4-neon")
                 // Switch ACP client profile
                 vm.selectAcpClient(7, "acp-claude")
-                // Switch from Acp to Built-in Responses
-                vm.switchRunnerToResponses(7, "env-thinkpad")
+                vm.updateProvider(7, "prov-1")
                 runCurrent()
 
                 assertEquals(3, source.reconfigures.size)
@@ -168,7 +167,7 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 assertEquals("gemini-4-neon", optRunner.configOverrides["model"])
 
                 val switchClientReq = source.reconfigures[1].second
-                assertEquals("env-mac", switchClientReq.targetCwd.environmentId)
+                assertEquals(AgentCwd("env-thinkpad", "/repo"), switchClientReq.targetCwd)
                 assertEquals("acp-claude", assertIs<AgentProviderConfig.Acp>(switchClientReq.targetProviderConfig).clientConfigId)
 
                 val toResponsesReq = source.reconfigures[2].second
@@ -176,6 +175,128 @@ val sessionSettingsComponentViewModelTest by testSuite {
                 val responsesRunner = assertIs<AgentProviderConfig.Responses>(toResponsesReq.targetProviderConfig)
                 assertEquals("prov-1", responsesRunner.providerId)
                 assertEquals(OpenAiModelId("gpt-5.6-sol"), responsesRunner.model)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("cross-environment ACP workspace is staged and selects only the target host's online provider atomically") {
+        runTest {
+            val source = acpSource()
+            val hosts = MutableStateFlow(listOf(settingsEnvironment("env-1"), settingsEnvironment("env-2")))
+            val clients = MutableStateFlow(listOf(
+                settingsAcpClient("bound", "env-1"),
+                settingsAcpClient("other", "env-2"),
+                settingsAcpClient("offline", "env-2", online = false),
+                settingsAcpClient("third", "env-3"),
+            ))
+            val responses = sessionCatalog("responses", listOf(model("target-model")))
+            val image = responses.copy(provider = responses.provider.copy(id = "image", capabilities = setOf(ProviderCapability.Image)))
+            val catalogs = MutableStateFlow(listOf(responses, image))
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(source, catalogs, clients, hosts, createDirectoryPicker = { _, path -> SettingsBrowser(path) }),
+                this,
+            )
+            try {
+                val initial = assertIs<SessionSettingsState.Available>(vm.state.value)
+                assertEquals(listOf("responses"), initial.providerOptions.map { it.id })
+                assertEquals(listOf("bound"), initial.acpClientOptions.map { it.id })
+                vm.chooseWorkspace(7, "env-2", "/target")
+                runCurrent()
+                assertTrue(source.reconfigures.isEmpty())
+                val staged = assertIs<SessionSettingsState.Available>(vm.state.value)
+                assertEquals(AgentCwd("env-2", "/target"), staged.pendingCwd)
+                assertEquals(source.settings, staged.snapshot.settings)
+                assertTrue(staged.acpConfigOptions.isEmpty())
+                assertEquals(listOf("other" to true, "offline" to false), staged.acpClientOptions.map { it.id to it.online })
+                vm.updateAcpConfigOption(7, "mode", "old-provider")
+                vm.updateProvider(7, "image")
+                vm.selectAcpClient(7, "bound")
+                vm.selectAcpClient(7, "offline")
+                hosts.value = hosts.value.map { if (it.environmentId.value == "env-2") it.copy(status = EnvironmentStatus.Offline) else it }
+                vm.selectAcpClient(7, "other")
+                runCurrent()
+                assertTrue(source.reconfigures.isEmpty())
+                assertTrue(assertIs<SessionSettingsState.Available>(vm.state.value).acpClientOptions.none { it.online })
+                hosts.value = hosts.value.map { it.copy(status = EnvironmentStatus.Online) }
+                vm.selectAcpClient(7, "other")
+                vm.updateProvider(7, "responses") // A second choice for the same in-flight draft is ignored.
+                runCurrent()
+                val (revision, request) = source.reconfigures.single()
+                assertEquals(7L, revision)
+                assertEquals(staged.pendingCwd, request.targetCwd)
+                assertEquals(AgentProviderConfig.Acp("other", mapOf("mode" to "default")), request.targetProviderConfig)
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).pendingCwd)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("staged workspace survives browse and rejection but is discarded on return, hide, or external refresh") {
+        runTest {
+            val source = acpSource()
+            val hosts = MutableStateFlow(listOf(settingsEnvironment("env-1"), settingsEnvironment("env-2")))
+            val catalogs = MutableStateFlow(listOf(sessionCatalog("responses", listOf(model("target-model")))))
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(source, catalogs, environments = hosts, createDirectoryPicker = { _, path -> SettingsBrowser(path) }),
+                this,
+            )
+            try {
+                vm.chooseWorkspace(7, "env-2", "/staged")
+                vm.requestWorkingDirectory(7)
+                val reopened = assertNotNull(vm.directoryPicker.value)
+                assertEquals("env-2", assertIs<WorkspaceDirectoryViewModel>(reopened.selection).draft.value.environmentId)
+                vm.dismissWorkingDirectoryPicker(reopened)
+                assertEquals(AgentCwd("env-2", "/staged"), assertIs<SessionSettingsState.Available>(vm.state.value).pendingCwd)
+                vm.chooseWorkspace(7, "env-1", "/initial")
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).pendingCwd)
+                vm.chooseWorkspace(7, "env-2", "/staged")
+                vm.hidePage()
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).pendingCwd)
+                vm.chooseWorkspace(7, "env-2", "/staged")
+                source.publish(revision = 8, cwd = "/external")
+                vm.updateProvider(7, "responses")
+                runCurrent()
+                assertTrue(source.reconfigures.isEmpty())
+                assertEquals(AgentCwd("env-1", "/external"), assertIs<SessionSettingsState.Available>(vm.state.value).effectiveCwd)
+                vm.chooseWorkspace(8, "env-2", "/staged")
+                source.reconfigureResult = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy)
+                vm.updateProvider(8, "responses")
+                runCurrent()
+                val rejected = assertIs<SessionSettingsState.Available>(vm.state.value)
+                assertEquals(AgentCwd("env-2", "/staged"), rejected.pendingCwd)
+                assertNotNull(rejected.reconfigureError)
+                source.reconfigureResult = null
+                vm.updateProvider(8, "responses")
+                runCurrent()
+                val request = source.reconfigures.last().second
+                assertEquals(rejected.pendingCwd, request.targetCwd)
+                assertEquals(OpenAiModelId("target-model"), assertIs<AgentProviderConfig.Responses>(request.targetProviderConfig).model)
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).pendingCwd)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("Responses workspace moves immediately with the existing provider intact") {
+        runTest {
+            val source = SettingsSource()
+            val hosts = MutableStateFlow(listOf(settingsEnvironment("env-1"), settingsEnvironment("env-2")))
+            val vm = createSessionSettingsViewModel(
+                SessionSettingsDependencies(source, MutableStateFlow(emptyList()), environments = hosts,
+                    createDirectoryPicker = { _, path -> SettingsBrowser(path) }),
+                this,
+            )
+            try {
+                vm.chooseWorkspace(7, "env-2", "/remote")
+                runCurrent()
+                val request = source.reconfigures.single().second
+                assertEquals(AgentCwd("env-2", "/remote"), request.targetCwd)
+                assertEquals(source.settings.runner.providerConfig, request.targetProviderConfig)
+                assertNull(assertIs<SessionSettingsState.Available>(vm.state.value).pendingCwd)
             } finally {
                 vm.close()
             }
@@ -377,6 +498,26 @@ val sessionSettingsComponentViewModelTest by testSuite {
 }
 
 private fun model(id: String) = ModelInfo(OpenAiModelId(id), id)
+
+private suspend fun SessionSettingsViewModel.chooseWorkspace(revision: Long, environmentId: String, path: String) {
+    requestWorkingDirectory(revision)
+    val selection = assertIs<WorkspaceDirectoryViewModel>(directoryPicker.value?.selection)
+    selection.chooseEnvironment(environmentId)
+    selection.select(path)
+}
+
+private fun acpSource() = SettingsSource(KodexAgentSettings(
+    cwd = AgentCwd("env-1", "/initial"),
+    name = "ACP session",
+    runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("bound")),
+))
+
+internal fun settingsEnvironment(id: String, status: EnvironmentStatus = EnvironmentStatus.Online) =
+    EnvironmentDescriptor(EnvironmentId(id), id, OsPlatform.Linux, id, EnvironmentCapabilities(), status)
+
+internal fun settingsAcpClient(id: String, host: String, online: Boolean = true) =
+    AcpClientConfig(id, id, host, command = id, defaults = mapOf("mode" to "default"),
+        online = online, updatedAt = Instant.fromEpochMilliseconds(0))
 
 private fun sessionCatalog(id: String, models: List<ModelInfo>) = ProviderCatalogEntry(
     provider = ProviderSummary(

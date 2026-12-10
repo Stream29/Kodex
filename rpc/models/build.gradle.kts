@@ -24,5 +24,8 @@ kotlin {
         commonTest.dependencies {
             implementation(libs.kotlinx.serialization.json)
         }
+        jvmTest.dependencies {
+            implementation(libs.kaml)
+        }
     }
 }

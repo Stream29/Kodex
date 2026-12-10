@@ -80,7 +80,7 @@ val offscreenSessionConfigPanelTest by testSuite {
                 }
                 assertFalse(scene.hasDescription("Session config panel"))
                 assertFalse(scene.hasDescription("Session settings"))
-                assertFalse(scene.hasDescription("Runtime model: test-model max fast"))
+                assertFalse(scene.hasDescription("Provider / Model: test-model max fast"))
 
                 // Running switches purified Composer primary button from Send to Stop.
                 base.running.value = true
@@ -104,19 +104,19 @@ val offscreenSessionConfigPanelTest by testSuite {
                 assertEquals(ToolWindowId.SessionConfig, sidebars.state.value.activeRight)
 
                 // Zero-change RuntimeCascadeMenu works from the right panel and stays within window bounds.
-                scene.clickDescription("Runtime model: test-model max fast")
-                scene.settle { scene.hasDescription("Runtime model: Default") }
-                scene.clickDescription("Runtime model: Default")
-                scene.settle { scene.hasDescription("Runtime model: test-model") }
-                scene.clickDescription("Runtime model: test-model")
-                scene.settle { scene.hasDescription("Runtime model: max") }
-                scene.clickDescription("Runtime model: max")
-                scene.settle { scene.hasDescription("Runtime model: default") }
+                scene.clickDescription("Provider / Model: test-model max fast")
+                scene.settle { scene.hasDescription("Provider / Model: Default") }
+                scene.clickDescription("Provider / Model: Default")
+                scene.settle { scene.hasDescription("Provider / Model: test-model") }
+                scene.clickDescription("Provider / Model: test-model")
+                scene.settle { scene.hasDescription("Provider / Model: max") }
+                scene.clickDescription("Provider / Model: max")
+                scene.settle { scene.hasDescription("Provider / Model: default") }
                 val tierBounds = scene.nodes().first {
-                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Runtime model: default") == true
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Provider / Model: default") == true
                 }.boundsInWindow
                 assertTrue(tierBounds.left >= 0f && tierBounds.right <= 1280f, "Cascade tier must stay inside viewport: $tierBounds")
-                scene.clickDescription("Runtime model: default")
+                scene.clickDescription("Provider / Model: default")
                 scene.settle { ports.tuples.size == 1 }
                 assertEquals(Triple(OpenAiModelId("test-model"), ReasoningEffort.Max, ServiceTier.Default), ports.tuples.single())
 
@@ -154,24 +154,18 @@ val offscreenSessionConfigPanelTest by testSuite {
             val draftAgent = pageAgent("acp-placeholder-draft", runtime, owner)
             val draft = object : NewSessionViewModel, io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor by draftAgent {
                 override val settings = MutableStateFlow(io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
-                    draftAgent.settings.value.cwd, io.github.stream29.kodex.cli.settings.KodexNewSessionSettings().providerConfig,
+                    draftAgent.settings.value.cwd, DraftProviderSelection.Selected(
+                        when (val config = draftAgent.settings.value.runner.providerConfig) {
+                            is AgentProviderConfig.Acp -> config
+                            is AgentProviderConfig.Responses -> config.toSelection()
+                        },
+                    ),
                 ))
                 override val composer = draftAgent.composer
                 override val runtimeConfiguration = runtime
                 override val environments = MutableStateFlow(emptyList<EnvironmentDescriptor>())
                 override val environmentId = MutableStateFlow("")
-                override val workspaceTargets = MutableStateFlow(emptyList<io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTargetOption>())
-                override val acpConfiguration = MutableStateFlow<AcpNewSessionConfiguration?>(null)
-                override fun refreshWorkspaceTargets() = Unit
-                override fun setAcpConfigOverride(
-                    target: io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget.AcpClient,
-                    configId: String,
-                    value: String?,
-                ) = Unit
-                override suspend fun selectWorkspace(
-                    target: io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget,
-                    directory: String?,
-                ) = Unit
+                override val submissionBlock = MutableStateFlow<String?>(null)
                 override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = null
                 override fun close() = Unit
             }
@@ -188,10 +182,24 @@ val offscreenSessionConfigPanelTest by testSuite {
                 ),
             )
             val acpRuntimePorts = RuntimePorts().apply {
+                effectiveEnvironmentId.value = "local"
+                acpClients.value = listOf(
+                    io.github.stream29.kodex.acp.contract.AcpClientConfig(
+                        id = "acp-agy",
+                        name = "agy",
+                        environmentId = "local",
+                        command = "agy",
+                        args = listOf("acp"),
+                        online = true,
+                        cachedConfigOptions = acpOptions,
+                        updatedAt = kotlin.time.Instant.fromEpochMilliseconds(0),
+                    ),
+                )
                 runner.value = RuntimeRunnerConfiguration.Acp(
                     clientConfigId = "acp-agy",
                     clientName = "agy",
                     configOptions = acpOptions,
+                    online = true,
                 )
             }
             val acpRuntime = createRuntimeConfigurationViewModel(acpRuntimePorts, owner)
@@ -223,13 +231,15 @@ val offscreenSessionConfigPanelTest by testSuite {
                 scene.settle("ACP Session Config panel renders") {
                     scene.hasDescription("Session config panel") &&
                         scene.hasText("Runtime") &&
-                        scene.hasDescription("Style: Style: Brief") &&
+                        scene.hasDescription("Provider / Model: agy / Brief") &&
                         scene.hasText("40t / 200t") &&
                         scene.hasText("Session settings")
                 }
-                scene.clickDescription("Style: Style: Brief")
-                scene.settle { scene.hasDescription("Style: Full") }
-                scene.clickDescription("Style: Full")
+                scene.clickDescription("Provider / Model: agy / Brief")
+                scene.settle { scene.hasDescription("Provider / Model: agy") }
+                scene.clickDescription("Provider / Model: agy")
+                scene.settle { scene.hasDescription("Provider / Model: Full") }
+                scene.clickDescription("Provider / Model: Full")
                 scene.settle { acpRuntimePorts.acpOptions == listOf("style" to "full") }
 
                 // Switching to New Session shows concise placeholder in right Session Config panel.

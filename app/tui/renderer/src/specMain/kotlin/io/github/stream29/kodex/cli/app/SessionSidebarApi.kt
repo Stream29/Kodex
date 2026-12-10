@@ -60,6 +60,7 @@ public expect fun SessionSidebar(
     onResizeStart: (Int) -> Unit = {},
     onResize: (Int) -> Unit = {},
     onResizeEnd: (Int) -> Unit = {},
+    bodyOverride: (@Composable (Int, Int) -> Unit)? = null,
 ): Unit
 
 /** Hosts a sidebar body beside its existing resize splitter. [content] receives the body width. */

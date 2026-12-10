@@ -6,7 +6,7 @@ import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.SessionWorkingDirectoryPicker
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 
-public enum class SessionChoiceField { Runner, Provider, Model, Reasoning, ServiceTier, Questions }
+public enum class SessionChoiceField { Provider, Model, Reasoning, ServiceTier, Questions }
 
 public const val SessionAcpOptionChoicePrefix: String = "AcpOption:"
 

@@ -1,0 +1,31 @@
+package io.github.stream29.kodex.rpc.models
+
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import kotlinx.serialization.Serializable
+import kotlin.time.Instant
+
+/** Direct children of the selected Agent, plus its immediate parent when it has one. */
+@Serializable
+public data class SubagentsSnapshot(
+    public val children: List<SubagentSummary>,
+    public val parent: SubagentSummary?,
+)
+
+/** Completion is independent of activity: a completed Agent can still have an active status. */
+@Serializable
+public data class SubagentSummary(
+    public val agentId: AgentId,
+    public val parentAgentId: AgentId?,
+    public val rootAgentId: AgentId,
+    public val name: String?,
+    public val cwd: AgentCwd,
+    public val providerConfig: AgentProviderConfig,
+    public val status: TaskSessionStatus,
+    public val running: Boolean,
+    public val completed: Boolean,
+    public val updatedAt: Instant?,
+    public val online: Boolean,
+)

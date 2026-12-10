@@ -9,8 +9,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
-import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerContent
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerEnvironmentOption
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerRenderer
@@ -25,7 +23,6 @@ public actual fun WorkingDirectoryContent(
     renderer: DirectoryPickerRenderer,
     onDismissRequest: () -> Unit,
     onSelected: () -> Unit,
-    onManageAcpClients: (() -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
     val lifetime = remember(viewModel) { WorkingDirectoryRendererLifetime() }
@@ -36,46 +33,14 @@ public actual fun WorkingDirectoryContent(
             viewModel.close()
         }
     }
-    if (viewModel is TargetDirectoryViewModel) {
-        val draft by viewModel.draft.collectAsState()
-        val targets by viewModel.targets.collectAsState()
-        val captured = draft
-        fun WorkspaceTarget.key(): String = when (this) {
-            is WorkspaceTarget.BuiltIn -> "built-in:$environmentId"
-            is WorkspaceTarget.AcpClient -> "acp:$clientConfigId"
-        }
-        val byKey = targets.associateBy { it.target.key() }
-        val selected = targets.firstOrNull { it.target == captured.selectedTarget }
-        DirectoryPickerContent(
-            viewModel = captured.picker, renderer = renderer, onDismissRequest = onDismissRequest, closeOnDispose = false,
-            environmentLabel = selected?.label,
-            workspace = DirectoryPickerWorkspacePresentation(
-                choices = targets.map { option ->
-                    DirectoryPickerEnvironmentOption(option.target.key(), if (option.online) option.label else "${option.label} (offline)",
-                        option.target == captured.selectedTarget, option.online && !captured.submitting)
-                },
-                onChooseEnvironment = { id -> byKey[id]?.target?.let(viewModel::chooseTarget) },
-                selectionEnabled = !captured.submitting && (selected?.online == true ||
-                    targets.isEmpty() && captured.selectedTarget == WorkspaceTarget.BuiltIn("")),
-                error = captured.error,
-                onManageAcpClients = onManageAcpClients,
-            ),
-            onDirectorySelected = { directory ->
-                if (lifetime.present && viewModel.isActive) scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    if (viewModel.select(captured, directory) && lifetime.present) currentOnSelected()
-                }
-            },
-        )
-        return
-    }
     if (viewModel is WorkspaceDirectoryViewModel) {
         val draft by viewModel.draft.collectAsState()
         val environments by viewModel.environments.collectAsState()
         val picker = draft.picker
-        val environmentName = environments.firstOrNull { it.environmentId.value == draft.environmentId }
-            ?.displayName?.takeIf(String::isNotBlank)
+        val environment = environments.firstOrNull { it.environmentId.value == draft.environmentId }
+        val environmentName = environment?.directoryLabel()
         val options = if (!viewModel.canChangeEnvironment) emptyList() else environments.map { entry ->
-            val name = entry.displayName.ifBlank { "Unnamed environment" }
+            val name = entry.directoryLabel()
             val label = when (entry.status) {
                 EnvironmentStatus.Online -> name
                 EnvironmentStatus.Offline -> "$name (offline)"
@@ -120,6 +85,9 @@ public actual fun WorkingDirectoryContent(
         },
     )
 }
+
+private fun io.github.stream29.kodex.env.protocol.EnvironmentDescriptor.directoryLabel() =
+    displayName.ifBlank { hostname.ifBlank { environmentId.value } }
 
 private class WorkingDirectoryRendererLifetime {
     var present: Boolean = true

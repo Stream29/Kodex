@@ -48,7 +48,7 @@ private class MosaicApplicationPopups(private val scope: BoxScope) : Application
         with(scope) { OpenAiLoginPopup(viewModel, onClose) }
     }
     @Composable
-    override fun Directory(viewModel: WorkingDirectoryViewModel, onManageAcpClients: (() -> Unit)?, onClose: () -> Unit) {
-        with(scope) { WorkingDirectoryPopup(viewModel, onClose, onClose, onManageAcpClients) }
+    override fun Directory(viewModel: WorkingDirectoryViewModel, onClose: () -> Unit) {
+        with(scope) { WorkingDirectoryPopup(viewModel, onClose, onClose) }
     }
 }

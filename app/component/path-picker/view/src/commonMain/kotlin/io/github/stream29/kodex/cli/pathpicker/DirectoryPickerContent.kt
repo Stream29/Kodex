@@ -65,7 +65,6 @@ public actual fun DirectoryPickerContent(
                 listingIdentity,
                 query, rows, "Select", "Cancel", envId, resolvedEnvLabel,
                 workspace?.choices.orEmpty(), workspace?.onChooseEnvironment, workspace?.selectionEnabled ?: true,
-                workspace?.onManageAcpClients,
             ),
             onDismiss = onDismissRequest,
             onEscape = { if (viewModel.state.value.filterQuery.isEmpty()) onDismissRequest() else viewModel.clearFilter() },

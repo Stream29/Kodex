@@ -5,7 +5,7 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.settings.KnownReasoningEfforts
-import io.github.stream29.kodex.cli.settings.choiceLabel
+import io.github.stream29.kodex.cli.settings.ProviderChoice
 import io.github.stream29.kodex.cli.settings.settingsLabel
 import io.github.stream29.kodex.openai.*
 
@@ -23,32 +23,18 @@ public actual fun SessionSettingsContent(
             is SessionSettingsState.Available -> UiColumn {
                 val snapshot = current.snapshot
                 val settings = snapshot.settings
-                val runner = settings.runner.providerConfig
+                val unselected = current.pendingCwd != null
+                val runner = settings.runner.providerConfig.takeUnless { unselected }
+                val cwd = current.effectiveCwd
                 val envLabel = current.environmentOptions
-                    .firstOrNull { it.environmentId.value == settings.cwd.environmentId }
+                    .firstOrNull { it.environmentId.value == cwd.environmentId }
                     ?.displayName
                     ?.takeIf(String::isNotBlank)
-                    ?: settings.cwd.environmentId
+                    ?: cwd.environmentId
                 val activeAcpClient = (runner as? AgentProviderConfig.Acp)?.let { acp ->
                     current.acpClientOptions.firstOrNull { it.id == acp.clientConfigId }
                 }
-                val workspaceDisplayText = when (runner) {
-                    is AgentProviderConfig.Responses -> "$envLabel: ${settings.cwd.path}"
-                    is AgentProviderConfig.Acp -> {
-                        val clientName = activeAcpClient?.name ?: runner.clientConfigId
-                        "$envLabel ($clientName): ${settings.cwd.path}"
-                    }
-                }
-
-                snapshot.unavailableReason?.let { reason ->
-                    val message = when (reason) {
-                        is ExecutionUnavailableReason.ProviderUnavailable ->
-                            "Bound provider '${reason.providerId}' is unavailable. Select another provider or runner to continue."
-                        is ExecutionUnavailableReason.AcpClientUnavailable ->
-                            "Bound ACP client '${reason.clientConfigId}' is unavailable. Select another ACP client or switch to Built-in Responses to continue."
-                    }
-                    UiText(message, UiTextRole.Error)
-                }
+                val workspaceDisplayText = "$envLabel: ${cwd.path}"
 
                 current.reconfigureError?.let { error ->
                     UiText(error, UiTextRole.Error)
@@ -76,78 +62,25 @@ public actual fun SessionSettingsContent(
                             role = UiActionRole.Normal,
                         )
                     }
-                    val selectedRunnerKey = when (runner) {
-                        is AgentProviderConfig.Responses -> RunnerKeyResponses
-                        is AgentProviderConfig.Acp -> "$RunnerKeyAcpPrefix${runner.clientConfigId}"
-                    }
-                    val runnerOptions = buildList {
-                        add(UiChoiceOption(RunnerKeyResponses, "Built-in (Responses)"))
-                        current.acpClientOptions.forEach { client ->
-                            val clientEnv = client.environmentName.ifBlank { client.environmentId }
-                            val suffix = if (client.online) clientEnv else "$clientEnv, offline"
-                            add(UiChoiceOption("$RunnerKeyAcpPrefix${client.id}", "ACP: ${client.name} ($suffix)"))
-                        }
-                        if (runner is AgentProviderConfig.Acp &&
-                            current.acpClientOptions.none { it.id == runner.clientConfigId }
-                        ) {
-                            add(
-                                UiChoiceOption(
-                                    "$RunnerKeyAcpPrefix${runner.clientConfigId}",
-                                    "ACP: Unavailable (${runner.clientConfigId})",
-                                ),
-                            )
-                        }
-                    }
-                    renderer.Choice(
-                        fieldKey = SessionChoiceField.Runner.name,
-                        label = "Execution runner",
-                        options = runnerOptions,
-                        selectedKey = selectedRunnerKey,
-                        onSelect = { selected ->
-                            if (selected == RunnerKeyResponses) {
-                                if (runner !is AgentProviderConfig.Responses) {
-                                    viewModel.switchRunnerToResponses(snapshot.revision, settings.cwd.environmentId)
-                                }
-                            } else if (selected.startsWith(RunnerKeyAcpPrefix)) {
-                                val clientId = selected.removePrefix(RunnerKeyAcpPrefix)
-                                if (runner !is AgentProviderConfig.Acp || runner.clientConfigId != clientId) {
-                                    viewModel.switchRunnerToAcp(snapshot.revision, clientId)
-                                }
-                            }
-                        },
+                }
+                renderer.Section("Provider configuration") {
+                    renderer.ProviderChoice(
+                        fieldKey = SessionChoiceField.Provider.name,
+                        providers = current.providerOptions,
+                        acpClients = current.acpClientOptions,
+                        responsesId = (runner as? AgentProviderConfig.Responses)?.providerId,
+                        acpId = (runner as? AgentProviderConfig.Acp)?.clientConfigId,
+                        unselected = unselected,
+                        boundUnavailable = !unselected && snapshot.unavailableReason != null,
                         enabled = snapshot.editable,
-                        supportingText = "Switches execution target between Built-in Responses and registered ACP clients.",
+                        selectResponses = { viewModel.updateProvider(snapshot.revision, it) },
+                        selectAcp = { viewModel.selectAcpClient(snapshot.revision, it) },
                     )
                 }
 
                 when (runner) {
                     is AgentProviderConfig.Responses -> {
                         renderer.Section("Model behavior") {
-                            val selectedProviderId = runner.providerId
-                            val providerMissing = current.providerOptions.none { it.id == selectedProviderId }
-                            val providerChoices = buildList {
-                                current.providerOptions.forEach { provider ->
-                                    add(UiChoiceOption(provider.id, provider.choiceLabel()))
-                                }
-                                if (providerMissing) {
-                                    add(UiChoiceOption(selectedProviderId, "Unavailable ($selectedProviderId)"))
-                                }
-                            }
-                            renderer.Choice(
-                                fieldKey = SessionChoiceField.Provider.name,
-                                label = "Provider",
-                                options = providerChoices,
-                                selectedKey = selectedProviderId,
-                                onSelect = { selected ->
-                                    viewModel.updateProvider(snapshot.revision, selected)
-                                },
-                                enabled = snapshot.editable,
-                                supportingText = if (providerMissing) {
-                                    "Selected provider is unavailable. Choose another provider."
-                                } else {
-                                    null
-                                },
-                            )
                             renderer.Choice(
                                 fieldKey = SessionChoiceField.Model.name,
                                 label = "Model",
@@ -198,7 +131,8 @@ public actual fun SessionSettingsContent(
                             if (current.acpConfigOptions.isEmpty()) {
                                 UiText("No cached options for $clientName.", UiTextRole.Supporting)
                             } else {
-                                val optionsEnabled = snapshot.editable && (activeAcpClient?.online != false)
+                                val optionsEnabled = snapshot.editable && activeAcpClient?.online == true &&
+                                    snapshot.unavailableReason == null
                                 for (option in current.acpConfigOptions) {
                                     key(option.id) {
                                         val effectiveValue = runner.configOverrides[option.id]
@@ -230,6 +164,7 @@ public actual fun SessionSettingsContent(
                             }
                         }
                     }
+                    null -> Unit
                 }
 
                 renderer.Section("Session behavior") {
@@ -321,6 +256,3 @@ public actual fun SessionSettingsChildren(
         key(viewModel, handle) { directory(handle) { viewModel.dismissWorkingDirectoryPicker(handle) } }
     }
 }
-
-private const val RunnerKeyResponses: String = "responses"
-private const val RunnerKeyAcpPrefix: String = "acp:"

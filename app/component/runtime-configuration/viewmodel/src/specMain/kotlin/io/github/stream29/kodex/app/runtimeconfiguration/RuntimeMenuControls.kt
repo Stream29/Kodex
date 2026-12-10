@@ -29,6 +29,12 @@ public sealed interface RuntimeMenuSelection {
         public val configId: String,
         public val value: String,
     ) : RuntimeMenuSelection
+
+    /** Complete override map for the selected client; unchanged active values need not become overrides. */
+    public data class AcpConfiguration(
+        public val clientConfigId: String,
+        public val configOverrides: Map<String, String>,
+    ) : RuntimeMenuSelection
 }
 
 /**
@@ -73,17 +79,18 @@ public data class RuntimePickerChoice(
 )
 
 /**
- * Polymorphic bottom-bar and config-panel control projected from the active runner.
- *
- * - `Responses` emits a 4-level [Cascade] (`Provider -> Model -> Effort -> Tier`, or 3-level
- *   `Model -> Effort -> Tier` when no providers are loaded) plus a [Picker] for `Questions`.
- * - `Acp` emits one [Picker] per dynamic [io.github.stream29.kodex.acp.contract.AcpConfigOption].
+ * Bottom-bar and config-panel controls: one provider cascade for all runners, with a Questions
+ * picker when Responses is selected.
  */
 public sealed interface RuntimeMenuControl {
     public val id: String
     public val fieldLabel: String
     public val triggerLabel: String
     public val enabled: Boolean
+
+    public companion object {
+        public const val ProviderModelId: String = "provider_model"
+    }
 
     /** Multi-level cascading menu trigger. */
     public data class Cascade(
@@ -92,6 +99,7 @@ public sealed interface RuntimeMenuControl {
         override val triggerLabel: String,
         public val roots: List<RuntimeMenuOption>,
         override val enabled: Boolean = roots.isNotEmpty(),
+        public val warning: Boolean = false,
     ) : RuntimeMenuControl
 
     /** Single-level flat option picker trigger. */

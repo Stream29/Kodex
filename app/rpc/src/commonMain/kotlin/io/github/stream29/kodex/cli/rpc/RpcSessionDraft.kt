@@ -15,10 +15,9 @@ import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentat
 import io.github.stream29.kodex.app.agent.contract.ComposerRuntimePort
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmitPort
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
-import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
+import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.agent.createComposerViewModel
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -41,7 +40,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -55,21 +53,23 @@ public actual class RpcSessionDraft actual constructor(
     initialEnvironmentId: String,
 ) : NewSessionDraftPort {
     private val preferredEnvironmentId = initialEnvironmentId.trim()
-    private val seedTarget = defaultTarget(global.settings.value.newSession, global.environments.value.onlineIds())
-    private val seedEnvironmentId = seedTarget.environmentId
+    private val seedDefaults = global.settings.value.newSession
+    private val seedEnvironmentId = defaultEnvironment(seedDefaults, global.environments.value.onlineIds())
     private val submission = Mutex()
-    private val responsesOverride = MutableStateFlow<AgentProviderSelection.Responses?>(null)
     private data class DraftLocation(
-        val target: WorkspaceTarget,
+        val environmentId: String,
         val path: String,
         val revision: Long,
         val lastEnvironmentId: String,
-        val targetEdited: Boolean = false,
+        val providerOverride: DraftProviderSelection? = null,
+        val environmentEdited: Boolean = false,
     ) {
-        val environmentId: String get() = target.environmentId
+        val cwd: AgentCwd? get() = environmentId.takeIf(String::isNotBlank)?.let { id ->
+            path.takeIf(String::isNotBlank)?.let { AgentCwd(id, it) }
+        }
     }
     private val location = MutableStateFlow(
-        DraftLocation(seedTarget, defaultPath(seedEnvironmentId), 0,
+        DraftLocation(seedEnvironmentId, defaultPath(seedEnvironmentId), 0,
             seedEnvironmentId.ifEmpty { preferredEnvironmentId }),
     )
     private val owner = SupervisorJob(requireNotNull(ownerScope.coroutineContext[Job]) {
@@ -78,19 +78,15 @@ public actual class RpcSessionDraft actual constructor(
     private val composerScope = CoroutineScope(ownerScope.coroutineContext + owner)
     actual override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
     actual override val environmentId: StateFlow<String> = location.projectState { it.environmentId }
-    actual override val workspace: StateFlow<NewSessionWorkspace> = location.projectState {
-        NewSessionWorkspace(it.target, it.path)
-    }
     actual override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
     actual override val settings: StateFlow<NewSessionDraftSettings> =
-        combine(global.settings.projectState { it.newSession }, location, responsesOverride) { defaults, loc, _ -> project(defaults, loc) }
+        combine(global.settings.projectState { it.newSession }, location, ::project)
             .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, location.value))
 
     private fun project(defaults: KodexNewSessionSettings, loc: DraftLocation): NewSessionDraftSettings =
         NewSessionDraftSettings(
-            // The draft's workspace projection owns incomplete input; AgentCwd is always valid.
-            cwd = AgentCwd(loc.environmentId.ifBlank { "unresolved" }, loc.path.ifBlank { "~" }),
-            providerConfig = providerFor(defaults, loc.target),
+            cwd = loc.cwd,
+            providerSelection = providerFor(defaults, loc),
             requestUserInputMode = defaults.requestUserInputMode,
         )
 
@@ -129,32 +125,38 @@ public actual class RpcSessionDraft actual constructor(
     private fun reconcileEnvironment(online: List<String>, defaults: KodexNewSessionSettings): DraftLocation {
         while (true) {
             val before = location.value
-            val target = if (!before.targetEdited) defaultTarget(defaults, online) else when (before.target) {
-                is WorkspaceTarget.AcpClient -> before.target
-                is WorkspaceTarget.BuiltIn -> WorkspaceTarget.BuiltIn(chooseEnvironment(online, before.lastEnvironmentId))
+            val environmentId = when {
+                !before.environmentEdited -> defaultEnvironment(defaults, online)
+                providerFor(defaults, before).let { (it as? DraftProviderSelection.Selected)?.configuration is AgentProviderConfig.Acp } ->
+                    before.environmentId
+                else -> chooseEnvironment(online, before.lastEnvironmentId)
             }
-            if (target == before.target) return before
-            val next = before.next(target, if (before.environmentId == target.environmentId) before.path else defaultPath(target.environmentId))
+            if (environmentId == before.environmentId) return before
+            val next = before.next(environmentId, defaultPath(environmentId))
+                .copy(providerOverride = if (before.environmentEdited || before.providerOverride != null) {
+                    before.providerAfterMove(defaults, environmentId)
+                } else null)
             if (location.compareAndSet(before, next)) return next
         }
     }
 
-    private fun defaultTarget(defaults: KodexNewSessionSettings, online: List<String>): WorkspaceTarget {
-        val configured = defaults.defaultEnvironmentId
-        val id = configured ?: chooseEnvironment(online, preferredEnvironmentId)
-        val acp = defaults.providerConfig as? AgentProviderConfig.Acp
-        return if (acp != null && configured == id) WorkspaceTarget.AcpClient(acp.clientConfigId, id)
-        else WorkspaceTarget.BuiltIn(id)
-    }
+    private fun defaultEnvironment(defaults: KodexNewSessionSettings, online: List<String>): String =
+        defaults.defaultEnvironmentId ?: chooseEnvironment(online, preferredEnvironmentId)
 
-    private fun providerFor(defaults: KodexNewSessionSettings, target: WorkspaceTarget): AgentProviderSelection =
-        when (target) {
-            is WorkspaceTarget.BuiltIn -> responsesOverride.value ?: defaults.providerConfig as? AgentProviderSelection.Responses
-                ?: KodexNewSessionSettings().providerConfig
-            is WorkspaceTarget.AcpClient -> (defaults.providerConfig as? AgentProviderConfig.Acp)
-                ?.takeIf { it.clientConfigId == target.clientConfigId && defaults.defaultEnvironmentId == target.environmentId }
-                ?: AgentProviderConfig.Acp(target.clientConfigId)
+    private fun providerFor(defaults: KodexNewSessionSettings, location: DraftLocation): DraftProviderSelection =
+        location.providerOverride ?: when (val provider = defaults.providerConfig) {
+            is AgentProviderSelection.Responses -> DraftProviderSelection.Selected(provider)
+            is AgentProviderConfig.Acp -> if (defaults.defaultEnvironmentId == location.environmentId) {
+                DraftProviderSelection.Selected(provider)
+            } else DraftProviderSelection.Unselected
         }
+
+    private fun DraftLocation.providerAfterMove(defaults: KodexNewSessionSettings, targetEnvironment: String): DraftProviderSelection? {
+        val selected = (providerFor(defaults, this) as? DraftProviderSelection.Selected)?.configuration
+        return if (selected is AgentProviderConfig.Acp && targetEnvironment != environmentId) {
+            DraftProviderSelection.Unselected
+        } else providerOverride
+    }
 
     private fun defaultPath(environmentId: String): String = when {
         environmentId.isEmpty() -> ""
@@ -163,9 +165,10 @@ public actual class RpcSessionDraft actual constructor(
         else -> "~"
     }
 
-    private fun DraftLocation.next(target: WorkspaceTarget, path: String): DraftLocation {
+    private fun DraftLocation.next(environmentId: String, path: String): DraftLocation {
         check(revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
-        return DraftLocation(target, path, revision + 1, target.environmentId.ifEmpty { lastEnvironmentId }, targetEdited)
+        return copy(environmentId = environmentId, path = path, revision = revision + 1,
+            lastEnvironmentId = environmentId.ifEmpty { lastEnvironmentId })
     }
 
     private fun checkOpen() {
@@ -190,41 +193,61 @@ public actual class RpcSessionDraft actual constructor(
         replace: (AgentProviderSelection.Responses) -> AgentProviderSelection.Responses,
     ) {
         checkOpen()
-        if (global.settings.value.newSession.providerConfig is AgentProviderConfig.Acp) {
-            check(location.value.target is WorkspaceTarget.BuiltIn) { "Select a Responses target first." }
-            responsesOverride.update { replace(it ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses) }
-        } else {
+        val before = location.value
+        if (before.providerOverride == null && global.settings.value.newSession.providerConfig is AgentProviderSelection.Responses) {
             super<NewSessionDraftPort>.editResponses(select, replace)
+        } else {
+            val provider = (before.providerOverride as? DraftProviderSelection.Selected)?.configuration
+            check(provider is AgentProviderSelection.Responses) { "Select a Responses provider first." }
+            val replacement = replace(provider)
+            val boundId = replacement.providerId ?: provider.providerId
+            if (boundId != null) {
+                selectProvider(before.cwd, replacement.bind(boundId))
+            } else {
+                location.update {
+                    check(it.cwd == before.cwd) { "The workspace changed. Select a provider again." }
+                    it.copy(providerOverride = DraftProviderSelection.Selected(replacement), environmentEdited = true)
+                }
+            }
+        }
+    }
+
+    actual override fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig) {
+        checkOpen()
+        val selection: AgentProviderSelection = when (configuration) {
+            is AgentProviderConfig.Acp -> configuration
+            is AgentProviderConfig.Responses -> configuration.toSelection()
+        }
+        location.update {
+            check(it.cwd == expectedCwd) { "The workspace changed. Select a provider again." }
+            // An explicit choice pins the current location, rather than following new global defaults.
+            it.copy(providerOverride = DraftProviderSelection.Selected(selection), environmentEdited = true)
         }
     }
 
     actual override fun updateWorkingDirectory(path: String) {
         checkOpen()
-        location.update { it.next(it.target, path) }
+        location.update { it.next(it.environmentId, path) }
     }
 
     actual override fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         checkOpen()
         val normalized = environmentId.trim()
         if (normalized !in environments.value.onlineIds()) return
-        location.update { it.next(WorkspaceTarget.BuiltIn(normalized), path).copy(targetEdited = true) }
+        location.update { current ->
+            current.next(normalized, path).copy(environmentEdited = true,
+                providerOverride = current.providerAfterMove(global.settings.value.newSession, normalized))
+        }
     }
 
     actual override suspend fun selectEnvironment(environmentId: String) {
+        checkOpen()
         val normalized = environmentId.trim()
         if (normalized !in environments.value.onlineIds()) return
-        selectWorkspace(WorkspaceTarget.BuiltIn(normalized), null)
-    }
-
-    actual override suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?) {
-        checkOpen()
-        if (target is WorkspaceTarget.AcpClient) check(target.environmentId in environments.value.onlineIds()) {
-            "The selected environment is not online."
-        }
         val previous = location.value
-        val path = directory ?: if (previous.environmentId == target.environmentId) previous.path else "~"
-        if (previous.target == target && previous.path == path) return
-        val next = previous.next(target, path).copy(targetEdited = true)
+        if (previous.environmentId == normalized) return
+        val next = previous.next(normalized, "~").copy(environmentEdited = true,
+            providerOverride = previous.providerAfterMove(global.settings.value.newSession, normalized))
         if (location.compareAndSet(previous, next)) resolveHome(next)
     }
 
@@ -249,19 +272,9 @@ public actual class RpcSessionDraft actual constructor(
         }
     }
 
-    actual override suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T? =
-        submitCaptured(expectedRevision, null, open)
-
-    actual override suspend fun <T> submitAcp(
+    actual override suspend fun <T> submit(
         expectedRevision: Long,
-        clientConfigId: String,
-        configOverrides: Map<String, String>,
-        open: suspend (AgentId) -> T,
-    ): T? = submitCaptured(expectedRevision, AgentProviderConfig.Acp(clientConfigId, configOverrides), open)
-
-    private suspend fun <T> submitCaptured(
-        expectedRevision: Long,
-        acp: AgentProviderConfig.Acp?,
+        canUseAcp: (AgentCwd, AgentProviderConfig.Acp) -> Boolean,
         open: suspend (AgentId) -> T,
     ): T? {
         checkOpen()
@@ -275,17 +288,17 @@ public actual class RpcSessionDraft actual constructor(
                 captured.revision != expectedRevision || captured.text.length == 0
             ) return null
             val capturedLocation = location.value
-            val targetMatches = when (val target = capturedLocation.target) {
-                is WorkspaceTarget.BuiltIn -> acp == null
-                is WorkspaceTarget.AcpClient -> acp?.clientConfigId == target.clientConfigId
-            }
-            if (!targetMatches || capturedLocation.environmentId !in environments.value.onlineIds() ||
-                capturedLocation.path.isBlank()) return null
+            val cwd = capturedLocation.cwd ?: return null
+            if (cwd.environmentId !in environments.value.onlineIds()) return null
             val defaults = global.settings.value.newSession
-            val provider = acp ?: providerFor(defaults, capturedLocation.target)
+            val provider = (providerFor(defaults, capturedLocation) as? DraftProviderSelection.Selected)?.configuration ?: return null
+            if (provider is AgentProviderConfig.Acp && !canUseAcp(cwd, provider)) return null
             val index = views.spawnSession(SessionSpawnRequest(
-                cwd = AgentCwd(capturedLocation.environmentId, capturedLocation.path),
-                providerConfig = provider.takeUnless { it == defaults.providerConfig },
+                cwd = cwd,
+                providerConfig = when (provider) {
+                    is AgentProviderConfig.Acp -> provider
+                    is AgentProviderSelection.Responses -> provider.takeIf { capturedLocation.providerOverride != null }
+                },
             ))
             checkOpen()
             val persisted = open(index)
@@ -298,8 +311,8 @@ public actual class RpcSessionDraft actual constructor(
             composer.clear(captured.revision)
             // Compare revisions: A -> B -> A is still a later user edit.
             val current = location.value
-            if (acp == null && current.revision == capturedLocation.revision) {
-                val next = current.next(current.target, defaultPath(current.environmentId))
+            if (provider is AgentProviderSelection.Responses && current.revision == capturedLocation.revision) {
+                val next = current.next(current.environmentId, defaultPath(current.environmentId))
                 if (location.compareAndSet(current, next)) composerScope.launch { resolveHome(next) }
             }
             return persisted

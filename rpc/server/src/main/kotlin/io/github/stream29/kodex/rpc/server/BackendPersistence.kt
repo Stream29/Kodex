@@ -29,6 +29,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.awaitCancellation
@@ -90,6 +91,8 @@ public interface BackendPersistence {
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
     public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
     public suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot
+    public suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot? =
+        throw UnsupportedOperationException("Subagent catalog is not available.")
     public fun sessionGroupNonce(cwd: AgentCwd): Flow<Long>
     public suspend fun listSessionGroups(): List<BackendSessionGroupSummary>
     public suspend fun listManagedSchedules(): List<ManagedScheduleEntry>

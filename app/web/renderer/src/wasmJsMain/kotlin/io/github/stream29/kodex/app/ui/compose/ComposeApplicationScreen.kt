@@ -239,7 +239,10 @@ private fun GraphicalApplication(
                         // Selecting the suppressed side reveals it without changing either saved selection.
                         if (canShowPanel && !shown && id == configured) return
                         clearToolWindowOverlay(id.side)
-                        command { sidebarSettings.toggle(id) }
+                        command {
+                            sidebarSettings.toggle(id)
+                            if (id == ToolWindowId.Subagents && configured == id) focusRail(id.side, id)
+                        }
                     }
                     fun collapsePanel(side: ToolWindowSide) {
                         if (!dockBoth) preferredNarrowSide = side
@@ -293,7 +296,13 @@ private fun GraphicalApplication(
                         DisposableEffect(Unit) { rightMounted = true; onDispose { rightMounted = false } }
                         Box(modifier.semantics { contentDescription = "Right sidebar" }) {
                             val onCollapse = { collapsePanel(ToolWindowSide.Right) }
-                            if (rightTool == ToolWindowId.SessionConfig) {
+                            if (rightTool == ToolWindowId.Subagents) {
+                                rightRenderer.Frame(rightSide, {
+                                    rightRenderer.Header(rightSide, rightContent, "Subagents", onCollapse)
+                                }) {
+                                    SubagentsSidebarRenderer(viewModel.subagentsSidebar, onOperationFailure, onCollapse)
+                                }
+                            } else if (rightTool == ToolWindowId.SessionConfig) {
                                 rightRenderer.Frame(
                                     rightSide,
                                     { rightRenderer.Header(rightSide, SidebarContent.None, "Session Config", onCollapse) },

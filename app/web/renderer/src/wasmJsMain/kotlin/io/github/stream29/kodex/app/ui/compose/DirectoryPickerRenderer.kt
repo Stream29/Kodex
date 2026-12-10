@@ -261,8 +261,7 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
 @Composable
 private fun DirectoryEnvironmentBadge(presentation: DirectoryPickerPresentation, modifier: Modifier) {
     val choices = presentation.environmentChoices
-    val manageClients = presentation.onManageAcpClients
-    val chooseEnvironment = presentation.onChooseEnvironment?.takeIf { choices.isNotEmpty() || manageClients != null }
+    val chooseEnvironment = presentation.onChooseEnvironment?.takeIf { choices.isNotEmpty() }
     val label = presentation.environmentLabel?.takeIf(String::isNotBlank)
         ?: presentation.environmentId.takeIf(String::isNotBlank)
         ?: if (chooseEnvironment != null) choices.firstOrNull { it.selected }?.label ?: "Environment" else return
@@ -310,12 +309,6 @@ private fun DirectoryEnvironmentBadge(presentation: DirectoryPickerPresentation,
                         },
                     )
                 }
-                if (manageClients != null) CompactChoiceMenuItem(
-                    label = "Manage ACP clients in Settings…", selected = false,
-                    enabled = expanded, autoFocus = initialFocus == null, onClick = {
-                        if (expanded) { expanded = false; manageClients() }
-                    },
-                )
             }
         }
     }

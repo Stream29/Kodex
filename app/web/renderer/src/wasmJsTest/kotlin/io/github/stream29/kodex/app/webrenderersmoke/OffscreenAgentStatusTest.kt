@@ -88,7 +88,7 @@ val offscreenAgentStatusTest by testSuite {
             )
         }
         try {
-            scene.settle { scene.hasText("Resume") && scene.hasDescription("Runtime model: test-model max fast") }
+            scene.settle { scene.hasText("Resume") && scene.hasDescription("Provider / Model: test-model max fast") }
             scene.click("Resume")
             scene.click("Compact")
             assertEquals(listOf("resume", "compact"), agent.commands)
@@ -279,7 +279,7 @@ val offscreenAgentStatusTest by testSuite {
                 }
             }
             try {
-                val workspace = "MacBook Pro:/workspace/app"
+                val workspace = "MacBook Pro: /workspace/app"
                 suspend fun settleStatus(label: String) {
                     scene.settle {
                         scene.hasText(workspace) && scene.nodes().any { node ->

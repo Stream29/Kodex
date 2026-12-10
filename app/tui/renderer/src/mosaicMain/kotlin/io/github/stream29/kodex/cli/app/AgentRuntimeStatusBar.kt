@@ -32,7 +32,7 @@ import io.github.stream29.kodex.cli.components.statusBarWidth
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.cli.workingdirectory.workspaceDirectoryButtonLabel
 import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
@@ -43,7 +43,6 @@ internal class MosaicAgentStatusRenderer(
     private val dropdowns: RuntimeConfigurationDropdowns,
     private val workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     private val onRetryWorkspaceSync: () -> Unit = {},
-    private val workspaceNameOverride: String? = null,
     private val executionUnavailable: ExecutionUnavailableReason? = null,
 ) : AgentStatusRenderer {
     @Composable
@@ -126,7 +125,7 @@ internal class MosaicAgentStatusRenderer(
             syncState is AgentWorkspaceSyncState.Unsynced
         val colors = TuiTheme.colorScheme
         TuiButton(
-            label = workspaceButtonLabel(workspaceNameOverride ?: environmentName, directory, columns),
+            label = workspaceButtonLabel(environmentName, directory, columns),
             modifier = Modifier.background(if (warning) colors.error else SessionButtonBackground),
             color = if (warning) colors.onError else SessionButtonForeground,
             enabled = browseEnabled,
@@ -221,6 +220,7 @@ internal fun agentRuntimeStatusBarRows(
     coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
     runtimeState: RuntimeConfigurationState? = null,
     executionUnavailable: ExecutionUnavailableReason? = null,
+    pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
 ): Int {
     val resolvedEnvironmentId = environmentId.trim()
     val width = statusBarWidth(columns)
@@ -243,7 +243,7 @@ internal fun agentRuntimeStatusBarRows(
             addAll(actionWidths)
         }
         addAll(configurationWidths)
-        add(buttonWidth(workspaceButtonLabel(descriptor?.displayName, settings.cwd.path, columns)))
+        add(buttonWidth(workspaceButtonLabel(descriptor?.displayName ?: pendingWorkspace?.environmentId, settings.cwd.path, columns)))
         workspaceSyncStatusLabel(workspaceSyncState, columns)?.let { label ->
             add(label.terminalCellWidth())
         }
@@ -292,7 +292,7 @@ private fun String?.sanitizeStatusToken(): String? =
     this?.replace(Regex("\\s+"), " ")?.trim()?.takeIf(String::isNotBlank)
 
 internal fun workspaceButtonLabel(environmentName: String?, directory: String, columns: Int): String {
-    val workspace = formatWorkspaceDirectory(environmentName, directory)
+    val workspace = workspaceDirectoryButtonLabel(environmentName, directory)
     val maximum = (statusBarWidth(columns) - buttonWidth("")).coerceAtLeast(1)
     if (workspace.isBlank() || maximum <= 4) return "cwd".ellipsizeToTerminalWidth(maximum)
     if (workspace.terminalCellWidth() <= maximum) return workspace

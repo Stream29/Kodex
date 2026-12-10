@@ -246,6 +246,8 @@ private class ComposeSettingsRenderer : SettingsRenderer {
             var expanded by remember { mutableStateOf(false) }
             var mounted by remember { mutableStateOf(true) }
             val currentOptions by rememberUpdatedState(options)
+            val currentEnabled by rememberUpdatedState(enabled)
+            val currentSelect by rememberUpdatedState(onSelect)
             DisposableEffect(Unit) { onDispose { mounted = false } }
             val selected = options.firstOrNull { it.key == selectedKey }?.label ?: selectedKey
             LaunchedEffect(enabled, options.isEmpty()) { if (!enabled || options.isEmpty()) expanded = false }
@@ -272,17 +274,20 @@ private class ComposeSettingsRenderer : SettingsRenderer {
                         )
                     }
                     DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        val firstFocusable = options.firstOrNull { it.enabled && it.key == selectedKey }
+                            ?: options.firstOrNull { it.enabled }
                         options.forEach { option ->
                             key(option.key) {
                                 CompactChoiceMenuItem(
                                     label = option.label,
                                     selected = option.key == selectedKey,
-                                    autoFocus = option.key == (options.firstOrNull { it.key == selectedKey } ?: options.firstOrNull())?.key,
-                                    enabled = enabled && expanded,
+                                    autoFocus = option.key == firstFocusable?.key,
+                                    enabled = enabled && expanded && option.enabled,
                                     onClick = {
-                                        if (mounted && expanded && enabled && currentOptions.any { it.key == option.key }) {
+                                        if (mounted && expanded && currentEnabled &&
+                                            currentOptions.any { it.key == option.key && it.enabled }) {
                                             expanded = false
-                                            onSelect(option.key)
+                                            currentSelect(option.key)
                                         }
                                     },
                                     modifier = Modifier.semantics {

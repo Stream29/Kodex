@@ -13,13 +13,17 @@ import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.cli.agent.createComposerViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
 internal fun createRpcComposerViewModel(
     binding: RpcSessionBinding,
     ownerScope: CoroutineScope,
+    sendBlocked: StateFlow<Boolean> = MutableStateFlow(false),
+    submitContent: suspend (List<io.github.stream29.kodex.openai.ContentItem>) -> Unit = binding::submit,
     failureReporter: ComposerFailureReporter,
 ): ComposerViewModel {
     val presentation = binding.pendingAskUser.map { pending ->
@@ -37,11 +41,13 @@ internal fun createRpcComposerViewModel(
             override val runtime = object : ComposerRuntimePort {
                 override val running: StateFlow<Boolean> = binding.running
                 override val pendingSteer: StateFlow<List<AgentCommit.Steerable>> = binding.pendingSteer
-                override val submitEnabled = binding.coreSync.projectState { it == AgentCoreSyncState.Ready }
+                override val submitEnabled = combine(binding.coreSync, sendBlocked) { sync, blocked ->
+                    sync == AgentCoreSyncState.Ready && !blocked
+                }.stateIn(ownerScope, SharingStarted.Eagerly, binding.coreSync.value == AgentCoreSyncState.Ready && !sendBlocked.value)
             }
 
             override val submit = ComposerSubmitPort { _, content ->
-                binding.submit(content)
+                submitContent(content)
             }
 
             override val requestInput = object : ComposerRequestInputPort {

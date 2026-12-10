@@ -22,7 +22,8 @@ public actual fun AgentPageContent(
         val pendingSteer = viewModel.pendingSteer.collectAsState().value
         val pendingRequest = viewModel.requestUserInput.state.collectAsState().value as? RequestUserInputState.Pending
         val settings = viewModel.settings.collectAsState().value
-        val workspaceSnapshot = viewModel.workspace.collectAsState().value
+        val pendingWorkspace = viewModel.pendingWorkspace.collectAsState().value
+        val workspaceSnapshot = pendingWorkspace ?: viewModel.workspace.collectAsState().value
         val tokenCount = viewModel.tokenCount.collectAsState().value
         val llmRequestMeta = viewModel.llmRequestMeta.collectAsState().value
         val models = viewModel.models.collectAsState().value
@@ -52,6 +53,7 @@ public actual fun AgentPageContent(
             environmentId = environmentId,
             environment = environment,
             coreSync = coreSync,
+            providerSelectionRequired = pendingWorkspace != null,
         )
         renderer.Frame(inputs) { slots ->
             val canEditHistory = coreReady && settings.runner !is AgentRunnerSettings.Acp && state.canEditHistory(running)

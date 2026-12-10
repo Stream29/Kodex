@@ -115,7 +115,7 @@ val offscreenWorkspaceSyncTest by testSuite {
                         ?.contains("Retry workspace sync") == true
             }
             try {
-                val initialWorkspace = "MacBook Pro:/workspace/app"
+                val initialWorkspace = "MacBook Pro: /workspace/app"
                 scene.settle("initial synced session rendered") {
                     scene.hasText("History sync") &&
                         scene.hasText("Composer editor") &&
@@ -185,7 +185,7 @@ val offscreenWorkspaceSyncTest by testSuite {
                 assertEquals(1, browseCalls, "Refreshing must keep directory editing disabled until Synced.")
 
                 // Returning to Synced clears the warning and re-enables directory change on the confirmed workspace.
-                val updatedWorkspace = "MacBook Pro:/workspace/updated"
+                val updatedWorkspace = "MacBook Pro: /workspace/updated"
                 workspaceFlow.value = AgentCwd("macbook", "/workspace/updated")
                 syncStateFlow.value = AgentWorkspaceSyncState.Synced
                 scene.settle("synced state restored") {
@@ -255,7 +255,7 @@ val offscreenWorkspaceSyncTest by testSuite {
                     }
                 }
                 try {
-                    val workspaceLabel = "Linux Box:/repo/kodex"
+                    val workspaceLabel = "Linux Box: /repo/kodex"
                     scene.settle { scene.hasText(workspaceLabel) }
                     val syncedRaster = scene.frame()
 

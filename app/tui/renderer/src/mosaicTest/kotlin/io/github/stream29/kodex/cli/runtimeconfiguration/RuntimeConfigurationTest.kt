@@ -22,6 +22,7 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.Constraints
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationModelOption
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationProviderOption
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
@@ -67,6 +68,8 @@ val runtimeConfigurationRendererTest by testSuite {
             suspend fun chooseFast() {
                 val snapshot = awaitSnapshotContaining("[test-model max]")
                 click(snapshot.indexOf("[test-model max]") + 1)
+                awaitSnapshotContaining("[Default >]")
+                sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
                 awaitSnapshotContaining("[test-model >]")
                 sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
                 awaitSnapshotContaining("[max >]")
@@ -117,6 +120,8 @@ val runtimeConfigurationRendererTest by testSuite {
             }
             assertTrue("[test-model max] [ask user]" in initial, initial)
             click(initial.indexOf("[test-model max]") + 1)
+            awaitSnapshotContaining("[Default >]")
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[test-model >]")
             assertTrue(vm.tuples.isEmpty())
             sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
@@ -160,7 +165,7 @@ val runtimeConfigurationRendererTest by testSuite {
     }
     test("Ultrafast uses a name-only leaf and submits its tuple on a narrow menu") {
         val vm = RuntimeFakeViewModel()
-        vm.state.value = vm.state.value.copy(modelOptions = listOf(
+        vm.setModelOptions(listOf(
             RuntimeConfigurationModelOption(
                 OpenAiModelId("test-model"), listOf(ReasoningEffort.Max), ServiceTier.entries.toList(),
             ),
@@ -176,6 +181,8 @@ val runtimeConfigurationRendererTest by testSuite {
             }
             }
             click(initial.indexOf("[test-model max]") + 1)
+            awaitSnapshotContaining("[Default >]")
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[test-model >]")
             sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[max >]")
@@ -194,7 +201,7 @@ val runtimeConfigurationRendererTest by testSuite {
     }
     test("selected model effort and tier focus bypass first descendant options and Escape never writes") {
         val vm = RuntimeFakeViewModel()
-        vm.state.value = vm.state.value.copy(
+        vm.updateState(
             runner = vm.responsesRunner.copy(tier = ServiceTier.Fast),
             modelOptions = listOf(
                 RuntimeConfigurationModelOption(
@@ -217,12 +224,16 @@ val runtimeConfigurationRendererTest by testSuite {
             }
             }
             click(initial.indexOf("[test-model max fast]") + 1)
+            awaitSnapshotContaining("[Default >]")
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[test-model >]")
             sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[max >]")
             sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[fast]")
             // Escape/left close descendants. No tuple has been selected.
+            sendKeyEvent(KeyboardEvent(codepoint = 27))
+            awaitSnapshot()
             sendKeyEvent(KeyboardEvent(codepoint = 27))
             awaitSnapshot()
             sendKeyEvent(KeyboardEvent(codepoint = 27))
@@ -236,8 +247,9 @@ val runtimeConfigurationRendererTest by testSuite {
     test("missing catalog custom effort fallback renders default tier without correcting saved tier") {
         val vm = RuntimeFakeViewModel()
         val custom = ReasoningEffort.Custom("unknown")
-        vm.state.value = RuntimeConfigurationState(
+        vm.updateState(
             runner = RuntimeRunnerConfiguration.Responses(
+                providerId = "default",
                 model = OpenAiModelId("missing"),
                 reasoning = custom,
                 tier = ServiceTier.Flex,
@@ -259,6 +271,8 @@ val runtimeConfigurationRendererTest by testSuite {
             }
             assertTrue("[missing unknown flex]" in initial, initial)
             click(initial.indexOf("[missing unknown flex]") + 1)
+            awaitSnapshotContaining("[Default >]")
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[missing >]")
             sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[unknown >]")
@@ -319,7 +333,7 @@ val runtimeConfigurationRendererTest by testSuite {
     test("owner switch discards open menus and closed state removes both triggers and menus") {
         val old = RuntimeFakeViewModel()
         val next = RuntimeFakeViewModel()
-        next.state.value = next.state.value.copy(
+        next.updateState(
             runner = next.responsesRunner.copy(model = OpenAiModelId("next-model")),
             modelOptions = listOf(RuntimeConfigurationModelOption(
                 OpenAiModelId("next-model"), listOf(ReasoningEffort.Max), listOf(ServiceTier.Default),
@@ -339,17 +353,19 @@ val runtimeConfigurationRendererTest by testSuite {
             }
             val oldHandles = handles
             click(initial.indexOf("[test-model max]") + 1)
-            awaitSnapshotContaining("[test-model >]")
+            awaitSnapshotContaining("[Default >]")
             assertTrue(oldHandles.model.expanded)
             current = next
             val switched = awaitSnapshotContaining("[next-model max]")
-            assertFalse("test-model >" in switched, switched)
+            assertFalse("Default >" in switched, switched)
             assertFalse(oldHandles.model.expanded)
             assertFalse(handles.model.expanded)
             // Let removal of the old popup finish restoring focus/hit targets.
             try { awaitSnapshot(50.milliseconds) } catch (_: TimeoutCancellationException) { }
             click(switched.indexOf("[next-model max]") + 1)
             assertTrue(handles.model.expanded)
+            awaitSnapshotContaining("[Default >]")
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[next-model >]")
             next.close()
             awaitRuntimeCondition { !handles.model.expanded }
@@ -391,7 +407,7 @@ val runtimeConfigurationRendererTest by testSuite {
             }
             }
             click(initial.indexOf("[test-model max]") + 1)
-            awaitSnapshotContaining("[test-model >]")
+            awaitSnapshotContaining("[Default >]")
             enabled = false
             awaitRuntimeCondition { !dropdowns.model.expanded }
             assertFalse(dropdowns.model.expanded)
@@ -413,8 +429,10 @@ val runtimeConfigurationRendererTest by testSuite {
             }
             }
             click(initial.indexOf("[test-model max]") + 1)
+            awaitSnapshotContaining("[Default >]")
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[test-model >]")
-            vm.state.value = vm.state.value.copy(modelOptions = listOf(
+            vm.setModelOptions(listOf(
                 RuntimeConfigurationModelOption(
                     OpenAiModelId("test-model"), listOf(ReasoningEffort.Custom("fresh")),
                     listOf(ServiceTier.Default),
@@ -501,22 +519,48 @@ private fun SpacedTriggers(
 private data class MenuTuple(val model: OpenAiModelId, val effort: ReasoningEffort, val tier: ServiceTier)
 
 private class RuntimeFakeViewModel : RuntimeConfigurationViewModel {
+    private val initialModels = listOf(
+        RuntimeConfigurationModelOption(
+            OpenAiModelId("test-model"), listOf(ReasoningEffort.Max), listOf(ServiceTier.Default, ServiceTier.Fast),
+        ),
+    )
     override val state = MutableStateFlow(
         RuntimeConfigurationState(
             runner = RuntimeRunnerConfiguration.Responses(
+                providerId = "default",
                 model = OpenAiModelId("test-model"),
                 reasoning = ReasoningEffort.Max,
                 tier = ServiceTier.Default,
                 requestUserInputMode = RequestUserInputMode.AskUser,
             ),
-            modelOptions = listOf(
-                RuntimeConfigurationModelOption(
-                    OpenAiModelId("test-model"), listOf(ReasoningEffort.Max), listOf(ServiceTier.Default, ServiceTier.Fast),
-                ),
-            ),
+            providerOptions = listOf(RuntimeConfigurationProviderOption(
+                providerId = "default",
+                label = "Default",
+                protocol = io.github.stream29.kodex.app.settings.contract.ProviderProtocol.CodexApi,
+                models = initialModels,
+            )),
+            modelOptions = initialModels,
         ),
     )
     override val controls = MutableStateFlow(projectRuntimeMenuControls(state.value))
+    fun setModelOptions(models: List<RuntimeConfigurationModelOption>) = updateState(modelOptions = models)
+    fun updateState(
+        runner: RuntimeRunnerConfiguration = state.value.runner,
+        modelOptions: List<RuntimeConfigurationModelOption> = state.value.modelOptions,
+    ) {
+        val providerId = (runner as? RuntimeRunnerConfiguration.Responses)?.providerId ?: "default"
+        state.value = state.value.copy(
+            runner = runner,
+            providerOptions = listOf(RuntimeConfigurationProviderOption(
+                providerId = providerId,
+                label = "Default",
+                protocol = io.github.stream29.kodex.app.settings.contract.ProviderProtocol.CodexApi,
+                models = modelOptions,
+            )),
+            modelOptions = modelOptions,
+        )
+        controls.value = projectRuntimeMenuControls(state.value)
+    }
     val responsesRunner: RuntimeRunnerConfiguration.Responses
         get() = state.value.runner as RuntimeRunnerConfiguration.Responses
     val tuples = mutableListOf<MenuTuple>()
@@ -539,6 +583,7 @@ private class RuntimeFakeViewModel : RuntimeConfigurationViewModel {
                 updateAcpConfigOption(selection.configId, selection.value)
                 RuntimeConfigurationResult.Applied
             }
+            is RuntimeMenuSelection.AcpConfiguration -> error("Unexpected ACP selection")
         }
     override suspend fun updateModelConfiguration(
         providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier,

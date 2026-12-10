@@ -22,6 +22,7 @@ public data class AgentPageMeasureInputs(
     public val environmentId: String = "",
     public val environment: EnvironmentDescriptor? = null,
     public val coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
+    public val providerSelectionRequired: Boolean = false,
 ) {
     init {
         require(pendingToolPanelCount >= 0)

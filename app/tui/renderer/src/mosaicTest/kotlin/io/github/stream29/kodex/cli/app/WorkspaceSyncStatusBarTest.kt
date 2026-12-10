@@ -277,7 +277,7 @@ val WorkspaceSyncStatusBarTest by testSuite {
                         }
                     }
                 }
-                val confirmedLabel = "[MacBook Pro:/workspace/confirmed]"
+                val confirmedLabel = "[MacBook Pro: /workspace/confirmed]"
                 assertTrue(confirmedLabel in initial, initial)
                 assertFalse("Workspace unsynced" in initial, initial)
 
@@ -314,7 +314,7 @@ val WorkspaceSyncStatusBarTest by testSuite {
                 // Recovery succeeds with updated confirmed workspace and clears warning.
                 workspaceState.value = AgentCwd("macbook", "/workspace/recovered")
                 syncState.value = AgentWorkspaceSyncState.Synced
-                val recoveredLabel = "[MacBook Pro:/workspace/recovered]"
+                val recoveredLabel = "[MacBook Pro: /workspace/recovered]"
                 val recovered = snapshotMatching {
                     recoveredLabel in it && "Syncing workspace..." !in it && "Workspace unsynced" !in it
                 }

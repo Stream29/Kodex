@@ -140,6 +140,10 @@ public interface GlobalBusiness {
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
     public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
     public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot
+
+    /** Reads direct children and the immediate parent without opening an Agent. Refresh on [unifiedSessionCatalogNonce]. */
+    public suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot =
+        throw UnsupportedOperationException("Subagent catalog is not available.")
     public suspend fun listSessionGroups(): List<SessionGroupSummary>
     public fun getSessionGroupNonceFlow(cwd: String?, environmentId: String = ""): Flow<Long>
     public suspend fun listSessionsInGroup(

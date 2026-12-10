@@ -17,21 +17,21 @@ import kotlin.test.assertTrue
 val toolWindowBarTest by testSuite {
     test("shows Sessions, Tasks and Schedules in order without exceeding terminal width") {
         val tiers = mapOf(
-            47 to listOf("[Sessions]", "[Tasks]", "[Schedules]", "[History]", "[Terminal]"),
-            46 to listOf("[Sessions]", "[Tasks]", "[Sched]", "[History]", "[Terminal]"),
-            42 to listOf("[Sess]", "[Task]", "[Sch]", "[Idx]", "[Term]"),
-            27 to listOf("[S]", "[T]", "[C]", "[H]", "[X]"),
-            14 to listOf("S", "T", "C", "H", "X"),
+            58 to listOf("[Sessions]", "[Tasks]", "[Schedules]", "[History]", "[Subagents]", "[Terminal]"),
+            54 to listOf("[Sessions]", "[Tasks]", "[Sched]", "[History]", "[Subagents]", "[Terminal]"),
+            33 to listOf("[Sess]", "[Task]", "[Sch]", "[Idx]", "[Sub]", "[Term]"),
+            18 to listOf("[S]", "[T]", "[C]", "[H]", "[A]", "[X]"),
+            14 to listOf("S", "T", "C", "H", "A", "X"),
         )
         for ((columns, labels) in tiers) {
             assertEquals(labels, toolWindowBarButtons(columns, null, null).map { it.label })
         }
         val tuiTools = ToolWindowId.entries.filterNot { it == ToolWindowId.SessionConfig }.toSet()
-        for (columns in 0..55) {
+        for (columns in 0..65) {
             val buttons = toolWindowBarButtons(columns, ToolWindowId.Schedules, ToolWindowId.TerminalSessions)
             assertTrue(buttons.sumOf { it.label.length } <= columns, "columns=$columns, buttons=$buttons")
             if (columns >= 1) assertTrue(buttons.any { it.id == ToolWindowId.Schedules }, "columns=$columns")
-            if (columns >= 5) assertEquals(tuiTools, buttons.map { it.id }.toSet())
+            if (columns >= 6) assertEquals(tuiTools, buttons.map { it.id }.toSet())
             val sessionConfigFallback = toolWindowBarButtons(columns, null, ToolWindowId.SessionConfig)
             assertTrue(sessionConfigFallback.sumOf { it.label.length } <= columns, "columns=$columns")
             assertTrue(sessionConfigFallback.none { it.id == ToolWindowId.SessionConfig })
@@ -67,7 +67,7 @@ val toolWindowBarTest by testSuite {
             }
             val bar = screen.lineSequence().first().trimEnd()
             assertTrue(bar.startsWith("[Sess]"), screen)
-            assertTrue(bar.endsWith("[Idx] [Term]"), screen)
+            assertTrue(bar.endsWith("[Idx] [Sub] [Term]"), screen)
 
             sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
             sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Release))
@@ -78,6 +78,12 @@ val toolWindowBarTest by testSuite {
             sendMouseEvent(MouseEvent(12, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
             sendMouseEvent(MouseEvent(12, 0, MouseEvent.Type.Release))
             awaitSnapshot()
+            for (label in listOf("[Idx]", "[Sub]")) {
+                val column = bar.indexOf(label) + 1
+                sendMouseEvent(MouseEvent(column, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(column, 0, MouseEvent.Type.Release))
+                awaitSnapshot()
+            }
             sendMouseEvent(MouseEvent(38, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
             sendMouseEvent(MouseEvent(38, 0, MouseEvent.Type.Release))
             awaitSnapshot()
@@ -86,6 +92,7 @@ val toolWindowBarTest by testSuite {
             assertEquals(
                 listOf(
                     ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules,
+                    ToolWindowId.HistoryIndex, ToolWindowId.Subagents,
                     ToolWindowId.TerminalSessions, ToolWindowId.TerminalSessions,
                 ),
                 toggles,

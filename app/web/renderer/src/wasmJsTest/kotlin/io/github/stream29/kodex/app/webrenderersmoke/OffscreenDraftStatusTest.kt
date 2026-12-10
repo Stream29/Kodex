@@ -25,7 +25,7 @@ val offscreenDraftStatusTest by testSuite {
     test("draft status borrows the runtime child and preserves exact directory and settings intents") { runtimeScene { _, child, _ ->
         val settings = io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
             cwd = AgentCwd("local", "/exact/root-draft"),
-            providerConfig = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection.Responses(model = OpenAiModelId("not-the-runtime-child")),
+            providerSelection = io.github.stream29.kodex.app.session.contract.DraftProviderSelection.Unselected,
         )
         var directories = 0
         var openedSettings = 0
@@ -61,8 +61,8 @@ val offscreenDraftStatusTest by testSuite {
         val scene = OffscreenScene.create(width = 960, height = 360) {
             ApplicationDraftStatusContent(
                 settings = io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
-                    cwd = AgentCwd(selectedEnvId.ifEmpty { "fixture" }, "/Users/stream/proj"),
-                    providerConfig = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection.Responses(model = OpenAiModelId("test-model")),
+                    cwd = selectedEnvId.takeIf(String::isNotEmpty)?.let { AgentCwd(it, "/Users/stream/proj") },
+                    providerSelection = io.github.stream29.kodex.app.session.contract.DraftProviderSelection.Unselected,
                 ),
                 runtimeConfiguration = child,
                 renderer = rememberComposeAgentStatusRenderer(),
@@ -77,10 +77,10 @@ val offscreenDraftStatusTest by testSuite {
             scene.clickDescription("Working directory: Select directory")
             assertEquals(1, openedPicker)
             selectedEnvId = "macbook"
-            scene.settle { scene.hasDescription("Working directory: MacBook Pro:/Users/stream/proj") }
+            scene.settle { scene.hasDescription("Working directory: MacBook Pro: /Users/stream/proj") }
             assertFalse(scene.hasText("MacBook Pro · Online"))
             assertFalse(scene.hasText("/Users/stream/proj"))
-            scene.clickDescription("Working directory: MacBook Pro:/Users/stream/proj")
+            scene.clickDescription("Working directory: MacBook Pro: /Users/stream/proj")
             assertEquals(2, openedPicker)
         } finally { scene.close() }
     } }

@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.cli.rpc
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -24,7 +27,6 @@ import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
@@ -268,7 +270,6 @@ public expect class RpcSessionDraft(
     override val composer: ComposerViewModel
     override val providerCatalog: StateFlow<List<ProviderCatalogEntry>>
     override val environmentId: StateFlow<String>
-    override val workspace: StateFlow<NewSessionWorkspace>
     override val environments: StateFlow<List<EnvironmentDescriptor>>
 
     /** Freeze only this intent's target fields, preserving unrelated fields on CAS retry. */
@@ -283,6 +284,7 @@ public expect class RpcSessionDraft(
     ): Unit
 
     override fun updateWorkingDirectory(path: String): Unit
+    override fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig): Unit
     override fun updateEnvironmentAndDirectory(environmentId: String, path: String): Unit
     override suspend fun selectEnvironment(environmentId: String): Unit
 
@@ -291,15 +293,9 @@ public expect class RpcSessionDraft(
      * supply [RpcSessionViews.open]. Creation and submit remain distinct commits. The caller
      * owns accepted work and errors, so this suspends directly rather than launching hidden work.
      */
-    override suspend fun selectWorkspace(
-        target: io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget,
-        directory: String?,
-    )
-    override suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T?
-    override suspend fun <T> submitAcp(
+    override suspend fun <T> submit(
         expectedRevision: Long,
-        clientConfigId: String,
-        configOverrides: Map<String, String>,
+        canUseAcp: (AgentCwd, AgentProviderConfig.Acp) -> Boolean,
         open: suspend (AgentId) -> T,
     ): T?
 

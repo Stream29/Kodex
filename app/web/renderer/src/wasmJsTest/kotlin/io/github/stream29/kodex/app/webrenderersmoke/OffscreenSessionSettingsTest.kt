@@ -30,7 +30,7 @@ val offscreenSessionSettingsTest by testSuite {
             scene.settle { scene.hasDescription("Model: orphan") }
             assertTrue(scene.text("Identity").boundsInWindow.top < scene.text("Model behavior").boundsInWindow.top)
             assertTrue(scene.hasText("Target"))
-            assertTrue(scene.hasText("/fixture"))
+            assertTrue(scene.hasText("local: /fixture"))
             scene.clickDescription("Model: orphan")
             scene.settle { scene.hasDescription("Model: catalog-b") }
             scene.clickDescription("Model: catalog-b")
@@ -174,7 +174,7 @@ internal class SessionSettingsSource : SessionSettingsDataSource {
                 name = "Target",
                 runner = AgentRunnerSettings.Responses(
                     AgentProviderConfig.Responses(
-                        providerId = "test-provider",
+                        providerId = "default-provider",
                         model = OpenAiModelId("orphan"),
                         reasoningEffort = ReasoningEffort.Custom("provider-effort"),
                         serviceTier = ServiceTier.Default,

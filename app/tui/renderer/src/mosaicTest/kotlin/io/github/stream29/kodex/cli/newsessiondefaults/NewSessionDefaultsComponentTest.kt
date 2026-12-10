@@ -310,11 +310,6 @@ private class DefaultsRenderPorts : NewSessionDefaultsDependencies {
     override val operationFailure = MutableStateFlow(false)
     val admissions = mutableListOf<String>()
     var dismissals = 0
-    override fun admitProvider(expected: String?, requested: String?): Boolean {
-        assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).providerId, expected)
-        admissions += "provider"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(providerId = requested))
-        return true
-    }
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean {
         assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).model, expected)
         admissions += "model"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(model = requested))

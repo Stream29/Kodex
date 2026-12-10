@@ -97,7 +97,7 @@ val newSessionViewModelTest by testSuite {
                 assertEquals(ServiceTier.Fast, (changed.settings.providerConfig as AgentProviderSelection.Responses).serviceTier)
                 draft.settings.first {
                     (it.providerConfig as? AgentProviderSelection.Responses)?.model == OpenAiModelId("selected") &&
-                        it.requestUserInputMode == RequestUserInputMode.NoQuestion && it.cwd.path == cwd
+                        it.requestUserInputMode == RequestUserInputMode.NoQuestion && it.cwd?.path == cwd
                 }
                 assertEquals("retained", draft.composer.state.value.text)
                 page.updateModel(changed.revision, OpenAiModelId("from-settings"))
@@ -113,7 +113,7 @@ val newSessionViewModelTest by testSuite {
                     runner?.model == OpenAiModelId("from-settings") && runner.reasoningEffort == ReasoningEffort.High &&
                         runner.serviceTier == ServiceTier.Ultrafast && it.requestUserInputMode == RequestUserInputMode.AskUser
                 }
-                assertEquals(cwd, draft.settings.value.cwd.path)
+                assertEquals(cwd, draft.settings.value.cwd?.path)
                 assertEquals(original, persisted.settings.value)
                 assertEquals(1, services.global.getSessionCatalog(true).size)
                 draft.close()
@@ -142,7 +142,7 @@ val newSessionViewModelTest by testSuite {
                 )
                 assertEquals(tmpDir, first.settings.value.cwd.path)
                 assertEquals("", draft.composer.state.value.text)
-                draft.settings.first { it.cwd.path == root.toString() }
+                draft.settings.first { it.cwd?.path == root.toString() }
                 assertEquals(ComposerLifecycle.Open, draft.composer.state.value.lifecycle)
                 assertNull(draft.submit(revision))
                 val next = draft.composer.update("second message")
@@ -167,7 +167,7 @@ val newSessionViewModelTest by testSuite {
                 val tmpDir = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateEnvironmentAndDirectory(fixtureDaemon, tmpDir)
                 assertEquals(fixtureDaemon, draft.environmentId.value)
-                draft.settings.first { it.cwd.path == tmpDir }
+                draft.settings.first { it.cwd?.path == tmpDir }
 
                 val rev = draft.composer.update("run on remote mac")
                 val created = assertNotNull(draft.submit(rev))
@@ -177,7 +177,7 @@ val newSessionViewModelTest by testSuite {
                 assertEquals(tmpDir, created.settings.value.cwd.path)
 
                 assertEquals(fixtureDaemon, draft.environmentId.value)
-                draft.settings.first { it.cwd.path == root.toString() }
+                draft.settings.first { it.cwd?.path == root.toString() }
             } finally {
                 draft.close()
             }

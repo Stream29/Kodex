@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
+
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
@@ -120,7 +122,7 @@ public class PostgresKodexSessionRepository internal constructor(
     public override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>> = projections.pendingAwaitDeadlines
     public override val stopEvents: Flow<IndexedAgentStopEvent> = mutableStopEvents.asSharedFlow()
     public val sessionGroupsNonce: Flow<Long> = projections.sessionGroupsNonce
-    /** Invalidates root metadata, committed history (including ask/unstable snapshots), and per-root running. */
+    /** Invalidates root and child catalog metadata, committed history and running state. */
     public val sessionCatalogNonce: Flow<Long> = projections.sessionCatalogNonce
 
     init {
@@ -159,6 +161,10 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = dbTransaction { get(agentId) }
 
+    /** Reads direct neighbors without acquiring a session owner; null means the selected Agent is missing. */
+    public suspend fun readAgentNeighborhood(agentId: AgentId): AgentNeighborhood? =
+        dbTransaction { readAgentNeighborhood(agentId) }
+
     /** Returns `true` if [agentId] exists and is a root Session Agent (`parent_agent_id IS NULL`). */
     public suspend fun isRootAgent(agentId: AgentId): Boolean =
         getAgentRecord(agentId)?.let { it.parentAgentId == null } == true
@@ -175,12 +181,14 @@ public class PostgresKodexSessionRepository internal constructor(
                 throw AgentResumeNotAdmittedException()
             }
             dbTransaction { createChild(parentAgentId, cwd, providerConfig) }
+                .also { projections.invalidateCatalog() }
         }
 
     /** Deletes only an uninitialized child with no commits or children, after failed creation. */
     public suspend fun discardUninitializedChild(agentId: AgentId): Boolean = lifecycleMutex.withLock {
         val removed = dbTransaction { discardUninitializedChild(agentId) != null }
         if (removed) {
+            projections.invalidateCatalog()
             projections.removeDeadline(agentId)
             residency.closeLocked(agentId)
         }
@@ -188,7 +196,8 @@ public class PostgresKodexSessionRepository internal constructor(
     }
 
     /** Marks an existing child completed; returns its direct parent only if the marker changed. */
-    public suspend fun markChildCompleted(agentId: AgentId): AgentId? = dbTransaction { markChildCompleted(agentId) }
+    public suspend fun markChildCompleted(agentId: AgentId): AgentId? =
+        dbTransaction { markChildCompleted(agentId) }.also { if (it != null) projections.invalidateCatalog() }
 
     public override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> =
         projections.listEntries(includeArchived)
@@ -313,6 +322,7 @@ public class PostgresKodexSessionRepository internal constructor(
                     check(storageScope.isActive) { "Session storage is closed" }
                 },
                 onHistoryChanged = { changedTypes ->
+                    if (record.parentAgentId != null) projections.invalidateCatalog()
                     if (changedTypes == null || AgentCommitType.UnstableSnapshot in changedTypes) {
                         projections.refreshDeadline(agentId)
                     }

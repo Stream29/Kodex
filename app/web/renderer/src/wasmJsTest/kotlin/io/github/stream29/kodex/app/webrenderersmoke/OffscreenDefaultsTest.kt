@@ -135,8 +135,6 @@ internal class DefaultsPorts : NewSessionDefaultsDependencies {
     override val operationFailure = MutableStateFlow(false)
     val admissions = mutableListOf<Triple<String, String, String>>()
     var dismissals = 0
-    override fun admitProvider(expected: String?, requested: String?): Boolean =
-        admit("provider", expected.orEmpty(), requested.orEmpty())
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean =
         admit("model", expected.value, requested.value)
     override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort): Boolean =

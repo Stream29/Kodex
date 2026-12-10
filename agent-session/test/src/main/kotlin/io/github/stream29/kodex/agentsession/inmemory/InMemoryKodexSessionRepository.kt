@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.agentsession.inmemory
 
+import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
+import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
+
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.withTestToolSet
 
@@ -334,6 +337,29 @@ public class InMemoryKodexSessionRepository internal constructor(
         requireOpen()
         sessions[agentId]?.toStoredAgent()
     }
+
+    public suspend fun readAgentNeighborhood(agentId: AgentId): AgentNeighborhood? =
+        entriesMutex.withLock {
+            requireOpen()
+            val selected = sessions[agentId] ?: return@withLock null
+            suspend fun SessionNode.summary(): StoredAgentSummary {
+                val (cwd, provider) = storage.getExecutionBinding()
+                val latest = storage.latestIndex()
+                return StoredAgentSummary(
+                    identity = toStoredAgent(),
+                    name = if (latest >= 0) storage.getSettingsAtOrNull(latest)?.name else null,
+                    cwd = cwd,
+                    providerConfig = provider,
+                    updatedAt = if (latest >= 0) storage.getCommitAtOrBefore(latest)?.createdAt else null,
+                )
+            }
+            AgentNeighborhood(
+                sessions.values.filter { it.parentAgentId == agentId }.map { it.summary() }
+                    .sortedWith(compareByDescending<StoredAgentSummary> { it.updatedAt }
+                        .thenByDescending { it.identity.agentId }),
+                sessions[selected.parentAgentId]?.summary(),
+            )
+        }
 
     override suspend fun openAgent(agentId: AgentId): KodexAgentSession? = entriesMutex.withLock {
         requireOpen()

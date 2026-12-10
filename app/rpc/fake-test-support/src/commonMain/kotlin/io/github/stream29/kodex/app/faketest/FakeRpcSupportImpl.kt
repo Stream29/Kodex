@@ -58,6 +58,8 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQ
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -410,14 +412,14 @@ public actual class FakeBackendServices internal constructor(
             agent.running.value = true
             agent.turnGeneration++
             agent.turnLeaseId = TurnLeaseId("fake-${agent.agentId.value}-${agent.turnGeneration}")
-            if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
+            groupsNonce.update { it + 1 }
             agent.turnJob = scope.launch {
                 try {
                     runTurnLoop(agent)
                 } finally {
                     agent.running.value = false
                     agent.turnLeaseId = null
-                    if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
+                    groupsNonce.update { it + 1 }
                 }
             }
         }
@@ -756,12 +758,45 @@ public actual class FakeBackendServices internal constructor(
             combine(groupsNonce, schedulesNonce, environmentsFlow) { _, _, _ -> }.collect { emit(++nonce) }
         }
 
+        override suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot = mutex.withLock {
+            val selected = agents[agentId] ?: throw AgentNotActive()
+            suspend fun summary(agent: FakeAgent): SubagentSummary {
+                val entry = catalogEntry(agent)
+                val (ask, wait) = taskInputs(agent)
+                return SubagentSummary(
+                    agent.agentId, agent.parentAgentId, agent.rootAgentId, entry.name, entry.cwd,
+                    entry.providerConfig, taskStatus(ask, entry.running, wait), entry.running, agent.completed,
+                    entry.updatedAt, environmentsFlow.value.any {
+                        it.environmentId.value == entry.cwd.environmentId && it.status == EnvironmentStatus.Online
+                    },
+                )
+            }
+            SubagentsSnapshot(
+                agents.values.filter { it.parentAgentId == agentId }.map { summary(it) },
+                selected.parentAgentId?.let(agents::get)?.let { summary(it) },
+            )
+        }
+
+        private suspend fun taskInputs(agent: FakeAgent): Pair<Boolean, Boolean> {
+            val latest = agent.storage.latestIndex()
+            val ask = (agent.storage.getLastCommitsIn(0..latest, AgentCommitType.AskUserTypes, 1)
+                .lastOrNull()?.commit as? AskUserSnapshot)?.entries?.any { it.answer == null } == true
+            val wait = (agent.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.UnstableSnapshot), 1)
+                .lastOrNull()?.commit as? UnstableSnapshot)?.events?.any { it is PendingAwait } == true
+            return ask to wait
+        }
+
+        private fun taskStatus(ask: Boolean, running: Boolean, wait: Boolean): TaskSessionStatus = when {
+            ask -> TaskSessionStatus.AwaitingReply
+            running -> TaskSessionStatus.Running
+            wait -> TaskSessionStatus.AwaitingEvent
+            else -> TaskSessionStatus.Idle
+        }
+
         private suspend fun unifiedEntries(): List<UnifiedSessionEntry> = mutex.withLock {
             val scheduled = schedules.values.mapTo(hashSetOf()) { it.agentId }
             agents.values.filter { it.agentId == it.rootAgentId }.map { root ->
                 val entry = catalogEntry(root)
-                val latest = root.storage.latestIndex()
-                val settings = if (latest >= 0) root.storage.getSettingsAtOrNull(latest) else null
                 val cwd = entry.cwd.path
                 val runner = entry.providerConfig
                 val runnerKind = when (runner) {
@@ -769,10 +804,7 @@ public actual class FakeBackendServices internal constructor(
                     else -> SessionRunnerKind.Responses
                 }
                 val clientConfigId = (runner as? AgentProviderConfig.Acp)?.clientConfigId
-                val ask = (root.storage.getLastCommitsIn(0..latest, AgentCommitType.AskUserTypes, 1)
-                    .lastOrNull()?.commit as? AskUserSnapshot)?.entries?.any { it.answer == null } == true
-                val wait = (root.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.UnstableSnapshot), 1)
-                    .lastOrNull()?.commit as? UnstableSnapshot)?.events?.any { it is PendingAwait } == true
+                val (ask, wait) = taskInputs(root)
                 UnifiedSessionEntry(
                     rootAgentId = root.agentId,
                     runnerKind = runnerKind,
@@ -784,12 +816,7 @@ public actual class FakeBackendServices internal constructor(
                     running = entry.running,
                     hasPendingAsk = ask,
                     awaitingEvent = wait,
-                    taskStatus = when {
-                        ask -> TaskSessionStatus.AwaitingReply
-                        entry.running -> TaskSessionStatus.Running
-                        wait -> TaskSessionStatus.AwaitingEvent
-                        else -> TaskSessionStatus.Idle
-                    },
+                    taskStatus = taskStatus(ask, entry.running, wait),
                     environmentOnline = environmentsFlow.value.any {
                         it.environmentId.value == entry.cwd.environmentId && it.status == EnvironmentStatus.Online
                     },
@@ -1103,6 +1130,7 @@ public actual class FakeBackendServices internal constructor(
                 val created = FakeAgent(childId, parent.rootAgentId, parent.agentId, "inv-${childId.value}", storage, Clock.System.now(), cwd.environmentId)
                 created.state.value = AgentStateValue.UserMessage
                 agents[childId] = created
+                groupsNonce.update { it + 1 }
                 created
             } ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
             startTurnIfIdle(child)
@@ -1116,10 +1144,10 @@ public actual class FakeBackendServices internal constructor(
             }
             if (agent.agentId == agent.rootAgentId) {
                 agent.archived = true
-                groupsNonce.update { it + 1L }
             } else {
                 agent.completed = true
             }
+            groupsNonce.update { it + 1L }
         }
 
         override suspend fun keepAgentAlive(agentId: AgentId) {
@@ -1343,7 +1371,7 @@ public actual class FakeBackendServices internal constructor(
                 ),
             )
             agent.updatedAt = answeredAt
-            if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
+            groupsNonce.update { it + 1 }
         }
 
         override suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable> =
@@ -1374,7 +1402,7 @@ public actual class FakeBackendServices internal constructor(
             )
             agent.storage.commit(listOf(AskUserSnapshot(existing + entry)))
             agent.updatedAt = now
-            if (agent.agentId == agent.rootAgentId) groupsNonce.update { it + 1 }
+            groupsNonce.update { it + 1 }
             return entry
         }
 

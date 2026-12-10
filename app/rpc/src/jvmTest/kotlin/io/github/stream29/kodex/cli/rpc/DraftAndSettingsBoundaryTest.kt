@@ -249,7 +249,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 release.complete(Unit)
                 draft.settings.first {
                     (it.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("backend-current") &&
-                        it.cwd.path == home.toString()
+                        it.cwd?.path == home.toString()
                 }
             } finally { release.complete(Unit); draft.close(); observed.close(); observed.join() }
         }
@@ -297,7 +297,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 try {
                     entered.await()
                     assertEquals("captured", draft.composer.state.value.text)
-                    draft.settings.first { it.cwd.path == capturedCwd }
+                    draft.settings.first { it.cwd?.path == capturedCwd }
                     assertNull(withTimeout(2.seconds) { draft.submit(revision, views::open) })
                     val later = draft.composer.update("later")
                     draft.updateWorkingDirectory(home.toString())
@@ -310,13 +310,13 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertEquals("later", draft.composer.state.value.text)
                     assertEquals(later, draft.composer.state.value.revision)
                     yield()
-                    assertEquals(capturedCwd, draft.settings.value.cwd.path)
+                    assertEquals(capturedCwd, draft.settings.value.cwd?.path)
                     assertNull(draft.submit(revision, views::open))
                     val next = assertNotNull(draft.submit(later, views::open))
                     assertNotEquals(first.rootAgentId, next.rootAgentId)
                     assertEquals(2, creations)
                     assertEquals("", draft.composer.state.value.text)
-                    draft.settings.first { it.cwd.path == home.toString() }
+                    draft.settings.first { it.cwd?.path == home.toString() }
                 } finally { release.complete(Unit); submitting.cancelAndJoin(); draft.close() }
             }
         }
@@ -338,7 +338,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 assertTrue(services.runtime.getRunningTurn(view.agentId))
                 assertFalse(finish.isCompleted)
                 assertEquals("", draft.composer.state.value.text)
-                draft.settings.first { it.cwd.path == home.toString() }
+                draft.settings.first { it.cwd?.path == home.toString() }
             } finally { finish.complete(Unit); draft.close() }
         }
     }
@@ -410,7 +410,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     }
                     assertEquals("keep exact input", draft.composer.state.value.text)
                     assertEquals(revision, draft.composer.state.value.revision)
-                    draft.settings.first { it.cwd.path == cwd }
+                    draft.settings.first { it.cwd?.path == cwd }
                     assertEquals(1, creates)
                     assertEquals(if (phase == "submit") 1 else 0, submits)
                     assertEquals(1, services.global.getSessionCatalog(true).size)
@@ -512,7 +512,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     // Connecting the first daemon selects it and queries its own home.
                     envsFlow.value = listOf(remoteOffline, remoteMac)
                     vm.environmentId.first { it == "remote-mac" }
-                    vm.settings.first { it.cwd.path == "/Users/alice" }
+                    vm.settings.first { it.cwd?.path == "/Users/alice" }
                     assertEquals(DirectoryQuery("~", "", "remote-mac"), validateQueries.last())
 
                     // Selecting an offline daemon cannot change the current target.
@@ -523,13 +523,10 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     val other = remoteMac.copy(environmentId = EnvironmentId("other-mac"), displayName = "Other Mac")
                     envsFlow.value = listOf(remoteOffline, remoteMac, other)
                     vm.environments.first { other in it }
-                    val workspace = assertNotNull(vm.workspace)
                     vm.updateEnvironmentAndDirectory("other-mac", "/Users/alice")
-                    assertEquals("other-mac", workspace.value.environmentId)
-                    assertEquals("/Users/alice", workspace.value.directory)
+                    vm.settings.first { it.cwd == AgentCwd("other-mac", "/Users/alice") }
                     vm.updateEnvironmentAndDirectory("remote-mac", "/Users/alice")
-                    assertEquals("remote-mac", workspace.value.environmentId)
-                    assertEquals("/Users/alice", workspace.value.directory)
+                    vm.settings.first { it.cwd == AgentCwd("remote-mac", "/Users/alice") }
                     assertEquals(listOf(DirectoryQuery("~", "", "remote-mac")), validateQueries)
 
                     val session = assertNotNull(vm.submit(rev))

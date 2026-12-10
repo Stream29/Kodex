@@ -84,8 +84,8 @@ private class ComposeApplicationPopups(
         }
     }
     @Composable
-    override fun Directory(viewModel: WorkingDirectoryViewModel, onManageAcpClients: (() -> Unit)?, onClose: () -> Unit) {
-        WorkingDirectoryContent(viewModel, directory, onClose, onSelected = onClose, onManageAcpClients = onManageAcpClients)
+    override fun Directory(viewModel: WorkingDirectoryViewModel, onClose: () -> Unit) {
+        WorkingDirectoryContent(viewModel, directory, onClose, onSelected = onClose)
     }
 }
 

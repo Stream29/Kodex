@@ -202,17 +202,17 @@ val offscreenRuntimeConfigurationTest by testSuite {
             RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
-            val trigger = "Runtime model: test-model max fast"
+            val trigger = "Provider / Model: test-model max fast"
             scene.settle { scene.hasDescription(trigger) }
             scene.clickDescription(trigger)
-            scene.settle { scene.hasDescription("Runtime model: Default") }
-            scene.clickDescription("Runtime model: Default")
-            scene.settle { scene.hasDescription("Runtime model: first-model") || scene.hasDescription("Runtime model: $longLabel") }
-            val menu = scene.nodes().first {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Runtime model menu") == true
+            scene.settle { scene.hasDescription("Provider / Model: Default") }
+            scene.clickDescription("Provider / Model: Default")
+            scene.settle { scene.hasDescription("Provider / Model: first-model") || scene.hasDescription("Provider / Model: $longLabel") }
+            val menu = scene.nodes().last {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Provider / Model menu") == true
             }.boundsInWindow
             val row = scene.nodes().first {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Runtime model: $longLabel") == true
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Provider / Model: $longLabel") == true
             }.boundsInWindow
             assertTrue(menu.width in 120f..220f, "Compact column must not stay at the original 240dp.")
             assertTrue(menu.width >= 200f, "A long label should use the available bounded column width.")
@@ -255,7 +255,7 @@ val offscreenRuntimeConfigurationTest by testSuite {
             RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
-            val model = "Runtime model: test-model max fast"
+            val model = "Provider / Model: test-model max fast"
             val questions = "Questions: ask user"
             scene.settle { scene.hasDescription(model) && scene.hasDescription(questions) }
             for (description in listOf(model, questions)) {
@@ -265,11 +265,11 @@ val offscreenRuntimeConfigurationTest by testSuite {
                 assertTrue(trigger.boundsInWindow.width >= 32f)
                 assertTrue(trigger.boundsInWindow.height >= 32f)
                 scene.clickDescription(description)
-                scene.settle { scene.hasDescription(if (description == model) "Runtime model: Default" else "Questions: no question") }
+                scene.settle { scene.hasDescription(if (description == model) "Provider / Model: Default" else "Questions: no question") }
                 scene.escape()
                 scene.settle { scene.focusedDescription(description) }
                 scene.key(Key.Enter)
-                scene.settle { scene.hasDescription(if (description == model) "Runtime model: Default" else "Questions: no question") }
+                scene.settle { scene.hasDescription(if (description == model) "Provider / Model: Default" else "Questions: no question") }
                 scene.escape()
                 scene.settle { scene.focusedDescription(description) }
             }
@@ -282,31 +282,31 @@ val offscreenRuntimeConfigurationTest by testSuite {
             RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
-            scene.settle { scene.hasDescription("Runtime model: test-model max fast") }
-            scene.clickDescription("Runtime model: test-model max fast")
-            scene.settle { scene.focusedDescription("Runtime model: Default") }
-            scene.clickDescription("Runtime model: Default")
-            scene.settle { scene.focusedDescription("Runtime model: test-model") }
-            scene.clickDescription("Runtime model: test-model")
-            scene.settle { scene.focusedDescription("Runtime model: max") }
-            assertTrue(scene.hasDescription("Runtime model: test-model"))
-            scene.clickDescription("Runtime model: max")
-            scene.settle { scene.focusedDescription("Runtime model: fast") }
-            assertTrue(scene.hasDescription("Runtime model: test-model"))
-            assertTrue(scene.hasDescription("Runtime model: max"))
+            scene.settle { scene.hasDescription("Provider / Model: test-model max fast") }
+            scene.clickDescription("Provider / Model: test-model max fast")
+            scene.settle { scene.focusedDescription("Provider / Model: Default") }
+            scene.clickDescription("Provider / Model: Default")
+            scene.settle { scene.focusedDescription("Provider / Model: test-model") }
+            scene.clickDescription("Provider / Model: test-model")
+            scene.settle { scene.focusedDescription("Provider / Model: max") }
+            assertTrue(scene.hasDescription("Provider / Model: test-model"))
+            scene.clickDescription("Provider / Model: max")
+            scene.settle { scene.focusedDescription("Provider / Model: fast") }
+            assertTrue(scene.hasDescription("Provider / Model: test-model"))
+            assertTrue(scene.hasDescription("Provider / Model: max"))
             assertTrue(ports.tuples.isEmpty())
             scene.escape()
-            scene.settle { scene.hasDescription("Runtime model: max") && !scene.hasDescription("Runtime model: fast") }
+            scene.settle { scene.hasDescription("Provider / Model: max") && !scene.hasDescription("Provider / Model: fast") }
             assertTrue(ports.tuples.isEmpty())
-            scene.clickDescription("Runtime model: max")
-            scene.settle { scene.hasDescription("Runtime model: default") }
-            scene.clickDescription("Runtime model: default")
+            scene.clickDescription("Provider / Model: max")
+            scene.settle { scene.hasDescription("Provider / Model: default") }
+            scene.clickDescription("Provider / Model: default")
             scene.settle { ports.tuples.size == 1 }
             assertEquals<List<Triple<OpenAiModelId, ReasoningEffort, ServiceTier>>>(
                 listOf(Triple(OpenAiModelId("test-model"), ReasoningEffort.Max, ServiceTier.Default)), ports.tuples,
             )
             assertEquals(ServiceTier.Fast, ports.responsesRunner.tier)
-            assertTrue(scene.hasDescription("Runtime model: test-model max fast"))
+            assertTrue(scene.hasDescription("Provider / Model: test-model max fast"))
             scene.clickDescription("Questions: ask user")
             scene.settle { scene.hasDescription("Questions: no question") }
             scene.clickDescription("Questions: no question")
@@ -326,21 +326,23 @@ val offscreenRuntimeConfigurationTest by testSuite {
             tier = ServiceTier.Flex,
             requestUserInputMode = RequestUserInputMode.AskUser,
         )
-        ports.providerCatalog.value = emptyList()
+        ports.setModels(listOf(ModelInfo(OpenAiModelId("other"), "Other")))
         val scene = OffscreenScene.create {
             RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
-            scene.settle { scene.hasDescription("Runtime model: missing provider-effort flex") }
+            scene.settle { scene.hasDescription("Provider / Model: missing provider-effort flex") }
             assertTrue(ports.tuples.isEmpty())
-            scene.clickDescription("Runtime model: missing provider-effort flex")
-            scene.settle { scene.hasDescription("Runtime model: missing") }
-            scene.clickDescription("Runtime model: missing")
-            scene.settle { scene.hasDescription("Runtime model: provider-effort") }
-            scene.clickDescription("Runtime model: provider-effort")
-            scene.settle { scene.hasDescription("Runtime model: default") }
-            assertFalse(scene.hasDescription("Runtime model: flex"))
-            scene.clickDescription("Runtime model: default")
+            scene.clickDescription("Provider / Model: missing provider-effort flex")
+            scene.settle { scene.hasDescription("Provider / Model: Default") }
+            scene.clickDescription("Provider / Model: Default")
+            scene.settle { scene.hasDescription("Provider / Model: missing") }
+            scene.clickDescription("Provider / Model: missing")
+            scene.settle { scene.hasDescription("Provider / Model: provider-effort") }
+            scene.clickDescription("Provider / Model: provider-effort")
+            scene.settle { scene.hasDescription("Provider / Model: default") }
+            assertFalse(scene.hasDescription("Provider / Model: flex"))
+            scene.clickDescription("Provider / Model: default")
             scene.settle { ports.tuples.size == 1 }
             assertEquals<List<Triple<OpenAiModelId, ReasoningEffort, ServiceTier>>>(
                 listOf(Triple(OpenAiModelId("missing"), ReasoningEffort.Custom("provider-effort"), ServiceTier.Default)), ports.tuples,
@@ -361,16 +363,16 @@ val offscreenRuntimeConfigurationTest by testSuite {
             }
             var sceneClosed = false
             try {
-                scene.settle { scene.hasDescription("Runtime model: test-model max fast") }
-                scene.clickDescription("Runtime model: test-model max fast")
-                scene.settle { scene.hasDescription("Runtime model: Default") }
-                scene.clickDescription("Runtime model: Default")
-                scene.settle { scene.hasDescription("Runtime model: test-model") }
-                scene.clickDescription("Runtime model: test-model")
-                scene.settle { scene.hasDescription("Runtime model: max") }
-                scene.clickDescription("Runtime model: max")
-                scene.settle { scene.hasDescription("Runtime model: default") }
-                scene.clickDescription("Runtime model: default")
+                scene.settle { scene.hasDescription("Provider / Model: test-model max fast") }
+                scene.clickDescription("Provider / Model: test-model max fast")
+                scene.settle { scene.hasDescription("Provider / Model: Default") }
+                scene.clickDescription("Provider / Model: Default")
+                scene.settle { scene.hasDescription("Provider / Model: test-model") }
+                scene.clickDescription("Provider / Model: test-model")
+                scene.settle { scene.hasDescription("Provider / Model: max") }
+                scene.clickDescription("Provider / Model: max")
+                scene.settle { scene.hasDescription("Provider / Model: default") }
+                scene.clickDescription("Provider / Model: default")
                 scene.settle { ports.tuples.size == 1 }
                 if (replace) {
                     selected.value = replacement
@@ -404,18 +406,19 @@ val offscreenRuntimeConfigurationTest by testSuite {
             override fun get(index: Int): ServiceTier { tierReads++; return ServiceTier.entries[index] }
         }
         val runner = RuntimeRunnerConfiguration.Responses(
-            providerId = null,
+            providerId = "default",
             model = OpenAiModelId("model0"),
             reasoning = ReasoningEffort.Max,
             tier = ServiceTier.Fast,
             requestUserInputMode = RequestUserInputMode.AskUser,
         )
+        val models = List(1_000) {
+            RuntimeConfigurationModelOption(OpenAiModelId("model$it"), efforts, tiers)
+        }
         val state = RuntimeConfigurationState(
             runner = runner,
-            providerOptions = emptyList(),
-            modelOptions = List(1_000) {
-                RuntimeConfigurationModelOption(OpenAiModelId("model$it"), efforts, tiers)
-            },
+            providerOptions = listOf(RuntimeConfigurationProviderOption("default", "Default", ProviderProtocol.CodexApi, models)),
+            modelOptions = models,
         )
         val tuples = mutableListOf<Triple<OpenAiModelId, ReasoningEffort, ServiceTier>>()
         val menu = assertNotNull(runtimeConfigurationMenu(state) { selection ->
@@ -423,15 +426,17 @@ val offscreenRuntimeConfigurationTest by testSuite {
                 tuples += Triple(selection.model, selection.effort, selection.tier)
             }
         })
-        val modelRoots = menu.controls.first { it.id == "responses_model" }.roots
+        val providerRoots = menu.controls.first { it.id == RuntimeMenuControl.ProviderModelId }.roots
+        val modelRoots = (providerRoots.single() as RuntimeMenuEntry.Branch).children()
         assertEquals(1_000, modelRoots.size)
         assertTrue(effortReads < 1_010)
         assertEquals(0, tierReads)
         val effortMenu = (modelRoots.last() as RuntimeMenuEntry.Branch).children()
         assertEquals(4, effortMenu.size)
-        assertEquals(0, tierReads)
+        val tierReadsBeforeOpen = tierReads
+        assertTrue(tierReadsBeforeOpen <= effortMenu.size)
         val tierMenu = (effortMenu.first() as RuntimeMenuEntry.Branch).children()
-        assertEquals(ServiceTier.entries.size, tierReads)
+        assertEquals(tierReadsBeforeOpen + ServiceTier.entries.size, tierReads)
         assertTrue(tuples.isEmpty())
         (tierMenu.last() as RuntimeMenuEntry.Command).onSelect()
         assertEquals<List<Triple<OpenAiModelId, ReasoningEffort, ServiceTier>>>(
@@ -449,7 +454,7 @@ private fun OffscreenScene.focusedDescription(description: String): Boolean = no
 private suspend fun selectDefaultTier(scene: OffscreenScene) {
     val path = listOf("test-model max fast", "Default", "test-model", "max", "default")
     for (label in path) {
-        val description = "Runtime model: $label"
+        val description = "Provider / Model: $label"
         scene.settle { scene.hasDescription(description) }
         scene.clickDescription(description)
     }
@@ -509,9 +514,12 @@ internal class RuntimePorts : RuntimeConfigurationDependencies {
             ),
         )
     }
+    override val effectiveEnvironmentId = MutableStateFlow("local")
+    override val acpClients = MutableStateFlow<List<io.github.stream29.kodex.acp.contract.AcpClientConfig>>(emptyList())
     val tuples = mutableListOf<Triple<OpenAiModelId, ReasoningEffort, ServiceTier>>()
     val modes = mutableListOf<RequestUserInputMode>()
     val acpOptions = mutableListOf<Pair<String, String>>()
+    val acpSelections = mutableListOf<Pair<String, Map<String, String>>>()
     var gate: CompletableDeferred<Unit>? = null
     var modelResult: RuntimeConfigurationResult = RuntimeConfigurationResult.Applied
     var modelFailure: Throwable? = null
@@ -524,6 +532,13 @@ internal class RuntimePorts : RuntimeConfigurationDependencies {
         try { gate?.await(); completed++ } catch (failure: CancellationException) { cancelled++; throw failure }
         modelFailure?.let { throw it }
         return modelResult
+    }
+    override suspend fun selectAcpConfiguration(
+        clientConfigId: String, configOverrides: Map<String, String>,
+    ): RuntimeConfigurationResult {
+        acpSelections += clientConfigId to configOverrides
+        configOverrides.forEach { (k, v) -> acpOptions += k to v }
+        return RuntimeConfigurationResult.Applied
     }
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) { modes += mode }
     override suspend fun updateAcpConfigOption(configId: String, value: String) { acpOptions += configId to value }

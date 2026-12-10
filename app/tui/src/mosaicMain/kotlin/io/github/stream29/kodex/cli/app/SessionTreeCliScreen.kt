@@ -77,9 +77,10 @@ public actual fun SessionTreeCliScreen(
     val rightContent = when (activeRight) {
         ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
         ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
-        null, ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules, ToolWindowId.SessionConfig -> SidebarContent.None
+        else -> SidebarContent.None
     }
-    val tuiActiveRight = activeRight.takeIf { rightContent != SidebarContent.None }
+    val subagentsSelected = activeRight == ToolWindowId.Subagents
+    val tuiActiveRight = activeRight.takeIf { subagentsSelected || rightContent != SidebarContent.None }
     val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
     val agentSummary = summarizeOpenAgents(tabStates)
@@ -126,6 +127,7 @@ public actual fun SessionTreeCliScreen(
     val currentSelectedAgent by rememberUpdatedState(selectedAgent)
     val currentApplicationPopup by rememberUpdatedState(popup)
     val composerFocusRequester = remember(selectedAgent) { FocusRequester() }
+    val subagentsRailFocus = remember { FocusRequester() }
     val currentComposerFocusRequester by rememberUpdatedState(composerFocusRequester)
     val runtimeConfiguration = selectedAgent?.runtimeConfiguration
     val runtimeDropdowns = RuntimeConfigurationDropdowns.remember(runtimeConfiguration)
@@ -144,7 +146,10 @@ public actual fun SessionTreeCliScreen(
 
     fun collapseWindow(side: ToolWindowSide) {
         if (side == ToolWindowSide.Right) overlays.clearSide(SessionSidebarSide.Right)
-        runWindowCommand { sidebarSettings.collapse(side) }
+        runWindowCommand {
+            sidebarSettings.collapse(side)
+            if (side == ToolWindowSide.Right && subagentsSelected) subagentsRailFocus.requestFocus()
+        }
     }
 
     fun updateShellSessionRowHover(
@@ -231,8 +236,11 @@ public actual fun SessionTreeCliScreen(
                 if (rows >= ApplicationTopBarRows) {
                     ToolWindowBar(terminal.size.columns, activeLeft, tuiActiveRight, onToggle = { id ->
                         if (id.side == ToolWindowSide.Right) overlays.clearSide(SessionSidebarSide.Right)
-                        runWindowCommand { sidebarSettings.toggle(id) }
-                    })
+                        runWindowCommand {
+                            sidebarSettings.toggle(id)
+                            if (id == ToolWindowId.Subagents && subagentsSelected) subagentsRailFocus.requestFocus()
+                        }
+                    }, subagentsFocus = subagentsRailFocus)
                 }
                 Box(modifier = Modifier.width(columns).height(contentRows)) {
                     Row(modifier = Modifier.width(columns).height(contentRows)) {
@@ -398,6 +406,10 @@ public actual fun SessionTreeCliScreen(
                                 onOpenHistoryIndexMenu = { request ->
                                     overlays.openMenu(ApplicationOverlayMenu.Index(SessionSidebarSide.Right, mosaicIndexMenu(request)))
                                 },
+                                bodyOverride = if (subagentsSelected) { width, height ->
+                                    MosaicSubagentsSidebar(viewModel.subagentsSidebar, width, height,
+                                        { collapseWindow(ToolWindowSide.Right) }, onOperationFailure)
+                                } else null,
                                 resizable = clampSessionSidebarResize(
                                     columns = columns,
                                     oppositeColumns = leftSidebarColumns,

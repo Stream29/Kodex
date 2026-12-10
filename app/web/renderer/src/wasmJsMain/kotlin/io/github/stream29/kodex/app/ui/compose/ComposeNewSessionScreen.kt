@@ -15,17 +15,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.session.contract.AcpNewSessionConfiguration
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.app.AgentStatusRenderer
 import io.github.stream29.kodex.cli.app.NewSessionStatusContent
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.app.NewSessionDraft
-import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeMenuEntry
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
@@ -55,26 +50,18 @@ internal fun ComposeNewSessionScreen(
                     ComposeDaemonOnboarding(viewModel.daemonRegistrationCommand, onOpenSettings)
                 }
             } else {
-                val workspace = viewModel.workspace?.collectAsState()?.value
-                val selectedId = workspace?.environmentId ?: viewModel.environmentId.collectAsState().value
-                val targets by viewModel.workspaceTargets.collectAsState()
-                val target = workspace?.selectedTarget ?: WorkspaceTarget.BuiltIn(selectedId)
-                val selectedOnline = targets.firstOrNull { it.target == target }?.online ?: (target is WorkspaceTarget.BuiltIn && environments.any {
-                    it.status == EnvironmentStatus.Online && it.environmentId.value == selectedId
-                })
+                val block by viewModel.submissionBlock.collectAsState()
                 val submitRevision: (Long) -> Unit = { revision ->
-                    if (selectedOnline && (viewModel.workspace?.value?.selectedTarget ?: WorkspaceTarget.BuiltIn(viewModel.environmentId.value)) ==
-                        target) onSubmit(revision)
+                    if (viewModel.submissionBlock.value == null) onSubmit(revision)
                 }
                 Text(
-                    if (selectedOnline) "Describe a task to work on together." else "Select an online workspace to send.",
+                    block ?: "Describe a task to work on together.",
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(4.dp))
                 ComposeComposerCard(
                     variant = ComposerCardVariant.Hero,
-                    showEditor = selectedOnline,
                     editor = {
                         CompositionLocalProvider(LocalBrowserEditorSendHint provides true) {
                             NewSessionDraft(viewModel.composer, newLineKey, onSubmit = submitRevision)
@@ -118,37 +105,10 @@ internal fun ComposeNewSessionScreen(
                     NewSessionStatusContent(
                         viewModel, flowStatus,
                         onBrowseWorkingDirectory, onOpenSettings,
-                    ) { configuration, onOverride -> NewSessionAcpOptions(configuration, onOverride) }
+                    )
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun NewSessionAcpOptions(
-    configuration: AcpNewSessionConfiguration,
-    onOverride: (String, String?) -> Unit,
-) {
-    val error = configuration.probeError
-    when {
-        !configuration.online -> UiText("Offline", UiTextRole.Supporting)
-        configuration.probingOptions -> UiText("Loading client options…", UiTextRole.Supporting)
-        error != null -> UiText(error, UiTextRole.Error)
-    }
-    for (option in configuration.configOptions) key(configuration.target, option.id) {
-        val value = configuration.effectiveValue(option)
-        val label = option.options.firstOrNull { it.value == value }?.name ?: value
-        RuntimeMenuButton(
-            field = option.name, label = label,
-            roots = option.options.map { choice ->
-                RuntimeMenuEntry.Command(choice.value, choice.name, choice.value == value) {
-                    onOverride(option.id, choice.value)
-                }
-            },
-            enabled = configuration.online && !configuration.probingOptions && option.type == "select",
-            modifier = Modifier,
-        )
     }
 }
 

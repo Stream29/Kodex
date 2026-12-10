@@ -18,7 +18,7 @@ public sealed interface ApplicationTabSelection {
  * Atomic persisted tab order and union selection; an empty registry is valid.
  *
  * The ordered handles and selection are published atomically. The only delegation
- * metadata retained here is the direct return links learned from creation rows,
+ * metadata retained here is the direct return links learned from creation rows or the Subagents sidebar,
  * including closed ancestors reachable from an open child.
  * Child mutable state stays in each tab's ViewModel.
  *

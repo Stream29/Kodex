@@ -1,10 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
-import io.github.stream29.kodex.app.settings.contract.ProviderCapability
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
@@ -18,6 +13,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
+import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
@@ -27,11 +23,7 @@ import io.github.stream29.kodex.app.application.contract.RenameSessionPopupViewM
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.schedules.createSchedulesCatalogViewModel
-import io.github.stream29.kodex.app.workingdirectory.createWorkingDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
-import io.github.stream29.kodex.app.workingdirectory.createTargetDirectoryViewModel
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
@@ -68,10 +60,11 @@ public actual fun createApplicationViewModel(
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog?,
     schedules: SchedulesCatalogPort?,
+    subagents: SubagentsCatalogPort?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, { path, _ -> createDirectoryPicker(path) }, newSessionArguments,
-    ownerScope, sessionGroups, schedules,
+    ownerScope, sessionGroups, schedules, subagents,
 )
 
 public actual fun createApplicationViewModel(
@@ -84,10 +77,11 @@ public actual fun createApplicationViewModel(
     ownerScope: CoroutineScope,
     sessionGroups: ApplicationSessionCatalog?,
     schedules: SchedulesCatalogPort?,
+    subagents: SubagentsCatalogPort?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, createDirectoryPicker, newSessionArguments,
-    ownerScope, sessionGroups, schedules,
+    ownerScope, sessionGroups, schedules, subagents,
 )
 
 /**
@@ -107,6 +101,7 @@ internal class ApplicationViewModelImpl(
     ownerScope: CoroutineScope,
     private val sessionGroups: ApplicationSessionCatalog? = null,
     private val schedules: SchedulesCatalogPort? = null,
+    subagents: SubagentsCatalogPort? = null,
 ) : ApplicationViewModel {
     constructor(
         sessions: PersistedSessionViewModelRegistry,
@@ -123,7 +118,7 @@ internal class ApplicationViewModelImpl(
         newSessionArguments, ownerScope, sessionGroups,
     )
     private val commandMutex = Mutex()
-    private val historyMutex = Mutex()
+    private val relatedAgentMutex = Mutex()
     private val submissionGate = Mutex()
     private val parent = requireNotNull(ownerScope.coroutineContext[Job]) {
         "Application commands require a frontend owner."
@@ -213,6 +208,13 @@ internal class ApplicationViewModelImpl(
     override val navigation: StateFlow<ApplicationNavigationState> =
         mutableNavigation.asStateFlow()
     override val popup: StateFlow<ApplicationPopupState> = mutablePopup.asStateFlow()
+    override val subagentsSidebar = subagents?.let {
+        SubagentsSidebarViewModelImpl(commands, it, { navigation.value.selectedTab }) { source, target, relation, valid ->
+            navigateFromAgent(target, relation) {
+                !closed.value && navigation.value.selectedTab === source && valid()
+            } != null
+        }
+    }
 
     init {
         commandOwner.invokeOnCompletion { closeOwnedResources() }
@@ -251,7 +253,7 @@ internal class ApplicationViewModelImpl(
         }.await()
     }
 
-    private fun selectOpened(opened: AgentTabViewModel, parentAgentId: AgentId? = null): ApplicationNavigationState {
+    private fun selectOpened(opened: AgentTabViewModel, relation: Pair<AgentId, AgentId>? = null): ApplicationNavigationState {
         val current = mutableNavigation.value
         val index = current.tabs.indexOfFirst { it is ApplicationTab.BuiltInAgent && it.tab.agentId == opened.agentId }
         check(index < 0 || (current.tabs[index] as ApplicationTab.BuiltInAgent).tab === opened) {
@@ -260,11 +262,15 @@ internal class ApplicationViewModelImpl(
         val next = current.copy(
             tabs = if (index < 0) current.tabs + ApplicationTab.BuiltInAgent(opened) else current.tabs,
             selection = ApplicationTabSelection.SelectedTab(if (index < 0) current.tabs.size else index),
-            parentAgentIds = if (parentAgentId == null) current.parentAgentIds
-                else current.parentAgentIds + (opened.agentId to parentAgentId),
+            parentAgentIds = if (relation == null) current.parentAgentIds else current.parentAgentIds + relation,
         )
-        mutableNavigation.value = next
+        publishNavigation(next)
         return mutableNavigation.value
+    }
+
+    private fun publishNavigation(next: ApplicationNavigationState) {
+        mutableNavigation.value = next
+        subagentsSidebar?.selectionChanged()
     }
 
     override suspend fun enterChild(
@@ -286,13 +292,13 @@ internal class ApplicationViewModelImpl(
             return window.revision == revision && history.contains(generation, index) &&
                 window.entryAtOrNull(index)?.createdChildAgentId == childAgentId
         }
-        navigateFromHistory(source, childAgentId, parentAgentId = source.tab.agentId, valid = ::matchesRow)
+        navigateFromAgent(childAgentId, childAgentId to source.tab.agentId) { isCurrentPage(source) && matchesRow() }
     }
 
     override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor) {
         val parentId = navigation.value.parentAgentIds[source.tab.agentId] ?: return
-        val selected = navigateFromHistory(source, parentId, parentAgentId = null) {
-            navigation.value.parentAgentIds[source.tab.agentId] == parentId
+        val selected = navigateFromAgent(parentId, relation = null) {
+            isCurrentPage(source) && navigation.value.parentAgentIds[source.tab.agentId] == parentId
         } ?: return
         val parent = requireNotNull(selected.selectedTab)
         val binding = parent.agent.value ?: return
@@ -306,32 +312,27 @@ internal class ApplicationViewModelImpl(
      * Resolve outside the command lock: a slow activation must not block selection or close.
      * Publish only against the original navigation snapshot, including an away-and-back switch.
      */
-    private suspend fun navigateFromHistory(
-        source: AgentPageActionTarget,
+    private suspend fun navigateFromAgent(
         agentId: AgentId,
-        parentAgentId: AgentId?,
-        beforePublish: suspend () -> Unit = {},
+        relation: Pair<AgentId, AgentId>?,
         valid: () -> Boolean,
     ): ApplicationNavigationState? {
         val snapshot = navigation.value
         val waiter = currentCoroutineContext()
-        fun isCurrent() = waiter.isActive && navigation.value === snapshot && isCurrentPage(source) && valid()
+        fun isCurrent() = waiter.isActive && navigation.value === snapshot && valid()
         return commands.async {
-            historyMutex.withLock history@{
-                if (!isCurrent()) return@history null
+            relatedAgentMutex.withLock related@{
+                if (!isCurrent()) return@related null
                 var opened: AgentTabViewModel? = null
                 var retained = false
                 try {
-                    beforePublish()
-                    if (!isCurrent()) return@history null
                     val target = snapshot.builtInTabs.firstOrNull { it.agentId == agentId }
                         ?: sessions.openAgent(agentId).also { opened = it }
-                    if (!isCurrent()) return@history null
-                    beforePublish()
+                    if (!isCurrent()) return@related null
                     commandMutex.withLock publish@{
                         if (!isCurrent()) return@publish null
                         currentCoroutineContext().ensureActive()
-                        selectOpened(target, parentAgentId).also { retained = true }
+                        selectOpened(target, relation).also { retained = true }
                     }
                 } finally {
                     val unused = opened
@@ -354,17 +355,18 @@ internal class ApplicationViewModelImpl(
         val index = current.tabs.indexOfFirst(matches)
         if (index < 0) return@withLock false
         if (current.selection != ApplicationTabSelection.SelectedTab(index)) {
-            mutableNavigation.value = current.copy(selection = ApplicationTabSelection.SelectedTab(index))
+            publishNavigation(current.copy(selection = ApplicationTabSelection.SelectedTab(index)))
         }
         true
     }
 
     override suspend fun openNewSession(environmentId: String?, cwd: String?): Unit = commandMutex.withLock {
         ensureOpen()
-        if (environmentId != null) newSession.selectWorkspace(WorkspaceTarget.BuiltIn(environmentId), cwd)
+        if (environmentId != null && cwd != null) newSession.updateEnvironmentAndDirectory(environmentId, cwd)
+        else if (environmentId != null) newSession.selectEnvironment(environmentId)
         else if (cwd != null) newSession.updateWorkingDirectory(cwd)
-        newSession.refreshWorkspaceTargets()
-        mutableNavigation.value = mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession)
+        newSession.refreshAcpClients()
+        publishNavigation(mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession))
     }
 
     override suspend fun closeTab(target: AgentTabViewModel): Boolean = commandMutex.withLock {
@@ -456,108 +458,22 @@ internal class ApplicationViewModelImpl(
             check(agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
                 "Workspace is unsynced. Retry workspace sync before changing the working directory."
             }
-            val initialSnapshot = agent.workspace.value
+            val initialSnapshot = agent.pendingWorkspace.value ?: agent.workspace.value
             val envId = initialSnapshot?.environmentId ?: resolveEnvironmentId(target.tab, agent)
             val initialCwd = initialSnapshot?.path ?: agent.settings.value.cwd.path
-            newSession.refreshWorkspaceTargets()
-            val created = if (newSession.workspaceTargets.value.isNotEmpty()) {
-                val currentRunner = agent.settings.value.runner.providerConfig
-                val initialTarget = when (currentRunner) {
-                    is AgentProviderConfig.Acp -> WorkspaceTarget.AcpClient(currentRunner.clientConfigId, envId)
-                    is AgentProviderConfig.Responses -> WorkspaceTarget.BuiltIn(envId)
+            lateinit var created: ApplicationPopupState.WorkingDirectory
+            created = ApplicationPopupState.WorkingDirectory(createWorkspaceDirectoryViewModel(
+                initialEnvironmentId = envId,
+                initialDirectory = initialCwd,
+                environments = newSession.environments,
+                canChangeEnvironment = true,
+                createPicker = createDirectoryPicker,
+            ) { chosenEnvId, cwd ->
+                check(mutablePopup.value === created && isCurrentPage(target)) {
+                    "The working directory changed. Open the picker again."
                 }
-                ApplicationPopupState.WorkingDirectory(createTargetDirectoryViewModel(
-                    initialTarget = initialTarget,
-                    initialDirectory = initialCwd,
-                    targets = newSession.workspaceTargets,
-                    createPicker = createDirectoryPicker,
-                ) { selectedTarget, cwd ->
-                    check(isCurrentPage(target)) { "The working directory changed. Open the picker again." }
-                    check(agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-                        "Workspace is unsynced. Retry workspace sync before changing the working directory."
-                    }
-                    val latestRunner = agent.settings.value.runner.providerConfig
-                    val targetEnvId = selectedTarget.environmentId.ifEmpty { envId }
-                    val targetRunner = when (selectedTarget) {
-                        is WorkspaceTarget.AcpClient -> {
-                            if (latestRunner is AgentProviderConfig.Acp && latestRunner.clientConfigId == selectedTarget.clientConfigId) {
-                                latestRunner
-                            } else {
-                                AgentProviderConfig.Acp(selectedTarget.clientConfigId)
-                            }
-                        }
-                        is WorkspaceTarget.BuiltIn -> {
-                            if (latestRunner is AgentProviderConfig.Responses) {
-                                latestRunner
-                            } else {
-                                val defaults = newSession.settings.value.providerConfig as? AgentProviderSelection.Responses
-                                    ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
-                                val id = defaults.providerId ?: agent.providerCatalog.value.firstOrNull {
-                                    ProviderCapability.Llm in it.provider.capabilities
-                                }?.provider?.id ?: error("No Responses provider is configured.")
-                                defaults.bind(id)
-                            }
-                        }
-                    }
-                    try {
-                        agent.reconfigureExecution(
-                            targetCwd = AgentCwd(targetEnvId, cwd),
-                            targetProviderConfig = targetRunner,
-                        )
-                    } catch (unsupported: UnsupportedOperationException) {
-                        if (selectedTarget == initialTarget) {
-                            if (targetEnvId == envId && agent.workspace.value == null) {
-                                check(resolveEnvironmentId(target.tab, agent) == envId && agent.settings.value.cwd.path == initialCwd) {
-                                    "The working directory changed. Open the picker again."
-                                }
-                                agent.updateWorkingDirectory(cwd)
-                            } else {
-                                agent.updateWorkspace(
-                                    expectedEnvironmentId = envId,
-                                    expectedWorkingDirectory = initialCwd,
-                                    targetEnvironmentId = targetEnvId,
-                                    targetWorkingDirectory = cwd,
-                                )
-                            }
-                        } else if (selectedTarget is WorkspaceTarget.BuiltIn && initialTarget is WorkspaceTarget.BuiltIn) {
-                            agent.updateWorkspace(
-                                expectedEnvironmentId = envId,
-                                expectedWorkingDirectory = initialCwd,
-                                targetEnvironmentId = targetEnvId,
-                                targetWorkingDirectory = cwd,
-                            )
-                        } else {
-                            throw unsupported
-                        }
-                    }
-                })
-            } else {
-                ApplicationPopupState.WorkingDirectory(createWorkspaceDirectoryViewModel(
-                    initialEnvironmentId = envId,
-                    initialDirectory = initialCwd,
-                    environments = newSession.environments,
-                    canChangeEnvironment = true,
-                    createPicker = createDirectoryPicker,
-                ) { chosenEnvId, cwd ->
-                    check(isCurrentPage(target)) { "The working directory changed. Open the picker again." }
-                    check(agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-                        "Workspace is unsynced. Retry workspace sync before changing the working directory."
-                    }
-                    if (chosenEnvId == envId && agent.workspace.value == null) {
-                        check(resolveEnvironmentId(target.tab, agent) == envId && agent.settings.value.cwd.path == initialCwd) {
-                            "The working directory changed. Open the picker again."
-                        }
-                        agent.updateWorkingDirectory(cwd)
-                    } else {
-                        agent.updateWorkspace(
-                            expectedEnvironmentId = envId,
-                            expectedWorkingDirectory = initialCwd,
-                            targetEnvironmentId = chosenEnvId.ifEmpty { envId },
-                            targetWorkingDirectory = cwd,
-                        )
-                    }
-                })
-            }
+                updateAgentDirectory(target.tab, agent, envId, initialCwd, chosenEnvId, cwd)
+            })
             workingDirectoryOwner = created to target.tab
             installPopup(created)
         }
@@ -634,55 +550,70 @@ internal class ApplicationViewModelImpl(
                 "Workspace is unsynced. Retry workspace sync before changing the working directory."
             }
         }
-        val draftWorkspace = if (target === newSession) newSession.workspace?.value else null
+        val draftWorkspace = if (target === newSession) newSession.settings.value.cwd else null
+        val agentWorkspace = targetAgent?.let { it.pendingWorkspace.value ?: it.workspace.value }
         val envId = when {
             target === newSession -> draftWorkspace?.environmentId ?: newSession.environmentId.value
-            sessionOwner != null -> resolveEnvironmentId(sessionOwner, target as? AgentViewModel)
+            agentWorkspace != null -> agentWorkspace.environmentId
+            sessionOwner != null -> resolveEnvironmentId(sessionOwner, targetAgent)
             target is AgentViewModel -> target.environmentId.value
             target is AgentTabViewModel -> target.environmentId.value
             else -> ""
         }
-        val initialCwd = draftWorkspace?.directory ?: if (target === newSession) {
-            newSession.settings.value.cwd.path
+        val initialCwd = draftWorkspace?.path ?: agentWorkspace?.path ?: if (target === newSession) {
+            "~"
         } else {
             (target as AgentSettingsViewModel).settings.value.cwd.path
         }
-        val selection = if (target === newSession) {
-            newSession.refreshWorkspaceTargets()
-            lateinit var popup: ApplicationPopupState.WorkingDirectory
-            val picker = createTargetDirectoryViewModel(
-                initialTarget = draftWorkspace?.selectedTarget ?: WorkspaceTarget.BuiltIn(envId),
-                initialDirectory = initialCwd.ifBlank { "~" },
-                targets = newSession.workspaceTargets,
-                createPicker = createDirectoryPicker,
-            ) { selectedTarget, cwd ->
+        lateinit var created: ApplicationPopupState.WorkingDirectory
+        created = ApplicationPopupState.WorkingDirectory(createWorkspaceDirectoryViewModel(
+            initialEnvironmentId = envId,
+            initialDirectory = initialCwd.ifBlank { "~" },
+            environments = newSession.environments,
+            canChangeEnvironment = target === newSession || targetAgent != null && newSession.environments.value.isNotEmpty(),
+            createPicker = createDirectoryPicker,
+        ) { chosenEnvId, cwd ->
+            if (target === newSession) {
                 commandMutex.withLock {
                     ensureOpen()
-                    check(mutablePopup.value === popup && newSession.workspace?.value == draftWorkspace) {
+                    check(mutablePopup.value === created && newSession.settings.value.cwd == draftWorkspace) {
                         "The workspace changed. Open the picker again."
                     }
-                    if (selectedTarget == WorkspaceTarget.BuiltIn("")) newSession.updateWorkingDirectory(cwd)
-                    else newSession.selectWorkspace(selectedTarget, cwd)
+                    if (chosenEnvId.isEmpty()) newSession.updateWorkingDirectory(cwd)
+                    else newSession.updateEnvironmentAndDirectory(chosenEnvId, cwd)
                 }
+            } else {
+                check(mutablePopup.value === created) { "The working directory changed. Open the picker again." }
+                if (sessionOwner != null && targetAgent != null) {
+                    check(sessionOwner.agent.value === targetAgent) { "The working directory changed. Open the picker again." }
+                    updateAgentDirectory(sessionOwner, targetAgent, envId, initialCwd, chosenEnvId, cwd)
+                } else target.updateWorkingDirectory(cwd)
             }
-            popup = ApplicationPopupState.WorkingDirectory(picker)
-            return@withLock installPopup(popup)
-        } else {
-            createWorkingDirectoryViewModel(
-                picker = createDirectoryPicker(initialCwd, envId),
-                dependencies = WorkingDirectoryDependencies { cwd ->
-                    if (targetAgent != null) {
-                        check(targetAgent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-                            "Workspace is unsynced. Retry workspace sync before changing the working directory."
-                        }
-                    }
-                    target.updateWorkingDirectory(cwd)
-                },
-            )
-        }
-        val created = ApplicationPopupState.WorkingDirectory(selection)
+        })
         workingDirectoryOwner = sessionOwner?.let { created to it }
         installPopup(created)
+    }
+
+    private suspend fun updateAgentDirectory(
+        tab: AgentTabViewModel,
+        agent: AgentViewModel,
+        initialEnvironmentId: String,
+        initialDirectory: String,
+        chosenEnvironmentId: String,
+        directory: String,
+    ) {
+        check(agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+            "Workspace is unsynced. Retry workspace sync before changing the working directory."
+        }
+        val environmentId = chosenEnvironmentId.ifEmpty { initialEnvironmentId }
+        if (environmentId == initialEnvironmentId && agent.workspace.value == null && agent.pendingWorkspace.value == null) {
+            check(resolveEnvironmentId(tab, agent) == initialEnvironmentId && agent.settings.value.cwd.path == initialDirectory) {
+                "The working directory changed. Open the picker again."
+            }
+            agent.updateWorkingDirectory(directory)
+        } else {
+            agent.updateWorkspace(initialEnvironmentId, initialDirectory, environmentId, directory)
+        }
     }
 
     private fun resolveEnvironmentId(tab: AgentTabViewModel, agent: AgentViewModel?): String {
@@ -716,7 +647,7 @@ internal class ApplicationViewModelImpl(
             is ApplicationPopupState.Login -> current.viewModel.close()
             else -> closePopupChild(current)
         }
-        if (current is ApplicationPopupState.Settings) newSession.refreshWorkspaceTargets()
+        if (current is ApplicationPopupState.Settings) newSession.refreshAcpClients()
         return true
     }
 
@@ -736,7 +667,7 @@ internal class ApplicationViewModelImpl(
         if (index < 0) return false
         closePopupOwnedBy(target)
         val remaining = current.tabs.toMutableList().apply { removeAt(index) }
-        mutableNavigation.value = current.afterRemoval(remaining)
+        publishNavigation(current.afterRemoval(remaining))
         withContext(NonCancellable) { sessions.releaseAgent(target) }
         return true
     }
@@ -781,7 +712,7 @@ internal class ApplicationViewModelImpl(
         val deleted = sessions.delete(rootAgentId)
         if (!deleted) return false
         val remaining = current.tabs - removed.toSet()
-        mutableNavigation.value = current.afterRemoval(remaining)
+        publishNavigation(current.afterRemoval(remaining))
         closeDeletePopupFor(rootAgentId)
         return true
     }
@@ -829,6 +760,7 @@ internal class ApplicationViewModelImpl(
 
     private fun closeOwnedResources() {
         if (!closed.compareAndSet(false, true)) return
+        subagentsSidebar?.setVisible(false)
         commandOwner.cancel()
         if (lazyCatalog.isInitialized()) lazyCatalog.value?.close()
         if (lazyTasks.isInitialized()) lazyTasks.value?.close()

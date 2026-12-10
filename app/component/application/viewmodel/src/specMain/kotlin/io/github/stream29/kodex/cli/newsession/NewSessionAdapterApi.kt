@@ -4,27 +4,26 @@ package io.github.stream29.kodex.cli.newsession
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
-import io.github.stream29.kodex.app.session.contract.NewSessionWorkspace
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 
-/** Minimal ACP client catalog/probe port for New Session workspace targets. */
+/** ACP client catalog and probe operations for the New Session provider. */
 public interface NewSessionAcpClientsPort {
     public suspend fun listClientConfigs(): List<AcpClientConfig>
     public suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String): AcpClientConfig
@@ -34,7 +33,6 @@ public expect class DefaultNewSessionViewModelFactory(
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     models: StateFlow<List<ModelInfo>>,
     sessions: PersistedSessionViewModelRegistry,
-    createRuntimeConfiguration: (NewSessionViewModel, CoroutineScope) -> RuntimeConfigurationViewModel,
     scope: CoroutineScope,
     acpClients: NewSessionAcpClientsPort? = null,
 ) : NewSessionViewModelFactory {
@@ -52,8 +50,6 @@ public interface NewSessionDraftPort : AutoCloseable {
         get() = defaultAgentProviderCatalogState()
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()
-    public val workspace: StateFlow<NewSessionWorkspace>?
-        get() = null
     public val environments: StateFlow<List<EnvironmentDescriptor>>
         get() = defaultSessionCatalogEnvironmentsState()
     public suspend fun <F> editDefaults(
@@ -71,22 +67,18 @@ public interface NewSessionDraftPort : AutoCloseable {
             value.copy(providerConfig = replace(provider))
         },
     )
+    public fun selectProvider(expectedCwd: AgentCwd?, configuration: AgentProviderConfig)
     public fun updateWorkingDirectory(path: String)
     public fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         updateWorkingDirectory(path)
     }
     public suspend fun selectEnvironment(environmentId: String): Unit = Unit
-    public suspend fun selectWorkspace(target: WorkspaceTarget, directory: String?) {
-        require(target is WorkspaceTarget.BuiltIn)
-        if (directory == null) selectEnvironment(target.environmentId)
-        else updateEnvironmentAndDirectory(target.environmentId, directory)
-    }
-    public suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T?
-    public suspend fun <T> submitAcp(
+    public suspend fun <T> submit(
         expectedRevision: Long,
-        clientConfigId: String,
-        configOverrides: Map<String, String>,
+        canUseAcp: (AgentCwd, AgentProviderConfig.Acp) -> Boolean,
         open: suspend (AgentId) -> T,
-    ): T? = null
+    ): T?
+    public suspend fun <T> submit(expectedRevision: Long, open: suspend (AgentId) -> T): T? =
+        submit(expectedRevision, { _, _ -> false }, open)
     override fun close()
 }

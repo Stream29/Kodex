@@ -15,6 +15,7 @@ import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
@@ -33,15 +34,10 @@ public actual class RuntimeConfigurationDropdowns private constructor(
     public actual val model: TuiDropdownState,
     public actual val requestUserInputMode: TuiDropdownState,
 ) {
-    private val extra: MutableMap<String, TuiDropdownState> = mutableMapOf()
-
-    @Composable
     internal fun stateFor(controlId: String): TuiDropdownState = when (controlId) {
-        "responses_model", "model" -> model
-        "questions_mode", "questions" -> requestUserInputMode
-        else -> extra[controlId] ?: key(controlId) {
-            rememberTuiDropdownState().also { extra[controlId] = it }
-        }
+        RuntimeMenuControl.ProviderModelId -> model
+        "questions_mode" -> requestUserInputMode
+        else -> error("Unknown runtime menu control: $controlId")
     }
 
     public actual companion object {
@@ -65,6 +61,7 @@ internal fun RuntimeConfigurationState.withExecutionUnavailable(
         is RuntimeRunnerConfiguration.Acp ->
             if (current.unavailableReason != null || reason !is ExecutionUnavailableReason.AcpClientUnavailable) this
             else copy(runner = current.copy(unavailableReason = reason))
+        is RuntimeRunnerConfiguration.Unselected -> this
     }
 }
 
@@ -93,16 +90,13 @@ internal fun RuntimeConfigurationStatusItemsWithoutSpacing(
 ) {
     val menu = runtimeConfigurationMenu(state) {} ?: return
     val colors = TuiTheme.colorScheme
-    val isProviderUnavailable = (state.runner as? RuntimeRunnerConfiguration.Responses)?.unavailableReason != null
     menu.controls.forEach { control ->
         key(control.id) {
-            val isError = control.id == "acp_unavailable" ||
-                (isProviderUnavailable && (control.id == "responses_model" || control.id == "model"))
             TuiDropdownTrigger(
                 dropdownState = dropdowns.stateFor(control.id),
                 label = control.triggerLabel,
-                modifier = Modifier.background(if (isError) colors.error else colors.primaryContainer),
-                color = if (isError) colors.onError else colors.onPrimaryContainer,
+                modifier = Modifier.background(if (control.warning) colors.error else colors.primaryContainer),
+                color = if (control.warning) colors.onError else colors.onPrimaryContainer,
                 enabled = enabled && control.enabled,
             )
         }
@@ -150,16 +144,17 @@ private fun BoxScope.RuntimeConfigurationMenus(menu: RuntimeConfigurationMenu, d
 
 internal fun TuiPopupMenuScope.RuntimeNodes(entries: List<RuntimeMenuEntry>, background: Color, enabled: Boolean = true) {
     entries.forEach { entry ->
+        val entryEnabled = enabled && entry.enabled
         when (entry) {
             is RuntimeMenuEntry.Branch -> TuiPopupSubmenuItem(
                 key = entry.key, selected = entry.selected, initialSubmenuFocusedKey = entry.initialChildKey,
-                enabled = enabled,
+                enabled = entryEnabled,
                 backgroundColor = background,
-                submenuContent = { RuntimeNodes(entry.children(), background, enabled) },
+                submenuContent = { RuntimeNodes(entry.children(), background, entryEnabled) },
             ) { Text(entry.label) }
             is RuntimeMenuEntry.Command -> TuiPopupMenuItem(
-                key = entry.key, selected = entry.selected, enabled = enabled,
-                onClick = { if (enabled) entry.onSelect() },
+                key = entry.key, selected = entry.selected, enabled = entryEnabled,
+                onClick = { if (entryEnabled) entry.onSelect() },
             ) { Text(entry.label) }
         }
     }

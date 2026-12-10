@@ -6,6 +6,8 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.KeepGeneratedSerializer
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.nullable
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
@@ -30,7 +32,9 @@ public enum class ToolWindowId(public val side: ToolWindowSide) {
     @SerialName("schedules")
     Schedules(ToolWindowSide.Left),
     @SerialName("session_config")
-    SessionConfig(ToolWindowSide.Right);
+    SessionConfig(ToolWindowSide.Right),
+    @SerialName("subagents")
+    Subagents(ToolWindowSide.Right);
 
     /** Clicking the active tool closes its own side; selecting another leaves that side open. */
     public fun toggle(current: ToolWindowId?): ToolWindowId? {
@@ -50,8 +54,25 @@ public object ToolWindowIdSerializer : KSerializer<ToolWindowId> {
 
     override fun deserialize(decoder: Decoder): ToolWindowId {
         val name = decoder.decodeString()
+        return find(name) ?: throw SerializationException("Unknown tool window: $name")
+    }
+
+    internal fun find(name: String): ToolWindowId? {
         if (name == "acp_sessions") return ToolWindowId.Sessions
         return ToolWindowId.entries.getOrNull(names.getElementIndex(name))
-            ?: throw SerializationException("Unknown tool window: $name")
     }
+}
+
+/** An unrecognized preference closes just that sidebar; other settings still load. */
+public object ToolWindowPreferenceSerializer : KSerializer<ToolWindowId?> {
+    private val wire = String.serializer().nullable
+    override val descriptor: SerialDescriptor = wire.descriptor
+
+    override fun serialize(encoder: Encoder, value: ToolWindowId?) {
+        if (value != null) ToolWindowIdSerializer.serialize(encoder, value)
+        else wire.serialize(encoder, null)
+    }
+
+    override fun deserialize(decoder: Decoder): ToolWindowId? =
+        wire.deserialize(decoder)?.let(ToolWindowIdSerializer::find)
 }

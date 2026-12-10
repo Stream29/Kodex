@@ -85,6 +85,8 @@ internal class PostgresSessionProjections(
 
     fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = groupNonces.group(cwd)
 
+    fun invalidateCatalog() = groupNonces.invalidateCatalog()
+
     fun removeDeadline(agentId: AgentId) {
         mutableAwaitDeadlines.update { it - agentId }
     }
@@ -130,22 +132,25 @@ internal class PostgresSessionProjections(
     }
 
     suspend fun observeRunningGroups() {
+        var lastRunning = emptySet<AgentId>()
         combine(
             observedRunningFlow(),
             turnStore.subscribeActiveTurnAgents(),
         ) { localRunning, redisActive ->
             localRunning to redisActive
-        }.distinctUntilChanged().collect { (_, redisActive) ->
+        }.distinctUntilChanged().collect { (localRunning, redisActive) ->
             lastKnownActiveTurnIds = redisActive
+            val running = localRunning + redisActive
             mutex.withLock {
                 if (closed) return@withLock
                 withContext(dispatcher) {
                     if (closed) return@withContext
                     database.suspendTransaction(dispatcher) {
-                        groupNonces.runningChanged(runningGroups(redisActive))
+                        groupNonces.runningChanged(runningGroups(redisActive), running != lastRunning)
                     }
                 }
             }
+            lastRunning = running
         }
     }
 
@@ -290,12 +295,11 @@ internal class PostgresSessionProjections(
     @OptIn(ExperimentalCoroutinesApi::class)
     private fun observedRunningFlow(): Flow<Set<AgentId>> =
         openSessions.flatMapLatest { sessions ->
-            val roots = sessions.filter { (id, session) -> id == session.rootAgentId }
-            if (roots.isEmpty()) {
+            if (sessions.isEmpty()) {
                 flowOf(emptySet())
             } else {
                 combine(
-                    roots.map { (id, session) ->
+                    sessions.map { (id, session) ->
                         session.runtime.runningTurn.map { if (it != null) id else null }.distinctUntilChanged()
                     },
                 ) { running -> running.filterNotNull().toSet() }

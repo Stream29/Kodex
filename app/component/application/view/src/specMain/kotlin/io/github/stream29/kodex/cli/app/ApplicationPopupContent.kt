@@ -16,7 +16,7 @@ public interface ApplicationPopupRenderer {
     @Composable public fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit, onFailure: (Throwable) -> Unit)
     @Composable public fun Delete(viewModel: SessionDeleteViewModel, onFailure: (Throwable) -> Unit, onClose: () -> Unit)
     @Composable public fun Login(viewModel: OpenAiLoginViewModel, onClose: () -> Unit)
-    @Composable public fun Directory(viewModel: WorkingDirectoryViewModel, onManageAcpClients: (() -> Unit)?, onClose: () -> Unit)
+    @Composable public fun Directory(viewModel: WorkingDirectoryViewModel, onClose: () -> Unit)
 }
 
 /**

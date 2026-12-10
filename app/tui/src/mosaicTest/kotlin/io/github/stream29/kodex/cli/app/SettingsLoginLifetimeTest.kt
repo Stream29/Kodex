@@ -76,9 +76,9 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     assertEquals("[+]", topBar.trim(), snapshot)
                     assertFalse("[Sessions]" in topBar || "[Sess]" in topBar, snapshot)
                     if (width < 40) {
-                        assertTrue(toolBar.startsWith("[Sess]") && toolBar.endsWith("[Idx] [Term]"), snapshot)
+                        assertTrue(toolBar.startsWith("[S]") && toolBar.endsWith("[H] [A] [X]"), snapshot)
                     } else {
-                        assertTrue(toolBar.startsWith("[Sessions]") && toolBar.endsWith("[History] [Terminal]"), snapshot)
+                        assertTrue(toolBar.startsWith("[Sessions]") && toolBar.endsWith("[History] [Subagents] [Terminal]"), snapshot)
                     }
                     assertEquals(
                         groupLeft,
@@ -93,9 +93,9 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     assertTrue(lines.all { it.terminalCellWidth() <= width }, snapshot)
                 }
                 state.size.value = Terminal.Size(32, 3)
-                val short = awaitRootText("[Sess]")
+                val short = awaitRootText("[S]")
                 assertEquals("[+]", short.lines().first().trim(), short)
-                assertTrue(short.lines()[1].endsWith("[Idx] [Term]"), short)
+                assertTrue(short.lines()[1].endsWith("[H] [A] [X]"), short)
                 assertFalse("Start a new session" in short, short)
             }
         }
@@ -223,7 +223,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 assertTrue(cwdEnd > cwdStart, draftSnapshot)
                 val cwdButton = cwdLine.substring(cwdStart, cwdEnd + 1)
                 // macOS can abbreviate the longer per-user temp path, but must retain its tail.
-                assertTrue(cwdButton.endsWith("${singleton.settings.value.cwd.substringAfterLast('/')}]"), draftSnapshot)
+                assertTrue(cwdButton.endsWith("${assertNotNull(singleton.settings.value.cwd).path.substringAfterLast('/')}]"), draftSnapshot)
                 assertTrue(cwdStart >= 20, draftSnapshot)
                 assertTrue(
                     cwdLine.substring(0, cwdEnd + 1).terminalCellWidth() <= 99,

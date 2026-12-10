@@ -39,7 +39,7 @@ import io.github.stream29.kodex.cli.app.compactVisible
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
 import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationLabel
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.cli.workingdirectory.workspaceDirectoryButtonLabel
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 
 @Composable
@@ -56,7 +56,9 @@ internal fun ComposeBuiltInSessionConfigBody(
     val coreReady = coreSync == AgentCoreSyncState.Ready
     val running by agent.running.collectAsState()
     val settings by agent.settings.collectAsState()
-    val workspaceSnapshot by agent.workspace.collectAsState()
+    val committedWorkspace by agent.workspace.collectAsState()
+    val pendingWorkspace by agent.pendingWorkspace.collectAsState()
+    val workspaceSnapshot = pendingWorkspace ?: committedWorkspace
     val workspaceSyncState by agent.workspaceSyncState.collectAsState()
     val tokenCount by agent.tokenCount.collectAsState()
     val llmRequestMeta by agent.llmRequestMeta.collectAsState()
@@ -88,26 +90,18 @@ internal fun ComposeBuiltInSessionConfigBody(
                 ExecutionUnavailableBanner(reason)
             }
             RuntimeConfigurationMenuContent(agent.runtimeConfiguration, onOperationFailure, isCurrent) { menu ->
-                if (menu.controls.isEmpty() && settings.runner is AgentRunnerSettings.Acp) {
-                    Text(
-                        "No configurable options reported by this client.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                    )
-                } else {
-                    for (control in menu.controls) {
-                        key(control.id) {
-                            val fieldTitle = if (control.id == "responses_model") "Model" else control.fieldLabel
-                            ConfigField(fieldTitle) {
-                                RuntimeMenuButton(
-                                    field = control.fieldLabel,
-                                    label = control.triggerLabel,
-                                    roots = control.roots,
-                                    enabled = control.enabled,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    fillWidth = true,
-                                )
-                            }
+                for (control in menu.controls) {
+                    key(control.id) {
+                        ConfigField(control.fieldLabel) {
+                            RuntimeMenuButton(
+                                field = control.fieldLabel,
+                                label = control.triggerLabel,
+                                roots = control.roots,
+                                enabled = control.enabled,
+                                modifier = Modifier.fillMaxWidth(),
+                                fillWidth = true,
+                                warning = control.warning,
+                            )
                         }
                     }
                 }
@@ -140,7 +134,7 @@ internal fun ComposeBuiltInSessionConfigBody(
         val isSynced = workspaceSyncState is AgentWorkspaceSyncState.Synced
         val isUnsynced = workspaceSyncState is AgentWorkspaceSyncState.Unsynced
         val isRefreshing = workspaceSyncState is AgentWorkspaceSyncState.Refreshing
-        val workspaceLabel = formatWorkspaceDirectory(envName, effectiveCwd).ifBlank { "Select directory" }
+        val workspaceLabel = workspaceDirectoryButtonLabel(envName, effectiveCwd).ifBlank { "Select directory" }
         val syncLabel = when (workspaceSyncState) {
             AgentWorkspaceSyncState.Synced -> null
             AgentWorkspaceSyncState.Refreshing -> "Refreshing"
@@ -625,9 +619,9 @@ private fun executionUnavailablePillLabel(reason: ExecutionUnavailableReason): S
 
 private fun executionUnavailableDetail(reason: ExecutionUnavailableReason): String = when (reason) {
     is ExecutionUnavailableReason.ProviderUnavailable ->
-        "Bound provider '${reason.providerId}' is unavailable. Switch provider or execution target to continue."
+        "Bound provider '${reason.providerId}' is unavailable. Select another provider to continue."
     is ExecutionUnavailableReason.AcpClientUnavailable ->
-        "Bound ACP client '${reason.clientConfigId}' is unavailable. Switch ACP client or runner to continue."
+        "Bound ACP client '${reason.clientConfigId}' is unavailable. Select another provider to continue."
 }
 
 private fun sessionHeaderModelSummary(

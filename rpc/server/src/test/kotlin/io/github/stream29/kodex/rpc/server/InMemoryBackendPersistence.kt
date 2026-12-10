@@ -2,6 +2,11 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
+
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryUnifiedSessionCatalog
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
@@ -240,6 +245,22 @@ internal class InMemoryBackendPersistence(
     override suspend fun listSessionGroupHeads() = unifiedCatalog.heads()
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = unifiedCatalog.tasks(query)
+
+    override suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot? {
+        val neighborhood = sessions.readAgentNeighborhood(agentId) ?: return null
+        val running = sessions.turnStore.listActiveAgentIds()
+        val online = getEnvironments().map { it.environmentId.value }.toSet()
+        fun project(row: StoredAgentSummary): SubagentSummary {
+            val agent = row.identity
+            val active = agent.agentId in running
+            return SubagentSummary(
+                agent.agentId, agent.parentAgentId, agent.rootAgentId, row.name, row.cwd, row.providerConfig,
+                if (active) TaskSessionStatus.Running else TaskSessionStatus.Idle,
+                active, agent.completed, row.updatedAt, row.cwd.environmentId in online,
+            )
+        }
+        return SubagentsSnapshot(neighborhood.children.map(::project), neighborhood.parent?.let(::project))
+    }
 
     override fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = flow {
         var last: Long? = null

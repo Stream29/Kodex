@@ -120,8 +120,8 @@ val sessionTreeCliViewModelTest by testSuite {
             Fs.createDirectories(chosenPath)
             val chosen = Fs.resolve(chosenPath).toString()
             popup.viewModel.select(chosen)
-            first.settings.first { it.cwd.path == chosen }
-            assertEquals(chosen, first.settings.value.cwd.path)
+            first.settings.first { it.cwd?.path == chosen }
+            assertEquals(chosen, first.settings.value.cwd?.path)
             assertEquals(Fs.resolve(home).toString(), second.settings.value.cwd.path)
             assertTrue(vm.closeTab(second))
             assertSame(popup, vm.popup.value)

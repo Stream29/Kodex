@@ -93,6 +93,7 @@ private class MosaicAgentPageRenderer(
         val layout = measureAgentPage(inputs, columns, rows, workspaceSyncState, runtimeState, executionUnavailable)
         val slots = MosaicAgentPageScope(
             columns, layout, onOpenHistoryEntryContextMenu, composerFocusRequester, historyViewState,
+            inputs.providerSelectionRequired,
         )
         CompositionLocalProvider(LocalStatusMetricsActionWidths provides agentStatusActionWidths(inputs.state, inputs.running)) {
             Column(Modifier.width(columns).height(rows)) { content(slots) }
@@ -106,6 +107,7 @@ private class MosaicAgentPageScope(
     private val onOpenHistoryEntryContextMenu: (Long, Int, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit,
     private val composerFocusRequester: FocusRequester?,
     private val historyViewState: AgentHistoryViewState,
+    private val providerSelectionRequired: Boolean,
 ) : AgentPageRenderScope {
     @Composable
     override fun History(viewModel: AgentHistoryViewModel, shellSessions: AgentShellSessionRegistry, canEdit: Boolean) {
@@ -138,6 +140,7 @@ private class MosaicAgentPageScope(
             viewModel, columns, layout.composerRows, newLineKey,
             autoFocus = autoFocus, focusRequester = composerFocusRequester,
         )
+        if (providerSelectionRequired) Text(io.github.stream29.kodex.app.session.contract.SelectProviderToSend)
     }
 }
 
@@ -158,7 +161,8 @@ private fun measureAgentPage(
         value = TextInputValue(text = composerText, cursorOffset = composerText.length),
         width = columns, firstLinePrefix = "> ", continuationLinePrefix = "  ", softWrap = true,
     )
-    val composerStatusRows = if (composerStatusLine(inputs.composer) == null) 0 else 1
+    val composerStatusRows = (if (composerStatusLine(inputs.composer) == null) 0 else 1) +
+        (if (inputs.providerSelectionRequired) 1 else 0)
     val statusBarRows = agentRuntimeStatusBarRows(
         columns = columns,
         state = inputs.state,
@@ -171,6 +175,7 @@ private fun measureAgentPage(
         coreSync = inputs.coreSync,
         runtimeState = runtimeState,
         executionUnavailable = executionUnavailable,
+        pendingWorkspace = inputs.settings.cwd.takeIf { inputs.providerSelectionRequired },
     )
     val flexibleRows =
         (rows - HistoryComposerSeparatorRows - statusBarRows - composerStatusRows).coerceAtLeast(0)

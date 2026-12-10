@@ -72,4 +72,5 @@ public class FrontendApplicationBinding(
     public val recentEnvironment: String,
     public val reportFrontendError: suspend (String?) -> FrontendErrorAdmission,
     public val schedules: SchedulesCatalogPort? = null,
+    public val subagents: io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort? = null,
 )

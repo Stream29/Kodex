@@ -37,8 +37,8 @@ import kotlinx.io.files.Path
  *
  * Persisted Agent commands capture their field baseline, validate the exact still-open
  * binding and use full-snapshot CAS; an unrelated-field conflict may be retried but a
- * changed edited field is rejected. A New Session owner edits the shared backend defaults
- * with the same field-baseline rules; only its working directory is local. Neither uses
+ * changed edited field is rejected. A New Session owner can stage its own working location
+ * and provider without modifying the shared defaults. Neither uses
  * the application settings queue.
  * Render settings from this observation or the stable Runtime Configuration child;
  * never keep another editable configuration authority in the parent renderer.
@@ -188,6 +188,9 @@ public interface AgentViewModel :
     /** Atomic `(environmentId, workingDirectory)` snapshot when backed by a workspace-aware store. */
     public val workspace: StateFlow<AgentCwd?>
         get() = defaultAgentWorkspaceState()
+    /** Frontend-only workspace awaiting an explicit provider; [workspace] remains committed. */
+    public val pendingWorkspace: StateFlow<AgentCwd?>
+        get() = defaultAgentWorkspaceState()
     /** Synchronization state of background workspace reads and change notifications. */
     public val workspaceSyncState: StateFlow<AgentWorkspaceSyncState>
         get() = defaultAgentWorkspaceSyncState()
@@ -203,6 +206,7 @@ public interface AgentViewModel :
     /**
      * Atomically updates workspace environment and directory when supported by the backend, or delegates
      * same-environment path updates to [updateWorkingDirectory].
+     * An incompatible ACP move may be staged locally until a provider is selected.
      *
      * Rejects edits while [workspaceSyncState] is not [AgentWorkspaceSyncState.Synced] so an
      * unconfirmed workspace snapshot is never used as a write baseline.

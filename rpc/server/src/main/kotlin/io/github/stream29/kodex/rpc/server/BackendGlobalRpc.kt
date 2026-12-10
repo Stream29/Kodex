@@ -43,6 +43,7 @@ import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import kotlinx.coroutines.CoroutineScope
@@ -359,6 +360,10 @@ internal class BackendGlobalRpc(
     }
 
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = inBackend { persistence.listTaskSessions(query) }
+
+    override suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot = inBackend(cancelWithCaller = true) {
+        persistence.listSubagents(agentId) ?: throw AgentNotFound()
+    }
 
     override suspend fun listSessionGroups(): List<SessionGroupSummary> {
         ensureAdmission()

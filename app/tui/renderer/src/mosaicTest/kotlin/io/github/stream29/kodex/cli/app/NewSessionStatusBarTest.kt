@@ -48,23 +48,33 @@ import kotlin.time.Duration.Companion.milliseconds
 private fun configurationState(
     configuration: RuntimeConfiguration,
     models: List<ModelInfo> = emptyList(),
-): RuntimeConfigurationState = RuntimeConfigurationState(
-    runner = RuntimeRunnerConfiguration.Responses(
-        providerId = configuration.providerId,
-        model = configuration.model,
-        reasoning = configuration.reasoning,
-        tier = configuration.tier,
-        requestUserInputMode = configuration.requestUserInputMode,
-    ),
-    modelOptions = (models.map { it.slug } + configuration.model).distinct().map { model ->
+): RuntimeConfigurationState {
+    val providerId = configuration.providerId ?: "default"
+    val modelOptions = (models.map { it.slug } + configuration.model).distinct().map { model ->
         val info = models.firstOrNull { it.slug == model }
         RuntimeConfigurationModelOption(
             model,
             info?.supportedReasoningLevels?.map { it.effort }.orEmpty().ifEmpty { listOf(configuration.reasoning) },
             info?.availableServiceTiers().orEmpty().ifEmpty { listOf(ServiceTier.Default) },
         )
-    },
-)
+    }
+    return RuntimeConfigurationState(
+        runner = RuntimeRunnerConfiguration.Responses(
+            providerId = providerId,
+            model = configuration.model,
+            reasoning = configuration.reasoning,
+            tier = configuration.tier,
+            requestUserInputMode = configuration.requestUserInputMode,
+        ),
+        providerOptions = listOf(RuntimeConfigurationProviderOption(
+            providerId = providerId,
+            label = "Default",
+            protocol = io.github.stream29.kodex.app.settings.contract.ProviderProtocol.CodexApi,
+            models = modelOptions,
+        )),
+        modelOptions = modelOptions,
+    )
+}
 
 private fun configurationViewModel(settings: io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings): RuntimeConfigurationViewModel =
     object : RuntimeConfigurationViewModel {
@@ -176,7 +186,7 @@ val newSessionStatusBarTest by testSuite {
                                 is RuntimeMenuSelection.QuestionsMode -> configuration = configuration.copy(
                                     requestUserInputMode = selection.mode,
                                 )
-                                is RuntimeMenuSelection.AcpOption -> Unit
+                                is RuntimeMenuSelection.AcpOption, is RuntimeMenuSelection.AcpConfiguration -> error("Unexpected ACP selection")
                             }
                         },
                     )
@@ -188,6 +198,8 @@ val newSessionStatusBarTest by testSuite {
             val modelButtonStart = initial.indexOf("[gpt-5.6-sol max]")
             assertTrue(modelButtonStart >= 0, initial)
             click(modelButtonStart + 1)
+            awaitSnapshotContaining("[Default >]")
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("gpt-5.6-sol")
             sendKeyEvent(KeyboardEvent(KeyboardEvent.Right))
             awaitSnapshotContaining("[max >]")
@@ -236,7 +248,7 @@ val newSessionStatusBarTest by testSuite {
                                 is RuntimeMenuSelection.QuestionsMode -> configuration = configuration.copy(
                                     requestUserInputMode = selection.mode,
                                 )
-                                is RuntimeMenuSelection.AcpOption -> Unit
+                                is RuntimeMenuSelection.AcpOption, is RuntimeMenuSelection.AcpConfiguration -> error("Unexpected ACP selection")
                             }
                         },
                     )
@@ -403,7 +415,7 @@ val newSessionStatusBarTest by testSuite {
                     }
                 }
             }
-            assertTrue("[Workstation:/workspace]" in initial, initial)
+            assertTrue("[Workstation: /workspace]" in initial, initial)
             assertFalse("[env:" in initial, initial)
             assertFalse("[/workspace]" in initial, initial)
         }
@@ -440,10 +452,12 @@ val newSessionStatusBarTest by testSuite {
 
 private fun testSettings(workingDirectory: Path) = io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings(
     cwd = AgentCwd("fixture", workingDirectory.toString()),
-    providerConfig = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection.Responses(
-        providerId = "test-provider",
-        model = OpenAiModelId("test-model"),
-        reasoningEffort = ReasoningEffort.High,
+    providerSelection = io.github.stream29.kodex.app.session.contract.DraftProviderSelection.Selected(
+        io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection.Responses(
+            providerId = "test-provider",
+            model = OpenAiModelId("test-model"),
+            reasoningEffort = ReasoningEffort.High,
+        ),
     ),
 )
 

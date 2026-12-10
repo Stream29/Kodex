@@ -397,10 +397,9 @@ val directoryPickerPopupTest by testSuite {
         }
     }
 
-    test("workspace targets stay reachable in a narrow picker; disabled choices and Escape do not commit") {
+    test("environments stay reachable in a narrow picker; disabled choices and Escape do not commit") {
         val picker = ControlledDirectoryPickerViewModel(Path("/workspace"))
         val selected = mutableListOf<String>()
-        var managed = false
         var commits = 0
         runMosaicTest {
             state.size.value = Terminal.Size(28, 18)
@@ -411,13 +410,12 @@ val directoryPickerPopupTest by testSuite {
                         workspace = DirectoryPickerWorkspacePresentation(
                             choices = listOf(
                                 DirectoryPickerEnvironmentOption("local", "Local", selected = true, enabled = true),
-                                DirectoryPickerEnvironmentOption("profile", "Local (Review)", selected = false, enabled = true),
+                                DirectoryPickerEnvironmentOption("remote", "Remote", selected = false, enabled = true),
                                 DirectoryPickerEnvironmentOption("offline", "Spare (offline)", selected = false, enabled = false),
                             ),
                             onChooseEnvironment = { selected += it },
                             selectionEnabled = true,
                             error = null,
-                            onManageAcpClients = { managed = true },
                         ),
                         onDirectorySelected = { commits++ },
                     )
@@ -437,10 +435,10 @@ val directoryPickerPopupTest by testSuite {
             val reopened = awaitPickerSnapshot { "[Local ▾]" in it && "Spare (offline)" !in it }
             assertEquals(0, commits)
             clickPickerText(reopened, "[Local ▾]")
-            val manage = awaitSnapshotContaining("Manage ACP clients")
-            clickPickerText(manage, "Manage ACP clients")
-            awaitSnapshotUntil { managed }
-            assertTrue(selected.isEmpty())
+            val remote = awaitSnapshotContaining("Remote")
+            clickPickerText(remote, "Remote")
+            awaitSnapshotUntil { selected.isNotEmpty() }
+            assertEquals(listOf("remote"), selected)
             assertEquals(0, commits)
         }
     }

@@ -7,9 +7,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
-import io.github.stream29.kodex.app.workingdirectory.contract.TargetDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
-import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceTarget
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
@@ -109,9 +107,8 @@ public interface SessionSettingsDataSource : AutoCloseable {
  * Polymorphic render state for `Settings > Current session`.
  *
  * Unavailable renders "No selected session" with no identity/configuration controls.
- * Available renders Identity (name, Rename, workspace/cwd, Browse, Runner selector),
- * polymorphic execution behavior (`Responses`: Provider/Model/Reasoning/ServiceTier;
- * `Acp`: ACP client profile + dynamic `AcpConfigOption` controls), and shared Session behavior
+ * Available renders Identity, working directory, one Provider selector, provider-specific controls,
+ * and shared Session behavior
  * (Questions, Auto-compaction token limit).
  */
 public sealed interface SessionSettingsState {
@@ -131,7 +128,11 @@ public sealed interface SessionSettingsState {
         public val acpConfigOptions: List<AcpConfigOption> = emptyList(),
         public val environmentOptions: List<EnvironmentDescriptor> = emptyList(),
         public val reconfigureError: String? = null,
+        /** Local workspace draft. Its presence means Provider is Unselected, not the bound provider. */
+        public val pendingCwd: AgentCwd? = null,
     ) : SessionSettingsState {
+        public val effectiveCwd: AgentCwd get() = pendingCwd ?: snapshot.settings.cwd
+
         init {
             require(modelOptions.distinct().size == modelOptions.size) {
                 "Session Settings model options must be unique."
@@ -183,13 +184,6 @@ public data class SessionSettingsDependencies(
     public val environments: StateFlow<List<EnvironmentDescriptor>>? = null,
     public val defaultNewSessionSettings: StateFlow<KodexNewSessionSettings>? = null,
     public val createDirectoryPicker: (environmentId: String, currentDirectory: String) -> DirectoryPickerViewModel? = { _, _ -> null },
-    public val createTargetDirectoryPicker: (
-        (
-            initialTarget: WorkspaceTarget,
-            initialDirectory: String,
-            onSelect: suspend (WorkspaceTarget, String) -> Unit,
-        ) -> TargetDirectoryViewModel?
-    )? = null,
     public val reportUnhandledError: ((Throwable, String) -> Unit)? = null,
 )
 
@@ -203,7 +197,7 @@ public interface SessionSettingsViewModel : AutoCloseable {
     public val directoryPicker: StateFlow<SessionWorkingDirectoryPicker?>
     public val rename: StateFlow<SessionSettingsRename?>
 
-    /** Updates `Responses.providerId` via `reconfigureAgentExecution` (adapting model when omitted by target catalog). */
+    /** Selects a Responses provider for the effective workspace, including from ACP or Unselected. */
     public fun updateProvider(expectedRevision: Long, providerId: String?): Unit
 
     /** Updates `Responses.model` via `reconfigureAgentExecution`. */
@@ -221,22 +215,11 @@ public interface SessionSettingsViewModel : AutoCloseable {
     /** Updates `requestUserInputMode`. */
     public fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode): Unit
 
-    /** Switches the session to ACP client [clientConfigId] (or between ACP clients) via `reconfigureAgentExecution`. */
+    /** Selects an online ACP client [clientConfigId] for the effective workspace. */
     public fun selectAcpClient(expectedRevision: Long, clientConfigId: String): Unit
 
     /** Updates one dynamic ACP config override [optionId] -> [value] via `reconfigureAgentExecution`. */
     public fun updateAcpConfigOption(expectedRevision: Long, optionId: String, value: String): Unit
-
-    /** Switches the session runner to `Responses` on [environmentId] via `reconfigureAgentExecution`. */
-    public fun switchRunnerToResponses(
-        expectedRevision: Long,
-        environmentId: String,
-        providerId: String? = null,
-        model: OpenAiModelId? = null,
-    ): Unit
-
-    /** Switches the session runner to `Acp` targeting [clientConfigId] via `reconfigureAgentExecution`. */
-    public fun switchRunnerToAcp(expectedRevision: Long, clientConfigId: String): Unit
 
     /** Explicit atomic execution reconfiguration for the target working location and provider. */
     public fun reconfigureExecution(
@@ -245,7 +228,7 @@ public interface SessionSettingsViewModel : AutoCloseable {
         targetProviderConfig: AgentProviderConfig,
     ): Unit
 
-    /** Opens directory/target picker for the current editable revision. */
+    /** Opens the workspace directory picker for the current editable revision. */
     public fun requestWorkingDirectory(expectedRevision: Long): Unit
 
     /** Consumes/closes only the current exact handle without writing. */
@@ -260,7 +243,7 @@ public interface SessionSettingsViewModel : AutoCloseable {
     /** Dismisses a visible reconfiguration rejection message. */
     public fun dismissReconfigureError(): Unit
 
-    /** Disposes unaccepted directory/rename children only, keeping source/catalog observations alive. */
+    /** Discards unaccepted interactions and workspace staging, keeping observations alive. */
     public fun hidePage(): Unit
 
     /** Idempotently rejects edits, disposes all children, closes source, and cancels pending commands. */

@@ -365,6 +365,11 @@ public object GlobalBusinessRoutes {
         g("G87", GlobalBusiness::unifiedSessionCatalogNonce, "/session-catalog/changes", Global, legacy = null)
         .watch(noUrl, Long.serializer())
 
+    public val listSubagents: BusinessHttpRoute<BusinessParameters.Agent, Unit, SubagentsSnapshot> =
+        g("G106", GlobalBusiness::listSubagents, "/session-catalog/agents/{agentId}/subagents", Global,
+            legacy = null, errors = arrayOf(AGENT_NOT_FOUND))
+        .get(agentUrl, SubagentsSnapshot.serializer(), QX)
+
     public val getOAuthAttempt: BusinessHttpRoute<BusinessParameters.Attempt, Unit, OAuthAttemptState> =
         g("OA-GET", GlobalBusiness::getOAuthAttempt, "/oauth/attempts/{ref}", OAuthAttempt,
         legacy = null, errors = arrayOf(OAUTH_RESULT_UNAVAILABLE)).get(attemptUrl, OAuthAttemptState.serializer(), Q)
@@ -397,7 +402,7 @@ public object GlobalBusinessRoutes {
         listAllSchedules, getSchedule, updateSchedule,
         runGlobalWebSearch, generateGlobalImage, awaitEvents,
         openSubscriptionStream, updateSubscriptionStream,
-        listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce,
+        listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

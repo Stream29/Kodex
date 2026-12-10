@@ -4,8 +4,18 @@ import com.charleskorn.kaml.Yaml
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 
 class ToolWindowIdYamlTest {
+    @Test
+    fun subagentsAndUnknownPreferencesDecodeInYaml() {
+        val serializer = ToolWindowPreferenceSerializer
+        val encoded = Yaml.default.encodeToString(serializer, ToolWindowId.Subagents)
+        assertEquals("\"subagents\"", encoded.trim())
+        assertEquals(ToolWindowId.Subagents, Yaml.default.decodeFromString(serializer, encoded))
+        assertNull(Yaml.default.decodeFromString(serializer, "future_window"))
+    }
+
     @Test
     fun legacySidebarPreferenceReadsAsSessionsAndDoesNotWriteLegacyName() {
         val serializer = ToolWindowId.serializer()

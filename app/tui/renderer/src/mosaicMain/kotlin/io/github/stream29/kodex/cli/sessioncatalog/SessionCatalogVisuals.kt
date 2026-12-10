@@ -40,7 +40,7 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
     }
 }
 
-private fun Instant.relativeTimeFrom(now: Instant): String {
+internal fun Instant.relativeTimeFrom(now: Instant): String {
     val seconds = (now - this).inWholeSeconds.coerceAtLeast(0L)
     return when {
         seconds < 60L -> "now"

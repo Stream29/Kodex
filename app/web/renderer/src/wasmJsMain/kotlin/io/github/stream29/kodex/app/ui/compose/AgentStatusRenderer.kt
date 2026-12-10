@@ -36,7 +36,7 @@ import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMen
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeMenuEntry
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.cli.workingdirectory.workspaceDirectoryButtonLabel
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
@@ -74,6 +74,7 @@ internal fun RuntimeConfigurationFields(menu: RuntimeConfigurationMenu, enabled:
                 label = control.triggerLabel,
                 roots = control.roots,
                 enabled = enabled && control.enabled,
+                warning = control.warning,
                 modifier = if (index == 0) Modifier.layoutId(StatusBarRuntimePairStart) else Modifier,
             )
         }
@@ -88,6 +89,7 @@ internal fun RuntimeMenuButton(
     enabled: Boolean,
     modifier: Modifier,
     fillWidth: Boolean = false,
+    warning: Boolean = false,
 ) {
     var expanded by remember { mutableStateOf(false) }
     // RuntimeConfigurationMenuContent keys this renderer invocation by its borrowed VM.
@@ -102,10 +104,22 @@ internal fun RuntimeMenuButton(
             onClick = { expanded = true }, enabled = enabled && roots.isNotEmpty(),
             shape = if (flat) RoundedCornerShape(50) else RoundedCornerShape(8.dp),
             colors = ButtonDefaults.textButtonColors(
-                containerColor = if (flat) Color.Transparent else colors.surfaceContainer,
-                contentColor = if (flat) colors.onSurfaceVariant else colors.onSurface,
+                containerColor = when {
+                    warning -> colors.errorContainer.copy(alpha = 0.45f)
+                    flat -> Color.Transparent
+                    else -> colors.surfaceContainer
+                },
+                contentColor = when {
+                    warning -> colors.onErrorContainer
+                    flat -> colors.onSurfaceVariant
+                    else -> colors.onSurface
+                },
+                disabledContainerColor = if (warning) colors.errorContainer.copy(alpha = 0.45f) else Color.Transparent,
+                disabledContentColor = if (warning) colors.onErrorContainer else colors.onSurface.copy(alpha = 0.38f),
             ),
-            border = if (flat) null else BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.6f)),
+            border = if (flat && !warning) null else BorderStroke(
+                1.dp, if (warning) colors.error.copy(alpha = 0.5f) else colors.outlineVariant.copy(alpha = 0.6f),
+            ),
             modifier = (if (fillWidth) Modifier.fillMaxWidth() else Modifier)
                 .focusRequester(triggerFocus)
                 .semantics { contentDescription = "$field: $label" },
@@ -121,7 +135,7 @@ internal fun RuntimeMenuButton(
                 ToolWindowIcon.ChevronDown.vector,
                 contentDescription = null,
                 modifier = Modifier.size(14.dp),
-                tint = colors.onSurfaceVariant,
+                tint = if (warning) colors.onErrorContainer else colors.onSurfaceVariant,
             )
         }
         RuntimeCascadeMenu(
@@ -358,11 +372,7 @@ private class ComposeAgentStatusRenderer(
         val isSynced = syncState is AgentWorkspaceSyncState.Synced
         val isUnsynced = syncState is AgentWorkspaceSyncState.Unsynced
         val isRefreshing = syncState is AgentWorkspaceSyncState.Refreshing
-        val label = if (heroComposer && !environmentName.isNullOrBlank() && directory.isNotBlank()) {
-            "$environmentName: $directory"
-        } else {
-            formatWorkspaceDirectory(environmentName, directory).ifBlank { "Select directory" }
-        }
+        val label = workspaceDirectoryButtonLabel(environmentName, directory).ifBlank { "Select directory" }
         val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked || isUnsynced
         val colors = MaterialTheme.colorScheme
         val flat = LocalFlatStatusControls.current

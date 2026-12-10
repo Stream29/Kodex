@@ -130,6 +130,7 @@ private class HttpGlobalBusiness(
     override suspend fun listSessionGroupHeads() = call(G.listSessionGroupHeads)
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = call(G.listUnifiedSessionsInGroup, query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = call(G.listTaskSessions, query)
+    override suspend fun listSubagents(agentId: AgentId) = http.unary(G.listSubagents, P.Agent(agentId), Unit)
     override suspend fun listSessionGroups() = call(G.listSessionGroups)
     // Each connection's first marker (including equal values) is an invalidation for this exact key.
     override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String) =

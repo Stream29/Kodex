@@ -102,4 +102,18 @@ val settingsModelsTest by testSuite {
         assertEquals(null, settings.sidebars.activeRight)
         assertTrue(settings.hooks.isEmpty())
     }
+
+    test("subagents preference coexists with legacy, null, and unknown tool window values") {
+        val serializer = CliFrontendSettings.serializer()
+        fun read(right: String) = json.decodeFromString(
+            serializer, """{"newLineKey":"enter","sidebars":{"activeLeft":"acp_sessions","activeRight":$right}}""",
+        )
+        val selected = read("\"subagents\"")
+        assertEquals(CliSidebarSettings(ToolWindowId.Sessions, ToolWindowId.Subagents), selected.sidebars)
+        assertEquals(selected, json.decodeFromString(serializer, json.encodeToString(serializer, selected)))
+        assertEquals(ToolWindowId.HistoryIndex, read("\"history_index\"").sidebars.activeRight)
+        assertEquals(read("null"), read("\"future_window\""))
+        assertEquals(NewLineKey.Enter, read("\"future_window\"").newLineKey)
+        assertFailsWith<IllegalArgumentException> { read("\"tasks\"") }
+    }
 }

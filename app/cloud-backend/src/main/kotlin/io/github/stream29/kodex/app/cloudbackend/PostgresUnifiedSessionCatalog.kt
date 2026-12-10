@@ -4,6 +4,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleRow
+import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -25,6 +26,8 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupS
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.CoroutineDispatcher
 import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.core.Op
@@ -105,6 +108,28 @@ internal class PostgresUnifiedSessionCatalog(
         return UnifiedTasksSnapshot(project(rows).sortedBy { it.taskStatus })
     }
 
+    suspend fun subagents(agentId: AgentId): SubagentsSnapshot? {
+        val neighborhood = sessions.readAgentNeighborhood(agentId) ?: return null
+        val live = readActivity((neighborhood.children + listOfNotNull(neighborhood.parent)).map { it.identity.agentId })
+        fun summary(row: StoredAgentSummary): SubagentSummary {
+            val agent = row.identity
+            return SubagentSummary(
+                agentId = agent.agentId,
+                parentAgentId = agent.parentAgentId,
+                rootAgentId = agent.rootAgentId,
+                name = row.name,
+                cwd = row.cwd,
+                providerConfig = row.providerConfig,
+                status = live.status(agent.agentId),
+                running = agent.agentId in live.running,
+                completed = agent.completed,
+                updatedAt = row.updatedAt,
+                online = row.cwd.environmentId in live.online,
+            )
+        }
+        return SubagentsSnapshot(neighborhood.children.map(::summary), neighborhood.parent?.let(::summary))
+    }
+
     suspend fun managedSchedules(): List<ManagedScheduleEntry> {
         val rows = database.suspendTransaction(dispatcher) {
             CatalogAgents.join(SchedulesTable, JoinType.INNER, SessionsTable.rootAgentId, SchedulesTable.rootAgentId)
@@ -131,23 +156,8 @@ internal class PostgresUnifiedSessionCatalog(
 
     private suspend fun project(rows: List<CatalogRow>): List<UnifiedSessionEntry> {
         if (rows.isEmpty()) return emptyList()
-        val rootIds = rows.map { it.rootAgentId }
-        val hub = bridge.currentHub()
-        val running = readRunningAgents(rootIds)
-        val online = hub?.environments?.value.orEmpty()
-            .filter { it.status == EnvironmentStatus.Online }
-            .mapTo(hashSetOf()) { it.environmentId.value }
-        val (rootAsks, waits) = database.suspendTransaction(dispatcher) {
-            readRootFacts(rootIds, AgentCommitType.AskUserSnapshot) { payload ->
-                (AgentCommitType.AskUserSnapshot.decodePayloadJson(payload) as AskUserSnapshot).entries.any { it.answer == null }
-            } to readRootFacts(rootIds, AgentCommitType.UnstableSnapshot) { payload ->
-                (AgentCommitType.UnstableSnapshot.decodePayloadJson(payload) as UnstableSnapshot).events.any { it is PendingAwait }
-            }
-        }
+        val live = readActivity(rows.map { it.rootAgentId })
         return rows.map { row ->
-            val pending = row.rootAgentId in rootAsks
-            val awaiting = row.rootAgentId in waits
-            val active = row.rootAgentId in running
             UnifiedSessionEntry(
                 rootAgentId = row.rootAgentId,
                 runnerKind = row.runnerKind,
@@ -156,11 +166,11 @@ internal class PostgresUnifiedSessionCatalog(
                 environmentId = row.environmentId,
                 archived = row.archived,
                 hasSchedule = row.hasSchedule,
-                running = active,
-                hasPendingAsk = pending,
-                awaitingEvent = awaiting,
-                taskStatus = taskStatus(pending, active, awaiting),
-                environmentOnline = row.environmentId in online,
+                running = row.rootAgentId in live.running,
+                hasPendingAsk = row.rootAgentId in live.asks,
+                awaitingEvent = row.rootAgentId in live.waits,
+                taskStatus = live.status(row.rootAgentId),
+                environmentOnline = row.environmentId in live.online,
                 createdAt = row.createdAt,
                 updatedAt = row.updatedAt,
                 clientConfigId = row.clientConfigId,
@@ -168,11 +178,36 @@ internal class PostgresUnifiedSessionCatalog(
         }
     }
 
-    private suspend fun readRunningAgents(roots: List<AgentId>): Set<AgentId> {
-        if (roots.isEmpty()) return emptySet()
+    private data class Activity(
+        val running: Set<AgentId>,
+        val asks: Set<AgentId>,
+        val waits: Set<AgentId>,
+        val online: Set<String>,
+    ) {
+        fun status(id: AgentId) = taskStatus(id in asks, id in running, id in waits)
+    }
+
+    private suspend fun readActivity(agentIds: List<AgentId>): Activity {
+        if (agentIds.isEmpty()) return Activity(emptySet(), emptySet(), emptySet(), emptySet())
+        val running = readRunningAgents(agentIds)
+        val online = bridge.currentHub()?.environments?.value.orEmpty()
+            .filter { it.status == EnvironmentStatus.Online }
+            .mapTo(hashSetOf()) { it.environmentId.value }
+        val (asks, waits) = database.suspendTransaction(dispatcher) {
+            readAgentFacts(agentIds, AgentCommitType.AskUserSnapshot) { payload ->
+                (AgentCommitType.AskUserSnapshot.decodePayloadJson(payload) as AskUserSnapshot).entries.any { it.answer == null }
+            } to readAgentFacts(agentIds, AgentCommitType.UnstableSnapshot) { payload ->
+                (AgentCommitType.UnstableSnapshot.decodePayloadJson(payload) as UnstableSnapshot).events.any { it is PendingAwait }
+            }
+        }
+        return Activity(running, asks, waits, online)
+    }
+
+    private suspend fun readRunningAgents(agentIds: List<AgentId>): Set<AgentId> {
+        if (agentIds.isEmpty()) return emptySet()
         val open = sessions.openSessions.value
         val active = sessions.turnStore.listActiveAgentIds()
-        return roots.filterTo(hashSetOf()) { id ->
+        return agentIds.filterTo(hashSetOf()) { id ->
             id in active || open[id]?.runtime?.runningTurn?.value != null
         }
     }
@@ -219,14 +254,13 @@ private fun ResultRow.catalogRow(hasSchedule: Boolean): CatalogRow = CatalogRow(
     clientConfigId = (this[AgentsTable.providerConfig] as? AgentProviderConfig.Acp)?.clientConfigId,
 )
 
-private fun JdbcTransaction.readRootFacts(
-    roots: List<AgentId>,
+private fun JdbcTransaction.readAgentFacts(
+    agentIds: List<AgentId>,
     type: AgentCommitType,
     isPresent: (String) -> Boolean,
 ): Set<AgentId> {
-    if (roots.isEmpty()) return emptySet()
     val jdbc = connection.connection as Connection
-    val ids = jdbc.createArrayOf("integer", roots.map { it.value }.toTypedArray())
+    val ids = jdbc.createArrayOf("integer", agentIds.map { it.value }.toTypedArray())
     try {
         return jdbc.prepareStatement(
             """

@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
  * dynamically reflect the selected provider's [ProviderCatalogEntry.models] plus the missing
  * current model; reasoning uses None/Minimal/Low/Medium/High/XHigh/Max, tier and questions
  * use enum entries. Stored custom effort remains displayable.
- * [revision] advances only when [settings] changes, never for catalog-only changes.
+ * [revision] advances on persisted or staged changes, never for catalog-only changes.
  * [active] false disables all fields/menus, retaining the last projection for passive display.
  *
  * @throws IllegalArgumentException if revision is negative or Responses model options are invalid.
@@ -28,7 +28,11 @@ public data class NewSessionSettingsState(
     public val active: Boolean = true,
     public val environments: List<EnvironmentDescriptor> = emptyList(),
     public val acpClients: List<AcpClientConfig> = emptyList(),
+    public val pendingEnvironment: PendingDefaultEnvironment? = null,
 ) {
+    public val effectiveEnvironmentId: String?
+        get() = if (pendingEnvironment == null) settings.defaultEnvironmentId else pendingEnvironment.environmentId
+
     init {
         require(revision >= 0) { "A New Session Settings revision must not be negative." }
         require(modelOptions.distinct().size == modelOptions.size) {
@@ -38,6 +42,9 @@ public data class NewSessionSettingsState(
         require(responses == null || responses.model in modelOptions) { "The default New Session model must be selectable." }
     }
 }
+
+/** A frontend-only environment edit awaiting a Provider choice. Null ID means Automatic. */
+public data class PendingDefaultEnvironment(public val environmentId: String?)
 
 /**
  * Typed field-admission ports, bound by the host to the original independent defaults queue.
@@ -62,13 +69,6 @@ public interface NewSessionDefaultsDependencies {
         environmentId: String?,
         providerConfig: AgentProviderSelection,
     ): Boolean = false
-
-    /**
-     * Freezes the provider field baseline and admits into the host queue.
-     * @throws CancellationException if synchronous admission is cancelled.
-     * @throws Exception if synchronous admission fails.
-     */
-    public fun admitProvider(expected: String?, requested: String?): Boolean
 
     /**
      * Freezes the model field baseline and admits into the host queue.
@@ -118,11 +118,10 @@ public interface NewSessionSettingsViewModel : AutoCloseable {
     public val operationFailure: StateFlow<Boolean>
 
     public fun updateDefaultEnvironment(expectedRevision: Long, environmentId: String?): Unit = Unit
-    public fun updateDefaultAcpClient(expectedRevision: Long, clientConfigId: String?): Unit = Unit
+    public fun selectAcpClient(expectedRevision: Long, clientConfigId: String): Unit
 
     /**
-     * Admits a provider change against the current field baseline. When switching to a provider
-     * with a non-empty catalog that omits the current model, also admits the first catalog model.
+     * Admits the selected Responses provider, effective environment and compatible model together.
      * @throws CancellationException if synchronous admission is cancelled.
      */
     public fun updateProvider(expectedRevision: Long, providerId: String?): Unit
@@ -153,6 +152,9 @@ public interface NewSessionSettingsViewModel : AutoCloseable {
 
     /** Acknowledges shared failure while active; closed child does nothing. */
     public fun dismissOperationFailure(): Unit
+
+    /** Discards environment staging without closing the defaults owner. */
+    public fun hidePage(): Unit
 
     override fun close(): Unit
 }

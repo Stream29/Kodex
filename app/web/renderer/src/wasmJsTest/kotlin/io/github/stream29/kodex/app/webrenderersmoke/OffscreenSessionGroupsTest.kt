@@ -169,6 +169,7 @@ val offscreenSessionGroupsTest by testSuite {
                 "Tasks" to ToolWindowId.Tasks,
                 "Schedules" to ToolWindowId.Schedules,
                 "History Index" to ToolWindowId.HistoryIndex,
+                "Subagents" to ToolWindowId.Subagents,
                 "Terminal" to ToolWindowId.TerminalSessions,
             )
             val scene = OffscreenScene.create(width = 240, height = 180) {
@@ -223,6 +224,10 @@ val offscreenSessionGroupsTest by testSuite {
                 expectSelection("Click Schedules", ToolWindowId.Schedules, ToolWindowId.HistoryIndex)
                 scene.clickDescription("Sessions")
                 expectSelection("Return to Sessions", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
+                scene.clickDescription("Subagents")
+                expectSelection("Click Subagents", ToolWindowId.Sessions, ToolWindowId.Subagents)
+                scene.clickDescription("History Index")
+                expectSelection("Return to History Index", ToolWindowId.Sessions, ToolWindowId.HistoryIndex)
                 scene.clickDescription("Terminal")
                 expectSelection("Click Terminal", ToolWindowId.Sessions, ToolWindowId.TerminalSessions)
                 scene.clickDescription("Terminal")

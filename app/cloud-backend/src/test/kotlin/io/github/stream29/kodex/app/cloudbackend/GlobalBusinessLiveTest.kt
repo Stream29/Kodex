@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 
@@ -90,6 +92,92 @@ val globalBusinessLiveTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (System.getenv("KODEX_TEST_CLOUD_PG_HOST") == null) TestConfig.disable() else TestConfig,
 ) {
+    test("subagents G106 shares Tasks statuses and refreshes through multiplexed G87 without opening agents") {
+        withTimeout(60.seconds) {
+            withGlobalBusinessLiveFixture(useRedisTurns = true) {
+                val sessions = services.sessionRepository as PostgresKodexSessionRepository
+                business(multiplexSubscriptions = true) { g ->
+                    daemon(A, "subagents") {
+                        val root = g.spawnTestSession(shared, A.value)
+                        val rootSettings = sessions.open(root).storage.getSettingsAt(0)
+                        val cwd = rootSettings.cwd
+                        val provider = rootSettings.runner.providerConfig
+                        val nonces = g.unifiedSessionCatalogNonce().produceIn(this)
+                        try {
+                            nonces.receive()
+                            suspend fun refreshed(matches: (SubagentsSnapshot) -> Boolean): SubagentsSnapshot {
+                                while (true) {
+                                    nonces.receive()
+                                    val snapshot = g.listSubagents(root)
+                                    if (matches(snapshot)) return snapshot
+                                }
+                            }
+                            assertEquals(SubagentsSnapshot(emptyList(), null), g.listSubagents(root))
+                            reported(BusinessErrorCode.AGENT_NOT_FOUND) { g.listSubagents(missing) }
+                            business(restricted(root, A).plaintextToken) { cli ->
+                                reported(BusinessErrorCode.FORBIDDEN) { cli.listSubagents(root) }
+                            }
+                            val child = sessions.createChild(root, cwd, provider).agentId
+                            val idle = refreshed { it.children.any { row -> row.agentId == child } }.children.single()
+                            assertEquals(TaskSessionStatus.Idle, idle.status)
+                            assertFalse(idle.running || idle.completed)
+                            assertTrue(idle.online)
+                            assertEquals(root, g.listSubagents(child).parent?.agentId)
+                            assertFalse(child in sessions.openSessions.value)
+                            val owner = checkNotNull(sessions.openAgent(child))
+                            owner.runtime.modify { it.initialize(rootSettings.copy(name = "original")) }
+                            refreshed { it.children.single().name == "original" }
+                            owner.runtime.updateSettings(rootSettings.copy(name = "renamed"))
+                            assertNotNull(refreshed { it.children.single().name == "renamed" }.children.single().updatedAt)
+                            val acp = AgentProviderConfig.Acp("registered-profile")
+                            val grandchild = sessions.createChild(child, AgentCwd(B.value, "/acp"), acp).agentId
+                            assertEquals(listOf(child), g.listSubagents(root).children.map { it.agentId })
+                            val childView = g.listSubagents(child)
+                            assertEquals(root, childView.parent?.agentId)
+                            assertEquals(grandchild, childView.children.single().agentId)
+                            assertEquals(acp, childView.children.single().providerConfig)
+                            assertFalse(childView.children.single().online)
+                            assertEquals("renamed", g.listSubagents(grandchild).parent?.name)
+
+                            owner.storage.commit(UnstableSnapshot(listOf(PendingAwait(
+                                "wait", arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(9)), name = "permanent"),
+                            ))))
+                            refreshed { it.children.single().status == TaskSessionStatus.AwaitingEvent }
+                            sessions.turnStore.startTurn(child, "subagent-catalog")
+                            assertTrue(refreshed { it.children.single().status == TaskSessionStatus.Running }.children.single().running)
+                            val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Decision", "Proceed?")))
+                            owner.storage.commit(AskUserSnapshot(listOf(AskUserEntry(AskId(1), questions, createdAt = Clock.System.now()))))
+                            assertTrue(refreshed { it.children.single().status == TaskSessionStatus.AwaitingReply }.children.single().running)
+                            owner.storage.commit(AskUserSnapshot(emptyList()))
+                            owner.storage.commit(UnstableSnapshot(emptyList()))
+                            refreshed { it.children.single().status == TaskSessionStatus.Running }
+                            services.runtime.completeAgent(child, owner.runtime.invocationId)
+                            with(refreshed { it.children.single().completed }.children.single()) {
+                                assertTrue(running)
+                                assertEquals(TaskSessionStatus.Running, status)
+                            }
+                            sessions.turnStore.finishTurn(child, "subagent-catalog", force = true)
+                            with(refreshed { it.children.single().status == TaskSessionStatus.Idle }.children.single()) {
+                                assertTrue(completed)
+                                assertFalse(running)
+                            }
+                            sessions.closeAllSessions()
+                            val openBefore = sessions.openSessions.value
+                            assertTrue(openBefore.isEmpty())
+                            assertEquals(child, g.listSubagents(grandchild).parent?.agentId)
+                            assertEquals(listOf(child), g.listSubagents(root).children.map { it.agentId })
+                            assertEquals(openBefore, sessions.openSessions.value)
+                            assertTrue(observations.any { it.operation == "G82" })
+                            assertTrue(observations.none { it.operation == "G87" })
+                        } finally {
+                            nonces.cancel()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     test("G84-G87 use root-only PG and Redis facts; filter before paging and keep restricted tokens out") {
         withTimeout(60.seconds) {
             withGlobalBusinessLiveFixture(useRedisTurns = true) {
@@ -502,7 +590,7 @@ val globalBusinessLiveTest by testSuite(
 
                             // G79 is covered by its own HTTP fixture with both CLI identities.
                             val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27", "G79") }
-                            assertEquals(83, every.size)
+                            assertEquals(84, every.size)
                             val sampleOpaqueRef = "AAAAAAAAAAAAAAAAAAAAAA"
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post

@@ -59,6 +59,7 @@ public interface ApplicationViewModel : AutoCloseable {
     public val tasksCatalog: TasksCatalogViewModel? get() = null
     /** Lazily owned global schedules catalog when the host supplies a schedules port. */
     public val schedulesCatalog: SchedulesCatalogViewModel? get() = null
+    public val subagentsSidebar: SubagentsSidebarViewModel? get() = null
     /** The exclusive overlay; children are borrowed by its renderer. */
     public val popup: StateFlow<ApplicationPopupState>
 
