@@ -1,7 +1,6 @@
 plugins {
     id("kodex.jvm")
     id("kodex.jvm-tests")
-    alias(libs.plugins.kotlin.serialization)
 }
 
 dependencies {
@@ -10,14 +9,10 @@ dependencies {
     api(project(":openai-models"))
     api(project(":tool-request-user-input"))
     api(libs.kotlinx.coroutines.core)
-    api(libs.kotlinx.serialization.core)
-    implementation(libs.kotlinx.serialization.json)
-    testImplementation(project(":agent-session-test"))
+    api(libs.kotlinx.serialization.json)
+    api(libs.exposed.jdbc)
+    implementation(project(":agent-storage-postgres"))
+    testImplementation(project(":agent-storage-in-memory"))
     testImplementation(project(":agent-turn-in-memory"))
-    testImplementation(project(":openai-client-test"))
-    testImplementation(project(":openai-json-codec"))
-    testImplementation(project(":tool-await-event"))
-    testImplementation(project(":tool-unified-exec-contract"))
-    testImplementation(project(":utils-coroutines"))
     testImplementation(libs.kotlinx.coroutines.test)
 }

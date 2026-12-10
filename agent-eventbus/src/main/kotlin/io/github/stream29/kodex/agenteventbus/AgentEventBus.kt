@@ -1,75 +1,41 @@
 package io.github.stream29.kodex.agenteventbus
 
-import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
-import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
-import io.github.stream29.kodex.agentstorage.contract.ext.AskUserAlreadyAnswered
-import io.github.stream29.kodex.agentstorage.contract.ext.AskUserEntryNotFound
-import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 
-/**
- * Backend-global event delivery bus enumerating all external wakeup paths into an Agent.
- *
- * Steer submissions use [controlSubmission] to atomically enqueue `TurnControl.Steer`,
- * arm Watchdog and emit a wakeup into [TurnStore]. Single-process hosts drain this same
- * queue using their local runtime owner.
- *
- * Deadline submissions open only a matching await. Captured-session operations and watched
- * terminal exits stay local.
- */
+/** Stateless ingress for external Agent events. Admission never creates an execution owner. */
 public interface AgentEventBus {
     public val controlSubmission: AgentControlSubmission
 
-    /**
-     * Delivers a user message (`StableUserMessage`) to [agentId].
-     *
-     * Empty [content] is a no-op. Does not include session-title generation.
-     */
-    public suspend fun submitUserMessage(
-        agentId: AgentId,
-        content: List<ContentItem>,
-    )
+    /** An empty [content] is a no-op. */
+    public suspend fun submitUserMessage(agentId: AgentId, content: List<ContentItem>)
 
-    /** Delivers to a previously verified owner without re-resolving a reusable numeric id. */
-    public suspend fun submitUserMessage(session: KodexAgentSession, content: List<ContentItem>)
-
-    /** Records creation on the captured calling parent without waking or steering it. */
-    public suspend fun recordSubagentCreation(parent: KodexAgentSession, event: StableSubagentCreatedEvent)
-
-    /** Queues a completion notification for the child's direct parent unless that parent is a completed subagent. */
+    /** Queues a completion notice unless the parent is itself a completed subagent. */
     public suspend fun submitSubagentCompletion(parentAgentId: AgentId, childAgentId: AgentId)
 
+    /** Writes only the parallel AskUser track; does not enqueue a control or interrupt a turn. */
+    public suspend fun createAskUser(
+        agentId: AgentId,
+        questions: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
+    ): AskUserEntry
+
     /**
-     * Records first-time [response] for [askId] in [agentId]'s `AskUserSnapshot` timeline and
-     * enqueues the corresponding `StableAskUserEvent` into `TurnStore`'s steer control channel,
-     * waking [agentId] when `runningTurn == null`.
+     * Atomically records the first answer and emits its event. Only an asynchronous
+     * ([AskUserDeliveryMode.SteerTurn]) question records a continuation control in the outbox.
      *
-     * @throws AskUserEntryNotFound if [askId] does not exist in [agentId]'s current `AskUserSnapshot`.
+     * @throws AskUserEntryNotFound if [askId] does not exist in the current generation.
      * @throws AskUserAlreadyAnswered if [askId] has already been answered.
      */
-    public suspend fun submitAskUserAnswer(
-        agentId: AgentId,
-        askId: AskId,
-        response: RequestUserInputResponse,
-    )
+    public suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse)
 
-    /**
-     * Delivers a fired schedule trigger (`StableScheduleEvent`) unless [agentId] is a completed subagent.
-     */
-    public suspend fun submitScheduleTrigger(
-        agentId: AgentId,
-        scheduleId: Long,
-        description: String,
-    )
-
-    /**
-     * Waits for the runtime's check of [expected] to finish. A stale deadline is acknowledged
-     * without waking the runtime or reopening an evicted Agent.
-     */
-    public suspend fun submitAwaitDeadline(agentId: AgentId, expected: PendingAwaitDeadline)
+    /** Queues a fired schedule trigger unless the target is a completed subagent. */
+    public suspend fun submitScheduleTrigger(agentId: AgentId, scheduleId: Long, description: String)
 }

@@ -2,475 +2,344 @@
 
 package io.github.stream29.kodex.agenteventbus
 
-import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
-import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
-import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentsession.contract.AgentReadService
+import io.github.stream29.kodex.agentsession.contract.StoredAgent
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.Response
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventTools
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMinimumYieldTimeMillis
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.seconds
 
-val agentEventBusTest by testSuite(
-    testConfig = TestConfig.testScope(isEnabled = false),
-) {
-    test("submitAskUserAnswer and submitScheduleTrigger reopen evicted session, complete parked await_event, and emit AssistantMessage stopEvent") {
+val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
+    test("ToolPending --wait observes the answer without resuming or settling the pending tool") {
         runTest {
-            var requestCount = 0
-            val client = mockOpenAiClient {
-                createResponse { _ ->
-                    requestCount += 1
-                    when (requestCount) {
-                        1 -> flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                outputIndex = 0,
-                                item = ResponseItem.FunctionCall(
-                                    name = AwaitEventTools.Name,
-                                    callId = "await_1",
-                                    arguments = OpenAiJsonCodec.encodeToString(
-                                        AwaitEventArguments.serializer(),
-                                        AwaitEventArguments(listOf(AwaitEventInput.AskUserAnswered), name = "Wait for an answer"),
-                                    ),
-                                ),
-                            ),
-                            ResponsesStreamEvent.Completed(Response(id = "resp_1", endTurn = false)),
-                        )
-                        2 -> flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                outputIndex = 0,
-                                item = ResponseItem.FunctionCall(
-                                    name = AwaitEventTools.Name,
-                                    callId = "await_2",
-                                    arguments = OpenAiJsonCodec.encodeToString(
-                                        AwaitEventArguments.serializer(),
-                                        AwaitEventArguments(listOf(AwaitEventInput.UserMessage), name = "Wait for a message"),
-                                    ),
-                                ),
-                            ),
-                            ResponsesStreamEvent.Completed(Response(id = "resp_2", endTurn = false)),
-                        )
-                        else -> flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                outputIndex = 0,
-                                item = ResponseItem.Message(
-                                    role = MessageRole.Assistant,
-                                    content = listOf(ContentItem.OutputText("All events handled.")),
-                                ),
-                            ),
-                            ResponsesStreamEvent.Completed(Response(id = "resp_3", endTurn = true)),
-                        )
-                    }
-                }
-            }
-
-            val repository = InMemoryKodexSessionRepository(
-                dependencies = testKodexAgentDependencies(client),
-                sessionTtl = 10.seconds,
-                timeSource = testScheduler.timeSource,
-            )
-            try {
-                val bus = AgentEventBus(repository)
-                val stopEvents = mutableListOf<AgentStopEvent>()
-                val collector = backgroundScope.async {
-                    repository.stopEvents.collect { stopEvents += it.event }
-                }
-
-                val agentId = repository.createTestAgent()
-                val session = repository.open(agentId)
-                session.runtime.modify { storage ->
-                    storage.initialize(EventBusTestSettings)
-                }
-                val createdAsk = session.runtime.createAskUser(
-                    RequestUserInputArgs(
-                        questions = listOf(
-                            RequestUserInputQuestion(id = "q1", header = "Target", question = "Deploy now?"),
-                        ),
-                    ),
+            AskUserFixture().use { fixture ->
+                val pending = PendingSetCwd(callId = "pending-cwd", rawCwd = "/work/next")
+                val lease = TurnLeaseId("executing-tool")
+                fixture.turnStore.startTurn(fixture.agentId, lease)
+                val (_, initial) = fixture.storage.beginTurn()
+                val executing = TurnState.Active(lease, initial.turnClock, TurnPhase.ExecuteTool)
+                assertTrue(fixture.turnStore.transitionTurnState(fixture.agentId, TurnState.Active(lease), executing))
+                val pendingIndex = fixture.storage.commitIfAt(
+                    initial.revertClock, initial.turnClock, initial.mainTrackIndex,
+                    listOf(UnstableSnapshot(listOf(pending))),
                 )
+                val pendingState = AgentState.ToolPending(listOf(pending))
+                assertEquals(pendingState, fixture.storage.getStateAt(initial.revertClock, pendingIndex))
+                val turn = fixture.observeTurn()
+                assertEquals(executing, turn.state)
 
-                bus.submitUserMessage(agentId, listOf(ContentItem.InputText("Wait for answer then schedule.")))
+                val ask = fixture.createCliAsk()
+                assertEquals(turn, fixture.observeTurn())
+                val beforeAnswer = fixture.storage.currentHead()
+                val waiter = async(start = CoroutineStart.UNDISPATCHED) { fixture.awaitAnswer(ask.askId) }
+                assertFalse(waiter.isCompleted)
+
+                fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer)
                 runCurrent()
-                session.runtime.runningTurn.value?.join()
-                runCurrent()
+                assertTrue(waiter.isCompleted, "--wait must complete without a resumed turn or an outbox drain")
+                assertEquals(answer, waiter.await())
 
-                // First response parked on await_1: runningTurn is null and no stopEvent was emitted.
-                assertNull(session.runtime.runningTurn.value)
-                val parkedState = assertIs<KodexAgentStateValue.ToolPending>(session.runtime.state.value)
-                assertEquals("await_1", assertIs<PendingAwait>(parkedState.events.single()).callId)
-                assertTrue(stopEvents.isEmpty())
-
-                // Let TTL expire so the session unloads while parked on await_1.
-                advanceTimeBy(10_000L)
-                runCurrent()
-                assertFalse(agentId in repository.openSessions.value)
-
-                // Answering ask_user reopens the session, completes await_1, consumes StableAskUserEvent, and parks on await_2.
-                val response = RequestUserInputResponse(
-                    answers = mapOf("q1" to RequestUserInputAnswer(answers = listOf("yes"))),
-                )
-                bus.submitAskUserAnswer(agentId, createdAsk.askId, response)
-                runCurrent()
-                val reopened = assertNotNull(repository.openSessions.value[agentId])
-                reopened.runtime.runningTurn.value?.join()
-                runCurrent()
-
-                assertNull(reopened.runtime.runningTurn.value)
-                assertEquals(response, reopened.storage.getAskUsersAt(reopened.runtime.latestIndex.value).single().answer?.response)
-                assertFailsWith<IllegalStateException> {
-                    bus.submitAskUserAnswer(agentId, createdAsk.askId, response)
-                }
-                assertTrue(stopEvents.isEmpty())
-
-                // Schedule trigger wakes await_2 and finishes with AssistantMessage stop event.
-                bus.submitScheduleTrigger(agentId, scheduleId = 42L, description = "Nightly check")
-                runCurrent()
-                reopened.runtime.runningTurn.value?.join()
-                runCurrent()
-
-                assertEquals(KodexAgentStateValue.AssistantMessage, reopened.runtime.state.value)
-                assertEquals(1, stopEvents.size)
-                val stop = assertIs<AgentStopEvent.AssistantMessage>(stopEvents.single())
-                assertEquals(
-                    "All events handled.",
-                    stop.message.content.filterIsInstance<ContentItem.OutputText>().single().text,
-                )
-
-                val historyCommits = reopened.storage.getCommitsIn(
-                    0..reopened.runtime.latestIndex.value,
-                    AgentCommitType.IndexTypes + AgentCommitType.WorkTypes,
-                ).map { it.commit }
-                assertEquals(1, historyCommits.filterIsInstance<StableAskUserEvent>().size)
-                assertEquals(1, historyCommits.filterIsInstance<StableScheduleEvent>().size)
-                val completedAwaits = historyCommits.filterIsInstance<StableAwait>()
-                assertEquals(2, completedAwaits.size)
-                assertTrue(completedAwaits.all { it.result is StableAwaitEventResult.Output })
-
-                collector.cancel()
-            } finally {
-                repository.cancelAndJoin()
+                val answeredAt = fixture.assertAnswerWrite(beforeAnswer, ask)
+                assertEquals(pendingState, fixture.storage.getStateAt(answeredAt.revertClock, answeredAt.headIndex))
+                assertEquals(turn, fixture.observeTurn())
+                assertNull(fixture.assertAnswerEvent(ask).steer)
+                assertTrue(fixture.transaction.outbox.isEmpty())
+                assertTrue(fixture.wakeups.isEmpty())
             }
         }
     }
 
-    test("unknown terminal ID in await_event fails immediately within the same turn") {
+    test("active ACP --wait keeps the display stream and lease without steering or cancelling") {
         runTest {
-            var requestCount = 0
-            val client = mockOpenAiClient {
-                createResponse { _ ->
-                    requestCount += 1
-                    if (requestCount == 1) {
-                        flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                outputIndex = 0,
-                                item = ResponseItem.FunctionCall(
-                                    name = AwaitEventTools.Name,
-                                    callId = "await_bad",
-                                    arguments = OpenAiJsonCodec.encodeToString(
-                                        AwaitEventArguments.serializer(),
-                                        AwaitEventArguments(
-                                            listOf(AwaitEventInput.TerminalExited(terminalId = FakeTerminalId)),
-                                            name = "Wait for missing terminal",
-                                        ),
-                                    ),
-                                ),
-                            ),
-                            ResponsesStreamEvent.Completed(Response(id = "resp_1", endTurn = false)),
-                        )
-                    } else {
-                        flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                outputIndex = 0,
-                                item = ResponseItem.Message(
-                                    role = MessageRole.Assistant,
-                                    content = listOf(ContentItem.OutputText("Handled invalid terminal.")),
-                                ),
-                            ),
-                            ResponsesStreamEvent.Completed(Response(id = "resp_2", endTurn = true)),
-                        )
-                    }
-                }
-            }
+            AskUserFixture(AgentProviderConfig.Acp("test-acp"), nowMs = { testScheduler.currentTime }).use { fixture ->
+                val lease = TurnLeaseId("acp-owner")
+                val acquired = fixture.turnStore.startTurn(fixture.agentId, lease)
+                val (_, started) = fixture.storage.beginTurn()
+                fixture.storage.commitIfAt(
+                    started.revertClock, started.turnClock, started.mainTrackIndex,
+                    listOf(StableUserMessage(listOf(ContentItem.InputText("Start ACP prompt")))),
+                )
+                val frontier = fixture.storage.currentMainTrackFrontier()
+                val stream = TurnStream(frontier.revertClock, frontier.turnClock, "acp-display", frontier.mainTrackIndex)
+                val active = TurnState.Active(lease, frontier.turnClock, TurnPhase.RequestLlm(stream))
+                assertTrue(fixture.turnStore.transitionTurnState(fixture.agentId, TurnState.Active(lease), active))
+                val turn = fixture.observeTurn()
+                advanceTimeBy(1)
 
-            val repository = InMemoryKodexSessionRepository(
-                dependencies = testKodexAgentDependencies(client),
-                timeSource = testScheduler.timeSource,
-            )
-            try {
-                val bus = AgentEventBus(repository)
-                val agentId = repository.createTestAgent()
-                val session = repository.open(agentId)
-                session.runtime.modify { storage ->
-                    storage.initialize(EventBusTestSettings)
-                }
+                val nativeAsk = fixture.bus.createAskUser(
+                    fixture.agentId,
+                    RequestUserInputArgs(listOf(RequestUserInputQuestion("native", "ACP", "Native question?"))),
+                )
+                val cliAsk = fixture.createCliAsk()
+                val beforeAnswer = fixture.storage.currentHead()
+                val waiter = async(start = CoroutineStart.UNDISPATCHED) { fixture.awaitAnswer(cliAsk.askId) }
+                assertFalse(waiter.isCompleted)
+                assertEquals(turn, fixture.observeTurn())
 
-                bus.submitUserMessage(agentId, listOf(ContentItem.InputText("Watch missing terminal.")))
-                session.runtime.runningTurn.value?.join()
+                fixture.bus.submitAskUserAnswer(fixture.agentId, cliAsk.askId, answer)
                 runCurrent()
+                assertTrue(waiter.isCompleted, "--wait must not wait for the ACP prompt to finish")
+                assertEquals(answer, waiter.await())
 
-                assertEquals(2, requestCount)
-                assertEquals(KodexAgentStateValue.AssistantMessage, session.runtime.state.value)
-                val completed = session.storage.getCommitsIn(
-                    0..session.runtime.latestIndex.value,
-                    setOf(AgentCommitType.ToolAwaitEvent),
-                ).single().commit as StableAwait
-                assertIs<StableAwaitEventResult.Failure>(completed.result)
-            } finally {
-                repository.cancelAndJoin()
+                val answeredAt = fixture.assertAnswerWrite(beforeAnswer, cliAsk)
+                val asks = fixture.storage.getAskUsersAt(answeredAt.headIndex)
+                assertEquals(nativeAsk, asks.single { it.askId == nativeAsk.askId })
+                assertNull(nativeAsk.answer)
+                assertEquals(turn, fixture.observeTurn())
+                assertNull(fixture.assertAnswerEvent(cliAsk).steer)
+                assertTrue(fixture.transaction.outbox.isEmpty())
+                assertTrue(fixture.wakeups.isEmpty())
+
+                advanceTimeBy(acquired.deadlineEpochMs - testScheduler.currentTime)
+                assertEquals(TurnState.NotActive, fixture.turnStore.getTurnState(fixture.agentId), "Lease was renewed")
+            }
+        }
+    }
+
+    test("offline async answer persists before one epoch-fenced steer is delivered from the outbox") {
+        runTest {
+            AskUserFixture(AgentProviderConfig.Acp("test-acp")).use { fixture ->
+                val frontier = fixture.storage.currentMainTrackFrontier()
+                val beforeCreate = fixture.storage.revertTo(
+                    frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                )
+                val turn = fixture.observeTurn()
+                assertEquals(TurnState.NotActive, turn.state)
+                val ask = fixture.bus.createAskUser(fixture.agentId, questions)
+                assertEquals(questions, ask.questions)
+                assertEquals(AskUserDeliveryMode.SteerTurn, ask.deliveryMode)
+                assertNull(ask.answer)
+                val beforeAnswer = fixture.assertNextAskSnapshot(beforeCreate, listOf(ask))
+                assertEquals(turn, fixture.observeTurn())
+                assertTrue(fixture.transaction.effects.isEmpty())
+
+                fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer)
+                val answeredAt = fixture.assertAnswerWrite(beforeAnswer, ask)
+                val epoch = beforeAnswer.revertClock
+                val expected = TurnControl.Steer(
+                    commandId = "ask-answer:${fixture.agentId.value}:${epoch.value}:${ask.askId.value}",
+                    targetEpoch = epoch,
+                    events = listOf(StableAskUserEvent(ask.askId, questions, answer)),
+                )
+                val effects = fixture.assertAnswerEvent(ask)
+                assertEquals(expected, effects.steer)
+                assertEquals(listOf(expected), fixture.transaction.outbox.toList())
+                assertEquals(turn, fixture.observeTurn())
+                assertTrue(fixture.wakeups.isEmpty())
+
+                assertFailsWith<AskUserAlreadyAnswered> {
+                    fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer)
+                }
+                assertEquals(answeredAt, fixture.storage.currentHead())
+                assertEquals(listOf(effects), fixture.transaction.effects)
+                assertEquals(listOf(expected), fixture.transaction.outbox.toList())
+                assertEquals(turn, fixture.observeTurn())
+
+                fixture.drainOutbox()
+                val queued = turn.copy(controls = ControlsSnapshot(turn.controls.version + 1, listOf(expected)))
+                assertEquals(answeredAt, fixture.storage.currentHead())
+                assertEquals(queued, fixture.observeTurn())
+                assertEquals(listOf(fixture.agentId), fixture.wakeups)
+
+                assertFailsWith<AskUserAlreadyAnswered> {
+                    fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, response("red"))
+                }
+                assertEquals(answeredAt, fixture.storage.currentHead())
+                assertEquals(answer, fixture.storage.getAskUsersAt(answeredAt.headIndex).single().answer?.response)
+                assertEquals(listOf(effects), fixture.transaction.effects)
+                assertTrue(fixture.transaction.outbox.isEmpty())
+                assertEquals(queued, fixture.observeTurn())
+                assertEquals(listOf(fixture.agentId), fixture.wakeups)
+            }
+        }
+    }
+
+    test("a late answer for a question removed by revert writes neither snapshot nor effects") {
+        runTest {
+            AskUserFixture().use { fixture ->
+                val frontier = fixture.storage.currentMainTrackFrontier()
+                val ask = fixture.bus.createAskUser(fixture.agentId, questions)
+                val reverted = fixture.storage.revertTo(
+                    frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                )
+                val turn = fixture.observeTurn()
+                assertTrue(fixture.storage.getAskUsersAt(reverted.headIndex).isEmpty())
+
+                assertFailsWith<AskUserEntryNotFound> {
+                    fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer)
+                }
+
+                assertEquals(reverted, fixture.storage.currentHead())
+                assertTrue(fixture.storage.getAskUsersAt(reverted.headIndex).isEmpty())
+                assertEquals(turn, fixture.observeTurn())
+                assertTrue(fixture.transaction.effects.isEmpty())
+                assertTrue(fixture.transaction.outbox.isEmpty())
+                assertTrue(fixture.wakeups.isEmpty())
             }
         }
     }
 }
 
-val agentEventBusDaemonTerminalTest by testSuite(
-    compartment = { TestCompartment.RealTime },
-    testConfig = TestConfig.testScope(isEnabled = false, timeout = 30.seconds),
-) {
-    for (alreadyExited in listOf(false, true)) {
-        test("opaque terminal-only waits allow duplicates and handle an already observed exit=$alreadyExited") {
-            val terminalState = MutableStateFlow(
-                AwaitLifecycleObserver.Terminal(AwaitLifecycleObserver.TerminalState.Running),
-            )
-            val observer = object : AwaitLifecycleObserver {
-                override suspend fun agent(id: AgentId): AwaitLifecycleObserver.Agent? = null
-                override suspend fun terminal(id: EnvironmentTerminalRef): AwaitLifecycleObserver.Terminal? =
-                    terminalState.value.takeIf { id == FakeTerminalId }
-                override fun observeAgent(id: AgentId) = flowOf(null)
-                override fun observeTerminal(id: EnvironmentTerminalRef) = terminalState
-            }
-            val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob() + AwaitLifecycleObserverContext(observer))
-            try {
-                var requests = 0
-                val client = mockOpenAiClient {
-                    createResponse {
-                        if (++requests == 1) {
-                            val input = AwaitEventArguments(
-                                List(2) { AwaitEventInput.TerminalExited(terminalId = FakeTerminalId) } +
-                                    AwaitEventInput.Timeout(durationMillis = 60_000),
-                                name = "Wait for terminal exit",
-                            )
-                            flowOf(
-                                ResponsesStreamEvent.OutputItemDone(0, ResponseItem.FunctionCall(
-                                    name = AwaitEventTools.Name, callId = "terminal-only",
-                                    arguments = OpenAiJsonCodec.encodeToString(AwaitEventArguments.serializer(), input),
-                                )),
-                                ResponsesStreamEvent.Completed(Response(id = "pending", endTurn = false)),
-                            )
-                        } else {
-                            flowOf(
-                                ResponsesStreamEvent.OutputItemDone(0, ResponseItem.Message(
-                                    role = MessageRole.Assistant,
-                                    content = listOf(ContentItem.OutputText("resumed")),
-                                )),
-                                ResponsesStreamEvent.Completed(Response(id = "done", endTurn = true)),
-                            )
-                        }
-                    }
-                }
-                val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client, execClient = FakeDaemonTerminalClient()))
-                AgentEventBus(repository)
-                val session = repository.open(repository.createTestAgent())
-                val runtime = session.runtime
-                runtime.modify { it.initialize(EventBusTestSettings) }
-                val exec = runtime.unifiedExecToolClient.execCommand(ExecCommandArguments(
-                    command = "fixture wait for input", name = "Wait for fixture input", yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
-                ))
-                assertEquals(FakeTerminalId, exec.terminalId)
-                val process = runtime.unifiedExecToolClient.activeSessions.value.values.single()
-                if (alreadyExited) {
-                    process.writeStdin("complete\n", closeInput = true)
-                    terminalState.value = AwaitLifecycleObserver.Terminal(
-                        AwaitLifecycleObserver.TerminalState.Exited,
-                    )
-                    withTimeout(5.seconds) { process.exitCode.first { it != null } }
-                }
-                runtime.appendUserMessage(listOf(ContentItem.InputText("wait")))
-                runtime.resume()
-                if (!alreadyExited) {
-                    assertIs<KodexAgentStateValue.ToolPending>(runtime.state.value)
-                    assertNull(runtime.runningTurn.value)
-                    process.writeStdin("complete\n", closeInput = true)
-                    terminalState.value = AwaitLifecycleObserver.Terminal(
-                        AwaitLifecycleObserver.TerminalState.Exited,
-                    )
-                    withTimeout(5.seconds) {
-                        runtime.state.first { it == KodexAgentStateValue.AssistantMessage }
-                        runtime.runningTurn.first { it == null }
-                    }
-                }
-                assertEquals(KodexAgentStateValue.AssistantMessage, runtime.state.value)
-                assertEquals(2, requests)
-                val result = session.storage.getCommitsIn(0..runtime.latestIndex.value, AgentCommitType.WorkTypes)
-                    .map { it.commit }.filterIsInstance<StableAwait>().single().result
-                assertEquals(
-                    listOf(AwaitEventTrigger.TerminalExited(FakeTerminalId, AwaitEventTrigger.TerminalExited.Status.Exited, 0)),
-                    assertIs<StableAwaitEventResult.Output>(result).value.triggered,
-                )
-            } finally {
-                scope.cancelAndJoin()
-            }
+private val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("choice", "Color", "Pick a color")))
+private val answer = response("blue")
+
+private fun response(value: String) =
+    RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf(value))))
+
+private data class TurnObservation(
+    val frontier: MainTrackFrontier,
+    val state: TurnState,
+    val controls: ControlsSnapshot,
+)
+
+private class AskUserFixture(
+    provider: AgentProviderConfig = AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model")),
+    nowMs: () -> Long = { 0L },
+) : AutoCloseable {
+    val agentId = AgentId(17)
+    private val settings = KodexAgentSettings(AgentCwd("test-env", "/work"), runner = AgentRunnerSettings.fresh(provider))
+    val storage = InMemoryKodexAgentStorage(settings, agentId)
+    val wakeups = mutableListOf<AgentId>()
+    val turnStore = InMemoryTurnStore(nowMs = nowMs, onWakeup = { wakeups += it })
+    val transaction = InMemoryAskUserAnswerTransaction()
+    private val agents = object : AgentReadService {
+        override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? =
+            if (agentId == this@AskUserFixture.agentId) StoredAgent(agentId, agentId, null, completed = false) else null
+
+        override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? =
+            settings.cwd.takeIf { agentId == this@AskUserFixture.agentId }
+
+        override suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage? =
+            storage.takeIf { agentId == this@AskUserFixture.agentId }
+    }
+    val bus = AgentEventBus(agents, turnStore, transaction)
+
+    suspend fun observeTurn() = TurnObservation(
+        storage.currentMainTrackFrontier(), turnStore.getTurnState(agentId), turnStore.listControlsWithVersion(agentId),
+    )
+
+    suspend fun createCliAsk(): AskUserEntry {
+        val before = storage.currentHead()
+        val ask = bus.createAskUser(agentId, questions, AskUserDeliveryMode.SynchronousCli)
+        assertEquals(AskUserDeliveryMode.SynchronousCli, ask.deliveryMode)
+        assertEquals(questions, ask.questions)
+        assertNull(ask.answer)
+        assertNextAskSnapshot(before, storage.getAskUsersAt(before.headIndex) + ask)
+        assertTrue(transaction.effects.isEmpty())
+        assertTrue(transaction.outbox.isEmpty())
+        return ask
+    }
+
+    // Observe the routed answer, not timeline changes or TurnStore wakeups.
+    suspend fun awaitAnswer(askId: AskId): RequestUserInputResponse =
+        transaction.events.mapNotNull { it["ask_user:${agentId.value}:${askId.value}:answered"] }.first()
+            .let { Json.decodeFromJsonElement(RequestUserInputResponse.serializer(), it) }
+
+    suspend fun assertNextAskSnapshot(before: TimelineHead, entries: List<AskUserEntry>): TimelineHead {
+        val expected = before.copy(headIndex = before.headIndex + 1)
+        assertEquals(expected, storage.currentHead())
+        assertEquals(listOf(AskUserSnapshot(entries)), storage.getCommitExact(expected.headIndex).map { it.commit })
+        return expected
+    }
+
+    suspend fun assertAnswerWrite(before: TimelineHead, ask: AskUserEntry): TimelineHead {
+        val priorEntries = storage.getAskUsersAt(before.headIndex)
+        assertEquals(ask, priorEntries.single { it.askId == ask.askId })
+        val updated = storage.getAskUsersAt(storage.latestIndex()).single { it.askId == ask.askId }
+        val persistedAnswer = assertNotNull(updated.answer)
+        assertEquals(answer, persistedAnswer.response)
+        return assertNextAskSnapshot(before, priorEntries.map {
+            if (it.askId == ask.askId) ask.copy(answer = persistedAnswer) else it
+        })
+    }
+
+    fun assertAnswerEvent(ask: AskUserEntry): AskUserAnswerEffects = transaction.effects.single().also { effects ->
+        assertEquals("ask_user:${agentId.value}:${ask.askId.value}:answered", effects.eventKey)
+        assertEquals(Json.parseToJsonElement("""{"answers":{"choice":{"answers":["blue"]}}}"""), effects.payload)
+    }
+
+    suspend fun drainOutbox() {
+        while (transaction.outbox.isNotEmpty()) {
+            assertEquals(ControlAdmission.Accepted, turnStore.enqueueControl(agentId, transaction.outbox.first()))
+            transaction.outbox.removeFirst()
         }
     }
 
-    test("a persisted integer terminal wait still wakes with StableTerminalExitedEvent") {
-        val scope = CoroutineScope(currentCoroutineContext() + SupervisorJob())
-        try {
-            val client = mockOpenAiClient {
-                createResponse { _ ->
-                    flowOf(
-                        ResponsesStreamEvent.OutputItemDone(
-                            outputIndex = 0,
-                            item = ResponseItem.Message(
-                                role = MessageRole.Assistant,
-                                content = listOf(ContentItem.OutputText("Terminal exited cleanly.")),
-                            ),
-                        ),
-                        ResponsesStreamEvent.Completed(Response(id = "resp_2", endTurn = true)),
-                    )
-                }
-            }
-
-            val repository = scope.InMemoryKodexSessionRepository(testKodexAgentDependencies(client, execClient = FakeDaemonTerminalClient()))
-            AgentEventBus(repository)
-            val agentId = repository.createTestAgent()
-            val session = repository.open(agentId)
-            session.runtime.modify { storage ->
-                storage.initialize(EventBusTestSettings)
-            }
-
-            val execOut = session.runtime.unifiedExecToolClient.execCommand(
-                ExecCommandArguments(
-                    command = "fixture interactive worker",
-                    name = "interactive-worker",
-                    yieldTimeMillis = UnifiedExecMinimumYieldTimeMillis,
-                ),
-            )
-            val termId = assertNotNull(execOut.sessionId)
-            session.runtime.appendUserMessage(listOf(ContentItem.InputText("Wait for worker.")))
-            session.runtime.modify { storage ->
-                storage.commit(UnstableSnapshot(listOf(PendingAwait(
-                    callId = "await_term",
-                    arguments = AwaitEventArguments(
-                        listOf(AwaitEventInput.TerminalExited(termId), AwaitEventInput.UserMessage),
-                        name = "Wait for the worker or a message",
-                    ),
-                ))))
-            }
-            session.runtime.resume()
-            assertIs<KodexAgentStateValue.ToolPending>(session.runtime.state.value)
-            assertNull(session.runtime.runningTurn.value)
-
-            val proc = assertNotNull(session.runtime.unifiedExecToolClient.activeSessions.value[termId])
-            proc.writeStdin("finish\n", closeInput = true)
-
-            withTimeout(10.seconds) {
-                session.runtime.state.first { it == KodexAgentStateValue.AssistantMessage }
-                session.runtime.runningTurn.first { it == null }
-            }
-
-            val exitedEvents = session.storage.getCommitsIn(
-                0..session.runtime.latestIndex.value,
-                setOf(AgentCommitType.EventTerminalExited),
-            ).map { it.commit as StableTerminalExitedEvent }
-            assertEquals(1, exitedEvents.size)
-            assertEquals(termId, exitedEvents.single().sessionId)
-            assertEquals("interactive-worker", exitedEvents.single().name)
-            assertEquals(0, exitedEvents.single().exitCode)
-        } finally {
-            scope.cancelAndJoin()
-        }
-    }
+    override fun close() = turnStore.close()
 }
 
-private val FakeTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAQ")
+// Models successful answer/effect persistence; no worker sees the outbox until the test drains it.
+private class InMemoryAskUserAnswerTransaction : AskUserAnswerTransaction {
+    val effects = mutableListOf<AskUserAnswerEffects>()
+    val events = MutableStateFlow<Map<String, JsonElement>>(emptyMap())
+    val outbox = ArrayDeque<TurnControl.Steer>()
 
-private class FakeDaemonTerminalClient : UnifiedExecClient {
-    override val activeSessions = MutableStateFlow<Map<Int, UnifiedExecProcessSession>>(emptyMap())
-
-    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput {
-        val session = object : UnifiedExecProcessSession {
-            override val sessionId = 41
-            override val terminalId = FakeTerminalId
-            override val registrationNonce = "daemon-terminal-41"
-            override val cwd = Path("/daemon/work")
-            override val arguments = arguments
-            override val exitCode = MutableStateFlow<Int?>(null)
-
-            override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice =
-                StdoutSlice(byteArrayOf(), byteArrayOf(), 0uL, 0uL, 0uL, 0uL)
-
-            override suspend fun writeStdin(chars: String, closeInput: Boolean) {
-                if (closeInput) close()
-            }
-
-            override fun close() { exitCode.value = 0 }
-        }
-        activeSessions.value = mapOf(session.sessionId to session)
-        return UnifiedExecOutput(
-            "fake-chunk", 0.0, sessionId = session.sessionId, originalTokenCount = 0, output = "",
-            terminalId = session.terminalId,
-        )
-    }
-
-    override fun close() {
-        activeSessions.value.values.forEach { it.close() }
-        activeSessions.value = emptyMap()
+    override suspend fun answer(
+        storage: KodexAgentStorage,
+        askId: AskId,
+        response: RequestUserInputResponse,
+    ): AskUserEntry {
+        require(storage is InMemoryKodexAgentStorage)
+        val agentId = requireNotNull(storage.agentId)
+        val epoch = storage.currentHead().revertClock
+        val answered = storage.answerAskUser(askId, response, expectedRevertClock = epoch)
+        val committed = askUserAnswerEffects(agentId, answered, epoch)
+        effects += committed
+        committed.steer?.let(outbox::addLast)
+        events.value = events.value + (committed.eventKey to committed.payload)
+        return answered
     }
 }
