@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
@@ -321,7 +322,10 @@ internal class RpcAgentViewModel(
         binding.submit(content)
     }
 
-    override fun resume(): Unit = operate { binding.resume() }
+    override fun resume() {
+        if (binding.running.value || binding.controls.value.commands.any { it is TurnControl.Resume }) return
+        operate { binding.resume() }
+    }
     override fun cancel(): Unit = operate { binding.stop() }
     override fun forceCompact(): Unit = operate { binding.forcedCompact() }
     override fun clearPending(): Unit = operate { binding.clearPending() }

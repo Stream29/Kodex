@@ -12,9 +12,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
 import io.github.stream29.kodex.agentturn.contract.ControlResult
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -79,7 +81,7 @@ import kotlin.uuid.Uuid
 
 internal interface SessionBindingActions {
     suspend fun submit(content: List<ContentItem>)
-    suspend fun resume()
+    suspend fun submitResume(command: TurnControl.Resume): ControlAdmission
     suspend fun stop()
     suspend fun forcedCompact(): Int
     suspend fun clearPending(): Int
@@ -167,7 +169,23 @@ public actual class RpcSessionBinding private constructor(
 
     public actual suspend fun submit(content: List<ContentItem>): Unit =
         command { actions.submit(content) }
-    public actual suspend fun resume(): Unit = command { actions.resume() }
+    @OptIn(ExperimentalUuidApi::class)
+    public actual suspend fun resume(): Unit = command {
+        val resume = TurnControl.Resume(
+            commandId = Uuid.generateV7().toString(),
+            targetEpoch = storage.cacheNonce.value,
+            reason = ResumeReason.UserRequested,
+        )
+        when (val admission = actions.submitResume(resume)) {
+            ControlAdmission.Accepted -> Unit
+            is ControlAdmission.AlreadySettled -> when (val result = admission.result) {
+                is ControlResult.Rejected -> error(result.detail ?: result.reason.name)
+                is ControlResult.OutcomeUnknown -> error(result.detail ?: "Resume outcome is unknown.")
+                is ControlResult.Applied, ControlResult.Cancelled -> Unit
+            }
+            ControlAdmission.PayloadConflict -> error("Resume command identity conflict.")
+        }
+    }
     public actual suspend fun stop(): Unit = command { actions.stop() }
     public actual suspend fun forcedCompact(): Int = command { actions.forcedCompact() }
     public actual suspend fun clearPending(): Int = command { actions.clearPending() }
@@ -259,7 +277,7 @@ public actual class RpcSessionBinding private constructor(
             val latest = storage.latestIndexFlow
             val actions = object : SessionBindingActions {
                 override suspend fun submit(content: List<ContentItem>) = httpBinding.submit(content)
-                override suspend fun resume() = httpBinding.resume()
+                override suspend fun submitResume(command: TurnControl.Resume) = runtime.submitControl(agentId, command)
                 override suspend fun stop() = httpBinding.stop()
                 override suspend fun forcedCompact() = httpBinding.forcedCompact()
                 override suspend fun clearPending() = httpBinding.clearPending()
@@ -381,7 +399,7 @@ public actual class RpcSessionBinding private constructor(
             val latest = storage.latestIndexFlow
             val actions = object : SessionBindingActions {
                 override suspend fun submit(content: List<ContentItem>) = services.runtime.submit(agentId, content)
-                override suspend fun resume() = services.runtime.resume(agentId)
+                override suspend fun submitResume(command: TurnControl.Resume) = runtime.submitControl(agentId, command)
                 override suspend fun stop() = services.runtime.cancelRunningTurn(agentId)
                 override suspend fun forcedCompact() = services.runtime.forcedCompact(agentId)
                 override suspend fun clearPending() = services.runtime.clearPending(agentId)
@@ -422,7 +440,7 @@ public actual class RpcSessionBinding private constructor(
                 },
                 pendingSteer = pending,
                 controls = resilientRpcFlow("Execution controls", { runtime.observeControls(agentId) }, RpcReconnectNotifications())
-                    .stateIn(scope, SharingStarted.WhileSubscribed(), ControlQueueSnapshot(emptyList())),
+                    .stateIn(scope, SharingStarted.Eagerly, ControlQueueSnapshot(emptyList())),
                 pendingAskUser = pendingAskUser,
                 tokenCount = tokenCount,
                 latestResponseTpsSample = scope.observeLatestResponseTpsSample(storage),

@@ -6,8 +6,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlRejection
+import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -48,14 +55,80 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BuiltInSessionCoreRecoveryTest {
+    @OptIn(ExperimentalUuidApi::class)
+    @Test fun httpResumeReturnsOnAdmissionWhileTheTurnIsStillIdle() = runTest {
+        val http = CoreTransport()
+        val binding = http.bind(backgroundScope, 3)
+        val resume = async { binding.resume() }
+        runCurrent()
+
+        val submitted = http.controlSubmissions.single()
+        val command = assertIs<TurnControl.Resume>(submitted.command)
+        assertEquals(null, submitted.expectedInvocationId)
+        assertEquals(ResumeReason.UserRequested, command.reason)
+        assertEquals(binding.storage.cacheNonce.value, command.targetEpoch)
+        assertEquals('7', Uuid.parse(command.commandId).toString()[14])
+        assertTrue(resume.isCompleted)
+        resume.await()
+        assertFalse(binding.running.value)
+        assertEquals(0, http.count(3, "turn/resume"))
+        assertEquals(0, http.count(3, "controls/${command.commandId}/result"))
+    }
+
+    @Test fun httpResumeReportsAdmissionAndTransportFailuresWithoutClosingTheAgent() = runTest {
+        val http = CoreTransport()
+        val binding = http.bind(backgroundScope, 3)
+        val failures = mutableListOf<Throwable>()
+        val agent = createRpcAgentViewModel(binding, backgroundScope, failures::add)
+
+        val rejections = listOf(
+            ControlResult.Rejected(ControlRejection.PreconditionFailed, "Refresh before resuming."),
+            ControlResult.Rejected(ControlRejection.StaleEpoch),
+        )
+        rejections.forEach { rejection ->
+            http.onControl = { ControlAdmission.AlreadySettled(rejection) }
+            agent.resume()
+            runCurrent()
+            assertEquals(rejection.detail ?: rejection.reason.name, assertIs<IllegalStateException>(failures.last()).message)
+        }
+        http.onControl = { ControlAdmission.PayloadConflict }
+        agent.resume()
+        runCurrent()
+        assertEquals("Resume command identity conflict.", assertIs<IllegalStateException>(failures.last()).message)
+
+        http.onControl = { throw BusinessTransportUnavailable() }
+        agent.resume()
+        runCurrent()
+        assertEquals(BusinessCallFailure.Unconfirmed, assertIs<BusinessCallException>(failures.last()).failure)
+        assertEquals(4, failures.size)
+
+        for (result in listOf(ControlResult.Applied(binding.storage.cacheNonce.value, 0), ControlResult.Cancelled)) {
+            http.onControl = { ControlAdmission.AlreadySettled(result) }
+            agent.resume()
+            runCurrent()
+        }
+        http.onControl = { ControlAdmission.Accepted }
+        agent.resume()
+        runCurrent()
+        val retryIds = http.controlSubmissions.map { it.command.commandId }
+        assertEquals(7, retryIds.size)
+        assertEquals(7, retryIds.toSet().size)
+        assertEquals(4, failures.size)
+        assertEquals(AgentCoreSyncState.Ready, binding.coreSync.value)
+        assertEquals(0, http.count(3, "turn/resume"))
+    }
+
     @Test fun busyTabsRecoverPastOldLimitWithoutReplayingDraft() = runTest {
         val http = CoreTransport()
         val leftOwner = Job(backgroundScope.coroutineContext[Job])
@@ -233,6 +306,8 @@ private class CoreTransport : BusinessHttpTransport {
     var loseNextActivation = false
     var rejectNextSettingsRead = false
     var historyReply: CompletableDeferred<Unit>? = null
+    var onControl: () -> ControlAdmission = { ControlAdmission.Accepted }
+    val controlSubmissions = mutableListOf<BusinessRequests.ControlSubmission>()
     private val streams = mutableMapOf<String, CompletableDeferred<Unit>>()
 
     suspend fun bind(scope: CoroutineScope, id: Int, onInvalid: (Throwable) -> Unit = { throw it }): RpcSessionBinding =
@@ -283,6 +358,10 @@ private class CoreTransport : BusinessHttpTransport {
             "turn/running" -> value(A.getRunningTurn, false)
             "turn/running/changes" -> stream(A.getRunningTurnFlow, false)
             "controls/changes" -> stream(A.observeControls, ControlQueueSnapshot(emptyList()))
+            "controls" -> {
+                controlSubmissions += BusinessJson.decode(BusinessRequests.ControlSubmission.serializer(), checkNotNull(request.body))
+                value(A.submitControl, onControl())
+            }
             "history/last" -> {
                 val body = BusinessJson.decode(BusinessRequests.HistoryPage.serializer(), checkNotNull(request.body))
                 if (AgentCommitType.SettingsSnapshot !in body.types) return value(A.getLastCommitsIn, emptyList())

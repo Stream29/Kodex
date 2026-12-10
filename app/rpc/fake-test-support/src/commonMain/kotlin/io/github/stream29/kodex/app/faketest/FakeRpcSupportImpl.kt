@@ -1492,7 +1492,11 @@ public actual class FakeBackendServices internal constructor(
                     }
                     if (shouldStart) startTurnIfIdle(agent)
                 }
-                is TurnControl.Resume -> requestResume(agentId)
+                is TurnControl.Resume -> {
+                    requestResume(agentId)
+                    agent.controlResults[command.commandId] = ControlResult.Applied(epoch, agent.storage.latestIndex())
+                    return ControlAdmission.Accepted
+                }
                 is TurnControl.Compact -> {
                     val latest = forcedCompact(agentId)
                     agent.controlResults[command.commandId] = ControlResult.Applied(epoch, latest)
