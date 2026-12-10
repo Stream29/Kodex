@@ -4,7 +4,10 @@ package io.github.stream29.kodex.agentturn.core
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import kotlinx.coroutines.CancellationException
@@ -17,18 +20,25 @@ import kotlin.uuid.Uuid
 private val watchdogLogger = KotlinLogging.logger {}
 
 /**
- * Creates a pure-read [TurnWatchdog] backed by [turnStore] and pure-read [inspectAgent].
+ * Creates a [TurnWatchdog] backed by [turnStore] and a read-only [inspectAgent].
+ *
+ * [onExpiredTurnEvicted] is a post-cleanup notification for a disarmed claim that held a durable
+ * turn clock. It receives the evicted lease's clock, never the current Agent clock. It is not a
+ * durable delivery mechanism: the store has already published idle and applied cleanup.
  */
 public fun TurnWatchdog(
     turnStore: TurnStore,
+    onExpiredTurnEvicted: suspend (AgentId, TurnClock) -> Unit = { _, _ -> },
     inspectAgent: suspend (AgentId) -> TurnAgentSnapshot?,
 ): TurnWatchdog = TurnWatchdogImpl(
     turnStore = turnStore,
+    onExpiredTurnEvicted = onExpiredTurnEvicted,
     inspectAgent = inspectAgent,
 )
 
 private class TurnWatchdogImpl(
     private val turnStore: TurnStore,
+    private val onExpiredTurnEvicted: suspend (AgentId, TurnClock) -> Unit,
     private val inspectAgent: suspend (AgentId) -> TurnAgentSnapshot?,
 ) : TurnWatchdog {
     override suspend fun reconcileExpired(limit: Int): Int {
@@ -53,23 +63,38 @@ private class TurnWatchdogImpl(
     }
 
     private suspend fun reconcileExpiredEntry(entry: WatchdogEntry): Boolean {
+        // Claiming evicts the expired lease and publishes NotActive. Later effects are fenced
+        // by the same claim so a new Turn or another Watchdog can supersede this inspection.
         val snapshot = inspectAgent(entry.agentId)
-        if (snapshot == null || snapshot.isCompletedChild) {
-            return turnStore.discardWatchdogWorkIfClaimed(entry)
+        val removed = when {
+            snapshot == null || snapshot.isCompletedChild -> turnStore.discardWatchdogWorkIfClaimed(entry)
+            entry.expiredTurn?.phase == TurnPhase.Cancelling -> turnStore.removeWatchdogIfClaimed(entry)
+            else -> {
+                val recovery = if (snapshot.isLegallyParked) null else TurnControl.Resume(
+                    commandId = Uuid.generateV7().toString(),
+                    targetEpoch = snapshot.frontier.revertClock,
+                    interruptedAtIndex = snapshot.frontier.mainTrackIndex,
+                    reason = ResumeReason.RecoveryAfterDisconnect,
+                )
+                if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery)) {
+                    watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}" }
+                    return true
+                }
+                turnStore.removeWatchdogIfClaimed(entry)
+            }
         }
-        val recovery = snapshot.takeIf { !it.isLegallyParked && !entry.wasCancelling }?.let {
-            TurnControl.Resume(
-                commandId = Uuid.generateV7().toString(),
-                targetEpoch = it.frontier.epoch,
-                interruptedAtIndex = it.frontier.latestIndex,
-            )
-        }
-        if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery)) {
-            watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}" }
-            return true
-        }
-        val removed = turnStore.removeWatchdogIfClaimed(entry)
         if (removed) {
+            entry.expiredTurn?.turnClock?.let { turnClock ->
+                try {
+                    onExpiredTurnEvicted(entry.agentId, turnClock)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    watchdogLogger.warn(e) {
+                        "Failed to notify expiry of turn=${turnClock.value} for agent=${entry.agentId.value}"
+                    }
+                }
+            }
             watchdogLogger.info { "Watchdog removed idle agent=${entry.agentId.value}" }
         }
         return removed

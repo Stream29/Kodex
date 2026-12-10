@@ -1,27 +1,26 @@
 package io.github.stream29.kodex.agentturn.core
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 
 /**
- * Pure-read durable snapshot of an Agent's frontier, pending tool state, and child completion.
+ * Read-only projection at [frontier]. The storage adapter supplies [isLegallyParked] for exactly
+ * Empty, AssistantFinal, AwaitPending and Compacted; other states require recovery. A completed
+ * child is terminal regardless of its last state. A missing Agent is represented by no snapshot.
  */
 public data class TurnAgentSnapshot(
-    public val frontier: StorageFrontier,
-    public val hasNonAwaitPending: Boolean,
-    public val hasOnlyAwaitPending: Boolean,
+    public val frontier: MainTrackFrontier,
     public val isLegallyParked: Boolean,
-    public val pendingCalls: List<PendingToolCall>,
     public val isCompletedChild: Boolean = false,
 )
 
 /**
- * Pure-read background reconciler for expired Turn leases.
+ * Background reconciler for expired Turn leases. It reads durable Agent state without writing
+ * business results and uses the ordinary control queue to recover unfinished work.
  */
 public interface TurnWatchdog {
     /**
-     * Claims up to [limit] expired Watchdog entries. Wakes queued controls and Stop settlements
-     * without adding a command; only interrupted durable inference needs a `Resume` marker.
+     * Claims up to [limit] expired Watchdog entries. Wakes queued controls and adds a recovery
+     * `Resume` for interrupted work when needed. Explicit Stop does not resume the Turn.
      *
      * @return Number of expired entries reconciled (removed or woken).
      */

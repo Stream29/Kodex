@@ -5,12 +5,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.supervisorScope
 
 private val wakeupLogger = KotlinLogging.logger {}
 
@@ -61,6 +59,8 @@ public interface TurnWakeupWorker {
  *
  * Each wakeup handler executes on an independent child [Job] so that a business `Stop`
  * cancelling the Turn job never cancels the wakeup consumer itself.
+ * A Watchdog wakeup uses the same handler as normal admission; recovery is a queued `Resume`,
+ * not a separate consumer operation.
  *
  * Acknowledges (`XACK`) only on:
  * - malformed agent IDs
@@ -122,36 +122,29 @@ private class TurnWakeupWorkerImpl(
             return true
         }
         val agentId = AgentId(parsedId)
-        val workerCtx = currentCoroutineContext()
-        val isolatedJob = SupervisorJob(workerCtx[Job])
-        return try {
-            val task = CoroutineScope(workerCtx + isolatedJob).async {
-                onWakeup(agentId)
-            }
-            task.await()
-            true
-        } catch (_: TurnAlreadyActiveException) {
-            wakeupLogger.debug { "Ignoring wakeup for agent=${agentId.value}: turn already active" }
-            true
-        } catch (e: CancellationException) {
-            if (!workerCtx.isActive) {
-                throw e
-            }
-            // Business Stop cancelled the isolated Turn job while the worker remains active.
-            wakeupLogger.debug { "Wakeup for agent=${agentId.value} ended via business Stop; acknowledging" }
-            true
-        } catch (e: Throwable) {
-            if (isTerminalRejection(e)) {
-                wakeupLogger.debug(e) { "Terminal rejection for agent=${agentId.value}; acknowledging wakeup" }
+        return supervisorScope {
+            try {
+                async { onWakeup(agentId) }.await()
                 true
-            } else {
-                wakeupLogger.warn(e) {
-                    "Turn wakeup handler failed for agent=${agentId.value}; leaving pending for recovery"
+            } catch (_: TurnAlreadyActiveException) {
+                wakeupLogger.debug { "Ignoring wakeup for agent=${agentId.value}: turn already active" }
+                true
+            } catch (_: CancellationException) {
+                // Only the child Turn was cancelled on business Stop, not this consumer scope.
+                ensureActive()
+                wakeupLogger.debug { "Wakeup for agent=${agentId.value} ended via business Stop; acknowledging" }
+                true
+            } catch (e: Throwable) {
+                if (isTerminalRejection(e)) {
+                    wakeupLogger.debug(e) { "Terminal rejection for agent=${agentId.value}; acknowledging wakeup" }
+                    true
+                } else {
+                    wakeupLogger.warn(e) {
+                        "Turn wakeup handler failed for agent=${agentId.value}; leaving pending for recovery"
+                    }
+                    false
                 }
-                false
             }
-        } finally {
-            isolatedJob.cancel()
         }
     }
 }
