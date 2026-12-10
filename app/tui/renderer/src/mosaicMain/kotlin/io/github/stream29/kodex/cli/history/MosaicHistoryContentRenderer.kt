@@ -7,6 +7,7 @@ import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.TextStyle
+import com.jakewharton.mosaic.ui.Row as MosaicRow
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.cli.components.*
@@ -16,6 +17,7 @@ import io.github.stream29.kodex.cli.patch.PendingPatchToolEventView
 import io.github.stream29.kodex.cli.patch.StablePatchToolEventView
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.utils.applypatch.Patch
+import kotlin.time.Duration
 
 internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
     @Composable override fun Frame(content: @Composable () -> Unit) { Column(Modifier.fillMaxWidth()) { content() } }
@@ -39,16 +41,31 @@ internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
             navigation.enterChild(HistoryIndexTarget(navigation.owner, generation, index, revision), child)
         }
     }
-    @Composable override fun SubagentCard(title: String, completed: Boolean, prompt: String?, onOpen: (() -> Unit)?) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 1)) {
-            val style = if (completed) TextStyle.Dim else TextStyle.Unspecified
-            if (onOpen == null) HistoryItemHeader(title, textStyle = style)
-            else TuiPressable(onOpen, Modifier.fillMaxWidth()) { focused, hovered, pressed ->
-                HistoryItemHeader(title, textStyle = tuiInteractionTextStyle(
-                    selected = focused, hovered = hovered, pressed = pressed, idleTextStyle = style,
-                ))
+    @Composable override fun SubagentCard(
+        title: String, completed: Boolean, prompt: String?, expansionKey: Any, elapsed: Duration?,
+        onOpen: (() -> Unit)?,
+    ) {
+        val details = prompt.takeUnless { completed }
+        var expanded by remember(expansionKey) { mutableStateOf(false) }
+        Column(Modifier.fillMaxWidth()) {
+            MosaicRow(Modifier.fillMaxWidth()) {
+                if (details != null) {
+                    TuiPressable({ expanded = !expanded }, Modifier.weight(1f)) { focused, hovered, pressed ->
+                        HistoryItemHeader(
+                            "${if (expanded) "v" else ">"} $title", elapsed = elapsed,
+                            modifier = Modifier.fillMaxWidth(),
+                            textStyle = tuiInteractionTextStyle(selected = focused, hovered = hovered, pressed = pressed),
+                        )
+                    }
+                } else {
+                    HistoryItemHeader(
+                        title, elapsed = elapsed, modifier = Modifier.weight(1f),
+                        textStyle = if (completed) TextStyle.Dim else TextStyle.Unspecified,
+                    )
+                }
+                if (onOpen != null) TuiButton("Enter", onClick = onOpen)
             }
-            if (prompt != null) HistoryEventDisclosure("Spawn prompt", "created", title, showElapsed = false) { Markdown(prompt) }
+            if (expanded && details != null) Markdown(details)
         }
     }
     @Composable override fun SubagentMessage(title: String, content: @Composable () -> Unit) {
@@ -95,11 +112,6 @@ internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
         HistoryEventDisclosure(summary, status, expansionKey, showElapsed = false, content = content)
     }
 
-    @Composable override fun SubagentSpawn(
-        summary: String, expansionKey: Any, content: @Composable () -> Unit,
-    ) {
-        HistoryEventDisclosure(summary, "created", expansionKey, content = content)
-    }
     @Composable override fun StablePatch(event: StablePatch) {
         val expansion = LocalHistoryExpansion.current
         StablePatchToolEventView(

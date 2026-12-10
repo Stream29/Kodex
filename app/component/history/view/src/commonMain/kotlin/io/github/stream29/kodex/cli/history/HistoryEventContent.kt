@@ -81,6 +81,8 @@ public actual fun HistoryEventContent(
             is StableDeveloperMessage,
             is StableAgentMessage,
             is StableScheduleEvent,
+            is StableSubagentCreatedEvent,
+            is StableSubagentCompletedEvent,
                 ->
                 HistoryMessageContent(
                     this,
@@ -88,15 +90,8 @@ public actual fun HistoryEventContent(
                     body = { text, supporting -> DetailText(text, if (supporting) TextStyle.Dim else TextStyle.Normal) },
                     assistantBody = { renderer.AssistantText(it) },
                     renderer = renderer,
+                    elapsed = elapsed,
                 )
-            is StableSubagentCreatedEvent -> renderer.SubagentCard(
-                subagentCardTitle(childAgentId, childName, completed = false), false, prompt.takeIf(String::isNotBlank),
-                renderer.subagentNavigation(childAgentId, null),
-            )
-            is StableSubagentCompletedEvent -> renderer.SubagentCard(
-                subagentCardTitle(childAgentId, null, completed = true), true, null,
-                renderer.subagentNavigation(childAgentId, null),
-            )
             is StableTerminalExitedEvent -> renderer.TerminalExit(
                 summary = terminalExitSummary(),
                 status = if (exitCode == 0) "completed" else "failed",

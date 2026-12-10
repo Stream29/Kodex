@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import com.jakewharton.mosaic.layout.width
@@ -17,11 +18,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEve
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import kotlinx.serialization.json.JsonPrimitive
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
+import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
+import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
+import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
+import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryResult
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
@@ -35,6 +41,9 @@ import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewMod
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
+import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -44,48 +53,97 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 private val ansiSnapshots = SnapshotStrategy { mosaic ->
     mosaic.draw().render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false)
 }
 
 val agentHistoryEntryInteractionTest by testSuite {
-    test("spawn in the parent History reveals the full prompt without hiding the completion marker") {
-        val spawn = FakeMessage(4, MessageHistoryItemState.Ready(
-            StableSubagentCreatedEvent(AgentId(37), "Reviewer", "First prompt line\nSecond prompt line"), Duration.ZERO,
+    test("parent History aligns creation and completion, with separate prompt and Enter hit targets") {
+        val child = AgentId(37)
+        val created = StableSubagentCreatedEvent(child, "Reviewer", "**First prompt line**\n\nSecond prompt line")
+        val spawn = FakeMessage(4, MessageHistoryItemState.Ready(created, 2.seconds))
+        val completion = FakeMessage(5, MessageHistoryItemState.Ready(StableSubagentCompletedEvent(child), 3.seconds))
+        val legacy = FakeMessage(6, MessageHistoryItemState.Ready(StableSubagentCreatedEvent(AgentId(38)), 4.seconds))
+        val letter = FakeMessage(7, MessageHistoryItemState.Ready(
+            StableUserMessage(listOf(ContentItem.InputText("Review sent")), child, "Reviewer"), Duration.ZERO,
         ))
-        val completion = FakeMessage(5, MessageHistoryItemState.Ready(StableSubagentCompletedEvent(AgentId(37)), Duration.ZERO))
+        val owner = object : HistoryIndexViewModel {
+            override val window = MutableStateFlow(HistoryIndexWindow(11, listOf(
+                HistoryIndexEntry(4, HistoryIndexEntryKind.AgentMessage, "Reviewer (spawned)", createdChildAgentId = child),
+                HistoryIndexEntry(6, HistoryIndexEntryKind.AgentMessage, "Subagent #38 created", createdChildAgentId = AgentId(38)),
+            ), revision = 2))
+            override var isActive = true
+            override fun contains(generation: Long, index: Int) =
+                isActive && generation == window.value.generation && window.value.entryAtOrNull(index) != null
+            override fun checkOut(generation: Long, index: Int): Boolean = error("Enter must not scroll the parent")
+            override fun close() { isActive = false }
+        }
+        val opened = mutableListOf<Pair<HistoryIndexTarget, AgentId>>()
+        val navigation = HistoryIndexNavigation(owner, { target, agent -> opened.add(target to agent) })
+        val title = "Subagent Reviewer (#37) created"
+        val items = listOf(spawn, completion, legacy, letter, FakeTool(index = 8))
         runMosaicTest {
-            val collapsed = setContentAndSnapshot {
+            val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    Column(Modifier.width(34)) {
-                        for (item in listOf(spawn, completion)) {
-                            HistoryItemContent(item, MosaicHistoryItemRenderer(item, 1, null, null))
+                    CompositionLocalProvider(LocalHistoryIndexNavigation provides navigation) {
+                        Column(Modifier.width(56)) {
+                            for (item in items) {
+                                HistoryItemContent(item, MosaicHistoryItemRenderer(item, 1, null, null))
+                            }
                         }
                     }
                 }
             }
-            assertTrue("Subagent Reviewer (#37) created" in collapsed)
-            assertTrue("Subagent #37 completed" in collapsed)
-            assertFalse("prompt line" in collapsed)
-            sendMouseEvent(MouseEvent(1, 1, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            awaitSnapshot()
-            sendMouseEvent(MouseEvent(1, 1, MouseEvent.Type.Release))
-            val expanded = kotlinx.coroutines.withTimeout(5_000) {
+            suspend fun waitFor(predicate: (String) -> Boolean): String = withTimeout(5_000) {
                 var draw: String
-                do { draw = awaitSnapshot() } while ("Second prompt line" !in draw)
+                do { draw = awaitSnapshot() } while (!predicate(draw))
                 draw
             }
-            val lines = expanded.lines().map(String::trim).filter(String::isNotBlank)
-            assertEquals(listOf("First prompt line", "Second prompt line"), lines.subList(2, 4))
-            assertTrue(lines[4].contains("Subagent #37 completed"))
+            suspend fun click(x: Int, y: Int) {
+                sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                awaitSnapshot()
+                sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Release))
+            }
+            val collapsed = initial.lines()
+            assertTrue(collapsed[0].startsWith("> $title +2s") && collapsed[0].endsWith("[Enter]"), initial)
+            assertTrue(collapsed[1].startsWith("Subagent #37 completed +3s") && collapsed[1].endsWith("[Enter]"), initial)
+            assertTrue(collapsed[2].startsWith("Subagent #38 created +4s") && collapsed[2].endsWith("[Enter]"), initial)
+            assertTrue(collapsed.any { "Subagent Reviewer (#37)" in it && "created" !in it }, initial)
+            assertTrue(collapsed.last().startsWith("> demo"), initial)
+            assertFalse("Spawn prompt" in initial || "prompt line" in initial || '\u00B7' in initial, initial)
+
+            click(collapsed[0].indexOf("[Enter]") + 2, 0)
+            val afterEnter = waitFor { opened.isNotEmpty() }
+            val (target, enteredChild) = opened.single()
+            assertSame(owner, target.viewModel)
+            assertEquals(4, target.index)
+            assertEquals(11L, target.generation)
+            assertEquals(2L, target.revision)
+            assertEquals(child, enteredChild)
+            assertFalse("prompt line" in afterEnter)
+
+            click(1, 0)
+            val expanded = waitFor { "Second prompt line" in it }
+            assertTrue(expanded.lines().first().startsWith("v $title +2s"), expanded)
+            assertTrue(expanded.indexOf("First prompt line") in 1 until expanded.indexOf("Second prompt line"), expanded)
+            assertTrue(expanded.indexOf("Second prompt line") < expanded.indexOf("Subagent #37 completed"), expanded)
+            assertFalse("**First prompt line**" in expanded || '\u00B7' in expanded, expanded)
+            click(1, 0)
+            val closed = waitFor { it.startsWith("> $title") && "prompt line" !in it }
+            assertEquals(initial, closed)
+            assertEquals(1, opened.size)
         }
+        owner.close()
     }
 
     for (grouped in listOf(false, true)) {

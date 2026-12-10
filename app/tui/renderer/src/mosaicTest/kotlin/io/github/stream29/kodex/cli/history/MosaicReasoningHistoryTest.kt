@@ -29,7 +29,8 @@ val mosaicReasoningHistoryTest by testSuite {
             assertEquals(2, initial.lines().size, initial)
             assertTrue(initial.lines().first().startsWith("> Think"), initial)
             assertTrue(initial.lines().last().startsWith("Think"), initial)
-            assertTrue("Think · Readable reasoning summary" in initial, initial)
+            assertTrue("Think: Readable reasoning summary" in initial, initial)
+            assertFalse('\u00B7' in initial, initial)
 
             assertTrue(focus.requestFocus())
             sendKeyEvent(KeyboardEvent(codepoint = 13))
@@ -42,7 +43,8 @@ val mosaicReasoningHistoryTest by testSuite {
             var closed = awaitSnapshot()
             repeat(3) { if (closed.lines().size > 2) closed = awaitSnapshot() }
             assertFalse(readable.expanded.value)
-            assertTrue("Think · Readable reasoning summary" in closed, closed)
+            assertTrue("Think: Readable reasoning summary" in closed, closed)
+            assertFalse('\u00B7' in opened || '\u00B7' in closed)
         }
     }
 }

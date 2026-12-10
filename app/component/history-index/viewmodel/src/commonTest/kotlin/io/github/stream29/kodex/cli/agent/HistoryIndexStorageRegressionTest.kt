@@ -64,6 +64,7 @@ val historyIndexViewModelTest by testSuite {
     test("completion is independently locatable in the parent index without making other Work a boundary") {
         val storage = InMemoryKodexAgentStorage(testIndexSettings("fixture"))
         val entered = storage.commit(StableSubagentCreatedEvent(AgentId(90), "Reviewer", "inspect the output"))
+        val legacy = storage.commit(StableSubagentCreatedEvent(AgentId(91)))
         storage.commit(StableTerminalExitedEvent(18, name = "Run index fixture", command = "./fixture", exitCode = 0))
         val acpTool = storage.commit(StableAcpToolCall(toolCallId = "tc-1", title = "Run external check"))
         val completed = storage.commit(StableSubagentCompletedEvent(AgentId(90)))
@@ -74,12 +75,16 @@ val historyIndexViewModelTest by testSuite {
             requestScroll = { scrolled.add(it) },
         )
         try {
-            val window = model.awaitIndexes(listOf(entered, completed))
+            val window = model.awaitIndexes(listOf(entered, legacy, completed))
             assertNull(window.entryAtOrNull(acpTool))
             assertFalse(model.checkOut(window.generation, acpTool))
             val spawn = assertNotNull(window.entryAtOrNull(entered))
             assertEquals(AgentId(90), spawn.createdChildAgentId)
-            assertEquals("Reviewer · Spawned", spawn.summary)
+            assertEquals("Reviewer (spawned)", spawn.summary)
+            val legacySpawn = assertNotNull(window.entryAtOrNull(legacy))
+            assertEquals(AgentId(91), legacySpawn.createdChildAgentId)
+            assertEquals("Subagent #91 created", legacySpawn.summary)
+            assertTrue(window.entries.none { '\u00B7' in it.summary || '\u00B7' in it.detail.content })
             assertFalse("inspect the output" in spawn.detail.content)
             val notice = assertNotNull(window.entryAtOrNull(completed))
             assertNull(notice.createdChildAgentId)

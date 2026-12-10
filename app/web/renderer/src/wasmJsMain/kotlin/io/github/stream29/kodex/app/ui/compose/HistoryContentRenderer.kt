@@ -151,13 +151,7 @@ private class ComposeHistoryContentRenderer(
                     else -> colors.onSurface
                 },
             )
-            elapsed.value?.let {
-                MaterialText(
-                    it.formatWebElapsedSuffix(),
-                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                    color = colors.onSurfaceVariant,
-                )
-            }
+            HistoryElapsed(elapsed.value, colors.onSurfaceVariant)
         }
     }
     @Composable override fun Text(value: String, style: HistoryTextStyle) {
@@ -196,15 +190,49 @@ private class ComposeHistoryContentRenderer(
             navigation.enterChild(HistoryIndexTarget(navigation.owner, generation, index, revision), child)
         }
     }
-    @Composable override fun SubagentCard(title: String, completed: Boolean, prompt: String?, onOpen: (() -> Unit)?) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp).testTag("history-subagent-card")) {
-            if (onOpen == null) Heading(title, if (completed) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
-            else CompactTextButton(onOpen) {
-                MaterialText(title, style = if (completed) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium)
+    @Composable override fun SubagentCard(
+        title: String, completed: Boolean, prompt: String?, expansionKey: Any, elapsed: Duration?,
+        onOpen: (() -> Unit)?,
+    ) {
+        val details = prompt.takeUnless { completed }
+        var expanded by remember(expansionKey) { mutableStateOf(false) }
+        val colors = MaterialTheme.colorScheme
+        Column(Modifier.fillMaxWidth().testTag("history-subagent-card")) {
+            Row(
+                Modifier.fillMaxWidth().then(
+                    if (details == null) Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    else Modifier.padding(end = 8.dp),
+                ),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (details != null) {
+                    HistoryDisclosureButton(
+                        onClick = { expanded = !expanded },
+                        modifier = Modifier.weight(1f).semantics {
+                            contentDescription = "Show prompt for $title"
+                            stateDescription = if (expanded) "Expanded" else "Collapsed"
+                        },
+                        stage = null,
+                    ) {
+                        DisclosureTitle(title, expanded, colors.onSurface, historyToolTitleStyle(), Modifier.weight(1f))
+                    }
+                } else {
+                    MaterialText(
+                        title, Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (completed) colors.onSurfaceVariant else colors.onSurface,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (onOpen != null) CompactTextButton(onOpen) {
+                    MaterialText("Enter", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
+                HistoryElapsed(elapsed, colors.onSurfaceVariant)
             }
-            if (prompt != null) Disclosure(
-                "Spawn prompt", "created", title, "Show prompt for $title", singleLineWhenCollapsed = true, showElapsed = false,
-            ) { Markdown(prompt) }
+            if (expanded && details != null) {
+                HistoryDisclosureDetails { Markdown(details) }
+            }
         }
     }
     @Composable override fun AssistantStreamEligibility(isAssistant: Boolean?) {
@@ -248,7 +276,7 @@ private class ComposeHistoryContentRenderer(
     ) {
         Disclosure(
             summary, status, expansionKey, "History tool: $summary",
-            singleLineWhenCollapsed = true, expandedSummary = expandedSummary,
+            expandedSummary = expandedSummary,
         ) {
             val details = remember(expansionKey, detailStyle) { ComposeHistoryToolDetails(detailStyle) }
             rawName?.takeIf(String::isNotBlank)?.let {
@@ -260,23 +288,12 @@ private class ComposeHistoryContentRenderer(
     @Composable override fun TerminalExit(
         summary: String, status: String, expansionKey: Any, content: @Composable () -> Unit,
     ) {
-        Disclosure(
-            summary, status, expansionKey, summary,
-            singleLineWhenCollapsed = true,
-            showElapsed = true,
-            content = content,
-        )
+        Disclosure(summary, status, expansionKey, summary, content = content)
     }
 
-    @Composable override fun SubagentSpawn(
-        summary: String, expansionKey: Any, content: @Composable () -> Unit,
-    ) {
-        Disclosure(summary, "created", expansionKey, summary, singleLineWhenCollapsed = true, content = content)
-    }
     @Composable private fun Disclosure(
         summary: String, status: String, expansionKey: Any, description: String,
-        singleLineWhenCollapsed: Boolean, expandedSummary: String? = null,
-        showElapsed: Boolean = true, content: @Composable () -> Unit,
+        expandedSummary: String? = null, content: @Composable () -> Unit,
     ) {
         var localExpanded by remember(expansionKey) { mutableStateOf(false) }
         val pending = LocalPendingAcpDisclosure.current
@@ -304,44 +321,59 @@ private class ComposeHistoryContentRenderer(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
-                    HistoryToolDisclosureMark(
-                        if (expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed,
-                        if (color == colors.onSurface) colors.onSurfaceVariant else color,
+                    DisclosureTitle(
+                        if (expanded) expandedSummary ?: summary else summary, expanded, color,
+                        if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
+                        Modifier.weight(1f),
                     )
-                    MaterialText(
-                        if (expanded) expandedSummary ?: summary else summary,
-                        Modifier.weight(1f), color = color,
-                        maxLines = if (!expanded && singleLineWhenCollapsed) 1 else Int.MAX_VALUE,
-                        overflow = if (!expanded && singleLineWhenCollapsed) TextOverflow.Ellipsis else TextOverflow.Clip,
-                        style = if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
-                    )
-                    if (showElapsed) elapsed.value?.let {
-                        MaterialText(
-                            it.formatWebElapsedSuffix(),
-                            color = elapsedColor,
-                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        )
-                    }
+                    HistoryElapsed(elapsed.value, elapsedColor)
                 }
             }
-            if (expanded) {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .historyVerticalGuideLine(
-                            color = colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
-                            xOffset = 15.dp,
-                            topInset = 2.dp,
-                            bottomInset = 2.dp,
-                        )
-                        .padding(start = 26.dp, end = 8.dp, top = 2.dp, bottom = 0.dp)
-                        .testTag("history-tool-detail-guide"),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    content()
-                }
-            }
+            if (expanded) HistoryDisclosureDetails(content)
         }
+    }
+
+    @Composable private fun DisclosureTitle(
+        title: String, expanded: Boolean, color: Color, style: TextStyle, modifier: Modifier,
+    ) {
+        val colors = MaterialTheme.colorScheme
+        Row(
+            modifier,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            HistoryToolDisclosureMark(
+                if (expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed,
+                if (color == colors.onSurface) colors.onSurfaceVariant else color,
+            )
+            MaterialText(
+                title, Modifier.weight(1f), color = color,
+                maxLines = if (expanded) Int.MAX_VALUE else 1,
+                overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis,
+                style = style,
+            )
+        }
+    }
+
+    @Composable private fun HistoryElapsed(elapsed: Duration?, color: Color) {
+        if (elapsed != null) MaterialText(
+            elapsed.formatWebElapsedSuffix(), color = color,
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+        )
+    }
+
+    @Composable private fun HistoryDisclosureDetails(content: @Composable () -> Unit) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .historyVerticalGuideLine(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
+                    xOffset = 15.dp, topInset = 2.dp, bottomInset = 2.dp,
+                )
+                .padding(start = 26.dp, end = 8.dp, top = 2.dp)
+                .testTag("history-tool-detail-guide"),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) { content() }
     }
     @Composable override fun StablePatch(event: StablePatch) {
         val presentation = remember(event) { event.toStablePatchPresentation() }

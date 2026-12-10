@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
+import kotlin.time.Duration
 
 public const val EmptyUserHistoryMessage: String = "[Empty user message]"
 public expect fun StableUserMessage.subagentHistoryTitle(): String?
@@ -36,4 +37,5 @@ public expect fun HistoryMessageContent(
     renderer: HistoryContentRenderer? = null,
     creationIndex: Int? = null,
     childName: String? = null,
+    elapsed: Duration? = null,
 ): Unit

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -19,15 +20,20 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.item.*
+import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
 import io.github.stream29.kodex.cli.history.*
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
+import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.utils.applypatch.*
 import kotlinx.coroutines.*
@@ -38,6 +44,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.*
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.microseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Duration
 import kotlin.time.Instant
 
@@ -57,7 +64,8 @@ val offscreenHistoryItemsTest by testSuite {
                     it.config.getOrNull(SemanticsProperties.StateDescription) == "Expanded"
             }
             assertEquals("Collapsed", disclosures().single().config.getOrNull(SemanticsProperties.StateDescription))
-            assertTrue(scene.hasText("Think · ${withSummary.summary}"))
+            assertTrue(scene.hasText("Think: ${withSummary.summary}"))
+            scene.assertNoHistoryMiddleDot()
             assertFalse(scene.hasText(withSummary.summary))
             scene.click("Think")
             scene.settle { !blank.expanded.value && !scene.hasText(withSummary.summary) }
@@ -70,38 +78,125 @@ val offscreenHistoryItemsTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("parent History toggles a named spawn prompt below its title and keeps the completion visible") { offscreenTest {
-        val spawn = StableSubagentCreatedEvent(
-            io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(37),
-            "Reviewer",
-            "**Read the report**",
-        )
-        val completion = StableSubagentCompletedEvent(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(37))
-        val scene = OffscreenScene.create(width = 280) {
-            androidx.compose.foundation.layout.Column {
-                listOf(spawn, completion).forEachIndexed { i, event ->
-                    val item = remember(event) { object : MessageHistoryItemViewModel {
-                        override val index = i + 4
-                        override val state = MutableStateFlow(MessageHistoryItemState.Ready(event, Duration.ZERO))
-                        override suspend fun readTimestamp(): Instant? = null
-                    } }
-                    HistoryItemContent(item, rememberComposeHistoryItemRenderer())
+    for (dark in listOf(false, true)) for (withNavigation in listOf(false, true)) {
+        val width = if (withNavigation) 180 else 520
+        test("parent History keeps one subagent title and independent actions dark=$dark width=$width") { offscreenTest {
+            val child = AgentId(37)
+            val legacyChild = AgentId(38)
+            val spawn = StableSubagentCreatedEvent(child, "Reviewer", "**Read the report**")
+            val completion = StableSubagentCompletedEvent(child)
+            val legacy = StableSubagentCreatedEvent(legacyChild)
+            val owner = IndexRenderFixture(listOf(4, 6))
+            owner.window.value = owner.window.value.copy(
+                revision = 2L,
+                entries = owner.window.value.entries.map {
+                    it.copy(createdChildAgentId = if (it.index == 4) child else legacyChild)
+                },
+            )
+            val entered = mutableListOf<Pair<HistoryIndexTarget, AgentId>>()
+            val navigation = if (withNavigation) HistoryIndexNavigation(owner, { target, id -> entered += target to id }) else null
+            val scheme = if (dark) darkColorScheme() else lightColorScheme()
+            val scene = OffscreenScene.create(width = width) {
+                UiTheme {
+                    MaterialTheme(colorScheme = scheme) {
+                        CompositionLocalProvider(LocalHistoryIndexNavigation provides navigation) {
+                            Column {
+                                val renderer = rememberComposeHistoryItemRenderer()
+                                renderer.Heading("Plain heading", HistoryTextStyle.Normal)
+                                renderer.Collapsed("Tool reference", "completed", Duration.ZERO) {}
+                                listOf(spawn, completion, legacy).forEachIndexed { i, event ->
+                                    val item = remember(event) { object : MessageHistoryItemViewModel {
+                                        override val index = i + 4
+                                        override val state = MutableStateFlow(MessageHistoryItemState.Ready(event, (i + 2).seconds))
+                                        override suspend fun readSubagentCreation(): IndexedAgentCommit? =
+                                            if (event == completion) IndexedAgentCommit(4, spawn) else null
+                                        override suspend fun readTimestamp(): Instant? = null
+                                    } }
+                                    HistoryItemContent(item, renderer)
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        }
-        try {
-            val title = "Subagent Reviewer (#37) created"
-            val disclosure = "Show prompt for $title"
-            scene.settle { scene.hasDescription(disclosure) && scene.hasText("Subagent #37 completed") }
-            assertFalse(scene.hasText("Read the report"))
-            scene.clickDescription(disclosure)
-            scene.settle { scene.hasText("Read the report") }
-            assertTrue(scene.text("Read the report").boundsInWindow.top >= scene.text(title).boundsInWindow.bottom)
-            assertTrue(scene.hasText("Subagent #37 completed"))
-            scene.clickDescription(disclosure)
-            scene.settle { !scene.hasText("Read the report") }
-        } finally { scene.close() }
-    } }
+            try {
+                val title = "Subagent Reviewer (#37) created"
+                val completed = "Subagent Reviewer (#37) completed"
+                val unnamed = "Subagent #38 created"
+                val disclosure = "Show prompt for $title"
+                scene.settle { scene.hasDescription(disclosure) && scene.hasText(completed) && scene.hasText(unnamed) }
+                fun texts() = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.map { it.text }
+                fun layout(value: String): TextLayoutResult {
+                    val layouts = mutableListOf<TextLayoutResult>()
+                    assertTrue(assertNotNull(scene.text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
+                    return layouts.single()
+                }
+                val collapsed = layout(title)
+                assertEquals(1, collapsed.lineCount)
+                assertEquals(withNavigation, collapsed.isLineEllipsized(0))
+                assertEquals(14.sp, collapsed.layoutInput.style.fontSize)
+                assertEquals(21.sp, collapsed.layoutInput.style.lineHeight)
+                assertEquals(FontWeight.SemiBold, collapsed.layoutInput.style.fontWeight)
+                assertEquals(scheme.onSurface, collapsed.layoutInput.style.color)
+                for ((plain, color) in listOf(completed to scheme.onSurfaceVariant, unnamed to scheme.onSurface)) {
+                    val bounds = scene.text(plain).boundsInRoot
+                    assertEquals(scene.text("Plain heading").boundsInRoot.left, bounds.left, absoluteTolerance = 1f)
+                    val plainLayout = layout(plain)
+                    assertEquals(1, plainLayout.lineCount)
+                    assertEquals(14.sp, plainLayout.layoutInput.style.fontSize)
+                    assertEquals(21.sp, plainLayout.layoutInput.style.lineHeight)
+                    assertEquals(color, plainLayout.layoutInput.style.color)
+                    assertFalse(scene.hasDescription("Show prompt for $plain"))
+                }
+                val titleBounds = scene.text(title).boundsInRoot
+                assertEquals(scene.text("Tool reference").boundsInRoot.left, titleBounds.left, absoluteTolerance = 1f)
+                assertEquals(1, texts().count { it == title })
+                assertFalse(texts().any { "Spawn prompt" in it || "Read the report" in it })
+                scene.assertNoHistoryMiddleDot()
+                for ((label, elapsed) in listOf(title to " +2s", completed to " +3s", unnamed to " +4s")) {
+                    val bounds = scene.text(label).boundsInRoot
+                    val metadata = scene.text(elapsed).boundsInRoot
+                    assertTrue(metadata.left >= bounds.right && metadata.top < bounds.bottom && metadata.bottom > bounds.top)
+                    val elapsedStyle = layout(elapsed).layoutInput.style
+                    assertEquals(12.sp, elapsedStyle.fontSize)
+                    assertEquals("tnum", elapsedStyle.fontFeatureSettings)
+                    assertEquals(scheme.onSurfaceVariant, elapsedStyle.color)
+                }
+                assertEquals(if (withNavigation) 3 else 0, texts().count { it == "Enter" })
+                if (withNavigation) {
+                    val button = scene.text("Enter").boundsInRoot
+                    assertTrue(button.top < titleBounds.bottom && button.bottom > titleBounds.top)
+                    assertTrue(button.left >= titleBounds.right && button.right <= scene.text(" +2s").boundsInRoot.left)
+                    scene.click("Enter")
+                    scene.settle { entered.size == 1 }
+                    val (target, id) = entered.single()
+                    assertSame(owner, target.viewModel)
+                    assertEquals(4, target.index)
+                    assertEquals(7L, target.generation)
+                    assertEquals(2L, target.revision)
+                    assertEquals(child, id)
+                    assertTrue(owner.scrolled.isEmpty())
+                    assertFalse(scene.hasText("Read the report"))
+                }
+                scene.clickDescription(disclosure)
+                scene.settle { scene.hasText("Read the report") }
+                assertEquals(1, texts().count { it == title })
+                val expanded = layout(title)
+                assertEquals(collapsed.layoutInput.style, expanded.layoutInput.style)
+                if (withNavigation) assertTrue(expanded.lineCount > 1)
+                assertTrue(scene.text("Read the report").boundsInRoot.top >= scene.text(title).boundsInRoot.bottom)
+                val promptLayout = layout("Read the report").layoutInput
+                assertTrue(promptLayout.style.fontWeight == FontWeight.Bold ||
+                    promptLayout.text.spanStyles.any { it.item.fontWeight == FontWeight.Bold })
+                assertTrue(scene.nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == "history-tool-detail-guide" })
+                assertTrue(scene.hasText(completed))
+                scene.assertNoHistoryMiddleDot()
+                scene.clickDescription(disclosure)
+                scene.settle { !scene.hasText("Read the report") }
+                assertEquals(if (withNavigation) 1 else 0, entered.size)
+            } finally { scene.close(); owner.close() }
+        } }
+    }
 
     for (grouped in listOf(false, true)) {
         test("terminal exit stays a single row and reveals the full command, grouped=$grouped") { offscreenTest {

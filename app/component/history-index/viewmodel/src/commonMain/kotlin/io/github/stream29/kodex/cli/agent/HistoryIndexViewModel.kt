@@ -304,7 +304,7 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
     is StableAskUserEvent ->
         arguments.questions.joinToString(separator = " ") { it.question }.toSummary()
     is StableScheduleEvent -> "schedule #$scheduleId: $description".toSummary()
-    is StableSubagentCreatedEvent -> if (childName.isEmpty()) notice.toSummary() else "$childName · Spawned".toSummary()
+    is StableSubagentCreatedEvent -> if (childName.isEmpty()) notice.toSummary() else "$childName (spawned)".toSummary()
     is StableSubagentCompletedEvent -> notice.toSummary()
     is PlanCommit -> {
         val selected = arguments.plan.lastOrNull { it.status != StepStatus.Pending } ?: arguments.plan.firstOrNull()

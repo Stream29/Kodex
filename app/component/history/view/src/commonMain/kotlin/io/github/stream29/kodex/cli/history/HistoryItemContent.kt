@@ -68,7 +68,7 @@ private fun StoredContent(
                 val expanded by item.expanded.collectAsState()
                 renderer.Frame {
                     val excerpt = item.summary.lineSequence().firstOrNull(String::isNotBlank)?.trim().orEmpty()
-                    val title = if (expanded || excerpt.isEmpty()) "Think" else "Think · " +
+                    val title = if (expanded || excerpt.isEmpty()) "Think" else "Think: " +
                         if (excerpt.length > 120) excerpt.take(117) + "..." else excerpt
                     renderer.ReasoningHeading(title, item.elapsed, expanded, item::toggleExpanded)
                     if (expanded) renderer.Markdown(item.summary)

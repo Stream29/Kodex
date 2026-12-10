@@ -15,6 +15,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.sp
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -51,7 +52,32 @@ private fun OffscreenScene.bubbleLayout(value: String): TextLayoutResult {
     return layouts.single()
 }
 
+internal fun OffscreenScene.assertNoHistoryMiddleDot() {
+    for (node in nodes()) {
+        for (text in node.config.getOrNull(SemanticsProperties.Text).orEmpty()) assertFalse('\u00B7' in text.text, text.text)
+        for (label in node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()) assertFalse('\u00B7' in label, label)
+    }
+}
+
 val offscreenConversationBubblesTest by testSuite {
+    test("subagent correspondence renders a named author without a separator") { offscreenTest {
+        val item = object : MessageHistoryItemViewModel {
+            override val index = 4
+            override val state = MutableStateFlow(MessageHistoryItemState.Ready(
+                StableUserMessage(listOf(ContentItem.InputText("Review sent")), AgentId(37), "Reviewer"), 2.seconds,
+            ))
+            override suspend fun readTimestamp(): Instant? = null
+        }
+        val scene = OffscreenScene.create(width = 280) {
+            UiTheme { HistoryItemContent(item, rememberComposeHistoryItemRenderer()) }
+        }
+        try {
+            scene.settle { scene.hasText("Review sent") }
+            assertTrue(scene.hasText("Subagent Reviewer (#37)"))
+            scene.assertNoHistoryMiddleDot()
+        } finally { scene.close() }
+    } }
+
     for (dark in listOf(false, true)) for (width in listOf(960, 280)) {
         test("built-in user messages render as right-aligned adaptive MD3 bubbles dark=$dark width=$width") { offscreenTest {
             val shortPrompt = "你用 kodex acp 来起"
@@ -183,8 +209,9 @@ val offscreenConversationBubblesTest by testSuite {
 
             val groupHeadingLeft = scene.text("Take 2 actions").boundsInRoot.left
             scene.clickDescription("History group: Take 2 actions")
-            val preview = "Think · ${reasoning.summary}"
+            val preview = "Think: ${reasoning.summary}"
             scene.settle { scene.hasText(preview) && scene.hasDescription("Expand History item: Inspect repository") }
+            scene.assertNoHistoryMiddleDot()
             assertEquals(2, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-workgroup-guide" })
             assertFalse(scene.hasText(reasoning.summary))
             assertEquals(0, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-reasoning-guide" })
@@ -275,8 +302,9 @@ val offscreenConversationBubblesTest by testSuite {
             assertEquals(12.sp, scene.bubbleLayout("Worked for 12s").layoutInput.style.fontSize)
 
             scene.click("Take 2 actions")
-            val preview = "Think · ${reasoning.summary}"
+            val preview = "Think: ${reasoning.summary}"
             scene.settle { scene.hasText(preview) && scene.hasDescription("Expand History item: Read config") }
+            scene.assertNoHistoryMiddleDot()
             assertEquals(2, scene.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == "history-workgroup-guide" })
 
             scene.click(preview)

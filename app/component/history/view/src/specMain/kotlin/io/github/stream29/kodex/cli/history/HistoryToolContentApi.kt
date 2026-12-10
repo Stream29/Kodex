@@ -50,10 +50,11 @@ public interface HistoryContentRenderer : HistoryFormRenderer {
         content()
     }
     @Composable public fun SubagentCard(
-        title: String, completed: Boolean, prompt: String?, onOpen: (() -> Unit)?,
+        title: String, completed: Boolean, prompt: String?, expansionKey: Any, elapsed: Duration?,
+        onOpen: (() -> Unit)?,
     ) {
         Heading(title, if (completed) HistoryTextStyle.Dim else HistoryTextStyle.Normal)
-        prompt?.let { Markdown(it) }
+        if (!completed) prompt?.let { Markdown(it) }
     }
     @Composable public fun SubagentMessage(title: String, content: @Composable () -> Unit) {
         Heading(title, HistoryTextStyle.Dim)
@@ -86,9 +87,6 @@ public interface HistoryContentRenderer : HistoryFormRenderer {
     )
     @Composable public fun TerminalExit(
         summary: String, status: String, expansionKey: Any, content: @Composable () -> Unit,
-    )
-    @Composable public fun SubagentSpawn(
-        summary: String, expansionKey: Any, content: @Composable () -> Unit,
     )
     @Composable public fun StablePatch(event: StablePatch)
     @Composable public fun PendingPatch(diff: Patch)

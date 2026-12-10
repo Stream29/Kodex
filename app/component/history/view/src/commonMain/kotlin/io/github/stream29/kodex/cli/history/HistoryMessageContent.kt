@@ -59,6 +59,7 @@ internal fun HistoryMessageRow(
                     event, { heading(it, current.elapsed) }, body, assistantBody, renderer,
                     model.index.takeIf { event is StableSubagentCreatedEvent } ?: child?.index,
                     (child?.commit as? StableSubagentCreatedEvent)?.childName,
+                    current.elapsed,
                 )
             }
             current.turnDuration?.let { turnMarker(it) }
@@ -75,6 +76,7 @@ public actual fun HistoryMessageContent(
     renderer: HistoryContentRenderer?,
     creationIndex: Int?,
     childName: String?,
+    elapsed: Duration?,
 ) {
     UiColumn {
         when (event) {
@@ -116,13 +118,16 @@ public actual fun HistoryMessageContent(
                 val title = subagentCardTitle(event.childAgentId, event.childName, completed = false)
                 if (renderer == null) heading(title)
                 else renderer.SubagentCard(
-                    title, false, event.prompt.takeIf(String::isNotBlank), renderer.subagentNavigation(event.childAgentId, creationIndex),
+                    title, false, event.prompt.takeIf(String::isNotBlank), event, elapsed,
+                    renderer.subagentNavigation(event.childAgentId, creationIndex),
                 )
             }
             is StableSubagentCompletedEvent -> {
                 val title = subagentCardTitle(event.childAgentId, childName, completed = true)
                 if (renderer == null) heading(title)
-                else renderer.SubagentCard(title, true, null, renderer.subagentNavigation(event.childAgentId, creationIndex))
+                else renderer.SubagentCard(
+                    title, true, null, event, elapsed, renderer.subagentNavigation(event.childAgentId, creationIndex),
+                )
             }
             is StableTerminalExitedEvent -> {
                 heading(event.terminalExitSummary())
@@ -134,7 +139,7 @@ public actual fun HistoryMessageContent(
 
 public actual fun StableUserMessage.subagentHistoryTitle(): String? =
     if (authorAgentId == null && authorName == null) null
-    else "Subagent · ${subagentIdentity(authorAgentId, authorName)}".trimEnd()
+    else "Subagent ${subagentIdentity(authorAgentId, authorName)}".trimEnd()
 
 public actual fun subagentCardTitle(child: AgentId, name: String?, completed: Boolean): String =
     "Subagent ${subagentIdentity(child, name)} ${if (completed) "completed" else "created"}"
