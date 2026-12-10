@@ -3,75 +3,94 @@
 package io.github.stream29.kodex.agentstorage.inmemory
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.ControlCommandStorage
-import io.github.stream29.kodex.agentstorage.contract.ControlSettlementWrite
-import io.github.stream29.kodex.agentstorage.contract.StorageOwnerFence
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlResult
-import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 
-/**
- * Process-local mutable storage for tests and transient agent sessions.
- */
+/** Process-local mutable storage for tests and transient agent sessions. */
 public expect class InMemoryKodexAgentStorage(
     initialSettings: KodexAgentSettings,
     agentId: AgentId? = null,
-) : MutableObservableKodexAgentStorage, ControlCommandStorage {
+) : MutableObservableKodexAgentStorage {
     override val agentId: AgentId?
     override val cacheNonce: StateFlow<Long>
     override val latestIndexFlow: StateFlow<Int>
 
-    override suspend fun latestIndex(): Int
-    override suspend fun cacheNonce(): Long
-    override suspend fun currentFrontier(): StorageFrontier
+    override suspend fun currentHead(): TimelineHead
+    override suspend fun currentMainTrackFrontier(): MainTrackFrontier
+    override suspend fun beginTurn(): Pair<TimelineHead, MainTrackFrontier>
+    override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int
+    override suspend fun getFirstCommitsIn(
+        range: IntRange,
+        types: Set<AgentCommitType>,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit>
+    override suspend fun getLastCommitsIn(
+        range: IntRange,
+        types: Set<AgentCommitType>,
+        limit: Int,
+        expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit>
+    override suspend fun summarizeWorkIntervals(ranges: List<WorkIntervalRange>): List<WorkIntervalSummary>
+    override suspend fun commitInitial(expectedRevertClock: RevertClock, commits: List<AgentCommit>, timestamp: Instant)
+    override suspend fun commitIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        mainTrackIndex: MainTrackCommitIndex?,
+        commits: List<AgentCommit>,
+        timestamp: Instant,
+    ): Int
+    override suspend fun settlePendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        pending: PendingRecord,
+        completed: AgentCommit.CompletedTool?,
+        timestamp: Instant,
+    ): Int
+    override suspend fun revertTo(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock,
+        commitIndex: Int,
+    ): TimelineHead
+    override suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        timestamp: Instant,
+        deliveryMode: AskUserDeliveryMode,
+        expectedRevertClock: RevertClock?,
+    ): AskUserEntry
+    override suspend fun answerAskUser(
+        askId: AskId,
+        response: RequestUserInputResponse,
+        timestamp: Instant,
+        expectedRevertClock: RevertClock?,
+    ): AskUserEntry
+
     public suspend fun getWorkspace(): AgentCwd
     public suspend fun getExecutionBinding(): Pair<AgentCwd, AgentProviderConfig>
     public suspend fun compareAndSetWorkspace(expected: AgentCwd, updated: AgentCwd, timestamp: Instant): Boolean
-    override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>): Int
-    override suspend fun getFirstCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int): List<IndexedAgentCommit>
-    override suspend fun getLastCommitsIn(range: IntRange, types: Set<AgentCommitType>, limit: Int): List<IndexedAgentCommit>
-    override suspend fun commit(commits: List<AgentCommit>): Int
-    override suspend fun commit(commits: List<AgentCommit>, timestamp: Instant): Int
-    override suspend fun commitIfAt(expected: StorageFrontier, commits: List<AgentCommit>): Int
-    override suspend fun commitIfAt(expected: StorageFrontier, commits: List<AgentCommit>, timestamp: Instant): Int
-    override suspend fun revert(untilExclusive: Int)
-    override suspend fun revertIfAt(expectedEpoch: Long, untilExclusive: Int): Long
-    override suspend fun currentOwnerFence(): StorageOwnerFence
-    override suspend fun compareAndSetOwnerFence(expected: StorageOwnerFence, leaseId: TurnLeaseId?): StorageOwnerFence?
-    override suspend fun getControlResult(commandId: String): ControlResult?
-    override suspend fun getControlAdmission(command: TurnControl): ControlAdmission?
-    override suspend fun commitIfAt(
-        expected: StorageFrontier,
-        owner: StorageOwnerFence,
-        command: TurnControl,
-        batches: List<List<AgentCommit>>,
-        timestamp: Instant,
-    ): ControlSettlementWrite
-    override suspend fun revertIfAt(
-        expected: StorageFrontier,
-        owner: StorageOwnerFence,
-        command: TurnControl.Revert,
-    ): ControlSettlementWrite
-    override suspend fun settleControl(
-        expected: StorageFrontier,
-        owner: StorageOwnerFence,
-        command: TurnControl,
-        result: ControlResult,
-    ): ControlSettlementWrite
 
     /**
-     * Opens a handle sharing this timeline, nonce and tail, with an additional access guard.
+     * Opens a handle sharing this timeline, clocks and tail, with an additional access guard.
      * [onUnstableChanged] runs under the storage lock after a write affecting the visible
      * unstable snapshot. It must not throw or reenter storage.
      */
@@ -85,7 +104,7 @@ public expect class InMemoryKodexAgentStorage(
         public fun empty(agentId: AgentId? = null): InMemoryKodexAgentStorage
         public fun empty(agentId: AgentId?, cwd: AgentCwd, providerConfig: AgentProviderConfig): InMemoryKodexAgentStorage
 
-        /** Creates storage from existing batches, preserving their original sparse indices. */
+        /** Creates independent storage, preserving sparse indices and original ordinals. */
         public fun importCommits(agentId: AgentId?, commits: List<IndexedAgentCommit>): InMemoryKodexAgentStorage
     }
 }
