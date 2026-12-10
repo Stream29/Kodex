@@ -1,9 +1,15 @@
 package io.github.stream29.kodex.cli.app
 
 import dev.kauri.framework.WebViewWindow
+import dev.kauri.framework.WindowPlacement
+import dev.kauri.framework.WindowSize
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
+import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.filterNotNull
 
 internal expect val defaultLocalAppEngine: LocalAppEngine
 internal expect val chromeAppSupported: Boolean
@@ -35,6 +41,7 @@ public actual suspend fun withLocalWebFrontend(
     block { url -> openSystemFrontend(url, window, stopRequested) }
 }
 
+@OptIn(FlowPreview::class)
 private suspend fun openSystemFrontend(url: String, window: Boolean, stopRequested: () -> Boolean): Int = coroutineScope {
     if (!window) {
         when (val opened = openExternalUrl(url)) {
@@ -45,13 +52,44 @@ private suspend fun openSystemFrontend(url: String, window: Boolean, stopRequest
         while (!stopRequested()) delay(100)
         130
     } else {
-        val frontend = WebViewWindow(url, "Kodex")
-        val signals = launch(Dispatchers.Default) {
-            while (!stopRequested()) delay(50)
-            frontend.requestClose()
+        val store = openClientLocalStore()
+        try {
+            val repository = DesktopWindowStateRepository(store)
+            val initialPlacement = withContext(Dispatchers.Default) { repository.load() }
+            val placement = MutableStateFlow<WindowPlacement?>(null)
+            val frontend = WebViewWindow(
+                url,
+                "Kodex",
+                initialPlacement = initialPlacement,
+                minSize = WindowSize(640, 480),
+                onPlacementChange = { placement.value = it },
+            )
+            val signals = launch(Dispatchers.Default) {
+                while (!stopRequested()) delay(50)
+                frontend.requestClose()
+            }
+            var savedPlacement: WindowPlacement? = null
+            suspend fun persist(latest: WindowPlacement) {
+                if (latest != savedPlacement && repository.save(latest)) savedPlacement = latest
+            }
+            val writer = launch(Dispatchers.Default) {
+                placement.filterNotNull().debounce(250).collect { latest ->
+                    // Finish any in-flight write and update savedPlacement before shutdown can flush.
+                    withContext(NonCancellable) { persist(latest) }
+                }
+            }
+            try {
+                frontend.run()
+            } finally {
+                withContext(NonCancellable + Dispatchers.Default) {
+                    signals.cancelAndJoin()
+                    writer.cancelAndJoin()
+                    placement.value?.let { persist(it) }
+                }
+            }
+            if (stopRequested()) 130 else 0
+        } finally {
+            withContext(NonCancellable + Dispatchers.Default) { store.close() }
         }
-        try { frontend.run() }
-        finally { withContext(NonCancellable) { signals.cancelAndJoin() } }
-        if (stopRequested()) 130 else 0
     }
 }
