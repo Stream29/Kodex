@@ -1,0 +1,203 @@
+package io.github.stream29.kodex.app.cloudbackend
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.core.TurnWatchdog
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import org.jetbrains.exposed.v1.jdbc.insert
+import java.util.UUID
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+// The existing Gradle storage slice selects all cloudTurnControlEndToEndTest* suites.
+val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("postgresWatchdogSnapshotStates") { postgresWatchdogSnapshotStates() }
+    test("postgresWatchdogReconcilesExpiredTurns") { postgresWatchdogReconcilesExpiredTurns() }
+}
+
+internal suspend fun postgresWatchdogSnapshotStates() = withIsolatedTurnPostgres { database ->
+    val storage = database.seedTurnTestAgent(AgentId(1))
+    storage.beginTurn()
+
+    suspend fun checkSnapshot(name: String, parked: Boolean) {
+        val head = storage.currentHead()
+        val frontier = storage.currentMainTrackFrontier()
+        val snapshot = assertNotNull(inspectPostgresAgentSnapshot(database, storage.agentId))
+        assertEquals(frontier, snapshot.frontier, name)
+        assertEquals(parked, snapshot.isLegallyParked, name)
+        assertFalse(snapshot.isCompletedChild, name)
+        assertEquals(head, storage.currentHead(), "Inspection must not append commits: $name")
+        assertEquals(frontier, storage.currentMainTrackFrontier(), "Inspection must not start a turn: $name")
+    }
+
+    checkSnapshot("Empty", parked = true)
+    storage.appendWatchdogHistory(StableUserMessage(listOf(ContentItem.InputText("request"))))
+    checkSnapshot("UserMessage", parked = false)
+    storage.appendWatchdogHistory(
+        StableAssistantMessage(listOf(ContentItem.OutputText("working")), phase = MessagePhase.Commentary),
+    )
+    checkSnapshot("AssistantCommentary", parked = false)
+    storage.appendWatchdogHistory(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer))
+    checkSnapshot("AssistantFinal", parked = true)
+
+    val plan = UpdatePlanArgs(plan = emptyList())
+    val await = PendingAwait("wait", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "wait"))
+    val tool = PendingPlanUpdate("plan", arguments = plan)
+    storage.appendWatchdogHistory(UnstableSnapshot(listOf(await, tool)))
+    checkSnapshot("ToolPending (mixed await and ordinary tool)", parked = false)
+    storage.appendWatchdogHistory(UnstableSnapshot(listOf(await)), StablePlanUpdate(tool.callId, arguments = plan))
+    checkSnapshot("AwaitPending", parked = true)
+    storage.appendWatchdogHistory(UnstableSnapshot(emptyList()))
+    checkSnapshot("ToolCompleted", parked = false)
+    storage.appendWatchdogHistory(StableSummaryCompaction("summary"))
+    checkSnapshot("Compacted", parked = true)
+
+    val compacted = storage.currentMainTrackFrontier()
+    storage.createAskUser(WatchdogQuestions)
+    assertEquals(compacted.mainTrackIndex + 1, storage.currentHead().headIndex)
+    assertEquals(storage.currentHead(), readCloudAgentFrontier(database, database.ioDispatcher, storage.agentId))
+    assertEquals(compacted, storage.currentMainTrackFrontier())
+    checkSnapshot("Compacted with a later AskUser commit", parked = true)
+}
+
+internal suspend fun postgresWatchdogReconcilesExpiredTurns() = withIsolatedTurnPostgres { database ->
+    val parked = database.seedTurnTestAgent(AgentId(1))
+    parked.appendWatchdogHistory(StableSummaryCompaction("summary"))
+    val child = database.seedTurnTestAgent(AgentId(2), parent = parked.agentId, completed = true)
+    val request = StableUserMessage(listOf(ContentItem.InputText("interrupted request")))
+    child.appendWatchdogHistory(request)
+    val interrupted = database.seedTurnTestAgent(AgentId(3))
+    interrupted.revertTo(interrupted.currentHead().revertClock, interrupted.currentMainTrackFrontier().turnClock, -1)
+    interrupted.appendWatchdogHistory(request)
+    interrupted.createAskUser(WatchdogQuestions)
+    val missing = AgentId(4)
+    assertNull(inspectPostgresAgentSnapshot(database, missing))
+    with(assertNotNull(inspectPostgresAgentSnapshot(database, child.agentId))) {
+        assertTrue(isCompletedChild)
+        assertFalse(isLegallyParked, "Completion overrides recovery even when the last phase was interrupted")
+    }
+
+    var now = 0L
+    val wakeups = mutableListOf<AgentId>()
+    InMemoryTurnStore(leaseTtlMs = 10L, nowMs = { now }, onWakeup = { wakeups += it }).use { turns ->
+        val frontiers = listOf(parked, child, interrupted).associate { it.agentId to it.beginTurn().second }
+        val ids = listOf(parked.agentId, child.agentId, interrupted.agentId, missing)
+        val expiredClock = frontiers.getValue(parked.agentId).turnClock
+        for (id in ids) {
+            turns.startTurn(id, TurnLeaseId("expired-${id.value}"))
+            val active = assertIs<TurnState.Active>(turns.getTurnState(id))
+            val bound = active.copy(turnClock = frontiers[id]?.turnClock ?: expiredClock)
+            assertTrue(turns.transitionTurnState(id, active, bound))
+        }
+        for (id in listOf(missing, child.agentId)) {
+            turns.enqueueControl(id, TurnControl.Compact("discard-${id.value}", targetEpoch = null))
+        }
+
+        val before = listOf(parked, child, interrupted).associate { it.agentId to it.currentHead() }
+        val evictions = mutableSetOf<AgentId>()
+        val watchdog = TurnWatchdog(
+            turnStore = turns,
+            onExpiredTurnEvicted = { id, clock ->
+                assertEquals(frontiers[id]?.turnClock ?: expiredClock, clock)
+                evictions += id
+            },
+            inspectAgent = { inspectPostgresAgentSnapshot(database, it) },
+        )
+        now = 11L
+        assertEquals(4, watchdog.reconcileExpired())
+        assertEquals(setOf(parked.agentId, child.agentId, missing), evictions)
+        assertEquals(listOf(interrupted.agentId), wakeups)
+        for (id in ids) assertEquals(TurnState.NotActive, turns.getTurnState(id))
+        for (id in evictions) assertTrue(turns.listControlsWithVersion(id).commands.isEmpty())
+        val recovery = assertIs<TurnControl.Resume>(turns.listControlsWithVersion(interrupted.agentId).commands.single())
+        val interruptedAt = frontiers.getValue(interrupted.agentId)
+        assertEquals(ResumeReason.RecoveryAfterDisconnect, recovery.reason)
+        assertEquals(interruptedAt.revertClock, recovery.targetEpoch)
+        assertEquals(interruptedAt.mainTrackIndex, recovery.interruptedAtIndex)
+        for (storage in listOf(parked, child, interrupted)) {
+            assertEquals(before.getValue(storage.agentId), storage.currentHead())
+            assertEquals(frontiers.getValue(storage.agentId), storage.currentMainTrackFrontier())
+        }
+    }
+}
+
+private val WatchdogQuestions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Question", "Continue?")))
+
+private suspend fun PostgresAgentStorage.appendWatchdogHistory(vararg commits: AgentCommit) {
+    val (revertClock, turnClock, index) = currentMainTrackFrontier()
+    commitIfAt(revertClock, turnClock, index, commits.toList())
+}
+
+internal suspend fun PostgresDatabase.seedTurnTestAgent(
+    id: AgentId,
+    parent: AgentId? = null,
+    completed: Boolean = false,
+): PostgresAgentStorage {
+    suspendTransaction {
+        AgentsTable.insert {
+            it[agentId] = id.value
+            it[rootAgentId] = parent?.value ?: id.value
+            it[parentAgentId] = parent?.value
+            it[AgentsTable.completed] = completed
+            it[cwdEnvironment] = "watchdog-test"
+            it[cwdPath] = "."
+            it[providerConfig] = AgentProviderConfig.Responses(providerId = "fixture", model = OpenAiModelId("test"))
+        }
+        if (parent == null) {
+            SessionsTable.insert {
+                it[rootAgentId] = id.value
+                it[cwdEnvironment] = "watchdog-test"
+                it[cwdPath] = "."
+            }
+        }
+    }
+    return PostgresAgentStorage.open(this, id)
+}
+
+internal suspend fun withIsolatedTurnPostgres(block: suspend (PostgresDatabase) -> Unit) {
+    val env = requireCloudTestPostgres()
+    val schema = "test_turn_${UUID.randomUUID().toString().replace("-", "")}"
+    val config = env.config
+    PostgresDatabase.open(config.copy(schema = "public"), env.credentials).use { admin ->
+        admin.transaction { exec("CREATE SCHEMA $schema") }
+        try {
+            PostgresDatabase.open(config.copy(schema = schema), env.credentials).use { database ->
+                initializeKodexPostgresSchema(database)
+                block(database)
+            }
+        } finally {
+            admin.transaction { exec("DROP SCHEMA $schema CASCADE") }
+        }
+    }
+}

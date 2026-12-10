@@ -5,6 +5,9 @@ import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
@@ -16,12 +19,16 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionTarget
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
 import io.github.stream29.kodex.rpc.models.TextKey
@@ -160,6 +167,95 @@ private fun testStreams(
 ).associateBy { it.spec.id }
 
 val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("mux preserves A53 cursor order and isolates its errors from A54 and global subscriptions") {
+        coroutineScope {
+            val content = StatelessAgentRoutes.streamingContent
+            val errors = StatelessAgentRoutes.turnErrors
+            val cursor = StreamingCursor(RevertClock(3), TurnClock(4), "stream-test", 7uL)
+            val snapshot = StreamingContentFrame.Snapshot(cursor, 8uL)
+            val delta = StreamingContentFrame.Delta(cursor, StreamingDelta.PartStarted(0u))
+            val liveError = TurnError("command", "resume", "TEST", "Test failure")
+            val publishError = CompletableDeferred<Unit>()
+            val catalogUpdates = MutableStateFlow(0L)
+            val global = GlobalBusinessRoutes.unifiedSessionCatalogNonce
+            val streams = listOf<RegisteredBusinessStream<*, *, *>>(
+                RegisteredBusinessStream(content) { params, requested ->
+                    assertEquals(AgentId(37), params.agentId)
+                    flow {
+                        if (requested.offset != cursor.offset) rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
+                        assertEquals(cursor, requested)
+                        emit(snapshot)
+                        emit(delta)
+                        rejectBusiness(BusinessErrorCode.STREAM_NOT_CURRENT)
+                    }
+                },
+                RegisteredBusinessStream(errors) { _, _ ->
+                    flow { publishError.await(); emit(liveError); awaitCancellation() }
+                },
+                RegisteredBusinessStream(global) { _, _ -> catalogUpdates },
+            ).associateBy { it.spec.id }
+            val outbound = Channel<SubscriptionStreamFrame>(Channel.UNLIMITED)
+            val context = CloudBusinessCall(
+                BusinessObservation(GlobalBusinessRoutes.openSubscriptionStream, "req-mux") {},
+                CloudBusinessIdentity(BusinessCaller.OperatorBearer, sseTestCredential("mux")),
+            ) { error("Unused legacy services") }
+            val session = LocalMultiplexedSession(
+                ref = SubscriptionStreamRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                credentialDigest = "device:mux",
+                streamScope = this,
+                context = context,
+                lookupStreamById = streams::get,
+                sendFrame = outbound::send,
+                onSubCompletedInRedis = null,
+            )
+            fun contentItem(id: Long, requestCursor: StreamingCursor) = BusinessSubscriptionItem(
+                id, "req-$id", BusinessSubscriptionTarget(
+                    content.id,
+                    path = mapOf("agentId" to "37"),
+                    body = BusinessJson.encode(StreamingCursor.serializer(), requestCursor),
+                ),
+            )
+            try {
+                withTimeout(5.seconds) {
+                    session.initializeInMemory(
+                        listOf(
+                            contentItem(1L, cursor),
+                            contentItem(2L, cursor.copy(offset = 9uL)),
+                            BusinessSubscriptionItem(
+                                3L, "req-3", BusinessSubscriptionTarget(errors.id, path = mapOf("agentId" to "37")),
+                            ),
+                            BusinessSubscriptionItem(4L, "req-4", BusinessSubscriptionTarget(global.id)),
+                        ),
+                    )
+                    val initial = List(5) { outbound.receive() }
+                    val snapshots = initial.filterIsInstance<SubscriptionStreamFrame.Snapshot>()
+                    assertEquals(
+                        listOf(snapshot, delta).map { BusinessJson.encodeToElement(content.responseSerializer, it) },
+                        snapshots.filter { it.subId == 1L }.map { it.value },
+                    )
+                    assertEquals(4L, snapshots.filter { it.subId != 1L }.single().subId)
+                    val failures = initial.filterIsInstance<SubscriptionStreamFrame.SubError>().associateBy { it.subId }
+                    assertEquals(BusinessErrorCode.STREAM_NOT_CURRENT, failures.getValue(1L).error.code)
+                    assertEquals(BusinessErrorCode.OFFSET_OUT_OF_RANGE, failures.getValue(2L).error.code)
+                    assertEquals("req-2", failures.getValue(2L).error.requestId)
+                    assertTrue(outbound.tryReceive().isFailure, "A54 must not emit an initial value")
+
+                    publishError.complete(Unit)
+                    val edge = assertIs<SubscriptionStreamFrame.Snapshot>(outbound.receive())
+                    assertEquals(3L, edge.subId)
+                    assertEquals(BusinessJson.encodeToElement(errors.responseSerializer, liveError), edge.value)
+                    catalogUpdates.value = 1L
+                    val nextCatalog = assertIs<SubscriptionStreamFrame.Snapshot>(outbound.receive())
+                    assertEquals(4L, nextCatalog.subId)
+                    assertEquals(BusinessJson.encodeToElement(global.responseSerializer, 1L), nextCatalog.value)
+                }
+            } finally {
+                session.closeAll()
+                outbound.close()
+            }
+        }
+    }
+
     test("real Netty server and 3-connection HTTP/1.1 client multiplex 12+ streams, enforce URL token validation, and bound frame quota") {
         coroutineScope {
             val bgScope = CoroutineScope(coroutineContext + SupervisorJob())
@@ -382,12 +478,15 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                             textReader.cancelAndJoin()
 
                             // Live state update reaches stateHistory over the open stream.
-                            stateFlow.value = AgentStateSnapshot.AssistantMessage
+                            stateFlow.value = AgentStateSnapshot.AssistantFinal
                             assertEquals(
-                                listOf(AgentStateSnapshot.Empty, AgentStateSnapshot.AssistantMessage),
+                                listOf(AgentStateSnapshot.Empty, AgentStateSnapshot.AssistantFinal),
                                 stateHistory.await(),
                             )
-                            assertEquals(0, subscriptions.snapshot().inFlightBytes)
+                            // The client can observe the frame before the server's write finally releases quota.
+                            withTimeout(2.seconds) {
+                                while (subscriptions.snapshot().inFlightBytes != 0) delay(10.milliseconds)
+                            }
 
                             // Revoking device token immediately terminates all 11 open multiplexed subscriptions with UNAUTHENTICATED.
                             tokenActive.set(false)

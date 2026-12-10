@@ -4,8 +4,13 @@ import io.github.stream29.kodex.agenteventbus.ControlEnqueueObserver
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.agentturn.contract.withQueueObservation
 import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.OpenAiAttemptObservation
@@ -14,6 +19,8 @@ import io.github.stream29.kodex.openai.client.OpenAiAttemptStage
 import io.github.stream29.kodex.openai.client.OpenAiCallObservation
 import io.github.stream29.kodex.openai.client.OpenAiCallOutcome
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
+import io.github.stream29.kodex.rpc.models.StreamingDelta
+import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.api.trace.Span
 import io.opentelemetry.api.trace.SpanContext
@@ -24,9 +31,16 @@ import io.opentelemetry.context.ContextKey
 import io.opentelemetry.context.propagation.TextMapGetter
 import io.opentelemetry.extension.kotlin.asContextElement
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.TimeSource
+import java.util.UUID
 
 private val diagnosticLocation = ContextKey.named<DiagnosticLocation>("kodex-local-diagnostic-location")
 private val queueCarrier = object : TextMapGetter<String> {
@@ -50,7 +64,6 @@ internal fun CloudTelemetry.controlEnqueueObserver() = ControlEnqueueObserver { 
             span.setAttribute("outcome", when (admission) {
                 ControlAdmission.Accepted -> "accepted_or_duplicate"
                 ControlAdmission.PayloadConflict -> "conflict"
-                is ControlAdmission.AlreadySettled -> "already_settled"
             })
         }
     } catch (failure: Throwable) {
@@ -59,6 +72,57 @@ internal fun CloudTelemetry.controlEnqueueObserver() = ControlEnqueueObserver { 
         throw failure
     } finally {
         span.end()
+    }
+}
+
+/**
+ * Publishes one typed display stream from an already owned provider scope. The write frontier
+ * anchors publication, but its subsequent movement is not a cancellation signal: T07 can
+ * commit pending, partial output and observation records before the provider returns.
+ *
+ * The caller still owns durable commits and their handoff. If it retires/replaces this state
+ * earlier, neither late deltas nor cleanup here can affect that replacement.
+ */
+internal suspend fun <T> RedisStreamingStore.withCloudStreamingOutput(
+    turnStore: TurnStore,
+    agentId: AgentId,
+    expected: TurnState.Active,
+    frontier: MainTrackFrontier,
+    block: suspend (emit: suspend (StreamingDelta) -> Unit) -> T,
+): T = coroutineScope {
+    require(expected.turnClock == frontier.turnClock && expected.phase != TurnPhase.Cancelling)
+    require((expected.phase as? TurnPhase.RequestLlm)?.stream == null) { "Retire the previous stream before publishing another." }
+    val stream = TurnStream(frontier.revertClock, frontier.turnClock, UUID.randomUUID().toString(), frontier.mainTrackIndex)
+    check(initialize(agentId, stream)) { "Could not initialize a fresh streaming flow." }
+    val published = expected.copy(phase = TurnPhase.RequestLlm(stream))
+    if (!turnStore.transitionTurnState(agentId, expected, published)) {
+        throw CancellationException("Turn ownership changed before streaming publication.")
+    }
+    try {
+        val refresh = launch {
+            while (true) {
+                delay(renewalInterval)
+                if (!renew(agentId, stream)) break
+            }
+        }
+        val writes = Mutex()
+        var next = 0uL
+        var accepting = true
+        try {
+            block { delta ->
+                writes.withLock {
+                    if (accepting && append(agentId, stream.streamingCursor(next), delta)) next++
+                    else accepting = false
+                }
+            }
+        } finally {
+            refresh.cancel()
+            withContext(NonCancellable) { writes.withLock { accepting = false } }
+        }
+    } finally {
+        withContext(NonCancellable) {
+            turnStore.transitionTurnState(agentId, published, expected)
+        }
     }
 }
 

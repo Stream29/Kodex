@@ -1,24 +1,20 @@
-@file:OptIn(kotlin.time.ExperimentalTime::class)
-
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
-import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
-import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitIndexExpression
-import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -28,7 +24,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.first
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 
@@ -38,16 +33,16 @@ internal suspend fun readCloudAgentFrontier(
     database: PostgresDatabase,
     dispatcher: CoroutineDispatcher,
     agentId: AgentId,
-): StorageFrontier? {
+): TimelineHead? {
     val latestExpr = correlatedLatestCommitIndexExpression()
     return database.suspendTransaction(dispatcher) {
         val row = AgentsTable
             .select(AgentsTable.cacheNonce, latestExpr)
             .where { AgentsTable.agentId eq agentId.value }
             .singleOrNull() ?: return@suspendTransaction null
-        StorageFrontier(
-            epoch = row[AgentsTable.cacheNonce],
-            latestIndex = row[latestExpr] ?: -1,
+        TimelineHead(
+            revertClock = RevertClock(row[AgentsTable.cacheNonce]),
+            headIndex = row[latestExpr] ?: -1,
         )
     }
 }
@@ -68,54 +63,21 @@ public suspend fun inspectPostgresAgentSnapshot(
             .singleOrNull() ?: return@suspendTransaction null
         row[AgentsTable.parentAgentId] != null && row[AgentsTable.completed]
     } ?: return null
-    if (isCompletedChild) {
-        val frontier = readCloudAgentFrontier(database, dispatcher, agentId) ?: return null
-        return TurnAgentSnapshot(
-            frontier = frontier,
-            hasNonAwaitPending = false,
-            hasOnlyAwaitPending = false,
-            isLegallyParked = true,
-            pendingCalls = emptyList(),
-            isCompletedChild = true,
-        )
-    }
-    val storage = try {
-        PostgresAgentStorage.open(database = database, agentId = agentId, dispatcher = dispatcher)
+    val (storage, frontier) = try {
+        val storage = PostgresAgentStorage.open(database = database, agentId = agentId, dispatcher = dispatcher)
+        storage to storage.currentMainTrackFrontier()
     } catch (_: NoSuchElementException) {
+        // The Agent can be deleted after the metadata read.
         return null
     }
-    val frontier = storage.currentFrontier()
-    if (frontier.latestIndex < 0) {
-        return TurnAgentSnapshot(
-            frontier = frontier,
-            hasNonAwaitPending = false,
-            hasOnlyAwaitPending = false,
-            isLegallyParked = true,
-            pendingCalls = emptyList(),
-        )
-    }
-    val pendingRecords = storage.getUnstableAtOrNull(frontier.latestIndex).orEmpty()
-    val pendingCalls = pendingRecords.filterIsInstance<PendingToolCall>()
-    val hasNonAwaitPending = pendingRecords.any { it !is PendingAwait }
-    val hasOnlyAwaitPending = pendingRecords.isNotEmpty() && !hasNonAwaitPending
-    val isLegallyParked = when {
-        hasNonAwaitPending -> false
-        hasOnlyAwaitPending -> true
-        else -> {
-            val lastType = storage.getLastCommitsIn(0..frontier.latestIndex, AgentCommitType.StatePhaseCommitTypes, limit = 1)
-                .lastOrNull()
-                ?.commit
-                ?.commitType
-            // Commentary is committed mid-stream; only TurnTerminalTypes (Final / TurnAborted) prove the turn finished.
-            lastType == null || lastType in AgentCommitType.TurnTerminalTypes
-        }
+    val isLegallyParked = when (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)) {
+        AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted -> true
+        AgentState.UserMessage, AgentState.AssistantCommentary, is AgentState.ToolPending, AgentState.ToolCompleted -> false
     }
     return TurnAgentSnapshot(
         frontier = frontier,
-        hasNonAwaitPending = hasNonAwaitPending,
-        hasOnlyAwaitPending = hasOnlyAwaitPending,
         isLegallyParked = isLegallyParked,
-        pendingCalls = pendingCalls,
+        isCompletedChild = isCompletedChild,
     )
 }
 
@@ -133,9 +95,7 @@ internal suspend fun handleCloudTurnWakeup(
             session.runtime.drainControls(onLeaseAcquired = { handoff.complete(Unit) })
         }
         turn.invokeOnCompletion { failure ->
-            if (failure == null || failure is TurnAlreadyActiveException ||
-                failure is ConcurrentAgentRuntimeResumeException || failure is AgentResumeNotAdmittedException
-            ) {
+            if (failure == null || failure is TurnAlreadyActiveException) {
                 handoff.complete(Unit)
             } else if (!handoff.completeExceptionally(failure) && failure !is CancellationException) {
                 // The lease now owns recovery; a turn failure cannot change the wakeup disposition.
@@ -156,31 +116,17 @@ private suspend fun prepareCloudTurnWakeup(
     sessionRepository: KodexSessionRepository,
     configureControlExecutor: (KodexAgentSession) -> Unit,
 ): KodexAgentSession? {
-    val record = sessionRepository.getAgentRecord(agentId) ?: return null
-    if (record.parentAgentId != null && record.completed) {
-        turnStore.discardTerminalWorkIfIdle(agentId)
-        return null
-    }
     turnStore.clearPendingWakeup(agentId)
-    if (turnStore.getTurnState(agentId) != null) return null
+    if (turnStore.getTurnState(agentId) != TurnState.NotActive) return null
 
-    // Wakeups are notifications, not commands; Stop's settlement queue may be the only work.
-    if (!turnStore.hasPendingControls(agentId)) return null
+    // A wakeup is a notification, not an implicit Resume.
+    if (turnStore.listControlsWithVersion(agentId).commands.isEmpty()) return null
+    val record = sessionRepository.getAgentRecord(agentId) ?: return null
+    // Only Watchdog can discard terminal work, under its exact claim.
+    if (record.parentAgentId != null && record.completed) return null
 
     val session = sessionRepository.openAgent(agentId) ?: return null
     configureControlExecutor(session)
-    val localTurn = session.runtime.runningTurn.value
-    if (localTurn != null && session.runtime.acquiredTurnId(localTurn) != null &&
-        turnStore.getTurnState(agentId) == null
-    ) {
-        // A release wakeup can arrive before the previous job clears its local slot.
-        session.runtime.runningTurn.first { it !== localTurn }
-        if (turnStore.getTurnState(agentId) != null || !turnStore.hasPendingControls(agentId)) return null
-    }
-    if (session.runtime.runningTurn.value != null) return null
     (session.storage as? PostgresAgentStorage)?.refreshObservableState()
-    if (session.runtime.runningTurn.value == null) {
-        session.runtime.modify {}
-    }
     return session
 }

@@ -5,7 +5,14 @@ import com.github.ajalt.clikt.core.context
 import com.github.ajalt.clikt.core.parse
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.StreamingDelta
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -14,11 +21,16 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -27,6 +39,9 @@ import kotlin.time.Duration.Companion.seconds
 
 private const val credentialEnv = "KODEX_SSE_MAX_PER_CREDENTIAL"
 private const val instanceEnv = "KODEX_SSE_MAX_PER_INSTANCE"
+
+private fun CloudBusinessSubscriptions.hasNoReadersOrFrames(): Boolean =
+    snapshot().let { it.pending == 0 && it.open == 0 && it.inFlightBytes == 0 }
 
 private fun parseServeSse(env: Map<String, String> = emptyMap(), vararg flags: String): CloudBackendServerConfig {
     lateinit var config: CloudBackendServerConfig
@@ -44,6 +59,44 @@ internal fun sseTestCredential(
 ) = BusinessCredential(BusinessCredentialKey.Device(id), id, expiresAt, verify)
 
 val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("SSE waits for the four stateless snapshots but not the A54 live tap") {
+        assertEquals(
+            StatelessAgentRoutes.subscriptions.dropLast(1),
+            StatelessAgentRoutes.subscriptions.filter { it.awaitsFirstSnapshot() },
+        )
+        assertFalse(StatelessAgentRoutes.turnErrors.awaitsFirstSnapshot())
+        assertFalse(AgentBusinessRoutes.awaitAskUserAnswer.awaitsFirstSnapshot())
+        assertFalse(AgentBusinessRoutes.followText.awaitsFirstSnapshot())
+    }
+
+    test("A53 requires a snapshot and validates within one cold collection") {
+        val spec = StatelessAgentRoutes.streamingContent
+        val cursor = StreamingCursor(RevertClock(3), TurnClock(4), "stream-test", 7uL)
+        val snapshot = StreamingContentFrame.Snapshot(cursor, 8uL)
+        val delta = StreamingContentFrame.Delta(cursor, StreamingDelta.PartStarted(0u))
+        var collections = 0
+        val frames = spec.validateStream(flow {
+            collections++
+            emit(snapshot)
+            emit(delta)
+        })
+        assertEquals(0, collections)
+        assertEquals(listOf(snapshot, delta), frames.toList())
+        assertEquals(1, collections)
+
+        assertFailsWith<IllegalStateException> { spec.validateStream(flowOf(delta)).toList() }
+        assertEquals(
+            BusinessErrorCode.UNAVAILABLE,
+            assertFailsWith<BusinessRejected> { spec.validateStream(emptyFlow()).toList() }.code,
+        )
+        assertEquals(
+            BusinessErrorCode.STREAM_NOT_RETAINED,
+            assertFailsWith<BusinessRejected> {
+                spec.validateStream(flow { rejectBusiness(BusinessErrorCode.STREAM_NOT_RETAINED) }).toList()
+            }.code,
+        )
+    }
+
     test("SSE startup defaults, explicit CLI and env values, and CLI precedence") {
         fun CloudBackendServerConfig.limits() = sseMaxPerCredential to sseMaxPerInstance
         assertEquals(64 to 256, parseServeSse().limits())
@@ -90,7 +143,7 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
             }
             registry.reserveFrame(64).use { assertEquals(64, registry.snapshot().inFlightBytes) }
             assertEquals(64, registry.snapshot().peakInFlightBytes)
-            assertTrue(registry.isIdle())
+            assertTrue(registry.hasNoReadersOrFrames())
         }
     }
 
@@ -127,9 +180,9 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
                 assertEquals(2, registry.snapshot().open)
                 assertEquals(2, registry.snapshot().peakTotal)
                 requests.forEach { it.cancelAndJoin() }
-                assertTrue(registry.isIdle())
+                assertTrue(registry.hasNoReadersOrFrames())
                 registry.registered(sseTestCredential("same"), 1.seconds) {}
-                assertTrue(registry.isIdle())
+                assertTrue(registry.hasNoReadersOrFrames())
             }
         }
     }
@@ -152,7 +205,7 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
             assertEquals(BusinessSubscriptionEnd.Revoked, result.await())
             assertEquals(1, registry.snapshot().peakPending)
             assertEquals(0, registry.snapshot().peakOpen)
-            assertTrue(registry.isIdle())
+            assertTrue(registry.hasNoReadersOrFrames())
         }
     }
 
@@ -179,7 +232,7 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
             assertEquals(3, checks.get(), "one periodic check for the whole group")
             registry.stop()
             assertEquals(List(2) { BusinessSubscriptionEnd.Stopping }, withTimeout(2.seconds) { leases.awaitAll() })
-            assertTrue(registry.isIdle())
+            assertTrue(registry.hasNoReadersOrFrames())
             assertEquals(BusinessErrorCode.UNAVAILABLE,
                 assertFailsWith<BusinessRejected> { registry.registered(key, 1.seconds) {} }.code)
         }
@@ -199,7 +252,7 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
             }
             assertEquals(BusinessSubscriptionEnd.Expired, end.reason)
             assertEquals(1, registry.snapshot().peakOpen)
-            assertTrue(registry.isIdle())
+            assertTrue(registry.hasNoReadersOrFrames())
         }
     }
 }

@@ -14,7 +14,6 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.decode
-import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionMaxPerStream
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionTarget
@@ -703,20 +702,14 @@ internal class LocalMultiplexedSession(
             }
         }
 
-        val flow = registered.open.invoke(context, params, body)
-        if (spec.response == BusinessHttpResponse.Text) {
-            @Suppress("UNCHECKED_CAST")
-            (flow as kotlinx.coroutines.flow.Flow<String>).collect { chunk ->
-                if (BusinessUtf8.byteCount(chunk) > ActiveTextMaxChunkBytes.toUInt()) {
-                    throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
-                }
-                sendFrame(SubscriptionStreamFrame.Text(subId, chunk))
+        spec.validateStream(registered.open.invoke(context, params, body)).collect { value ->
+            val packet = if (spec.response == BusinessHttpResponse.Text) {
+                // The legacy producer chunks text; retain its envelope, not its producer limit.
+                SubscriptionStreamFrame.Text(subId, value as String)
+            } else {
+                SubscriptionStreamFrame.Snapshot(subId, BusinessJson.encodeToElement(spec.responseSerializer, value))
             }
-        } else {
-            flow.collect { value ->
-                val element = BusinessJson.encodeToElement(spec.responseSerializer, value)
-                sendFrame(SubscriptionStreamFrame.Snapshot(subId, element))
-            }
+            sendFrame(packet)
         }
     }
 

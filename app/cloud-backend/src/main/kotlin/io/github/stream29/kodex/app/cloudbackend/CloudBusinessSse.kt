@@ -9,7 +9,8 @@ import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
-import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.OutgoingContent
@@ -21,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
@@ -30,6 +32,28 @@ import java.io.IOException
 import kotlin.time.Duration
 
 private val keepaliveBytes = BusinessSseKeepalive.encodeToByteArray()
+
+// A53 is finite for recovery purposes, but its current cursor must be accepted before HTTP 200.
+internal fun BusinessHttpRoute<*, *, *>.awaitsFirstSnapshot(): Boolean =
+    this == StatelessAgentRoutes.streamingContent ||
+        (response.event == BusinessSseEvent.Snapshot &&
+            recovery != BusinessRecovery.FiniteStream && recovery != BusinessRecovery.SingleSnapshot)
+
+/** Validate within the one cold collection; probing the first frame would reopen the source. */
+internal fun <R> BusinessHttpRoute<*, *, R>.validateStream(source: Flow<R>): Flow<R> {
+    if (this != StatelessAgentRoutes.streamingContent) return source
+    return flow {
+        var first = true
+        source.collect { value ->
+            if (first) {
+                check(value is StreamingContentFrame.Snapshot) { "A53 did not start with a streaming snapshot" }
+                first = false
+            }
+            emit(value)
+        }
+        if (first) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+    }
+}
 
 /** Takes same-resource reads only. Waiting for this writer never creates an unbounded owner queue. */
 internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
@@ -43,14 +67,10 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
     coroutineScope {
     val event = checkNotNull(spec.response.event)
     val idle = checkNotNull(spec.budget.streamIdleTimeout)
-    fun frame(value: R): BusinessFrame {
-        if (event == BusinessSseEvent.Text && BusinessUtf8.byteCount(value as String) > ActiveTextMaxChunkBytes.toUInt()) {
-            throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
-        }
-        return subscriptions.encodeFrame(BusinessSse.frame(event, spec.responseSerializer, value), spec.budget.responseBytes)
-    }
+    fun frame(value: R): BusinessFrame =
+        subscriptions.encodeFrame(BusinessSse.frame(event, spec.responseSerializer, value), spec.budget.responseBytes)
 
-    val source = beforeFirst(spec, observation, lease, open)
+    val source = spec.validateStream(beforeFirst(spec, observation, lease, open))
     val updates = Channel<R>(Channel.RENDEZVOUS)
     val reader = launch {
         try {
@@ -66,10 +86,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
 
     var pendingFirst: BusinessFrame? = null
     try {
-        // A long-lived snapshot starts with the current value. Text streams can be empty.
-        if (event == BusinessSseEvent.Snapshot &&
-            spec.recovery != BusinessRecovery.FiniteStream && spec.recovery != BusinessRecovery.SingleSnapshot
-        ) {
+        if (spec.awaitsFirstSnapshot()) {
             val firstValue = beforeFirst(spec, observation, lease) {
                 val result = updates.receiveCatching()
                 if (result.isClosed) {
