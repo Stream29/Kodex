@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -87,7 +88,7 @@ public interface AgentLlmProvider {
 public data class ProviderCompaction(
     public val checkpoint: CompactionCheckpoint,
     /** Null clears the cursor; native in-place compaction can return the retained cursor. */
-    public val continuation: ProviderContinuation? = null,
+    public val continuation: ContinuationCursor? = null,
     public val usage: LlmRequestMeta = LlmRequestMeta.Compaction(0L),
 )
 
