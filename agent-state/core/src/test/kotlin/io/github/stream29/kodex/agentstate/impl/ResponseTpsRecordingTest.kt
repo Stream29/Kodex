@@ -4,7 +4,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
@@ -15,6 +14,7 @@ import io.github.stream29.kodex.openai.FailedResponse
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.Response
+import io.github.stream29.kodex.openai.ResponseError
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.TokenUsage
@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.microseconds
@@ -55,7 +56,7 @@ val responseTpsRecordingTest by testSuite {
             val storage = responseTpsStorage()
             val message = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("Done")))
             var requests = 0
-            val agent = KodexAgentState(
+            val execution = testResponsesExecution(
                 mockOpenAiClient {
                     createResponse { request, onResponseHeaders ->
                         val number = ++requests
@@ -70,25 +71,25 @@ val responseTpsRecordingTest by testSuite {
                 storage,
             )
             try {
-                agent.appendUserMessage(listOf(ContentItem.InputText("input")))
+                execution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
                 for (number in 1..2) {
-                    assertEquals(RequestFinish.Finish, agent.requestResponseApi())
-                    val frontier = storage.currentFrontier()
-                    val cursor = storage.latestActiveContinuation(frontier.epoch, frontier.latestIndex)?.cursor
+                    assertEquals(RequestFinish.Finish, execution.request())
+                    val frontier = storage.currentMainTrackFrontier()
+                    val cursor = storage.latestActiveContinuation(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor
                     val responses = assertIs<ContinuationCursor.Responses>(cursor)
                     assertEquals("turn-1", responses.turnState)
                     assertEquals("response-$number", responses.previousResponseId)
-                    val metadata = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(frontier.latestIndex))
+                    val metadata = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(frontier.mainTrackIndex))
                     val diagnostics = requireNotNull(metadata.diagnostics)
                     assertEquals(number == 2, diagnostics.turnStateSent)
                     assertEquals(true, diagnostics.turnStateReceived)
                     assertEquals(number == 1, diagnostics.turnStateAdopted)
-                    assertEquals(frontier.latestIndex, storage.getCommitAtOrBefore(
-                        frontier.latestIndex, setOf(AgentCommitType.LlmRequestMetaResponse),
+                    assertEquals(frontier.mainTrackIndex, storage.getCommitAtOrBefore(
+                        frontier.mainTrackIndex, setOf(AgentCommitType.LlmRequestMetaResponse),
                     )?.index)
                 }
             } finally {
-                agent.cancelAndJoin()
+                execution.provider.close()
             }
         }
 
@@ -98,17 +99,17 @@ val responseTpsRecordingTest by testSuite {
                 val usage = TokenUsage(inputTokens = 700, outputTokens = reported, totalTokens = 721)
                 val response = Response(id = "ok", outputText = "never estimate over genuine usage", usage = usage)
                 val stream = flowOf(timedCompletion(response, reported, usage.totalTokens))
-                val agent = KodexAgentState(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
+                val execution = testResponsesExecution(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
                 try {
-                    agent.appendUserMessage(listOf(ContentItem.InputText("not model output")))
-                    assertEquals(RequestFinish.Finish, agent.requestResponseApi())
+                    execution.state.appendUserMessage(listOf(ContentItem.InputText("not model output")))
+                    assertEquals(RequestFinish.Finish, execution.request())
                     val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
                     assertEquals(500_000L, saved.elapsedNanoseconds)
                     assertEquals(reported, saved.outputTokens)
                     assertEquals(usage, saved.usage)
                     assertEquals(721L, saved.totalTokens)
                 } finally {
-                    agent.cancelAndJoin()
+                    execution.provider.close()
                 }
             }
         }
@@ -116,7 +117,7 @@ val responseTpsRecordingTest by testSuite {
         test("missing output usage estimates message and tool strings once without replacing the context budget") {
             for (reportedTotal in listOf(null, 670L)) {
                 val storage = responseTpsStorage()
-                storage.commit(LlmRequestMeta.Usage(totalTokens = 330L))
+                storage.appendTestCommits(LlmRequestMeta.Usage(totalTokens = 330L))
                 val message = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("abcde")))
                 val response = Response(
                     id = "estimated",
@@ -133,16 +134,16 @@ val responseTpsRecordingTest by testSuite {
                     ObservedResponseEvent(ResponsesStreamEvent.OutputItemDone(0, message)),
                     timedCompletion(response, null, reportedTotal),
                 )
-                val agent = KodexAgentState(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
+                val execution = testResponsesExecution(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
                 try {
-                    agent.appendUserMessage(listOf(ContentItem.InputText("never estimate me either")))
-                    assertEquals(RequestFinish.Finish, agent.requestResponseApi())
+                    execution.state.appendUserMessage(listOf(ContentItem.InputText("never estimate me either")))
+                    assertEquals(RequestFinish.Continue, execution.request())
                     val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
                     assertEquals(4L, saved.outputTokens) // ceil((5 + 9 + 2) / 4)
                     assertNull(saved.usage)
                     assertEquals(reportedTotal ?: 330L, saved.totalTokens)
                 } finally {
-                    agent.cancelAndJoin()
+                    execution.provider.close()
                 }
             }
         }
@@ -150,36 +151,38 @@ val responseTpsRecordingTest by testSuite {
         test("a completed wire response without a start preserves only the reported context budget") {
             val storage = responseTpsStorage()
             val response = Response(id = "no-created", usage = TokenUsage(10, 0, 10))
-            val agent = KodexAgentState(
+            val execution = testResponsesExecution(
                 mockOpenAiClient { createResponse { _ -> flowOf(ResponsesStreamEvent.Completed(response)) } },
                 storage,
             )
             try {
-                agent.appendUserMessage(listOf(ContentItem.InputText("input")))
-                assertEquals(RequestFinish.Finish, agent.requestResponseApi())
+                execution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
+                assertEquals(RequestFinish.Finish, execution.request())
                 assertNull(storage.responseMeasurement())
                 assertEquals(LlmRequestMeta.Usage(10), storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
-                val cursor = storage.latestActiveContinuation(storage.cacheNonce(), storage.latestIndex())?.cursor
+                val cursor = storage.latestActiveContinuation(storage.currentHead().revertClock.value, storage.latestIndex())?.cursor
                 assertEquals("no-created", assertIs<ContinuationCursor.Responses>(cursor).previousResponseId)
             } finally {
-                agent.cancelAndJoin()
+                execution.provider.close()
             }
         }
 
         test("a trailing failure or cancellation before settlement emits no response measurement") {
             val completion = timedCompletion(Response(id = "not-settled", outputText = "output"), null, null)
             val failedStorage = responseTpsStorage()
-            val failedStream = flowOf(completion, ObservedResponseEvent(ResponsesStreamEvent.Failed(FailedResponse(id = "not-settled"))))
-            val failedAgent = KodexAgentState(
+            val failedStream = flowOf(completion, ObservedResponseEvent(ResponsesStreamEvent.Failed(
+                FailedResponse(id = "not-settled", error = ResponseError(code = "invalid_request_error")),
+            )))
+            val failedExecution = testResponsesExecution(
                 mockOpenAiClient { createResponse { _ -> failedStream.wireEvents() } }, failedStorage,
             )
             try {
-                failedAgent.appendUserMessage(listOf(ContentItem.InputText("input")))
-                assertEquals(RequestFinish.Retryable, failedAgent.requestResponseApi())
+                failedExecution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
+                assertFailsWith<IllegalStateException> { failedExecution.request() }
                 assertNull(failedStorage.responseMeasurement())
-                assertNull(failedStorage.latestActiveContinuation(failedStorage.cacheNonce(), failedStorage.latestIndex()))
+                assertNull(failedStorage.latestActiveContinuation(failedStorage.currentHead().revertClock.value, failedStorage.latestIndex()))
             } finally {
-                failedAgent.cancelAndJoin()
+                failedExecution.provider.close()
             }
 
             val cancelledStorage = responseTpsStorage()
@@ -189,17 +192,17 @@ val responseTpsRecordingTest by testSuite {
                 completionDelivered.complete(Unit)
                 awaitCancellation()
             }
-            val cancelledAgent = KodexAgentState(
+            val cancelledExecution = testResponsesExecution(
                 mockOpenAiClient { createResponse { _ -> cancelledStream.wireEvents() } }, cancelledStorage,
             )
             try {
-                cancelledAgent.appendUserMessage(listOf(ContentItem.InputText("input")))
-                val request = async { cancelledAgent.requestResponseApi() }
+                cancelledExecution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
+                val request = async { cancelledExecution.request() }
                 completionDelivered.await()
                 request.cancelAndJoin()
                 assertNull(cancelledStorage.responseMeasurement())
             } finally {
-                cancelledAgent.cancelAndJoin()
+                cancelledExecution.provider.close()
             }
         }
     }

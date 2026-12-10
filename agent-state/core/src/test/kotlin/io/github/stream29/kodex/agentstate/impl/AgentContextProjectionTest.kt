@@ -5,6 +5,10 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
+import io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver
+import io.github.stream29.kodex.agentcontext.prefix.render.render
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -14,8 +18,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -41,6 +46,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 val agentContextProjectionTest by testSuite {
@@ -57,16 +63,14 @@ val agentContextProjectionTest by testSuite {
                 fixture.writeProjectAgentsMd("project instructions")
                 val storage = InMemoryKodexAgentStorage(settings(cwd = fixture.project), AgentId(1))
                 val requests = mutableListOf<ResponsesApiRequest>()
-                val agent = KodexAgentState(
+                val execution = testResponsesExecution(
                     client = recordingClient(requests),
                     storage = storage,
-                    contextSettings = fixture.settings,
-                    remoteContextProvider = fixture::scan,
                 )
                 val user = userMessage("hello")
 
-                assertEquals(1, agent.appendUserMessage(user.content))
-                agent.requestResponseApi()
+                val inputIndex = execution.state.appendUserMessage(user.content)
+                execution.request(prefix = fixture.prefix())
 
                 val input = requests.single().input
                 assertTrue(input.developerText().contains("<tool_cli_instructions>"))
@@ -77,11 +81,13 @@ val agentContextProjectionTest by testSuite {
                     ),
                 )
                 assertEquals(user, input.last())
-                assertEquals(StableUserMessage(user.content), storage.getIndexEntryAt(1))
-                assertEquals(1, storage.getCommitAtOrBefore(Int.MAX_VALUE, AgentCommitType.IndexTypes)?.index)
                 assertEquals(
-                    listOf(AgentCommitType.Continuation),
-                    storage.getCommitsIn(2..storage.latestIndex(), AgentCommitType.entries.toSet()).map { it.commit.commitType },
+                    listOf(StableUserMessage(user.content)),
+                    storage.getCommitExact(inputIndex).map { it.commit },
+                )
+                assertEquals(
+                    listOf(AgentCommitType.UserMessage, AgentCommitType.Continuation),
+                    storage.getCommitsIn(inputIndex..storage.latestIndex(), AgentCommitType.entries.toSet()).map { it.commit.commitType },
                 )
             }
         }
@@ -95,30 +101,32 @@ val agentContextProjectionTest by testSuite {
                 fixture.writeProjectAgentsMd("updated project instructions", updatedProject)
                 val storage = InMemoryKodexAgentStorage(initialSettings, AgentId(1))
                 val requests = mutableListOf<ResponsesApiRequest>()
-                val agent = KodexAgentState(
+                val execution = testResponsesExecution(
                     client = recordingClient(requests),
                     storage = storage,
-                    contextSettings = fixture.settings,
-                    remoteContextProvider = fixture::scan,
                 )
                 val user = userMessage("continue")
+                val prefix = fixture.prefix()
 
-                agent.appendUserMessage(user.content)
-                agent.requestResponseApi()
+                execution.state.appendUserMessage(user.content)
+                execution.request(prefix = prefix)
                 fixture.writeUserAgentsMd("second instructions")
                 fixture.settings.value = ProjectionContextSettings(
                     agentsHome = fixture.agentsHome,
                     kodexHome = fixture.kodexHome,
                     shell = Shell(ShellType.Zsh, Path("/bin/zsh")),
                 )
-                agent.updateSettings(
-                    initialSettings.copy(
-                        cwd = initialSettings.cwd.copy(path = updatedProject.toString()),
-                        requestUserInputMode = RequestUserInputMode.NoQuestion,
+                val current = storage.getSettingsAt(storage.latestIndex())
+                assertTrue(execution.state.compareAndSetSettings(current, current.copy(requestUserInputMode = RequestUserInputMode.NoQuestion)))
+                assertIs<SwitchLlmResult.Applied>(
+                    execution.state.switchLlm(
+                        SwitchLlmRequest(current.cwd.copy(path = updatedProject.toString()), current.runner.providerConfig),
+                        execution.provider.switchCodec,
                     ),
                 )
-                agent.requestResponseApi()
+                execution.request(prefix = prefix)
 
+                assertEquals(listOf(null, null), requests.map { it.previousResponseId })
                 assertTrue(requests[0].input.contextText().contains("first instructions"))
                 assertTrue(requests[0].input.contextText().contains("<shell>bash</shell>"))
                 assertTrue(requests[0].input.developerText().contains("kodex ask (create | list | get)"))
@@ -142,7 +150,7 @@ val agentContextProjectionTest by testSuite {
                     AgentId(1),
                 )
                 val compactionRequests = mutableListOf<ResponsesApiRequest>()
-                val agent = KodexAgentState(
+                val execution = testResponsesExecution(
                     client = mockOpenAiClient {
                         createRemoteCompactionV2Response { request ->
                             compactionRequests += request
@@ -155,13 +163,11 @@ val agentContextProjectionTest by testSuite {
                         }
                     },
                     storage = storage,
-                    contextSettings = fixture.settings,
-                    remoteContextProvider = fixture::scan,
                 )
                 val user = userMessage("compact this")
 
-                agent.appendUserMessage(user.content)
-                val compactIndex = agent.compact(
+                val inputIndex = execution.state.appendUserMessage(user.content)
+                val compactIndex = execution.state.compact(
                     trigger = CompactionTrigger.Auto,
                     reason = CompactionReason.ContextLimit,
                     phase = CompactionPhase.PreTurn,
@@ -172,14 +178,14 @@ val agentContextProjectionTest by testSuite {
                     compactionRequests.single().input,
                 )
                 assertEquals(visibleToolSpecs(), compactionRequests.single().tools)
-                assertEquals(2, compactIndex)
-                assertEquals(StableUserMessage(user.content), storage.getIndexEntryAt(1))
+                assertEquals(inputIndex + 1, compactIndex)
+                assertEquals(listOf(StableUserMessage(user.content)), storage.getCommitExact(inputIndex).map { it.commit })
                 assertEquals(
                     StableContextCompaction(
                         encryptedContent = "compacted",
                         retainedItems = listOf(StableUserMessage(user.content)),
                     ),
-                    storage.getIndexEntryAt(compactIndex),
+                    storage.getCommitExact(compactIndex).map { it.commit }.filterIsInstance<StableContextCompaction>().single(),
                 )
             }
         }
@@ -252,7 +258,12 @@ private class ContextFixture(
         docs[path] = RemoteContextDocument(path, scope, "agents_md", text)
     }
 
-    fun scan(agentId: AgentId, cwd: String, sources: AgentContextSourceSettings): RemoteContextScan.Available {
+    fun prefix(): suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem> {
+        val resolver = AgentContextPrefixResolver(settings, ::scan)
+        return { resolver.resolve(it, AgentId(1)).render() }
+    }
+
+    private fun scan(agentId: AgentId?, cwd: String, sources: AgentContextSourceSettings): RemoteContextScan.Available {
         assertEquals(AgentId(1), agentId)
         assertEquals(settings.value.sources, sources)
         return RemoteContextScan.Available(docs.values.filter { it.scope != "project" || it.path == "$cwd/AGENTS.md" })

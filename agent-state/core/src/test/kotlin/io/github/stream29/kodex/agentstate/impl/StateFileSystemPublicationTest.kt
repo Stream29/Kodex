@@ -1,15 +1,20 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstate.contract.forcedCompact
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.openai.CompactionPhase
+import io.github.stream29.kodex.openai.CompactionReason
+import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -24,17 +29,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
-import kotlin.time.Clock
 import kotlin.time.Instant
-import kotlinx.io.IOException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val stateFileSystemPublicationTest by testSuite {
@@ -44,7 +42,7 @@ val stateFileSystemPublicationTest by testSuite {
         cancelAndJoin()
     } asContextForEach {
         for (cancelled in listOf(false, true)) {
-            test("checkpoint waits for admitted filesystem CAS with cancelled=$cancelled") {
+            test("checkpoint cannot overwrite a durable settings CAS whose caller is still waiting (cancelled=$cancelled)") {
                 val backing = InMemoryKodexAgentStorage.empty()
                 val storage = StatePublicationStorage(backing)
                 storage.initialize(testResponsesSettings(model = OpenAiModelId("initial")))
@@ -52,63 +50,59 @@ val stateFileSystemPublicationTest by testSuite {
                 val networkRelease = CompletableDeferred<Unit>()
                 val commitEntered = CompletableDeferred<Unit>()
                 val commitRelease = CompletableDeferred<Unit>()
-                val networkReturned = CompletableDeferred<Unit>()
-                val agent = KodexAgentState(mockOpenAiClient {
+                val execution = testResponsesExecution(mockOpenAiClient {
                     createRemoteCompactionV2Response {
                         networkEntered.complete(Unit)
                         networkRelease.await()
-                        networkReturned.complete(Unit)
                         RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "result"), null)
                     }
                 }, storage)
-                agent.appendUserMessage(listOf(ContentItem.InputText("compact")))
-                val before = storage.getSettingsAt(agent.latestIndex.value)
-                val compacting = async(start = CoroutineStart.UNDISPATCHED) { agent.forcedCompact() }
+                val inputIndex = execution.state.appendUserMessage(listOf(ContentItem.InputText("compact")))
+                val before = storage.getSettingsAt(inputIndex)
+                val compacting = async(start = CoroutineStart.UNDISPATCHED) {
+                    if (cancelled) {
+                        execution.state.compact(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+                    } else {
+                        assertFailsWith<MainTrackFrontierMismatchException> {
+                            execution.state.compact(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+                        }
+                    }
+                }
                 var writer: kotlinx.coroutines.Deferred<Boolean>? = null
                 try {
                     networkEntered.await()
                     storage.postCommitGate = commitEntered to commitRelease
                     val latest = before.copy(name = "title", instructions = "selected")
                     val cas = async(start = CoroutineStart.UNDISPATCHED) {
-                        agent.compareAndSetSettings(before, latest)
+                        execution.state.compareAndSetSettings(before, latest)
                     }
                     writer = cas
                     commitEntered.await()
-                    assertEquals(latest, backing.getSettingsExact(2))
-                    assertEquals(1, agent.latestIndex.value)
-                    networkRelease.complete(Unit)
-                    networkReturned.await()
+                    val settingsIndex = inputIndex + 1
+                    assertEquals(latest, backing.getSettingsAt(settingsIndex))
+                    assertEquals(settingsIndex, storage.currentMainTrackFrontier().mainTrackIndex)
                     assertFalse(cas.isCompleted)
-                    assertFalse(compacting.isCompleted)
-                    assertEquals(KodexAgentStateValue.Compacting, agent.state.value)
-                    if (cancelled) compacting.cancel()
+                    assertEquals(AgentState.UserMessage, storage.testState())
+                    if (cancelled) {
+                        compacting.cancel()
+                        assertFailsWith<CancellationException> { compacting.await() }
+                    } else {
+                        networkRelease.complete(Unit)
+                        compacting.await()
+                    }
                     commitRelease.complete(Unit)
                     assertTrue(cas.await())
-                    if (cancelled) {
-                        assertFailsWith<CancellationException> { compacting.await() }
-                        compacting.join()
-                        assertEquals(latest, storage.getSettingsAt(2))
-                        assertEquals(2, agent.latestIndex.value)
-                        assertEquals(listOf(0, 2), storage.getCommitsIn(0..4, AgentCommitType.SettingsTypes).map { it.index })
-                        assertEquals(0, storage.countCommitsIn(0..4, AgentCommitType.WorkTypes))
-                    } else {
-                        assertEquals(3, compacting.await())
-                        val committed = storage.getSettingsAt(3)
-                        assertEquals(latest.copy(
-                            windowNumber = latest.windowNumber + 1,
-                            previousWindowId = latest.windowId,
-                            windowId = committed.windowId,
-                        ), committed)
-                        assertEquals(listOf(0, 2, 3), storage.getCommitsIn(0..4, AgentCommitType.SettingsTypes).map { it.index })
-                        assertEquals(3, agent.latestIndex.value)
-                    }
-                    assertEquals(KodexAgentStateValue.UserMessage, agent.state.value)
+                    assertEquals(settingsIndex, storage.latestIndex())
+                    assertEquals(latest, storage.getSettingsAt(settingsIndex))
+                    assertEquals(listOf(0, settingsIndex), storage.getCommitsIn(0..settingsIndex, AgentCommitType.SettingsTypes).map { it.index })
+                    assertTrue(storage.getCommitsIn(0..settingsIndex, AgentCommitType.CompactionCheckpointTypes).isEmpty())
+                    assertEquals(AgentState.UserMessage, storage.testState())
                 } finally {
                     commitRelease.complete(Unit)
                     networkRelease.complete(Unit)
                     writer?.cancelAndJoin()
                     compacting.cancelAndJoin()
-                    agent.cancelAndJoin()
+                    execution.provider.close()
                 }
             }
         }
@@ -120,8 +114,10 @@ private class StatePublicationStorage(
 ) : MutableKodexAgentStorage by delegate {
     var postCommitGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
 
-    override suspend fun commit(commits: List<AgentCommit>, timestamp: Instant): Int {
-        val index = delegate.commit(commits, timestamp)
+    override suspend fun commitIfAt(
+        revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: Int?, commits: List<AgentCommit>, timestamp: Instant,
+    ): Int {
+        val index = delegate.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp)
         if (commits.any { it is KodexAgentSettings }) {
             postCommitGate?.also {
                 postCommitGate = null
@@ -131,7 +127,4 @@ private class StatePublicationStorage(
         }
         return index
     }
-
-    override suspend fun commit(commits: List<AgentCommit>): Int =
-        commit(commits, Clock.System.now())
 }
