@@ -25,8 +25,6 @@ spec-api:
       - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation'
       - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver'
       - 'agent-runtime/composition/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.observeTurnWork'
-      # Production and test session repositories assemble their own runtime.
-      - 'agent-session/postgres/src/main/kotlin/io/github/stream29/kodex/agentsession/postgres/PostgresKodexSessionRepositoryImpl.kt|io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime'
-      - 'agent-session/postgres/src/main/kotlin/io/github/stream29/kodex/agentsession/postgres/PostgresKodexSessionRepositoryImpl.kt|io.github.stream29.kodex.agentstate.impl.KodexAgentState'
+      # The in-memory session repository assembles its test runtime.
       - 'agent-session/test/src/main/kotlin/io/github/stream29/kodex/agentsession/inmemory/InMemoryKodexSessionRepository.kt|io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime'
       - 'agent-session/test/src/main/kotlin/io/github/stream29/kodex/agentsession/inmemory/InMemoryKodexSessionRepository.kt|io.github.stream29.kodex.agentstate.impl.KodexAgentState'

@@ -229,8 +229,11 @@ val redisPubSubRecoveryTest by testSuite {
 }
 
 val redisTurnWakeupsTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    // The existing Redis integration harness supplies a disposable server via this environment variable.
-    val uri = System.getenv("KODEX_TEST_REDIS_URI")?.takeIf { it.isNotBlank() } ?: return@testSuite
+    val uri by lazy {
+        checkNotNull(System.getenv("KODEX_TEST_REDIS_URI")?.takeIf { it.isNotBlank() }) {
+            "Set KODEX_TEST_REDIS_URI to run Redis integration tests."
+        }
+    }
 
     test("a reclaimed in-flight wakeup is not dispatched again and prefetch bounds the PEL") {
         SharedRedisClient.open(RedisConnectionConfig(uri)).use { client ->

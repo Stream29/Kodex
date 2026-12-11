@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.test
 
-import io.github.stream29.kodex.agentruntime.impl.TurnStreamPublisher
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock

@@ -160,11 +160,12 @@ val directoryPickerDependencyTest by testSuite {
 
     test("transport and unrepresentable backend paths become recoverable failures") {
         runTest {
+            val transportFailure = BusinessCallException(BusinessCallFailure.Transient)
             var loads = 0
             val dependencies = object : DirectoryPickerDependencies {
                 override val browser = object : DirectoryPickerBrowser {
                     override suspend fun load(directory: String): DirectoryListResult = when (++loads) {
-                        1 -> throw BusinessCallException(BusinessCallFailure.Transient)
+                        1 -> throw transportFailure
                         2 -> DirectoryListResult.Directories(directory, null, listOf(BackendChildDirectory("", "Invalid")))
                         else -> DirectoryListResult.Directories(directory, null, emptyList())
                     }
@@ -177,7 +178,7 @@ val directoryPickerDependencyTest by testSuite {
             try {
                 runCurrent()
                 assertEquals(
-                    DirectoryPickerFailure.FileSystem("Could not reach the directory service."),
+                    DirectoryPickerFailure.FileSystem("Directory service request failed: $transportFailure"),
                     assertIs<DirectoryPickerLoadState.Failed>(picker.state.value.loadState).failure,
                 )
                 picker.retry()

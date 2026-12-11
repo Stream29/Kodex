@@ -5,7 +5,7 @@ package io.github.stream29.kodex.app.test
 import com.sun.net.httpserver.HttpServer
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
-import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
@@ -21,7 +21,6 @@ import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryUnifiedSessionCatalog
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.withTestToolSet
-import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -591,11 +590,9 @@ internal class TestInMemoryBackendPersistence(
         if (ownedTurnStore.listControlsWithVersion(agentId).commands.isEmpty()) return
         val storage = sessionRepository.getAgentStorage(agentId) as? MutableObservableKodexAgentStorage ?: return
         val beforeHead = storage.currentHead()
-        val runtime = KodexAgentState(
+        val runtime = buildMasterAgentRuntime(
             storage = storage,
             answerAskUser = { askId, response -> delegateSessions.answer(agentId, askId, response) },
-            clock = effectiveDependencies.clock,
-        ).buildMasterAgentRuntime(
             dependencies = effectiveDependencies,
             eventRouter = delegateSessions.eventRouter,
             turnStore = ownedTurnStore,

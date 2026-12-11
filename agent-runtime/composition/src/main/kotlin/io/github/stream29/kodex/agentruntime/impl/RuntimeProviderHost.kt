@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentruntime.contract.EventRouter
 import io.github.stream29.kodex.agentruntime.contract.AwaitTarget
-import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -41,10 +40,8 @@ import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
-/** The host owns each stream's offsets; publication/storage of frames belongs to its consumer. */
-public fun interface TurnStreamPublisher {
-    public suspend fun publish(agentId: AgentId, stream: TurnStream, offset: Long, event: AgentStreamEvent)
-}
+/** Source-compatible name for hosts using the original runtime assembly API. */
+public typealias TurnStreamPublisher = io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 
 internal class ControlsMirror(
     private val store: TurnStore,

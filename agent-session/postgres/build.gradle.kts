@@ -14,7 +14,6 @@ dependencies {
     api(project(":agent-runtime-composition"))
     implementation(project(":agent-eventbus"))
     implementation(project(":openai-json-codec"))
-    implementation(project(":agent-state-core"))
     implementation(project(":utils-coroutines"))
     implementation(libs.postgresql)
     implementation(libs.hikaricp)

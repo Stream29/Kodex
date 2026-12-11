@@ -11,6 +11,13 @@ dependencies {
     testRuntimeOnly(libs.slf4j.simple)
 }
 
+val redisIntegrationSuites = listOf("*redisTurnWakeupsTest*")
+tasks.test {
+    selectTestBalloonCases(exclude = redisIntegrationSuites)
+}
+registerJvmTestSlice("storageIntegrationTest", "Runs Redis utility tests that require a Redis server.")
+    .configure { selectTestBalloonCases(include = redisIntegrationSuites) }
+
 val redisTestEnvNames = listOf(
     "KODEX_TEST_REDIS_URI",
     "KODEX_TEST_REDIS_PASSWORD",

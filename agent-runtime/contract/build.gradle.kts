@@ -2,6 +2,10 @@ plugins {
     id("kodex.jvm")
 }
 
+kotlin.sourceSets.named("main") {
+    kotlin.srcDir("src/specMain/kotlin")
+}
+
 dependencies {
     api(project(":acp-contract"))
     api(project(":agent-state-contract"))

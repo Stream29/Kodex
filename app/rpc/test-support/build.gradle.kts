@@ -25,7 +25,6 @@ dependencies {
     implementation(project(":agent-schedule-contract"))
     implementation(project(":agent-session-test"))
     implementation(project(":agent-state-contract"))
-    implementation(project(":agent-state-core"))
     implementation(project(":agent-storage-core"))
     implementation(project(":agent-turn-contract"))
     implementation(project(":agent-turn-in-memory"))

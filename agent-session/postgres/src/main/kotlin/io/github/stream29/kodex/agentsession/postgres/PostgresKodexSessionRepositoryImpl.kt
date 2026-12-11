@@ -2,12 +2,12 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
+import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
 import io.github.stream29.kodex.agentruntime.contract.EventRouter
-import io.github.stream29.kodex.agentruntime.impl.TurnStreamPublisher
-import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -28,7 +28,6 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockA
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.markChildCompleted
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.markRootManuallyRenamed
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
-import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -378,11 +377,9 @@ public class PostgresKodexSessionRepository internal constructor(
         runtimeFor(openStorage(record, ::requireOpen))
     }
 
-    private fun runtimeFor(storage: PostgresAgentStorage): AgentRuntime = KodexAgentState(
+    private fun runtimeFor(storage: PostgresAgentStorage): AgentRuntime = buildMasterAgentRuntime(
         storage = storage,
         answerAskUser = { askId, response -> answerAskUser.answer(storage, askId, response) },
-        clock = dependencies.clock,
-    ).buildMasterAgentRuntime(
         dependencies = dependencies,
         eventRouter = eventRouter,
         turnStore = turnStore,

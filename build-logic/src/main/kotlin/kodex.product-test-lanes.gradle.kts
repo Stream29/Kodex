@@ -81,6 +81,7 @@ if (missingStorageEnv.isEmpty()) {
         storage.addTestPath("$projectPath:test")
     }
     storage.addTestPath(":acp-backend:storageIntegrationTest")
+    storage.addTestPath(":utils-redis:storageIntegrationTest")
     storage.addTestPath(":app-cloud-backend:storageIntegrationTest")
     storage.addTestPath(":app-cloud-backend:staticWebStorageTest")
 }

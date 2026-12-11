@@ -28,10 +28,12 @@ import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation
 import io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -56,6 +58,7 @@ import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.resolvedAutoCompactionTokenLimit
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -77,6 +80,26 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.uuid.Uuid
 
 private val logger = KotlinLogging.logger {}
+
+internal fun composeMasterAgentRuntime(
+    storage: MutableKodexAgentStorage,
+    answerAskUser: suspend (AskId, RequestUserInputResponse) -> AskUserEntry,
+    dependencies: KodexAgentDependencies,
+    eventRouter: EventRouter,
+    turnStore: TurnStore,
+    recoverInterruptedTurns: Boolean,
+    awaitLifecycleObserver: AwaitLifecycleObserver?,
+    acpBridgeRegistry: AcpBridgeRegistry?,
+    streamPublisher: TurnStreamPublisher?,
+): AgentRuntime = KodexAgentState(storage, answerAskUser, clock = dependencies.clock).buildMasterAgentRuntime(
+    dependencies = dependencies,
+    eventRouter = eventRouter,
+    turnStore = turnStore,
+    recoverInterruptedTurns = recoverInterruptedTurns,
+    awaitLifecycleObserver = awaitLifecycleObserver,
+    acpBridgeRegistry = acpBridgeRegistry,
+    streamPublisher = streamPublisher,
+)
 
 /**
  * A disposable entry point for one Agent. Providers and worker coroutines are not retained
