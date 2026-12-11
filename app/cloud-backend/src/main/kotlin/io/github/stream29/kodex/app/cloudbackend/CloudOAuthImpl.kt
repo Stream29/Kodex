@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.OAuthLoopbackListener
+import io.github.stream29.kodex.rpc.server.credentialFailure
 import io.ktor.http.Url
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -57,8 +58,9 @@ public class CloudOAuthCallbackHub() {
             ?: throw IllegalArgumentException("At least one cloud OAuth redirect URI candidate is required.")
         val parsed = try {
             Url(redirectUri)
-        } catch (failure: Throwable) {
-            throw IllegalArgumentException("Invalid cloud OAuth redirect URI: $redirectUri", failure)
+        } catch (failure: Exception) {
+            val diagnostic = credentialFailure("Parsing cloud OAuth redirect URI", failure)
+            throw IllegalArgumentException(diagnostic.message, diagnostic)
         }
         require(parsed.protocol.name in setOf("https", "http") && parsed.host.isNotBlank()) {
             "Cloud OAuth redirect URI must use http:// or https:// with a non-blank host."
@@ -200,8 +202,8 @@ internal class HubOAuthListener(
             callback.await()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Throwable) {
-            throw IllegalStateException("Cloud OAuth callback listener failed.")
+        } catch (failure: Exception) {
+            throw credentialFailure("Awaiting cloud OAuth callback", failure)
         }
     }
 

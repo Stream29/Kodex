@@ -38,7 +38,9 @@ import io.ktor.server.routing.Routing
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -47,10 +49,14 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.InputStream
 import java.net.URI
+import java.net.URISyntaxException
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.file.Files
+import java.nio.file.FileSystemException
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
@@ -241,10 +247,18 @@ internal class CloudEnvironmentConnectStore(
 
 internal class InvalidEnvironmentConnectRequest : Exception()
 
+private val ReleaseDiagnosticUrl = Regex("""(?i)https?://[^\s<>"']+""")
+
 internal sealed interface CliAssetResolution {
     data class LocalFile(val file: File, val contentType: ContentType) : CliAssetResolution
     data class Bytes(val bytes: ByteArray, val contentType: ContentType) : CliAssetResolution
-    data class Missing(val assetName: String) : CliAssetResolution
+    data class Missing(val assetName: String, val upstreamStatus: Int? = null) : CliAssetResolution
+    data class Failed(
+        val assetName: String,
+        val responseStatus: HttpStatusCode,
+        val details: String,
+        val upstreamStatus: Int? = null,
+    ) : CliAssetResolution
     data object InvalidName : CliAssetResolution
 }
 
@@ -335,7 +349,7 @@ internal class CloudCliAssetService(
                 else -> null
             }
         val local = cliAssetsDir?.let { dir ->
-            select({ File(dir, it).isFile }, { File(dir, it).inputStream() })
+            select({ File(dir, it).isStagedFile() }, { File(dir, it).inputStream() })
         }
         return local ?: select({ resourceUrl(it) != null }, { checkNotNull(resource(it)) })
     }
@@ -348,15 +362,28 @@ internal class CloudCliAssetService(
     private fun resourceUrl(name: String) = assetClassLoader.getResource("static/cli/$name")
     private fun resource(name: String) = resourceUrl(name)?.openStream()
 
-    suspend fun resolveAsset(requestedName: String): CliAssetResolution {
-        val spec = parseAssetSpec(requestedName) ?: return CliAssetResolution.InvalidName
+    suspend fun resolveAsset(requestedName: String): CliAssetResolution = withContext(Dispatchers.IO) {
+        val spec = parseAssetSpec(requestedName) ?: return@withContext CliAssetResolution.InvalidName
+        try {
+            resolveAsset(spec)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            CliAssetResolution.Failed(
+                spec.canonicalName, HttpStatusCode.InternalServerError,
+                "Could not read staged CLI asset: ${failure.assetDiagnostic()}",
+            )
+        }
+    }
+
+    private suspend fun resolveAsset(spec: AssetSpec): CliAssetResolution {
         val contentType = if (spec.isChecksums) ContentType.Text.Plain else ContentType.Application.OctetStream
         val candidateNames = listOf(spec.canonicalName, spec.aliasName).distinct()
 
         cliAssetsDir?.let { dir ->
             for (name in candidateNames) {
                 val file = File(dir, name)
-                if (file.isFile) return CliAssetResolution.LocalFile(file, contentType)
+                if (file.isStagedFile()) return CliAssetResolution.LocalFile(file, contentType)
             }
         }
 
@@ -368,12 +395,10 @@ internal class CloudCliAssetService(
         if (spec.isChecksums && cliAssetsDir != null) {
             val localArchives = listLocalArchiveNames(cliAssetsDir)
             if (localArchives.isNotEmpty()) {
-                val manifest = withContext(Dispatchers.IO) {
-                    localArchives.joinToString("\n") { archive ->
-                        val digest = sha256File(File(cliAssetsDir, archive))
-                        "$digest  $archive"
-                    } + "\n"
-                }
+                val manifest = localArchives.joinToString("\n") { archive ->
+                    val digest = sha256File(File(cliAssetsDir, archive))
+                    "$digest  $archive"
+                } + "\n"
                 return CliAssetResolution.Bytes(manifest.encodeToByteArray(), ContentType.Text.Plain)
             }
         }
@@ -381,49 +406,116 @@ internal class CloudCliAssetService(
         val remoteBase = releaseBaseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
         if (remoteBase != null && cliAssetsDir != null) {
             val lock = fetchLocks.computeIfAbsent(spec.canonicalName) { Mutex() }
-            lock.withLock {
+            return lock.withLock {
                 val cached = File(cliAssetsDir, spec.canonicalName)
-                if (cached.isFile) return CliAssetResolution.LocalFile(cached, contentType)
-                val fetched = withContext(Dispatchers.IO) {
-                    downloadAndCache(remoteBase, spec.canonicalName, cliAssetsDir)
+                if (cached.isStagedFile()) return@withLock CliAssetResolution.LocalFile(cached, contentType)
+                runInterruptible {
+                    downloadAndCache(remoteBase, spec.canonicalName, cliAssetsDir, contentType)
                 }
-                if (fetched != null) return CliAssetResolution.LocalFile(fetched, contentType)
             }
         }
 
         return CliAssetResolution.Missing(spec.canonicalName)
     }
 
-    private fun downloadAndCache(baseUrl: String, fileName: String, targetDir: File): File? = runCatching {
-        if (!targetDir.exists()) targetDir.mkdirs()
-        val request = HttpRequest.newBuilder()
-            .uri(URI.create("$baseUrl/$fileName"))
-            .timeout(JavaDuration.ofSeconds(90))
-            .GET()
-            .build()
-        val tempFile = Files.createTempFile(targetDir.toPath(), ".dl-", ".tmp")
-        try {
-            val response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(tempFile))
-            if (response.statusCode() !in 200..299) {
-                Files.deleteIfExists(tempFile)
-                return null
-            }
-            val dest = File(targetDir, fileName).toPath()
-            Files.move(tempFile, dest, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            dest.toFile()
-        } catch (t: Throwable) {
-            Files.deleteIfExists(tempFile)
-            throw t
+    private fun downloadAndCache(
+        baseUrl: String,
+        fileName: String,
+        targetDir: File,
+        contentType: ContentType,
+    ): CliAssetResolution {
+        val request = try {
+            HttpRequest.newBuilder(URI("$baseUrl/$fileName"))
+                .timeout(JavaDuration.ofSeconds(90)).GET().build()
+        } catch (failure: URISyntaxException) {
+            return CliAssetResolution.Failed(
+                fileName, HttpStatusCode.InternalServerError,
+                "Invalid CLI release URL: ${failure.reason} at index ${failure.index}.",
+            )
+        } catch (_: IllegalArgumentException) {
+            return CliAssetResolution.Failed(
+                fileName, HttpStatusCode.InternalServerError,
+                "CLI release URL must use HTTP(S) and contain a valid host.",
+            )
         }
-    }.getOrNull()
 
-    private fun listLocalArchiveNames(dir: File): List<String> =
-        dir.listFiles()?.asSequence()
-            ?.filter { it.isFile && (it.name.endsWith(".tar.gz") || it.name.endsWith(".zip")) }
-            ?.map { it.name }
-            ?.sorted()
-            ?.toList()
-            ?: emptyList()
+        var status: Int? = null
+        var cacheStage = true
+        var tempFile: Path? = null
+        var failure: Exception? = null
+        var cleanupFailure: Exception? = null
+        try {
+            Files.createDirectories(targetDir.toPath())
+            val temp = Files.createTempFile(targetDir.toPath(), ".dl-", ".tmp")
+            tempFile = temp
+            cacheStage = false
+            val response = httpClient.send(request) { info ->
+                if (info.statusCode() in 200..299) HttpResponse.BodySubscribers.ofFile(temp)
+                else HttpResponse.BodySubscribers.replacing(temp)
+            }
+            val upstreamStatus = response.statusCode()
+            status = upstreamStatus
+            if (upstreamStatus in 200..299) {
+                cacheStage = true
+                val dest = File(targetDir, fileName).toPath()
+                Files.move(temp, dest, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                tempFile = null
+                return CliAssetResolution.LocalFile(dest.toFile(), contentType)
+            }
+        } catch (error: InterruptedException) {
+            failure = error
+            throw error
+        } catch (error: Exception) {
+            failure = error
+        } finally {
+            try {
+                tempFile?.let { Files.deleteIfExists(it) }
+            } catch (error: Exception) {
+                if (failure != null) failure.addSuppressed(error) else cleanupFailure = error
+            }
+        }
+
+        val error = failure ?: cleanupFailure
+        if (error != null) {
+            val cacheFailure = cacheStage || cleanupFailure != null ||
+                generateSequence<Throwable>(error) { it.cause }.take(8).any { it is FileSystemException }
+            val responseStatus = when {
+                cacheFailure -> HttpStatusCode.InternalServerError
+                error is HttpTimeoutException -> HttpStatusCode.GatewayTimeout
+                else -> HttpStatusCode.BadGateway
+            }
+            val stage = if (cacheFailure) "CLI asset cache failed" else "CLI asset download failed"
+            return CliAssetResolution.Failed(fileName, responseStatus, "$stage: ${error.assetDiagnostic()}", status)
+        }
+        return when (val upstream = checkNotNull(status)) {
+            404, 410 -> CliAssetResolution.Missing(fileName, upstream)
+            else -> CliAssetResolution.Failed(fileName, HttpStatusCode.BadGateway, "CLI release server rejected the download.", upstream)
+        }
+    }
+
+    private fun Throwable.assetDiagnostic(): String =
+        // Release redirects may carry signed download URLs with arbitrary credential parameter names.
+        businessDiagnostic().replace(ReleaseDiagnosticUrl, "[release URL omitted]")
+
+    private fun File.isStagedFile(): Boolean = try {
+        Files.readAttributes(toPath(), BasicFileAttributes::class.java).isRegularFile
+    } catch (_: java.nio.file.NoSuchFileException) {
+        false
+    }
+
+    private fun listLocalArchiveNames(dir: File): List<String> = try {
+        Files.newDirectoryStream(dir.toPath()).use { entries ->
+            entries.asSequence()
+                .map(Path::toFile)
+                .filter { it.name.endsWith(".tar.gz") || it.name.endsWith(".zip") }
+                .filter { it.isStagedFile() }
+                .map { it.name }
+                .sorted()
+                .toList()
+        }
+    } catch (_: java.nio.file.NoSuchFileException) {
+        emptyList()
+    }
 
     private data class AssetSpec(
         val canonicalName: String,
@@ -530,7 +622,18 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
                 is CliAssetResolution.Missing ->
                     call.respond(
                         HttpStatusCode.NotFound,
-                        CloudErrorResponse("CLI archive '${resolved.assetName}' is not staged on this backend."),
+                        CloudErrorResponse(
+                            "CLI archive '${resolved.assetName}' is not staged on this backend." +
+                                resolved.upstreamStatus?.let { " Release server returned HTTP $it." }.orEmpty(),
+                        ),
+                    )
+                is CliAssetResolution.Failed ->
+                    call.respond(
+                        resolved.responseStatus,
+                        CloudErrorResponse(
+                            "CLI asset '${resolved.assetName}' could not be served. ${resolved.details}" +
+                                resolved.upstreamStatus?.let { " Release server returned HTTP $it." }.orEmpty(),
+                        ),
                     )
                 is CliAssetResolution.LocalFile -> {
                     call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"${resolved.file.name}\"")

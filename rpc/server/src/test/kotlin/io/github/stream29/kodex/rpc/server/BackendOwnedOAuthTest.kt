@@ -185,7 +185,9 @@ val backendOwnedOAuthTest by testSuite(testConfig = TestConfig.testScope(isEnabl
             fixture.listener.claim("${fixture.listener.redirectUri}?state=fixture-state&code=fixture-code")
             runCurrent()
             val first = assertFailsWith<IllegalStateException> { observation.awaitCommitted() }
-            assertFalse(first.toString().contains("fixture-secret"))
+            val text = first.stackTraceToString()
+            assertTrue("exchange" in text && "SQLException" in text && "23505" in text && "suppressed IOException" in text)
+            assertFalse(listOf("fixture-secret", "opaque-payload", "nested-private").any(text::contains))
             assertEquals(1, fixture.listener.closes)
         } finally { fixture.oauth.closeAndJoin() }
     } }
@@ -249,7 +251,9 @@ private class OwnedOAuthFixture(
         holdPendingDeadline = { true },
         complete = { id, _ ->
             exchangeStarted.complete(Unit)
-            if (failExchange) error("fixture-secret")
+            if (failExchange) throw IllegalStateException("fixture-secret", java.sql.SQLException("opaque-payload", "23505")).apply {
+                addSuppressed(java.io.IOException("nested-private"))
+            }
             exchangeGate.await()
             completedIds += id
         },

@@ -58,6 +58,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
+import io.github.stream29.kodex.backend.http.BusinessWireException
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
@@ -69,9 +72,13 @@ internal class BusinessRejected(
     val code: BusinessErrorCode,
     val effect: BusinessEffect? = null,
     val sseLimit: BusinessSseLimitReason? = null,
-) : Exception()
+    message: String? = null,
+    cause: Throwable? = null,
+    val details: String? = null,
+) : Exception(message, cause)
 
-internal fun rejectBusiness(code: BusinessErrorCode): Nothing = throw BusinessRejected(code, BusinessEffect.NotApplied)
+internal fun rejectBusiness(code: BusinessErrorCode, message: String? = null, cause: Throwable? = null): Nothing =
+    throw BusinessRejected(code, BusinessEffect.NotApplied, message = message, cause = cause)
 
 internal fun interface BusinessAuthenticator {
     suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity
@@ -185,16 +192,16 @@ internal class CloudBusinessRoutes(
             } else {
                 val json = encode(value)
                 if (BusinessUtf8.byteCount(json) > responseBytes.toUInt()) {
-                    throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
+                    throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT, message = "Response exceeds $responseBytes bytes.")
                 }
                 val payload = json.encodeToByteArray()
                 observation.respond(call, payload.size.toLong()) {
-                    respond(BusinessJsonContent(payload, status, ::abortBusinessTransport, observation::writeCompleted))
+                    respond(BusinessJsonContent(payload, status, { abortBusinessTransport(it) }, observation::writeCompleted))
                 }
             }
             true
         }
-        if (finished == null) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+        if (finished == null) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED, message = "Request exceeded its $wait deadline.")
     }
 
     /**
@@ -223,7 +230,7 @@ internal class CloudBusinessRoutes(
                 ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
             val (context, _, body) = prepared
             if (body.subscriptions.map { it.subId }.toSet().size != body.subscriptions.size) {
-                rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+                rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Initial subscription IDs must be unique.")
             }
             subscriptions.registered(checkNotNull(context.identity.credential), observation.remaining(openSpec.wait)) { lease ->
                 multiplexer.serveStream(
@@ -242,7 +249,7 @@ internal class CloudBusinessRoutes(
         unary(GlobalBusinessRoutes.updateSubscriptionStream) { params, body ->
             val subIds = body.subscribe.map { it.subId }.toSet()
             if (subIds.size != body.subscribe.size || body.unsubscribe.any { it in subIds }) {
-                rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+                rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Subscription IDs must be unique and cannot be added and removed in the same request.")
             }
             multiplexer.updateStream(identity, params.ref, body)
         }
@@ -326,47 +333,49 @@ internal class CloudBusinessRoutes(
             }
             identity
         }
-        if (request.uri.encodeToByteArray().size > BusinessMaxUrlBytes) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
+        if (request.uri.encodeToByteArray().size > BusinessMaxUrlBytes) {
+            rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Request URL exceeds $BusinessMaxUrlBytes bytes.")
+        }
         val parameters = decodeRequest {
             url.decode(pathParameters.toMap(), request.queryParameters.toMap())
         }
         val body = readBody(serializer, requestBytes)
         if (body is BusinessRequests.FrontendError &&
             body.message?.let { BusinessUtf8.byteCount(it) > BusinessFrontendErrorMaxTextBytes.toUInt() } == true
-        ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
+        ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Frontend error message exceeds $BusinessFrontendErrorMaxTextBytes bytes.")
         return Triple(CloudBusinessCall(observation, identity) { access(this) }, parameters, body)
     }
 }
 
-private inline fun <T> decodeRequest(block: () -> T): T = try {
+internal inline fun <T> decodeRequest(block: () -> T): T = try {
     block()
-} catch (_: IllegalArgumentException) {
-    rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+} catch (failure: IllegalArgumentException) {
+    rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Request validation failed.", failure)
 }
 
 private suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, requestBytes: Int): B {
     val length = request.headers.getAll(HttpHeaders.ContentLength)?.let {
         it.singleOrNull()?.toLongOrNull()?.takeIf { value -> value >= 0 }
-            ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+            ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected one non-negative Content-Length header.")
     }
     if (serializer == null) {
         if ((length ?: 0) > 0 || receiveChannel().readAvailable(ByteArray(1), 0, 1) != -1) {
-            rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+            rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "This operation does not accept a request body.")
         }
         @Suppress("UNCHECKED_CAST")
         return Unit as B
     }
-    if ((length ?: 0) > requestBytes) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
+    if ((length ?: 0) > requestBytes) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Request body exceeds $requestBytes bytes.")
     val encoding = request.headers.getAll(HttpHeaders.ContentEncoding)
     if (encoding != null && !encoding.singleOrNull().equals("identity", ignoreCase = true)) {
-        rejectBusiness(BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE)
+        rejectBusiness(BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE, "Expected identity Content-Encoding.")
     }
     val contentType = request.headers.getAll(HttpHeaders.ContentType)?.singleOrNull()?.let {
         try { ContentType.parse(it) } catch (_: IllegalArgumentException) { null }
     }
     if (contentType == null || contentType.withoutParameters() != ContentType.Application.Json ||
         contentType.parameters.any { it.name.equals("charset", true) && !it.value.equals("utf-8", true) }
-    ) rejectBusiness(BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE)
+    ) rejectBusiness(BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE, "Expected application/json with UTF-8 encoding.")
 
     val channel = receiveChannel()
     val output = ByteArrayOutputStream()
@@ -374,7 +383,7 @@ private suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, reques
     while (true) {
         val read = channel.readAvailable(buffer, 0, minOf(buffer.size, requestBytes - output.size() + 1))
         if (read == -1) break
-        if (read > requestBytes - output.size()) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
+        if (read > requestBytes - output.size()) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "Request body exceeds $requestBytes bytes.")
         output.write(buffer, 0, read)
     }
     return decodeRequest { BusinessJson.decode(serializer, output.toByteArray()) }
@@ -383,7 +392,7 @@ private suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, reques
 private class BusinessJsonContent(
     private val payload: ByteArray,
     override val status: HttpStatusCode,
-    private val abort: () -> Unit,
+    private val abort: (Throwable) -> Unit,
     private val onWriteComplete: (Long, Throwable?) -> Unit,
 ) : OutgoingContent.WriteChannelContent() {
     override val contentType: ContentType = ContentType.Application.Json
@@ -396,7 +405,7 @@ private class BusinessJsonContent(
         } catch (failure: Exception) {
             writeFailure = failure
             channel.cancel(failure)
-            abort()
+            abort(failure)
             throw failure
         } finally {
             onWriteComplete(writeStart.elapsedNow().inWholeMilliseconds, writeFailure)
@@ -525,21 +534,36 @@ internal class BusinessObservation(
 
     fun writeCompleted(durationMs: Long, failure: Throwable?) {
         writeDurationMs = durationMs
-        writerFailure = failure?.writeFailureName()
+        if (failure != null) observeWriteFailure(failure)
+    }
+
+    fun observeWriteFailure(failure: Throwable) {
+        if (writerFailure == null) {
+            writerFailure = failure.businessDiagnostic().singleLineDiagnostic()
+            businessFailureLogger.debug(failure.forDiagnosticLog()) { "$operation response write failed (requestId=$requestId)" }
+        }
+    }
+
+    fun observeTransport(call: RoutingCall) {
+        if (!observingJettyWrite) {
+            call.observeJettyWriteFailure { failure ->
+                if (jettyWriteFailure.compareAndSet(null, failure.businessDiagnostic().singleLineDiagnostic())) {
+                    businessFailureLogger.debug(failure.forDiagnosticLog()) { "$operation Jetty write failed (requestId=$requestId)" }
+                }
+            }
+            observingJettyWrite = true
+        }
     }
 
     suspend fun respond(call: RoutingCall, bytes: Long, send: suspend () -> Unit) {
+        observeTransport(call)
         if (proto == null) return send()
-        if (!observingJettyWrite) {
-            call.observeJettyWriteFailure { failure -> jettyWriteFailure.compareAndSet(null, failure.writeFailureName()) }
-            observingJettyWrite = true
-        }
         responseByteCount = bytes
         val begin = TimeSource.Monotonic.markNow()
         try {
             send()
         } catch (failure: ChannelWriteException) {
-            writerFailure = failure.writeFailureName()
+            observeWriteFailure(failure)
             throw failure
         } finally {
             responseDurationMs = begin.elapsedNow().inWholeMilliseconds
@@ -660,15 +684,7 @@ internal class BusinessObservation(
     }
 }
 
-private fun Throwable.writeFailureName(): String {
-    var failure = this
-    repeat(8) {
-        val cause = failure.cause ?: return failure.javaClass.simpleName.ifEmpty { "none" }
-        if (cause === failure) return failure.javaClass.simpleName.ifEmpty { "none" }
-        failure = cause
-    }
-    return failure.javaClass.simpleName.ifEmpty { "none" }
-}
+private val businessFailureLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger {}
 
 internal fun classifyBusinessException(
     failure: Exception,
@@ -683,5 +699,17 @@ internal fun classifyBusinessException(
         else -> rejection?.code ?: BusinessErrorCode.INTERNAL
     }
     val effect = if (unconfirmedCommand) BusinessEffect.Unknown else (failure as? BusinessRejected)?.effect ?: rejection?.effect
-    return BusinessError(code, requestId, effect)
+    val rejected = failure as? BusinessRejected
+    val wireFailure = (rejected?.cause ?: failure) as? BusinessWireException
+    val message = (rejected?.details ?: failure.message ?: code.name.lowercase().replace('_', ' '))
+        .protectDiagnosticCredentials().boundDiagnostic(512)
+    return BusinessError(code, requestId, effect, buildJsonObject {
+        wireFailure?.details?.forEach { (key, value) -> put(key, value) }
+        // Never use the original message of an exception that may quote input.
+        if (wireFailure == null) {
+            put("message", if (rejected == null) failure.businessDiagnostic() else message)
+            if (rejected != null && failure.cause != null) put("cause", failure.cause!!.businessDiagnostic())
+        }
+        rejected?.sseLimit?.let { put("limit", it.name) }
+    })
 }

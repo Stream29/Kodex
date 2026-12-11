@@ -86,7 +86,7 @@ internal class CloudBusinessSubscriptions(
     }
 
     internal inner class Lease(private val credential: BusinessCredential) {
-        val ended = CompletableDeferred<BusinessSubscriptionEnd>()
+        val ended = CompletableDeferred<BusinessSubscriptionStopped>()
         private var opened = false
 
         fun firstFrameWritten() = synchronized(lock) {
@@ -104,8 +104,10 @@ internal class CloudBusinessSubscriptions(
 
         suspend fun ensureActive() {
             // A delayed timer or an in-flight database check must not extend the known expiry.
-            if (credential.expiresAt?.let { clock.now() >= it } == true) ended.complete(BusinessSubscriptionEnd.Expired)
-            if (ended.isCompleted) throw BusinessSubscriptionStopped(ended.await())
+            if (credential.expiresAt?.let { clock.now() >= it } == true) {
+                ended.complete(BusinessSubscriptionStopped(BusinessSubscriptionEnd.Expired))
+            }
+            if (ended.isCompleted) throw ended.await()
         }
 
         suspend fun <T> whileValid(block: suspend () -> T): T = supervisorScope {
@@ -116,7 +118,7 @@ internal class CloudBusinessSubscriptions(
             }
             try {
                 select {
-                    ended.onAwait { throw BusinessSubscriptionStopped(it) }
+                    ended.onAwait { throw it }
                     work.onAwait { it }
                 }
             } finally {
@@ -187,8 +189,8 @@ internal class CloudBusinessSubscriptions(
         }
     }
 
-    private fun endGroup(group: Group, reason: BusinessSubscriptionEnd) {
-        synchronized(lock) { group.leases.forEach { it.ended.complete(reason) } }
+    private fun endGroup(group: Group, reason: BusinessSubscriptionEnd, cause: Throwable? = null) {
+        synchronized(lock) { group.leases.forEach { it.ended.complete(BusinessSubscriptionStopped(reason, cause)) } }
     }
 
     fun stop() {
@@ -220,12 +222,14 @@ internal class CloudBusinessSubscriptions(
                 withTimeoutOrNull(2.seconds) { group.credential.verify() }
             } catch (failure: CancellationException) {
                 throw failure
-            } catch (_: Exception) {
-                null
+            } catch (failure: Exception) {
+                endGroup(group, BusinessSubscriptionEnd.RecheckUnavailable, failure)
+                return
             }
             when (active) {
                 false -> endGroup(group, BusinessSubscriptionEnd.Revoked)
-                null -> endGroup(group, BusinessSubscriptionEnd.RecheckUnavailable)
+                null -> endGroup(group, BusinessSubscriptionEnd.RecheckUnavailable,
+                    IllegalStateException("Subscription credential verification timed out after 2s."))
                 true -> Unit
             }
         }
@@ -247,7 +251,13 @@ internal class CloudBusinessSubscriptions(
     }
 }
 
-internal class BusinessSubscriptionStopped(val reason: BusinessSubscriptionEnd) : Exception()
+internal class BusinessSubscriptionStopped(val reason: BusinessSubscriptionEnd, cause: Throwable? = null) :
+    Exception(when (reason) {
+        BusinessSubscriptionEnd.Revoked -> "Subscription credential was revoked."
+        BusinessSubscriptionEnd.Expired -> "Subscription credential expired."
+        BusinessSubscriptionEnd.RecheckUnavailable -> "Subscription credential could not be reverified."
+        BusinessSubscriptionEnd.Stopping -> "Backend is shutting down."
+    }, cause)
 
 /**
  * Install the session-kernel streams through the same typed registry as the independent streams.

@@ -586,7 +586,7 @@ public class BackendGlobalService internal constructor(
                 } catch (failure: IllegalArgumentException) {
                     throw globalRejection(
                         BusinessErrorCode.INVALID_SCHEDULE, failure.message ?: "Invalid schedule expression.",
-                    )
+                    ).also { it.addSuppressed(failure) }
                 }
                 next to trigger.expression
             }

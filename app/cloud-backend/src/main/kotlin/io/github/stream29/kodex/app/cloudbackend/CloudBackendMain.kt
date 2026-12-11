@@ -507,7 +507,7 @@ internal open class ServeCommand(
                                             tokenStore = tokenStore,
                                             services = services,
                                             oauthCallbackHub = oauthHub,
-                                            checkRedisReady = { sharedRedis.ping() },
+                                            checkRedisReady = CloudRedisReadiness(sharedRedis)::check,
                                             sharedRedis = sharedRedis,
                                             environmentBridge = environmentBridge,
                                             agentCliRegistry = agentCliRegistry,

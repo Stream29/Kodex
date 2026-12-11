@@ -31,7 +31,13 @@ internal data class WorkspaceChange(
     val updated: AgentCwd,
 )
 
-internal class WorkspaceChangeRejected(val reason: SetCwdFailure) : IllegalArgumentException(reason.description)
+internal class WorkspaceChangeRejected(
+    val reason: SetCwdFailure,
+    val details: String? = null,
+    cause: Throwable? = null,
+) : IllegalArgumentException(reason.description, cause) {
+    fun diagnostic(): String? = details ?: cause?.businessDiagnostic()
+}
 
 private fun KodexAgentState.workspaceStorage(): PostgresAgentStorage =
     storage as? PostgresAgentStorage ?: throw WorkspaceChangeRejected(SetCwdFailure.Unsupported)
@@ -67,19 +73,20 @@ private suspend fun CloudEnvironmentRuntimeBridge.changeWorkspace(
 ): WorkspaceChange {
     val previousEnvironment = try {
         EnvironmentId(expected.environmentId)
-    } catch (_: IllegalArgumentException) {
-        throw WorkspaceChangeRejected(SetCwdFailure.Rejected)
+    } catch (failure: IllegalArgumentException) {
+        throw WorkspaceChangeRejected(SetCwdFailure.Rejected, cause = failure)
     }
     val target = targetEnvironment ?: previousEnvironment
     val crossEnvironment = target != previousEnvironment
     if (hub == null) throw WorkspaceChangeRejected(SetCwdFailure.Offline)
     val generation = hub.activeGeneration(target)
-    val canonicalCwd = when (val validation = validateDirectory(
+    val validation = validateDirectory(
         hub,
         target.value,
         DirectoryQuery(path, if (crossEnvironment) "" else expected.path),
         requireAbsoluteOrHome = crossEnvironment,
-    )) {
+    )
+    val canonicalCwd = when (validation) {
         is DirectoryValidationResult.Directory -> validation.path
         is DirectoryValidationResult.Failure -> {
             val reason = when (validation.reason) {
@@ -95,7 +102,7 @@ private suspend fun CloudEnvironmentRuntimeBridge.changeWorkspace(
                 DirectoryQueryFailure.NotDirectory -> SetCwdFailure.NotDirectory
                 else -> SetCwdFailure.DirectoryUnavailable
             }
-            throw WorkspaceChangeRejected(reason)
+            throw WorkspaceChangeRejected(reason, details = validation.details)
         }
     }
 
@@ -105,7 +112,11 @@ private suspend fun CloudEnvironmentRuntimeBridge.changeWorkspace(
             val targetDescriptor = hub.listEnvironments().firstOrNull { it.environmentId == target }
             if (targetDescriptor?.status == EnvironmentStatus.Revoked) throw WorkspaceChangeRejected(SetCwdFailure.Revoked)
             if (currentHub() !== hub || generation == null || hub.activeGeneration(target) != generation) {
-                throw WorkspaceChangeRejected(SetCwdFailure.ConnectionChanged)
+                throw WorkspaceChangeRejected(
+                    SetCwdFailure.ConnectionChanged,
+                    details = "Environment '${target.value}' changed connection after directory validation " +
+                        "(expected generation ${generation?.value}, current generation ${hub.activeGeneration(target)?.value}).",
+                )
             }
         }
         currentCoroutineContext().ensureActive()
@@ -117,8 +128,8 @@ private suspend fun CloudEnvironmentRuntimeBridge.changeWorkspace(
         } else withContext(NonCancellable) {
             val committed = try {
                 storage.compareAndSetWorkspace(expected, updated, clock.now())
-            } catch (_: IllegalArgumentException) {
-                throw WorkspaceChangeRejected(SetCwdFailure.Rejected)
+            } catch (failure: IllegalArgumentException) {
+                throw WorkspaceChangeRejected(SetCwdFailure.Rejected, cause = failure)
             }
             if (!committed) throw WorkspaceChangeRejected(SetCwdFailure.WorkspaceChanged)
         }
@@ -145,7 +156,7 @@ private suspend fun PostgresAgentStorage.switchWorkspaceEnvironment(
             // A workspace-only change cannot move an ACP profile to another host. Fence this check
             // and the cwd write together so a concurrent SwitchLlm cannot change the binding between them.
             if (settings.runner.providerConfig is AgentProviderConfig.Acp) {
-                throw WorkspaceChangeRejected(SetCwdFailure.Rejected)
+                throw WorkspaceChangeRejected(SetCwdFailure.Rejected, details = "A workspace-only change cannot move an ACP profile to another host.")
             }
             currentCoroutineContext().ensureActive()
             checkAdmission()
@@ -155,8 +166,8 @@ private suspend fun PostgresAgentStorage.switchWorkspaceEnvironment(
                         frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
                         listOf(settings.copy(cwd = updated)), clock.now(),
                     )
-                } catch (_: IllegalArgumentException) {
-                    throw WorkspaceChangeRejected(SetCwdFailure.Rejected)
+                } catch (failure: IllegalArgumentException) {
+                    throw WorkspaceChangeRejected(SetCwdFailure.Rejected, cause = failure)
                 }
                 retireEnvironment()
             }
@@ -201,8 +212,11 @@ internal class CloudAgentWorkspaceService(
         val storage = services.sessionRepository.getAgentStorage(agentId) ?: throw AgentNotFound()
         val targetEnv = try {
             EnvironmentId(update.environmentId)
-        } catch (_: IllegalArgumentException) {
-            return AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.UnknownEnvironment)
+        } catch (failure: IllegalArgumentException) {
+            return AgentWorkspaceUpdateResult.Rejected(
+                AgentWorkspaceRejection.UnknownEnvironment,
+                details = failure.businessDiagnostic(),
+            )
         }
         val bridge = environmentBridge
             ?: return AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.Unsupported)
@@ -225,7 +239,10 @@ internal class CloudAgentWorkspaceService(
             )
             AgentWorkspaceUpdateResult.Updated(change.updated)
         } catch (rejected: WorkspaceChangeRejected) {
-            AgentWorkspaceUpdateResult.Rejected(rejected.reason.toAgentWorkspaceRejection())
+            AgentWorkspaceUpdateResult.Rejected(
+                rejected.reason.toAgentWorkspaceRejection(),
+                details = rejected.diagnostic(),
+            )
         }
     }
 }

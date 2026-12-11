@@ -3,6 +3,9 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.lettuce.core.api.StatefulRedisConnection
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
@@ -24,27 +27,57 @@ import io.ktor.server.sessions.sessions
 import io.ktor.util.toMap
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
+/** The shared client owns the connection and reconnect lifecycle. Keep the PING failure for /readyz. */
+internal class CloudRedisReadiness(private val client: SharedRedisClient) {
+    private val lock = Mutex()
+    @Volatile private var connection: StatefulRedisConnection<String, String>? = null
+
+    suspend fun check(): Boolean {
+        val conn = connection?.takeIf { it.isOpen } ?: lock.withLock {
+            connection?.takeIf { it.isOpen } ?: client.connectStrings().also { connection = it }
+        }
+        check(conn.async().ping().awaitRedisCancellable().equals("PONG", ignoreCase = true)) {
+            "Redis did not return PONG."
+        }
+        return true
+    }
+}
+
 internal suspend fun runReadinessChecks(
     timeout: Duration = 2.seconds,
     checkPostgres: suspend () -> Boolean,
     checkRedis: suspend () -> Boolean,
     checkTurnWakeupWorker: suspend () -> Boolean,
+    onFailure: (component: String, diagnostic: String) -> Unit = { _, _ -> },
 ): Triple<Boolean, Boolean, Boolean> = coroutineScope {
-    val results = listOf(checkPostgres, checkRedis, checkTurnWakeupWorker).map { check ->
+    val probes = listOf("postgres" to checkPostgres, "redis" to checkRedis, "turn_wakeup_worker" to checkTurnWakeupWorker)
+    val failures = probes.map { (_, check) ->
         async {
-            withTimeoutOrNull(timeout) {
-                runCatching { check() }.getOrDefault(false)
-            } ?: false
+            try {
+                when (withTimeoutOrNull(timeout) { check() }) {
+                    true -> null
+                    false -> "Probe reported not ready."
+                    null -> "Readiness probe timed out after $timeout."
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                failure.businessDiagnostic()
+            }
         }
     }.awaitAll()
-    Triple(results[0], results[1], results[2])
+    failures.forEachIndexed { index, failure -> if (failure != null) onFailure(probes[index].first, failure) }
+    Triple(failures[0] == null, failures[1] == null, failures[2] == null)
 }
 
 internal fun Routing.installCloudHttpRoutes(
@@ -80,12 +113,14 @@ internal fun Routing.installCloudHttpRoutes(
     route("/readyz") {
         install(NoStoreHeadersPlugin)
         get {
+            val failures = linkedMapOf<String, String>()
             val (pgOk, redisOk, wakeupWorkerOk) = runReadinessChecks(
                 checkPostgres = {
                     database.suspendTransaction { exec("SELECT 1") { it.next() } == true }
                 },
                 checkRedis = checkRedisReady,
                 checkTurnWakeupWorker = checkTurnWakeupWorkerReady,
+                onFailure = { component, diagnostic -> failures[component] = diagnostic },
             )
             val ready = pgOk && redisOk && wakeupWorkerOk
             val status = if (ready) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable
@@ -97,6 +132,7 @@ internal fun Routing.installCloudHttpRoutes(
                     postgres = pgOk,
                     redis = redisOk,
                     turnWakeupWorker = wakeupWorkerOk,
+                    failures = failures,
                 ),
             )
         }

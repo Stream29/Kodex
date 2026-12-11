@@ -23,7 +23,6 @@ import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
@@ -40,7 +39,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
-import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
@@ -121,7 +120,7 @@ private val sqlPath = "/api/agent-sql/query"
 private val modelsPath = GlobalBusinessRoutes.getProviderCatalogsFlow.pathTemplate
 private val stateSerializer = StatelessAgentRoutes.turnState.responseSerializer
 private val contentSerializer = StatelessAgentRoutes.streamingContent.responseSerializer
-private val spawnPath = AgentBusinessRoutes.spawnSubagent.pathTemplate
+private val spawnPath = GlobalBusinessRoutes.spawnSession.pathTemplate
 private fun contentRequest(offset: ULong = 0uL, flowId: String = FixtureStream.flowId): String =
     body(io.github.stream29.kodex.rpc.models.StreamingCursor.serializer(), FixtureStream.streamingCursor(offset).copy(flowId = flowId))
 
@@ -191,10 +190,9 @@ val frontendHttpFoundationTest by testSuite(
                     commandNonce = newNonce()).status.value)
                 assertEquals("explicit", f.boundInvocation.get())
                 val source = SessionSpawnSource(AgentId(38), "cross-agent")
-                val spawn = SubagentSpawnRequest(source, "child", "fixture message")
-                val spawnPath = "/api/subagents/spawn"
+                val spawn = SessionSpawnRequest(source = source)
                 f.boundInvocation.set(null)
-                assertEquals(200, f.http(client, spawnPath, HttpMethod.Post, bearer = cli, json = body(SubagentSpawnRequest.serializer(), spawn),
+                assertEquals(200, f.http(client, spawnPath, HttpMethod.Post, bearer = cli, json = body(SessionSpawnRequest.serializer(), spawn),
                     commandNonce = newNonce()).status.value)
                 assertEquals(source.invocationId, f.boundInvocation.get())
                 val wrongEnv = f.registry.issue(f.host.copy(environmentId = io.github.stream29.kodex.env.protocol.EnvironmentId("other")))
@@ -406,7 +404,7 @@ val frontendHttpFoundationTest by testSuite(
                     f.http(client, spawnPath, HttpMethod.Post, bearer = token, json = payload, commandNonce = n)
                 assertUnconfirmed(BusinessErrorCode.UNAUTHENTICATED, submit(null, null))
                 assertUnconfirmed(BusinessErrorCode.FORBIDDEN, submit(f.environment.plaintextToken))
-                assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, submit(payload = "{}"))
+                assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, submit(payload = """{"source":{"agentId":37}}"""))
                 assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, submit(n = null))
                 for (bad in listOf(nonce.uppercase(), "${nonce.substringBefore('.')}.00000000-0000-1000-8000-000000000000",
                     "0$nonce", "9223372036854775808.${nonce.substringAfter('.')}", "$nonce,$nonce")) {
@@ -538,7 +536,7 @@ val frontendHttpFoundationTest by testSuite(
                                 val observer = launch { global.getSchedulesFlow().collect { snapshots.send(it) } }
                                 try {
                                     assertTrue(snapshots.receive().isEmpty())
-                                    val future = global.createSchedule(rootId, ScheduleTriggerSpec.At(now + 3_600.seconds), "old description")
+                                    val future = services.global.createSchedule(rootId, ScheduleTriggerSpec.At(now + 3_600.seconds), "old description")
                                     val entry = snapshots.receive().single()
                                     assertEquals(
                                         ManagedScheduleEntry(future, sessionName = "Test session", cwd = "/fixture/work", environmentId = "schedule-fixture"),
@@ -611,7 +609,7 @@ val frontendHttpFoundationTest by testSuite(
                         stream.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, stateSerializer),
                     )
                 }
-                assertTrue(f.observations.none { it.stage == BusinessStage.Handler && it.operation == AgentBusinessRoutes.spawnSubagent.id })
+                assertTrue(f.observations.none { it.stage == BusinessStage.Handler && it.operation == GlobalBusinessRoutes.spawnSession.id })
                 assertEquals(0, f.accepted.get())
             }
         }
@@ -949,9 +947,9 @@ val frontendHttpFoundationTest by testSuite(
                     for (idx in 0 until 8) {
                         add(launch {
                             http.snapshots(
-                                GlobalBusinessRoutes.getSessionGroupNonceFlow,
+                                GlobalBusinessRoutes.unifiedSessionCatalogNonce,
                                 Unit,
-                                BusinessRequests.SessionGroup("目录", "fixture"),
+                                Unit,
                             ).collect { nonce ->
                                 ready[idx].complete(nonce)
                             }
@@ -1029,8 +1027,8 @@ private fun FrontendHttpFixture.seedScheduleSessions() {
         exec("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (37, 'fixture', '/work'), (38, 'fixture', '/work')")
     }
 }
-private val spawnBody = body(SubagentSpawnRequest.serializer(),
-    SubagentSpawnRequest(SessionSpawnSource(FixtureAgent, "fixture-invocation"), "child", "fixture task"))
+private val spawnBody = body(SessionSpawnRequest.serializer(),
+    SessionSpawnRequest(source = SessionSpawnSource(FixtureAgent, "fixture-invocation")))
 
 private suspend fun ByteReadChannel.nextContent(): StreamingContentFrame =
     assertIs<BusinessSseFrame.Value<StreamingContentFrame>>(nextFrame(BusinessSseEvent.Snapshot, contentSerializer)).value

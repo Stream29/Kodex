@@ -26,7 +26,15 @@ internal class CloudTelemetryDiagnostics(private val directory: Path) : AutoClos
         ThreadPoolExecutor.AbortPolicy())
     private val name = "failure-${UUID.randomUUID()}.jsonl"
 
-    fun emit(span: SpanContext, location: DiagnosticLocation?, operation: String, outcome: String): String? {
+    fun emit(
+        span: SpanContext,
+        location: DiagnosticLocation?,
+        operation: String,
+        outcome: String,
+        failureMessage: String? = null,
+        exceptionType: String? = null,
+        cause: String? = null,
+    ): String? {
         val id = UUID.randomUUID().toString().replace("-", "").take(16)
         val line = buildJsonObject {
             put("time", Instant.now().toString())
@@ -38,6 +46,9 @@ internal class CloudTelemetryDiagnostics(private val directory: Path) : AutoClos
             put("sampled", span.isSampled)
             put("operation", operation)
             put("outcome", outcome)
+            failureMessage?.let { put("message", it.protectDiagnosticCredentials().boundDiagnostic()) }
+            exceptionType?.let { put("exception_type", it) }
+            cause?.let { put("cause", it.protectDiagnosticCredentials().boundDiagnostic()) }
             location?.let {
                 put("agent_id", it.agentId.value)
                 put("turn_id", it.turnId)
@@ -46,27 +57,34 @@ internal class CloudTelemetryDiagnostics(private val directory: Path) : AutoClos
         return runCatching {
             lane.execute {
                 runCatching { append(line) }.onFailure {
-                    // Do not forward paths or OS exception text to the general logger.
                     if (!writeFailureReported) {
                         writeFailureReported = true
-                        org.slf4j.LoggerFactory.getLogger("kodex.telemetry").warn("Local diagnostic write failed")
+                        logger.warn("Local diagnostic write failed at ${directory.resolve(name)}", it.forDiagnosticLog())
                     }
                 }
             }
             location?.lastFailure = id
             id
+        }.onFailure { failure ->
+            if (submissionFailureReported.compareAndSet(false, true)) {
+                logger.warn("Could not enqueue local diagnostic at ${directory.resolve(name)}", failure.forDiagnosticLog())
+            }
         }.getOrNull()
     }
 
     private var writeFailureReported = false
+    private val submissionFailureReported = java.util.concurrent.atomic.AtomicBoolean()
+    private val logger = org.slf4j.LoggerFactory.getLogger("kodex.telemetry")
 
     private fun append(line: String) {
         val ownerDirectory = PosixFilePermissions.fromString("rwx------")
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
             Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(ownerDirectory))
         }
-        check(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS))
-        check(Files.getPosixFilePermissions(directory, LinkOption.NOFOLLOW_LINKS) == ownerDirectory)
+        check(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) { "Not a diagnostic directory: $directory" }
+        check(Files.getPosixFilePermissions(directory, LinkOption.NOFOLLOW_LINKS) == ownerDirectory) {
+            "Diagnostic directory must have mode 0700: $directory"
+        }
         val path = directory.resolve(name)
         if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) && Files.size(path) >= 4 * 1024 * 1024) {
             Files.move(path, directory.resolve("$name.previous"), java.nio.file.StandardCopyOption.REPLACE_EXISTING)

@@ -6,7 +6,6 @@ import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
 import io.github.stream29.kodex.acp.backend.AcpStreamLineDecoder
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -32,7 +31,7 @@ private const val MaxAcpChunkBytes = 64 * 1024
 private const val MaxAcpEncodedChunkChars = (MaxAcpChunkBytes + 2) / 3 * 4
 private const val MaxAcpLineBytes = 32 * 1024 * 1024
 
-/** Only fixed text and typed protocol metadata may reach ACP close diagnostics. */
+/** Closure metadata is diagnostic text, never a copy of the ACP payload. */
 internal sealed class AcpBridgeCloseCause(
     val initiator: String,
     val reason: String,
@@ -45,8 +44,8 @@ internal sealed class AcpBridgeCloseCause(
     data object OversizedLine : AcpBridgeCloseCause("line-limit-exceeded", "ACP JSON-RPC line exceeds 32 MiB", true)
     class RemoteExit(exitCode: Int?) :
         AcpBridgeCloseCause("remote-exit", "ACP process exited (exitCode=${exitCode ?: "unknown"})", false)
-    class EnvironmentDisconnect(reason: DisconnectReason) :
-        AcpBridgeCloseCause("environment-disconnect", "Environment disconnected (${reason.name})", false)
+    class EnvironmentDisconnect(diagnostic: String) :
+        AcpBridgeCloseCause("environment-disconnect", diagnostic, false)
 
     fun diagnostic(bridgeId: String): String =
         "ACP bridge closed: bridgeId=$bridgeId initiator=$initiator reason=$reason"
@@ -225,7 +224,13 @@ internal class EnvironmentAcpTransport(
     }
 
     fun checkOpen() {
-        check(isOpen) { closeCause.get()?.diagnostic(bridgeId) ?: "ACP environment is disconnected: bridgeId=$bridgeId" }
+        check(isOpen) {
+            closeCause.get()?.diagnostic(bridgeId)
+                ?: live.disconnect?.let {
+                    AcpBridgeCloseCause.EnvironmentDisconnect(it.describe(live.environmentId, live.generation)).diagnostic(bridgeId)
+                }
+                ?: "ACP environment is disconnected: bridgeId=$bridgeId"
+        }
     }
 
     override suspend fun sendLine(jsonRpcLine: String) = sendLock.withLock {
@@ -246,7 +251,7 @@ internal class EnvironmentAcpTransport(
         bytes.cancel(CancellationException(diagnostic))
         ready.completeExceptionally(IllegalStateException(diagnostic))
         revokeCredential.getAndSet(null)?.invoke()
-        acpTransportLogger.info { diagnostic }
+        acpTransportLogger.info { diagnostic.singleLineDiagnostic() }
         if (cause.notifyDaemon && !live.closed) {
             val frame = EnvironmentControlFrame.AcpBridgeClose(live.generation, bridgeId)
             if (live.outgoing.trySend(frame).isFailure) {

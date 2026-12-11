@@ -26,7 +26,6 @@ import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiAuthState
-import io.github.stream29.kodex.openai.OpenAiLoginError
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
@@ -45,6 +44,9 @@ import io.github.stream29.kodex.openai.modelcatalog.ownedMultiProviderModelCatal
 import io.github.stream29.kodex.openai.modelcatalog.resolveModelInfo
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.server.globalRejection
+import io.github.stream29.kodex.rpc.server.credentialFailure
+import io.github.stream29.kodex.rpc.server.diagnostic
+import io.github.stream29.kodex.rpc.server.providerDenial
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -162,8 +164,10 @@ public class BackendProviderStore(
                     refreshAllDueOAuth()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
-                    ProviderStoreLogger.warn { "Provider OAuth maintenance sweep failed; retrying next cycle." }
+                } catch (failure: Exception) {
+                    ProviderStoreLogger.warn(credentialFailure("Provider OAuth maintenance sweep failed", failure)) {
+                        "Retrying provider maintenance next cycle."
+                    }
                 }
                 waitMaintenance()
             }
@@ -368,7 +372,14 @@ public class BackendProviderStore(
                 message = "Provider credentials are unavailable or need re-authentication.",
             )
         val started = TimeSource.Monotonic.markNow()
-        return when (val result = openAiClient.fetchModelCatalog(target = target)) {
+        val response = try {
+            openAiClient.fetchModelCatalog(target = target)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            throw credentialFailure("Contacting provider /models endpoint", failure)
+        }
+        return when (val result = response) {
             is OpenAiModelCatalogFetchResult.Success -> {
                 TestProviderConnectionResult(
                     ok = true,
@@ -388,14 +399,20 @@ public class BackendProviderStore(
                 TestProviderConnectionResult(
                     ok = false,
                     latencyMs = started.elapsedNow().inWholeMilliseconds,
-                    message = "HTTP ${result.statusCode} from /models endpoint.",
+                    message = requireNotNull(providerDenial(
+                        "Provider /models ${result.diagnostic?.reason ?: "request rejected"}", result.statusCode,
+                        result.diagnostic?.errorCode, result.diagnostic?.errorType, result.diagnostic?.errorMessage,
+                    ).message),
                 )
             }
             is OpenAiModelCatalogFetchResult.TransportFailure -> {
                 TestProviderConnectionResult(
                     ok = false,
                     latencyMs = started.elapsedNow().inWholeMilliseconds,
-                    message = if (result.timedOut) "Connection timed out." else "Transport error contacting provider.",
+                    message = requireNotNull(providerDenial(
+                        if (result.timedOut) "Connection timed out." else "Transport error contacting provider.",
+                        result.providerError?.httpStatus, result.providerError?.errorCode, result.providerError?.errorMessage, result.detail,
+                    ).message),
                 )
             }
             OpenAiModelCatalogFetchResult.DecodeFailure -> {
@@ -591,13 +608,12 @@ public class BackendProviderStore(
                     mutated = true
                 }
                 is OpenAiResult.Failure -> {
-                    ProviderStoreLogger.warn {
-                        "OAuth refresh failed for provider '${record.id}': ${refreshedResponse.error.message}"
-                    }
+                    val diagnostic = refreshedResponse.error.diagnostic("OAuth token refresh rejected")
+                    ProviderStoreLogger.warn { "OAuth refresh failed for provider '${record.id}': ${diagnostic.message}" }
                     repository.markOAuthRefreshFailed(
                         id = record.id,
                         expectedGeneration = record.generation,
-                        error = sanitizeProviderRefreshError(refreshedResponse.error),
+                        error = requireNotNull(diagnostic.message),
                         failedAt = clock.now(),
                     )
                     mutated = true
@@ -667,7 +683,3 @@ private fun CodexAccountUsageState.toSettingsUsageState(): SettingsAccountUsageS
     is CodexAccountUsageState.Failed -> SettingsAccountUsageState.Failed(message, previous)
     is CodexAccountUsageState.Redeeming -> SettingsAccountUsageState.Redeeming(snapshot)
 }
-
-private fun sanitizeProviderRefreshError(error: OpenAiLoginError): String =
-    error.message.trim().takeIf(String::isNotBlank)?.take(240)
-        ?: "OpenAI token refresh failed with status ${error.statusCode}."

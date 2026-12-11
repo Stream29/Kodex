@@ -20,6 +20,7 @@ import com.webauthn4j.verifier.attestation.trustworthiness.certpath.NullCertPath
 import com.webauthn4j.verifier.attestation.trustworthiness.self.NullSelfAttestationTrustworthinessVerifier
 import com.webauthn4j.verifier.exception.VerificationException
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.rpc.server.credentialFailure
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -164,19 +165,20 @@ internal class CloudPasskeyAuth(
     }
 
     fun register(rp: PasskeyRelyingParty, owner: String, request: PasskeyVerifyRequest): PasskeyInfo? {
-        val registration = challenges.take(request.challenge, rp, owner)?.registration ?: return null
-        val expectedId = request.credential.validCredentialId() ?: return null
+        val registration = challenges.take(request.challenge, rp, owner)?.registration ?: rejectPasskey("Registration challenge is not current for this origin and owner.")
+        val expectedId = request.credential.validCredentialId() ?: rejectPasskey("Invalid credential ID, rawId, or credential type.")
         val data = verifyCredential {
             verifier.verifyRegistrationResponseJSON(
                 request.credential.toString(),
                 RegistrationParameters(rp.serverProperty(request.challenge), publicKeyParameters, true, true),
             )
-        } ?: return null
-        if (data.collectedClientData?.crossOrigin != false) return null
-        val authenticator = data.attestationObject?.authenticatorData ?: return null
-        val credential = authenticator.attestedCredentialData ?: return null
+        }
+        if (data.collectedClientData?.crossOrigin != false) rejectPasskey("Cross-origin registration is not allowed.")
+        val authenticator = data.attestationObject?.authenticatorData ?: rejectPasskey("Missing authenticator data.")
+        val credential = authenticator.attestedCredentialData ?: rejectPasskey("Missing attested credential data.")
         val cose = credential.coseKey
-        if (!MessageDigest.isEqual(expectedId, credential.credentialId) || !cose.hasPublicKey() || cose.hasPrivateKey()) return null
+        if (!MessageDigest.isEqual(expectedId, credential.credentialId)) rejectPasskey("Attested credential ID mismatch.")
+        if (!cose.hasPublicKey() || cose.hasPrivateKey()) rejectPasskey("Attestation must contain only a public key.")
         val transports = data.transports.orEmpty().map { it.value }.filter { it in WebAuthnTransports }.distinct()
         val encoded = converter.cborMapper.writeValueAsBytes(cose)
         return adminStore.issueIfUnchanged(registration.admin) {
@@ -188,8 +190,8 @@ internal class CloudPasskeyAuth(
     }
 
     fun login(rp: PasskeyRelyingParty, request: PasskeyVerifyRequest, ttlSeconds: Long): String? {
-        challenges.take(request.challenge, rp, null) ?: return null
-        val id = request.credential.validCredentialId() ?: return null
+        challenges.take(request.challenge, rp, null) ?: rejectPasskey("Authentication challenge is not current for this origin.")
+        val id = request.credential.validCredentialId() ?: rejectPasskey("Invalid credential ID, rawId, or credential type.")
         val admin = adminStore.read() ?: return null
         val saved = store.get(WebAuthnB64.encodeToString(id)) ?: return null
         val publicKey = converter.cborMapper.readValue(saved.publicKeyCose, COSEKeyEnvelope::class.java)?.coseKey ?: return null
@@ -202,11 +204,10 @@ internal class CloudPasskeyAuth(
                 request.credential.toString(),
                 AuthenticationParameters(rp.serverProperty(request.challenge), credentialRecord, listOf(id), true, true),
             )
-        } ?: return null
-        if (data.collectedClientData?.crossOrigin != false ||
-            data.userHandle?.let { MessageDigest.isEqual(it, userHandle) } != true
-        ) return null
-        val count = data.authenticatorData?.signCount ?: return null
+        }
+        if (data.collectedClientData?.crossOrigin != false) rejectPasskey("Cross-origin authentication is not allowed.")
+        if (data.userHandle?.let { MessageDigest.isEqual(it, userHandle) } != true) rejectPasskey("User handle mismatch.")
+        val count = data.authenticatorData?.signCount ?: rejectPasskey("Missing authenticator signature counter.")
         return adminStore.issueIfUnchanged(admin) {
             if (!store.advanceCounter(this, saved, count)) return@issueIfUnchanged null
             tokenStore.insertBrowserSession(this, null, BrowserAuthMethod.Passkey, ttlSeconds)
@@ -229,12 +230,16 @@ private fun JsonObject.validCredentialId(): ByteArray? {
     }
 }
 
-private inline fun <T> verifyCredential(action: () -> T): T? = try {
+internal class PasskeyRejected(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+private fun rejectPasskey(reason: String): Nothing = throw PasskeyRejected(reason)
+
+private inline fun <T> verifyCredential(action: () -> T): T = try {
     action()
-} catch (_: VerificationException) {
-    null
-} catch (_: DataConversionException) {
-    null
-} catch (_: IllegalArgumentException) {
-    null
+} catch (failure: VerificationException) {
+    throw PasskeyRejected("WebAuthn verification failed", credentialFailure("Verifying credential", failure))
+} catch (failure: DataConversionException) {
+    throw PasskeyRejected("WebAuthn credential decoding failed", credentialFailure("Decoding credential", failure))
+} catch (failure: IllegalArgumentException) {
+    throw PasskeyRejected("Invalid WebAuthn credential", credentialFailure("Parsing credential", failure))
 }

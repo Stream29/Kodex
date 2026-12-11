@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
@@ -15,6 +16,19 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 internal data class PasskeyLabelRequest(val label: String)
+
+private val passkeyLogger = KotlinLogging.logger {}
+
+private suspend inline fun <T : Any> ApplicationCall.passkeyVerification(
+    rejectionStatus: HttpStatusCode,
+    verify: () -> T?,
+): T? = try {
+    verify() ?: throw PasskeyRejected("Passkey or administrator record is unavailable or changed during verification.")
+} catch (failure: PasskeyRejected) {
+    passkeyLogger.warn(failure) { "Passkey request rejected." }
+    respondNoStore(rejectionStatus, CloudErrorResponse(failure.businessDiagnostic()))
+    null
+}
 
 internal fun Route.installCloudPasskeyRoutes(
     config: CloudBackendServerConfig,
@@ -64,12 +78,10 @@ internal fun Route.installCloudPasskeyRoutes(
     post("/auth/passkey/login/verify") {
         val rp = call.relyingParty(requireOperator = false) ?: return@post
         val input = call.receive<PasskeyVerifyRequest>()
-        val sessionId = withContext(database.ioDispatcher) { auth.login(rp, input, config.sessionTtlSeconds) }
-        if (sessionId == null) {
-            call.respondNoStore(HttpStatusCode.Unauthorized, CloudErrorResponse("Passkey authentication failed."))
-        } else {
-            call.finishAdminBrowserLogin(sessionId, backendId, config.sessionTtlSeconds, resolveEffectiveOrigin(call, config, proxies))
-        }
+        val sessionId = call.passkeyVerification(HttpStatusCode.Unauthorized) {
+            withContext(database.ioDispatcher) { credentialOperation("Authenticating browser passkey") { auth.login(rp, input, config.sessionTtlSeconds) } }
+        } ?: return@post
+        call.finishAdminBrowserLogin(sessionId, backendId, config.sessionTtlSeconds, resolveEffectiveOrigin(call, config, proxies))
     }
     post("/auth/passkey/register/options") {
         val rp = call.relyingParty(requireOperator = true) ?: return@post
@@ -80,7 +92,7 @@ internal fun Route.installCloudPasskeyRoutes(
             call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("Use a passkey label of 1–128 characters."))
             return@post
         }
-        val options = withContext(database.ioDispatcher) { auth.registerOptions(rp, owner, label) }
+        val options = withContext(database.ioDispatcher) { credentialOperation("Preparing passkey registration") { auth.registerOptions(rp, owner, label) } }
         if (options == null) {
             call.respondNoStore(HttpStatusCode.Conflict, CloudErrorResponse("Passkey registration is not available."))
         } else {
@@ -91,23 +103,21 @@ internal fun Route.installCloudPasskeyRoutes(
         val rp = call.relyingParty(requireOperator = true) ?: return@post
         val owner = call.registrationOwner() ?: return@post
         val input = call.receive<PasskeyVerifyRequest>()
-        val result = withContext(database.ioDispatcher) { auth.register(rp, owner, input) }
-        if (result == null) {
-            call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("Passkey registration failed."))
-        } else {
-            call.respondNoStore(HttpStatusCode.Created, result)
-        }
+        val result = call.passkeyVerification(HttpStatusCode.BadRequest) {
+            withContext(database.ioDispatcher) { credentialOperation("Registering browser passkey") { auth.register(rp, owner, input) } }
+        } ?: return@post
+        call.respondNoStore(HttpStatusCode.Created, result)
     }
     get("/auth/passkeys") {
         val origin = resolveEffectiveOrigin(call, config, proxies)
         if (!call.allowAuthFacadeRequest(database, tokenStore, registry, origin, requireOperator = true)) return@get
-        call.respondNoStore(HttpStatusCode.OK, withContext(database.ioDispatcher) { auth.store.list() })
+        call.respondNoStore(HttpStatusCode.OK, withContext(database.ioDispatcher) { credentialOperation("Listing passkeys") { auth.store.list() } })
     }
     delete("/auth/passkeys/{id}") {
         val origin = resolveEffectiveOrigin(call, config, proxies)
         if (!call.allowAuthFacadeRequest(database, tokenStore, registry, origin, requireOperator = true)) return@delete
         val id = call.parameters["id"].orEmpty()
-        val deleted = withContext(database.ioDispatcher) { auth.store.delete(id) }
+        val deleted = withContext(database.ioDispatcher) { credentialOperation("Deleting passkey") { auth.store.delete(id) } }
         call.respond(if (deleted) HttpStatusCode.NoContent else HttpStatusCode.NotFound)
     }
 }

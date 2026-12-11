@@ -47,10 +47,10 @@ internal fun CloudEnvironmentRuntimeBridge.createSetCwdTool(
             result = outcome,
         )
 
-    fun reject(reason: SetCwdFailure): StableSetCwd = result(
+    fun reject(reason: SetCwdFailure, details: String? = null): StableSetCwd = result(
         StableSetCwdResult.Failure(
             failure = reason,
-            message = reason.description,
+            message = reason.description + details?.let { " $it" }.orEmpty(),
         ),
     )
 
@@ -74,7 +74,7 @@ internal fun CloudEnvironmentRuntimeBridge.createSetCwdTool(
             ),
         )
     } catch (rejected: WorkspaceChangeRejected) {
-        reject(rejected.reason)
+        reject(rejected.reason, rejected.diagnostic())
     }
 }
 

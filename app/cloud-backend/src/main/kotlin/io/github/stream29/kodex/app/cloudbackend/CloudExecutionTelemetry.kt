@@ -68,7 +68,11 @@ internal fun CloudTelemetry.controlEnqueueObserver() = ControlEnqueueObserver { 
         }
     } catch (failure: Throwable) {
         span.setAttribute("outcome", if (failure is CancellationException) "cancelled" else "failure")
-        if (failure !is CancellationException) span.setStatus(StatusCode.ERROR)
+        if (failure !is CancellationException) {
+            span.setStatus(StatusCode.ERROR)
+            diagnostics.emit(span.spanContext, context.get(diagnosticLocation), "command enqueue", "failure",
+                failureMessage = failure.businessDiagnostic(), exceptionType = failure.javaClass.name)
+        }
         throw failure
     } finally {
         span.end()
@@ -164,7 +168,7 @@ private class CloudTurnObservation(
     override fun workContext(): CoroutineContext = ensureSegment().asContextElement()
 
     override fun failureDiagnosticId(): String? = location.lastFailure
-        ?: telemetry.diagnostics.emit(Span.fromContext(ensureSegment()).spanContext, location, "execution", "failure")
+        // Only attach a correlation ID when the producer supplied the actual failure diagnostic.
 
     private fun ensureSegment(): Context {
         if (context != null && waits.isEmpty() && previousReceived == received.size) return checkNotNull(context)
@@ -215,8 +219,6 @@ private class CloudTurnObservation(
         span.setAttribute("outcome", label)
         if (outcome == Outcome.Failure) {
             span.setStatus(StatusCode.ERROR)
-            // Provider failures already wrote a lookup entry for the actual HTTP attempt.
-            failureDiagnosticId()
         }
         telemetry.executionDuration.record(started.elapsedNow().inWholeNanoseconds / 1e9,
             Attributes.builder().put("stage", "execution").put("outcome", label).build(), active)
@@ -289,7 +291,13 @@ internal fun CloudTelemetry.modelTransportObserver() = OpenAiTransportObserver {
                     attempt.recordUsage(result.usage)
                     if (result.outcome != OpenAiCallOutcome.Success && result.outcome != OpenAiCallOutcome.Cancelled) {
                         attempt.setStatus(StatusCode.ERROR)
-                        diagnostics.emit(attempt.spanContext, context.get(diagnosticLocation), operation, label)?.let {
+                        val failureMessage = result.errorMessage ?: result.exceptionMessage ?: buildString {
+                            append("${result.stage.wireName()}: $label")
+                            result.status?.let { append(" (HTTP $it)") }
+                            result.errorCode?.let { append("; code=$it") }
+                        }
+                        diagnostics.emit(attempt.spanContext, context.get(diagnosticLocation), operation, label,
+                            failureMessage, result.exceptionType, result.exceptionMessage)?.let {
                             attempt.setAttribute("kodex.diagnostic.id", it)
                         }
                     }

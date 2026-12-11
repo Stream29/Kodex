@@ -8,7 +8,7 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -17,6 +17,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOperationEnvelope
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliScheduleDeleteOutput
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliSessionCatalogOutput
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -37,7 +41,9 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent
@@ -58,15 +64,18 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.contentType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
@@ -205,13 +214,14 @@ val globalBusinessLiveTest by testSuite(
                             ))))
                             sessions.turnStore.startTurn(asking, TurnLeaseId("catalog-root"))
                             sessions.turnStore.startTurn(child, TurnLeaseId("catalog-child"))
-                            val trigger = ScheduleTriggerSpec.DelaySeconds(3_600)
-                            val schedule = g.createSchedule(scheduled, trigger, "future")
-                            g.createSchedule(both, trigger, "archived future")
+                            val schedule = createDelaySchedule(scheduled, 3_600, "future")
+                            createDelaySchedule(both, 3_600, "archived future")
                             g.archiveSession(archived)
                             g.archiveSession(both)
-                            reported(BusinessErrorCode.INVALID_SCHEDULE) { g.createSchedule(child, trigger, "not allowed") }
-                            reported(BusinessErrorCode.INVALID_SCHEDULE) { g.listSchedules(child) }
+                            cli("schedule", "create", "--agent", child.value.toString(), "--delay-seconds", "3600", "-d", "not allowed")
+                                .assertCliRejected()
+                            cli("schedule", "list", "--agent", child.value.toString()).assertCliRejected()
+                            assertEquals(setOf(scheduled, both), g.listAllSchedules().map { it.rootAgentId }.toSet())
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(query.copy(limit = -1)) }
                             val restricted = restricted(asking, A)
                             business(restricted.plaintextToken, multiplexSubscriptions = true) { cli ->
@@ -260,21 +270,17 @@ val globalBusinessLiveTest by testSuite(
                             }
                             assertEquals(openBefore, sessions.openSessions.value)
                             assertEquals(6, g.queryAgentSql("select root_agent_id from session_catalog_view").rows?.size)
-                            val askSchedule = g.createSchedule(asking, trigger, "after reply")
+                            val askSchedule = createDelaySchedule(asking, 3_600, "after reply")
                             val summary = g.listAllSchedules().single { it.record.scheduleId == askSchedule.scheduleId }
                             assertEquals(asking, summary.rootAgentId)
                             assertTrue(summary.sessionRunning && summary.sessionHasPendingAsk && summary.environmentOnline)
                             assertFalse(summary.sessionArchived)
                             assertTrue(g.deleteSchedule(askSchedule.scheduleId))
 
-                            // Reconnect: fetch a fresh snapshot after the last schedule disappears.
-                            val observed = g.unifiedSessionCatalogNonce().first()
+                            // Fresh subscriptions are invalidations, not globally ordered versions.
                             assertTrue(g.deleteSchedule(schedule.scheduleId))
-                            g.unifiedSessionCatalogNonce().first { it > observed }
+                            g.unifiedSessionCatalogNonce().first()
                             assertTrue(g.listTaskSessions().entries.any { it.rootAgentId == scheduled && !it.hasSchedule })
-                            assertTrue(observations.any { it.operation == "G82" })
-                            assertTrue(observations.any { it.operation == "G83" })
-                            assertTrue(observations.none { it.operation == "G87" })
                             asking
                         }
                         g.getEnvironmentsFlow().first { envs -> envs.none { it.environmentId == A && it.status == EnvironmentStatus.Online } }
@@ -282,6 +288,9 @@ val globalBusinessLiveTest by testSuite(
                         val entry = offline.getValue(askingRef)
                         assertFalse(entry.environmentOnline)
                         assertEquals(TaskSessionStatus.AwaitingReply, entry.taskStatus)
+                        assertTrue(observations.any { it.operation == "G82" })
+                        assertTrue(observations.any { it.operation == "G83" })
+                        assertTrue(observations.none { it.operation == "G87" })
                     } finally {
                         nonces.cancel()
                     }
@@ -290,17 +299,17 @@ val globalBusinessLiveTest by testSuite(
         }
     }
 
-    test("G08-G10 and G34-G45 G53-G57: old and new domain paths, independent Select, same-cwd groups, real ACK loss") {
+    test("Directory selection, unified session groups, CLI fork, and real spawn receipt loss") {
         withTimeout(90.seconds) {
             withGlobalBusinessLiveFixture {
                 business { g ->
                     assertEquals(emptyList(), g.getEnvironments())
                     assertEquals(emptyList(), g.getEnvironmentsFlow().first())
                     val q = DirectoryQuery("shared", "/work", A.value)
-                    assertEquals(DirectoryListResult.Failure(DirectoryQueryFailure.UnknownEnvironment), g.listDirectories(q))
+                    assertEquals(DirectoryQueryFailure.UnknownEnvironment, assertIs<DirectoryListResult.Failure>(g.listDirectories(q)).reason)
                     assertEquals(
-                        DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired),
-                        g.validateDirectory(q.copy(environmentId = null)),
+                        DirectoryQueryFailure.EnvironmentRequired,
+                        assertIs<DirectoryValidationResult.Failure>(g.validateDirectory(q.copy(environmentId = null))).reason,
                     )
                     val contextQuery = ContextPathQuery("custom/relative", listOf("custom/relative", "./legacy"), "/unused")
                     assertEquals(g.evaluateContextPaths(contextQuery), g.evaluateContextPaths(contextQuery.copy(launchBaseDirectory = "/other")))
@@ -318,10 +327,9 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(listOf("目录-B"), listedB.children.map { it.name })
                             assertEquals("/work", listedA.parentDirectory)
                             assertEquals(shared, listedB.directory)
-                            assertEquals(
-                                DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, shared),
-                                g.validateDirectory(q.copy(path = "$shared/missing/tail")),
-                            )
+                            val invalidPath = assertIs<DirectoryValidationResult.Failure>(g.validateDirectory(q.copy(path = "$shared/missing/tail")))
+                            assertEquals(DirectoryQueryFailure.NotDirectory, invalidPath.reason)
+                            assertEquals(shared, invalidPath.parentDirectory)
                             val rootA = g.spawnTestSession(shared, A.value)
                             val rootB = assertIs<SessionSpawnResult.Created>(
                                 g.spawnSession(SessionSpawnRequest(AgentCwd(B.value, shared))),
@@ -331,36 +339,39 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(A.value, services.sessionRepository.getAgentCwd(rootA)?.environmentId)
                             assertEquals(B.value, services.sessionRepository.getAgentCwd(rootB)?.environmentId)
                             assertNull(services.sessionRepository.getAgentCwd(missing))
+                            val groupA = UnifiedSessionGroupQuery(A.value, shared)
+                            val groupB = UnifiedSessionGroupQuery(" ${B.value} ", shared, limit = 1)
                             assertEquals(setOf(A.value, B.value),
-                                g.listSessionGroups().filter { it.cwd.path == shared }.map { it.cwd.environmentId }.toSet())
-                            assertEquals(listOf(rootB), g.listSessionsInGroup(shared, false, 1, " ${B.value} ").entries.map { it.rootAgentId })
-                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listSessionsInGroup("", true, environmentId = A.value) }
-                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listSessionsInGroup(null, true, environmentId = A.value) }
-                            assertEquals(setOf(rootA, rootB), g.getSessionCatalog(false).map { it.rootAgentId }.toSet())
+                                g.listSessionGroupHeads().filter { it.cwd == shared }.map { it.environmentId }.toSet())
+                            assertEquals(listOf(rootB), g.listUnifiedSessionsInGroup(groupB).entries.map { it.rootAgentId })
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(groupA.copy(cwd = "")) }
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(groupA.copy(environmentId = "")) }
+                            assertTrue(g.listUnifiedSessionsInGroup(groupA.copy(cwd = null)).entries.isEmpty())
+                            assertEquals(setOf(rootA, rootB), sessionCatalogIds().toSet())
                             val before = checkNotNull(services.sessionRepository.getAgentStorage(rootA)).currentHead()
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
                             g.archiveSession(rootA)
-                            assertEquals(listOf(rootB), g.getSessionCatalog(false).map { it.rootAgentId })
-                            assertEquals(2, g.getSessionCatalog(true).size)
+                            assertEquals(listOf(rootB), sessionCatalogIds())
+                            assertEquals(setOf(rootA, rootB), sessionCatalogIds(includeArchived = true).toSet())
                             g.unarchiveSession(rootA)
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
                             reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.archiveSession(missing) }
                             reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.unarchiveSession(missing) }
 
                             // The same value after EOF is still an invalidation; each frame rereads its own resource.
-                            eofGroup.set(true)
+                            eofCatalogChanges.set(true)
                             val markers = mutableListOf<Long>()
-                            g.getSessionGroupNonceFlow(shared, reqB.environmentId!!).take(2).collect { token ->
+                            g.unifiedSessionCatalogNonce().take(2).collect { token ->
                                 markers += token
-                                assertEquals(listOf(rootB), g.listSessionsInGroup(shared, true, environmentId = B.value).entries.map { it.rootAgentId })
+                                assertEquals(listOf(rootB), g.listUnifiedSessionsInGroup(groupB).entries.map { it.rootAgentId })
                             }
                             assertEquals(2, markers.size)
                             assertEquals(markers.first(), markers.last())
-                            eofGroups.set(true)
+                            eofGroupChanges.set(true)
                             val allMarkers = mutableListOf<Long>()
                             g.getSessionGroupsNonceFlow().take(2).collect { token ->
                                 allMarkers += token
-                                assertEquals(2, g.listSessionGroups().size)
+                                assertEquals(2, g.listSessionGroupHeads().size)
                             }
                             assertEquals(2, allMarkers.size)
                             assertEquals(allMarkers.first(), allMarkers.last())
@@ -373,8 +384,8 @@ val globalBusinessLiveTest by testSuite(
                                 for ((op, readOp) in listOf<Pair<String, suspend () -> Any>>(
                                     "G08" to suspend { g.validateDirectory(reqA) },
                                     "G09" to suspend { g.listDirectories(reqA) },
-                                    "G40" to suspend { g.listSessionGroups() },
-                                    "G42" to suspend { g.listSessionsInGroup(shared, true, 3, A.value) },
+                                    "G84" to suspend { g.listSessionGroupHeads() },
+                                    "G85" to suspend { g.listUnifiedSessionsInGroup(groupA.copy(includeArchived = true, limit = 3)) },
                                 )) {
                                     val newElapsed = mutableListOf<Long>()
                                     val newDaemon = mutableListOf<Pair<String, Long>>()
@@ -408,7 +419,7 @@ val globalBusinessLiveTest by testSuite(
                                 val churn = launch {
                                     while (true) {
                                         g.getSessionGroupsNonceFlow().first()
-                                        g.getSessionGroupNonceFlow(shared, A.value).first()
+                                        g.unifiedSessionCatalogNonce().first()
                                     }
                                 }
                                 try { probe("sse_churn") } finally { churn.cancelAndJoin() }
@@ -430,31 +441,36 @@ val globalBusinessLiveTest by testSuite(
                                 withTimeout(5.seconds) { a.listCancelled.await() }
                             }
                             assertTrue(g.revokeEnvironment(B))
-                            assertEquals(DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentRevoked), g.listDirectories(reqB))
+                            assertEquals(DirectoryQueryFailure.EnvironmentRevoked, assertIs<DirectoryListResult.Failure>(g.listDirectories(reqB)).reason)
                             assertTrue(g.getEnvironments().any { it.environmentId == B && it.status == EnvironmentStatus.Revoked })
 
-                            val beforeCreate = g.getSessionCatalog(true).size
+                            val beforeCreate = sessionCatalogIds(includeArchived = true).size
                             dropCreate.set(true)
                             assertEquals(BusinessCallFailure.Unconfirmed,
                                 assertFailsWith<BusinessCallException> { g.spawnTestSession(shared, A.value) }.failure)
-                            assertEquals(beforeCreate + 1, g.getSessionCatalog(true).size)
+                            assertEquals(beforeCreate + 1, sessionCatalogIds(includeArchived = true).size)
                             assertEquals(1, observations.count { it.operation == "G45" && it.stage == BusinessStage.End && it.outcome == BusinessOutcome.Cancelled })
 
-                            val forked = g.forkAgent(rootA)
+                            val forkResult = cli("agent", "fork", "--agent", rootA.value.toString()).operationResult()
+                            val forked = AgentId(forkResult.getValue("root_agent_id").jsonPrimitive.int)
                             val forkedHistory = g.forkAgentHistory(rootA, 1, before.revertClock.value)
                             assertTrue(g.isRootAgent(forked))
                             assertTrue(g.isRootAgent(forkedHistory))
-                            reported(BusinessErrorCode.AGENT_NOT_FOUND) { g.forkAgent(missing) }
+                            val missingFork = cli("agent", "fork", "--agent", missing.value.toString())
+                            val missingForkBody = missingFork.assertCliRejected()
+                            val missingForkError = assertNotNull(CliJson.decodeFromString(CliOperationEnvelope.serializer(), missingForkBody).error)
+                            assertEquals("target_not_found", missingForkError.code)
+                            assertEquals("fork", missingForkError.phase)
                             reported(BusinessErrorCode.CACHE_NONCE_MISMATCH) { g.forkAgentHistory(rootA, 1, before.revertClock.value + 1) }
                             reported(BusinessErrorCode.INVALID_HISTORY_BOUNDARY) { g.forkAgentHistory(rootA, Int.MAX_VALUE, before.revertClock.value) }
                             assertTrue(g.deleteSession(forked))
                             assertFalse(g.deleteSession(forked))
                             assertNotNull(b.credential)
                         }
-                        assertEquals(DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRevoked),
-                            g.validateDirectory(q.copy(environmentId = B.value)))
+                        assertEquals(DirectoryQueryFailure.EnvironmentRevoked,
+                            assertIs<DirectoryValidationResult.Failure>(g.validateDirectory(q.copy(environmentId = B.value))).reason)
                     }
-                    assertEquals(DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline), g.validateDirectory(q))
+                    assertEquals(DirectoryQueryFailure.EnvironmentOffline, assertIs<DirectoryValidationResult.Failure>(g.validateDirectory(q)).reason)
                 }
             }
         }
@@ -547,7 +563,7 @@ val globalBusinessLiveTest by testSuite(
         }
     }
 
-    test("G29-G33 G43 G46-G52: user CLI parity, SQL, cross-agent schedules and individual MCP cancellation") {
+    test("HTTP and CLI parity, SQL, cross-agent schedules, and individual MCP cancellation") {
         withTimeout(75.seconds) {
             withGlobalBusinessLiveFixture {
                 withGlobalMcpTestPeer { peer ->
@@ -555,7 +571,6 @@ val globalBusinessLiveTest by testSuite(
                         business { g ->
                             val owner = g.spawnTestSession(shared, A.value)
                             val other = g.spawnTestSession(shared, A.value)
-                            val cli = restricted(owner, A)
                             val current = g.getSettings()
                             val configured = mapOf(
                                 "fixture-http" to McpServerConfiguration.StreamableHttp(
@@ -589,9 +604,8 @@ val globalBusinessLiveTest by testSuite(
                             assertNotNull(g.queryAgentSql("delete from agent_commits").error)
                             assertTrue(g.getAgentSqlSchema().relations.isNotEmpty())
 
-                            // G79 is covered by its own HTTP fixture with both CLI identities.
-                            val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27", "G79") }
-                            assertEquals(84, every.size)
+                            // This listener does not mount the separately tested OAuth domain.
+                            val every = GlobalBusinessRoutes.all.filter { it.id.startsWith('G') && it.id !in setOf("G25", "G27") }
                             val sampleOpaqueRef = "AAAAAAAAAAAAAAAAAAAAAA"
                             for (route in every) {
                                 val method = if (route.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post
@@ -603,7 +617,7 @@ val globalBusinessLiveTest by testSuite(
                             }
                             assertEquals(404, request("/api/oauth/attempts", HttpMethod.Post, bearer = operator).status.value)
 
-                            business(cli.plaintextToken) { restricted ->
+                            liveCliBusiness(owner, A) { restricted, token ->
                                 assertEquals(g.getProviderCatalogs(), restricted.getProviderCatalogs())
                                 assertEquals(restricted.getProviderCatalogs(), restricted.getProviderCatalogsFlow().first())
                                 assertTrue(restricted.getEnvironments().any { it.environmentId == A })
@@ -617,47 +631,58 @@ val globalBusinessLiveTest by testSuite(
                                 assertEquals("fixture-stdio-not-spawned", one.single { it.serverName == "fixture-stdio" }.stdioCommand)
                                 assertTrue(restricted.isRootAgent(owner))
                                 assertTrue(restricted.isRootAgent(other))
-                                val created = restricted.createSchedule(owner, ScheduleTriggerSpec.DelaySeconds(600), "fixture own")
-                                val foreign = g.createSchedule(other, ScheduleTriggerSpec.DelaySeconds(600), "fixture other")
-                                val ownRecord = restricted.listSchedules(owner).single()
+                                val created = createDelaySchedule(owner, 600, "fixture own", token)
+                                val foreign = createDelaySchedule(other, 600, "fixture other")
+                                val ownRecord = cliSchedules(owner, token).single()
                                 assertEquals(created.scheduleId, ownRecord.scheduleId)
                                 assertEquals(created.description, ownRecord.description)
                                 assertEquals(owner, ownRecord.agentId)
                                 // PostgreSQL timestamptz rounds to microseconds; the original create receipt uses Clock.
                                 assertTrue(kotlin.math.abs((created.triggerAt - ownRecord.triggerAt).inWholeNanoseconds) <= 1_000)
-                                assertEquals(foreign.scheduleId, restricted.listSchedules(other).single().scheduleId)
-                                assertTrue(restricted.deleteSchedule(foreign.scheduleId))
-                                assertTrue(g.listSchedules(other).isEmpty())
-                                assertTrue(restricted.deleteSchedule(created.scheduleId))
-                                assertFalse(restricted.deleteSchedule(created.scheduleId))
-                                reported(BusinessErrorCode.INVALID_SCHEDULE) { g.createSchedule(owner, ScheduleTriggerSpec.Cron("invalid"), "") }
-                                reported(BusinessErrorCode.AGENT_NOT_FOUND) { g.createSchedule(missing, ScheduleTriggerSpec.DelaySeconds(600), "") }
+                                assertEquals(foreign.scheduleId, cliSchedules(other, token).single().scheduleId)
+                                for (id in listOf(foreign.scheduleId, created.scheduleId)) {
+                                    assertEquals(CliScheduleDeleteOutput(id, deleted = true),
+                                        cli("schedule", "delete", id.toString(), token = token).decode(CliScheduleDeleteOutput.serializer()))
+                                }
+                                assertTrue(cliSchedules(other).isEmpty())
+                                cli("schedule", "delete", created.scheduleId.toString(), token = token)
+                                    .assertBusinessError(BusinessErrorCode.SCHEDULE_NOT_FOUND)
+                                cli("schedule", "create", "--agent", owner.value.toString(), "--cron", "invalid", "-d", "invalid cron")
+                                    .assertCliRejected()
+                                cli("schedule", "create", "--agent", missing.value.toString(), "--delay-seconds", "600", "-d", "missing agent")
+                                    .assertCliRejected()
+                                assertTrue(g.listAllSchedules().isEmpty())
 
-                                val tools = restricted.listMcpTools()
-                                assertEquals(listOf("probe"), tools.filter { it.serverName == "fixture-http" }.map { it.toolName })
-                                assertEquals("fixture-ok", restricted.callMcpTool("fixture-http", "probe")
-                                    .content.single().jsonObject.getValue("text").jsonPrimitive.content)
-                                reported(BusinessErrorCode.MCP_TOOL_NOT_FOUND) { restricted.callMcpTool("fixture-http", "missing") }
-                                reported(BusinessErrorCode.MCP_SERVER_DISABLED) { restricted.callMcpTool("fixture-stdio", "probe") }
+                                assertContains(cli("tool", "list", token = token).requireSuccess(), "kodex fixture-http\t")
+                                val commands = cliCommands(token)
+                                assertEquals(listOf("probe"), commands.mcpStatus("fixture-http").tools.map { it.toolName })
+                                suspend fun probeTool(): String =
+                                    cli("fixture-http", "probe", token = token).decode(CallToolResult.serializer())
+                                        .content.single().jsonObject.getValue("text").jsonPrimitive.content
+                                assertEquals("fixture-ok", probeTool())
+                                assertContains(cli("fixture-http", "missing", token = token).assertCliRejected(2), "Unknown tool 'missing'")
+                                assertContains(cli("fixture-stdio", "probe", token = token).assertCliRejected(), "is disabled")
                                 coroutineScope {
-                                    val tool = async { restricted.callMcpTool("fixture-http", "probe", peer.slowArgument) }
+                                    val tool = async { cli("fixture-http", "probe", "--json", peer.slowArgument.toString(), token = token) }
                                     peer.entered.await()
                                     tool.cancelAndJoin()
                                     val cancelledCallId = withTimeout(8.seconds) { peer.cancelled.await() }
                                     assertEquals(peer.entered.await(), cancelledCallId)
                                 }
-                                assertEquals("fixture-ok", restricted.callMcpTool("fixture-http", "probe")
-                                    .content.single().jsonObject.getValue("text").jsonPrimitive.content)
+                                assertEquals("fixture-ok", probeTool())
                             }
                             g.reconnectMcpServer("fixture-http")
                             assertFalse(g.setMcpServerEnabled("fixture-http", false).enabled)
                             withTimeout(8.seconds) {
                                 // The configuration receipt is separate from the async runtime inventory.
-                                while (g.listMcpTools().any { it.serverName == "fixture-http" }) kotlinx.coroutines.delay(25)
+                                g.getMcpServersFlow().first { states ->
+                                    states.any { it.serverName == "fixture-http" && !it.enabled && it.toolCount == 0 }
+                                }
                             }
                             reported(BusinessErrorCode.MCP_SERVER_DISABLED) { g.reconnectMcpServer("fixture-http") }
                             assertTrue(g.getSettings().mcpServers.containsKey("fixture-http"))
-                            assertFalse(g.listMcpTools().any { it.serverName == "fixture-http" })
+                            assertTrue(cliCommands().mcpStatus("fixture-http").tools.isEmpty())
+                            assertContains(cli("fixture-http", "probe").assertCliRejected(), "is disabled")
                         }
                     }
                 }
@@ -748,22 +773,22 @@ val globalBusinessLiveTest by testSuite(
                             assertNotEquals(0, badFlagExit)
                             assertTrue(badFlagErr.isNotBlank())
 
-                            val (tombSpawnExit, tombSpawnOut, _) = execCli(
+                            val (tombSpawnExit, _, tombSpawnErr) = execCli(
                                 listOf("session", "spawn", "--cwd", "${tombstoneId.value}:/work/shared/host-a"),
                             )
                             assertNotEquals(0, tombSpawnExit)
                             assertEquals(
                                 "unknown_environment",
-                                Json.parseToJsonElement(tombSpawnOut).jsonObject.getValue("error").jsonObject.getValue("code").jsonPrimitive.content,
+                                Json.parseToJsonElement(tombSpawnErr).jsonObject.getValue("error").jsonObject.getValue("code").jsonPrimitive.content,
                             )
 
-                            val (rawIdExit, rawIdOut, _) = execCli(
+                            val (rawIdExit, _, rawIdErr) = execCli(
                                 listOf("session", "spawn", "--cwd", "${A.value}:/work/shared/host-a"),
                             )
                             assertNotEquals(0, rawIdExit)
                             assertEquals(
                                 "unknown_environment",
-                                Json.parseToJsonElement(rawIdOut).jsonObject.getValue("error").jsonObject.getValue("code").jsonPrimitive.content,
+                                Json.parseToJsonElement(rawIdErr).jsonObject.getValue("error").jsonObject.getValue("code").jsonPrimitive.content,
                             )
 
                             val (spawnExit, spawnOut, spawnErr) = execCli(
@@ -776,7 +801,7 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(A.value, services.sessionRepository.getAgentCwd(rootAgentId)?.environmentId)
                             assertEquals(
                                 rootAgentId,
-                                g.listSessionsInGroup("/work/shared/host-a", true, environmentId = A.value).entries.single().rootAgentId,
+                                g.listUnifiedSessionsInGroup(UnifiedSessionGroupQuery(A.value, "/work/shared/host-a")).entries.single().rootAgentId,
                             )
 
                             // 3. AgentCli can list environments and issue connect commands, while destructive environment remove remains forbidden and `agent spawn` honors parent binding.
@@ -826,7 +851,8 @@ val globalBusinessLiveTest by testSuite(
                             ))
                             assertEquals(1, scheduleExit)
                             assertTrue(scheduleOut.isBlank(), scheduleOut)
-                            assertContains(scheduleErr, "schedules require a root Session")
+                            assertTrue(scheduleErr.isNotBlank())
+                            assertTrue(g.listAllSchedules().none { it.record.agentId == childAgentId })
                             val childWsResp = http.request("$oldHttp/api/agents/${childAgentId.value}/workspace") {
                                 header(HttpHeaders.Authorization, "Bearer $operator")
                             }
@@ -836,18 +862,18 @@ val globalBusinessLiveTest by testSuite(
                                 BusinessJson.decode(AgentCwd.serializer(), childWsResp.bodyAsText().encodeToByteArray()),
                             )
 
-                            val (childBadExit, childBadOut, _) = execCli(
+                            val (childBadExit, _, childBadErr) = execCli(
                                 args = listOf("agent", "spawn", "--name", "cli-child-wrong", "--cwd", "offline-host:/work/shared/host-a", "--stdin"),
                                 token = cli.plaintextToken,
                                 extraEnv = cliEnv,
                                 stdinText = "should reject",
                             )
                             assertNotEquals(0, childBadExit)
-                            val childErr = Json.parseToJsonElement(childBadOut).jsonObject.getValue("error").jsonObject
+                            val childErr = Json.parseToJsonElement(childBadErr).jsonObject.getValue("error").jsonObject
                             assertEquals("environment_offline", childErr.getValue("code").jsonPrimitive.content)
                             assertEquals("rejected", childErr.getValue("outcome").jsonPrimitive.content)
-                            assertFalse("host-a" in childBadOut)
-                            assertFalse(A.value in childBadOut)
+                            assertFalse("host-a" in childBadErr)
+                            assertFalse(A.value in childBadErr)
                         }
                     }
                 } finally {
@@ -860,6 +886,43 @@ val globalBusinessLiveTest by testSuite(
             }
         }
     }
+}
+
+private suspend fun GlobalLiveFixture.liveCliBusiness(
+    agent: AgentId,
+    environment: EnvironmentId,
+    block: suspend CoroutineScope.(GlobalBusiness, String) -> Unit,
+) {
+    val turnStore = services.sessionRepository.turnStore
+    val lease = TurnLeaseId("global-cli-fixture")
+    turnStore.startTurn(agent, lease)
+    try {
+        val token = restricted(agent, environment).plaintextToken
+        business(token) { block(it, token) }
+    } finally {
+        withContext(NonCancellable) { turnStore.releaseAndWake(agent, lease) }
+    }
+}
+
+private suspend fun GlobalLiveFixture.createDelaySchedule(
+    agent: AgentId,
+    seconds: Int,
+    description: String,
+    token: String = operator,
+): ScheduleRecord = cli("schedule", "create", "--agent", agent.value.toString(), "--delay-seconds", seconds.toString(),
+    "-d", description, token = token).decode(ScheduleRecord.serializer())
+
+private suspend fun GlobalLiveFixture.cliSchedules(agent: AgentId, token: String = operator): List<ScheduleRecord> =
+    cli("schedule", "list", "--agent", agent.value.toString(), token = token).decode(ListSerializer(ScheduleRecord.serializer()))
+
+private suspend fun GlobalLiveFixture.sessionCatalogIds(includeArchived: Boolean = false): List<AgentId> {
+    val args = if (includeArchived) arrayOf("session", "list", "--include-archived") else arrayOf("session", "list")
+    return CliJson.decodeFromJsonElement(CliSessionCatalogOutput.serializer(), cli(*args).operationResult()).sessions.map { it.rootAgentId }
+}
+
+private fun TestCloudCliReply.assertCliRejected(expectedExit: Int = 1): String = body.also {
+    assertEquals(expectedExit, exitCode, it)
+    assertTrue(it.isNotBlank())
 }
 
 private suspend inline fun reported(code: BusinessErrorCode, call: () -> Unit) {

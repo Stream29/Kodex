@@ -154,7 +154,9 @@ public suspend fun <R> withCloudBackendServer(
     val activeWakeupWorkerRef = AtomicReference<TurnWakeupWorker?>(null)
     val effectiveCheckTurnWakeupWorkerReady: suspend () -> Boolean = checkTurnWakeupWorkerReady ?: {
         if (turnStore != null && turnWakeupSource != null && enableTurnWakeupWorker) {
-            activeWakeupWorkerRef.get()?.isReady == true
+            val worker = checkNotNull(activeWakeupWorkerRef.get()) { "Turn wakeup worker has not started." }
+            check(worker.isReady) { "Turn wakeup source is not ready." }
+            true
         } else {
             true
         }

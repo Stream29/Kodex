@@ -48,9 +48,9 @@ internal class CloudCommandAdmission(
         }
 
     override suspend fun requireFirst(header: List<String>?) {
-        val nonce = header?.singleOrNull() ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        val nonce = header?.singleOrNull() ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected exactly one command nonce header.")
         val issued = noncePattern.matchEntire(nonce)?.groupValues?.get(1)?.toLongOrNull()
-            ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+            ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Command nonce must contain an issue time and a v4 UUID.")
         val result = try {
             withTimeoutOrNull(2.seconds) {
                 val receipt = connect().evalLuaScript<String, String, Long>(
@@ -60,13 +60,17 @@ internal class CloudCommandAdmission(
             }
         } catch (failure: CancellationException) {
             throw failure
-        } catch (_: Exception) {
-            null // Unknown even if Redis ran the script. No retry here and no local fallback.
+        } catch (failure: Exception) {
+            // Unknown even if Redis ran the script. No retry here and no local fallback.
+            throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown,
+                message = "Redis did not confirm command admission.", cause = failure)
         }
         when (result) {
             1L -> Unit
-            0L -> throw BusinessRejected(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, BusinessEffect.Unknown)
-            else -> throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown)
+            0L -> throw BusinessRejected(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, BusinessEffect.Unknown,
+                message = "Redis rejected the command nonce as duplicate or outside the admission window.")
+            else -> throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown,
+                message = "Command admission returned no valid Redis receipt within 2s.")
         }
     }
 }

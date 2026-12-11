@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.backend.http
 
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -22,7 +21,7 @@ internal fun readBusinessJson(text: String): JsonElement {
     }
     fun take(c: Char): Boolean = (peek() == c).also { if (it) index++ }
     fun readString(): String {
-        if (!take('"')) invalidJson()
+        if (!take('"')) invalidJson(index, "Expected a quoted object member name", "string")
         val decoded = StringBuilder()
         index = scanString(text, index, decoded)
         return decoded.toString()
@@ -34,11 +33,14 @@ internal fun readBusinessJson(text: String): JsonElement {
                 val members = linkedMapOf<String, JsonElement>()
                 if (!take('}')) {
                     do {
+                        peek()
+                        val keyOffset = index
                         val key = readString()
-                        if (key in members || !take(':')) invalidJson()
+                        if (key in members) invalidJson(keyOffset, "Duplicate object member", category = "duplicate_member")
+                        if (!take(':')) invalidJson(index, "Expected a colon after the object member name", ":")
                         members[key] = callRecursive(Unit)
                     } while (take(','))
-                    if (!take('}')) invalidJson()
+                    if (!take('}')) invalidJson(index, "Expected an object delimiter", ", or }")
                 }
                 JsonObject(members)
             }
@@ -47,7 +49,7 @@ internal fun readBusinessJson(text: String): JsonElement {
                 val items = mutableListOf<JsonElement>()
                 if (!take(']')) {
                     do items.add(callRecursive(Unit)) while (take(','))
-                    if (!take(']')) invalidJson()
+                    if (!take(']')) invalidJson(index, "Expected an array delimiter", ", or ]")
                 }
                 JsonArray(items)
             }
@@ -59,12 +61,13 @@ internal fun readBusinessJson(text: String): JsonElement {
                     "true" -> JsonPrimitive(true)
                     "false" -> JsonPrimitive(false)
                     "null" -> JsonNull
-                    else -> if (isJsonNumber(literal)) JsonUnquotedLiteral(literal) else invalidJson()
+                    else -> if (isJsonNumber(literal)) JsonUnquotedLiteral(literal)
+                    else invalidJson(start, "Expected a JSON value", "object, array, string, number, boolean, or null")
                 }
             }
         }
     }
-    return readElement(Unit).also { if (peek() != null) invalidJson() }
+    return readElement(Unit).also { if (peek() != null) invalidJson(index, "Unexpected data after the JSON value", "end of input") }
 }
 
 /** Renders opaque trees without recursive JsonElement.toString() or numeric conversions. */
@@ -102,11 +105,11 @@ private fun scanString(text: String, start: Int, decoded: StringBuilder): Int {
     while (index < text.length) {
         val raw = text[index++]
         if (raw == '"') {
-            if (high) invalidJson()
+            if (high) invalidJson(index - 1, "Unpaired Unicode surrogate", category = "invalid_unicode")
             return index
         }
         val ch = if (raw == '\\') {
-            if (index == text.length) invalidJson()
+            if (index == text.length) invalidJson(index, "Incomplete JSON escape sequence", "escape character")
             when (val escape = text[index++]) {
                 '\\', '"', '/' -> escape
                 'b' -> '\b'
@@ -115,30 +118,30 @@ private fun scanString(text: String, start: Int, decoded: StringBuilder): Int {
                 'r' -> '\r'
                 't' -> '\t'
                 'u' -> {
-                    if (text.length - index < 4) invalidJson()
+                    if (text.length - index < 4) invalidJson(index, "Incomplete Unicode escape", "four hex digits")
                     var code = 0
                     repeat(4) {
                         val digit = when (val hex = text[index++]) {
                             in '0'..'9' -> hex - '0'
                             in 'a'..'f' -> hex - 'a' + 10
                             in 'A'..'F' -> hex - 'A' + 10
-                            else -> invalidJson()
+                            else -> invalidJson(index - 1, "Invalid Unicode escape", "hex digit")
                         }
                         code = code * 16 + digit
                     }
                     code.toChar()
                 }
-                else -> invalidJson()
+                else -> invalidJson(index - 1, "Invalid JSON escape sequence", "valid escape character")
             }
         } else {
-            if (raw < ' ') invalidJson()
+            if (raw < ' ') invalidJson(index - 1, "Unescaped control character in a string", "escaped character")
             raw
         }
-        if (high != (ch in '\uDC00'..'\uDFFF')) invalidJson()
+        if (high != (ch in '\uDC00'..'\uDFFF')) invalidJson(index - 1, "Unpaired Unicode surrogate", category = "invalid_unicode")
         high = ch in '\uD800'..'\uDBFF'
         decoded.append(ch)
     }
-    invalidJson()
+    invalidJson(index, "Unterminated JSON string", "closing quote")
 }
 
 private fun isJsonNumber(text: String): Boolean {
@@ -160,4 +163,5 @@ private fun isJsonNumber(text: String): Boolean {
     return i == text.length
 }
 
-private fun invalidJson(): Nothing = throw SerializationException("Malformed or ambiguous JSON")
+private fun invalidJson(offset: Int, message: String, expected: String? = null, category: String = "json_syntax"): Nothing =
+    invalidBusinessWire(category, message, offset = offset, expected = expected)

@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -77,9 +78,15 @@ internal class CloudTerminalOperations(
         val totalBytes = out.totalBytes
         val isRunning = out.running
         val generation = ownerSession?.generation ?: descriptor.connectionGeneration ?: hub.activeGeneration(descriptor.environmentId) ?: ConnectionGeneration(1L)
-        val sessionId = if (isRunning) out.sessionId ?: rejectBusiness(UNAVAILABLE) else 0
-        val nonce = if (isRunning) out.registrationNonce?.takeIf { it.isNotEmpty() } ?: rejectBusiness(UNAVAILABLE) else ""
-        if (isRunning && ownerSession == null) rejectBusiness(UNAVAILABLE)
+        val sessionId = if (isRunning) out.sessionId
+            ?: throw BusinessRejected(UNAVAILABLE, message = "Daemon reported a running terminal without a session ID (generation ${generation.value}).")
+            else 0
+        val nonce = if (isRunning) out.registrationNonce?.takeIf { it.isNotEmpty() }
+            ?: throw BusinessRejected(UNAVAILABLE, message = "Daemon reported a running terminal without a registration nonce (generation ${generation.value}).")
+            else ""
+        if (isRunning && ownerSession == null) {
+            throw BusinessRejected(UNAVAILABLE, message = "Running terminal has no owning daemon connection (generation ${generation.value}).")
+        }
         val summary = terminalStore.register(
             EnvironmentTerminalRegistration(
                 environmentId = descriptor.environmentId,
@@ -128,10 +135,10 @@ internal class CloudTerminalOperations(
     suspend fun write(host: AgentCliHostKey?, ref: EnvironmentTerminalRef, body: EnvironmentTerminalWriteRequest): EnvironmentTerminalOutputResult {
         if (body.yieldTimeMs < 0L) rejectBusiness(INVALID_REQUEST)
         val summary = details(ref)
-        if (summary.status != EnvironmentTerminalStatus.Running) rejectBusiness(SHELL_STDIN_CLOSED)
-        val binding = terminalStore.runningBinding(ref) ?: rejectBusiness(SHELL_STDIN_CLOSED)
+        if (summary.status != EnvironmentTerminalStatus.Running) rejectClosedStdin(ref)
+        val binding = terminalStore.runningBinding(ref) ?: rejectClosedStdin(ref)
         val envId = binding.environmentId
-        val live = hub.liveOwner(binding) ?: rejectBusiness(UNAVAILABLE)
+        val live = hub.liveOwner(binding) ?: rejectMissingOwner(ref, binding)
         val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: host?.agentId, host?.invocationId)
         val result = gateway.writeStdinOnSession(
                 session = live,
@@ -162,7 +169,7 @@ internal class CloudTerminalOperations(
         if (summary.status != EnvironmentTerminalStatus.Running) return
         val binding = terminalStore.runningBinding(ref) ?: return
         val envId = binding.environmentId
-        val live = hub.liveOwner(binding) ?: rejectBusiness(UNAVAILABLE)
+        val live = hub.liveOwner(binding) ?: rejectMissingOwner(ref, binding)
         val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: host?.agentId, host?.invocationId)
         val result = gateway.closeShellSessionOnSession(
                 session = live,
@@ -177,6 +184,16 @@ internal class CloudTerminalOperations(
             }
         }
     }
+
+    private suspend fun rejectClosedStdin(ref: EnvironmentTerminalRef): Nothing =
+        rejectBusiness(SHELL_STDIN_CLOSED, terminalStore.disconnectDiagnostic(ref) ?: "Terminal ${ref.value} is not running.")
+
+    private suspend fun rejectMissingOwner(ref: EnvironmentTerminalRef, binding: SessionLookupKey): Nothing =
+        rejectBusiness(
+            UNAVAILABLE,
+            terminalStore.disconnectDiagnostic(ref) ?: "Environment '${binding.environmentId.value}' has no active " +
+                "connection for terminal ${ref.value} (generation ${binding.generation.value}).",
+        )
 }
 
 private fun tokenBudget(maxOutputTokens: UInt?): Int =
@@ -228,18 +245,27 @@ private fun resolveEnvironmentDescriptor(
     return all.singleOrNull { it.status == EnvironmentStatus.Online } ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
 }
 
-private fun mapShellFailure(
+internal fun mapShellFailure(
     state: RemoteCallState,
-    defaultError: io.github.stream29.kodex.backend.http.BusinessErrorCode = UNAVAILABLE,
-): BusinessRejected = when (state) {
-    is RemoteCallState.FailedToolError -> when (state.code) {
-        "SHELL_NOT_REGISTERED", "SESSION_NOT_FOUND" -> BusinessRejected(SHELL_NOT_REGISTERED)
-        "SHELL_STDIN_CLOSED", "STDIN_CLOSED" -> BusinessRejected(SHELL_STDIN_CLOSED)
-        "INVALID_DIRECTORY", "NOT_DIRECTORY", "INVALID_ENVIRONMENT_OR_DIRECTORY" ->
-            BusinessRejected(INVALID_ENVIRONMENT_OR_DIRECTORY)
-        else -> BusinessRejected(defaultError)
+    defaultError: BusinessErrorCode = UNAVAILABLE,
+): BusinessRejected {
+    val code = when ((state as? RemoteCallState.FailedToolError)?.code) {
+        "SHELL_NOT_REGISTERED", "SESSION_NOT_FOUND" -> SHELL_NOT_REGISTERED
+        "SHELL_STDIN_CLOSED", "STDIN_CLOSED" -> SHELL_STDIN_CLOSED
+        "INVALID_DIRECTORY", "NOT_DIRECTORY", "INVALID_ENVIRONMENT_OR_DIRECTORY" -> INVALID_ENVIRONMENT_OR_DIRECTORY
+        else -> if (state is RemoteCallState.FailedToolError) defaultError else UNAVAILABLE
     }
-    else -> BusinessRejected(UNAVAILABLE)
+    val message = when (state) {
+        is RemoteCallState.FailedToolError ->
+            state.code?.let { "[$it] " }.orEmpty() + state.message
+        is RemoteCallState.FailedDisconnectedUnknownOutcome ->
+            "Daemon disconnected after dispatch (generation ${state.generation.value}, reason=${state.reason}); " +
+                "side effects may have occurred. ${state.message}"
+        is RemoteCallState.FailedNotDispatched -> "Not dispatched (${state.reason}): ${state.message}"
+        is RemoteCallState.CancelledByBackend -> "Daemon call cancelled${state.reason?.let { ": $it" }.orEmpty()}."
+        else -> "Unexpected terminal call state: ${state::class.simpleName}."
+    }
+    return BusinessRejected(code, message = message.protectEnvironmentDiagnostic())
 }
 
 internal fun startEnvironmentTerminalLeaseReaper(
@@ -264,7 +290,11 @@ internal fun startEnvironmentTerminalLeaseReaper(
                     live,
                     EnvironmentOperation.CloseShellSession(binding.sessionId, binding.registrationNonce),
                 )
-                if (result !is RemoteExecutionResult.Success) continue
+                if (result is RemoteExecutionResult.Failure) {
+                    terminalRoutesLogger.warn { "Terminal ${summary.ref.value} lease close failed: ${result.agentFacingMessage.singleLineDiagnostic()}" }
+                    continue
+                }
+                check(result is RemoteExecutionResult.Success)
                 val exitCode = result.value.exitCode
                 if (exitCode != null) terminalStore.markExitedByRef(summary.ref, exitCode)
                 else terminalStore.markDisconnectedByRef(summary.ref)

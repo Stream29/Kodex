@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.rpc.server.credentialFailure
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -23,29 +25,39 @@ internal suspend fun listenForBrowserRevocations(database: PostgresDatabase, rev
         while (isActive) {
             try {
                 val lease = database.exposedDatabase.connector()
-                try {
+                AutoCloseable { lease.close() }.use {
                     val connection = lease.connection as Connection
                     val pg = connection.unwrap(PGConnection::class.java)
                     connection.createStatement().use { it.execute("LISTEN $channel") }
-                    try {
+                    AutoCloseable {
+                        // The connection may be returned to the normal pool.
+                        connection.createStatement().use { it.execute("UNLISTEN $channel") }
+                    }.use {
                         // Cover changes while the listener was reconnecting.
                         reverify()
                         while (currentCoroutineContext().isActive) {
                             if (pg.getNotifications(1000).isNotEmpty()) reverify()
                         }
-                    } finally {
-                        // The connection may be returned to the normal pool.
-                        connection.createStatement().use { it.execute("UNLISTEN $channel") }
                     }
-                } finally {
-                    lease.close()
                 }
-            } catch (_: SQLException) {
-                logger.warn { "Browser revocation listener disconnected; periodic session verification remains active." }
+            } catch (failure: SQLException) {
+                logger.warn(credentialFailure("Listening for browser session revocations", failure)) {
+                    "Browser revocation listener disconnected; periodic session verification remains active."
+                }
                 delay(1.seconds)
-            } catch (_: PostgresFailure) {
-                logger.warn { "Could not reverify browser sessions after revocation; retrying." }
+            } catch (failure: PostgresFailure) {
+                logger.warn(credentialFailure("Reverifying browser sessions (${failure.kind})", failure)) {
+                    "Could not reverify browser sessions after revocation; retrying."
+                }
                 delay(1.seconds)
+            } catch (cancelled: CancellationException) {
+                // UNLISTEN / lease close may have failed during cancellation.
+                cancelled.suppressed.forEach {
+                    logger.warn(credentialFailure("Closing browser revocation listener", it)) { "Listener cleanup failed." }
+                }
+                throw cancelled
+            } catch (failure: Exception) {
+                throw credentialFailure("Listening for browser revocations", failure)
             }
         }
     }

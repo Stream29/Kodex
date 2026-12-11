@@ -25,6 +25,9 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.post
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
 import java.io.ByteArrayOutputStream
 import java.nio.charset.CharacterCodingException
 
@@ -126,9 +129,13 @@ internal fun Route.installCloudCliRoute(authentication: CloudBusinessAuthenticat
                 }
                 when (val response = engine.execute(context)) {
                     is CliResult.Text -> response
-                    is CliResult.Stream -> CliResult.Stream(kotlinx.coroutines.flow.flow {
-                        context.withVerifiedCaller { response.frames.collect { frame -> emit(frame) } }
-                    })
+                    is CliResult.Stream -> if (identity is CallerIdentity.AgentCli) {
+                        // Authentication adds a coroutine context element; forward frames without
+                        // emitting into a flow collected in the HTTP writer's context.
+                        CliResult.Stream(channelFlow {
+                            context.withVerifiedCaller { response.frames.collect { frame -> send(frame) } }
+                        }.buffer(Channel.RENDEZVOUS))
+                    } else response
                 }
             }
         } catch (failure: BusinessRejected) {

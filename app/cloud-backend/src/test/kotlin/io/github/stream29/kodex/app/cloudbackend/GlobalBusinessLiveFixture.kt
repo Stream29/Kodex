@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
 import io.github.stream29.kodex.clientagent.ClientAgentDaemon
 import io.github.stream29.kodex.clientagent.ClientAgentExecutor
@@ -23,6 +23,7 @@ import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import kotlinx.coroutines.isActive
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.header
@@ -38,11 +39,9 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.jetty.jakarta.Jetty
 import io.ktor.server.request.path
 import io.ktor.server.response.ApplicationSendPipeline
-import io.ktor.server.routing.RoutingPipelineCall
 import io.ktor.server.routing.routing
 import io.ktor.utils.io.readLineStrict
 import io.ktor.utils.io.writeFully
-import io.ktor.websocket.close
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -50,9 +49,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -68,9 +65,8 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 /**
- * Old unmodified Cloud entry for kRPC and daemon WS; a second test-only Netty listener installs
- * the production global extension against that SAME graph, Hub, credentials and PostgreSQL.
- * The test's only shortcuts are the external provider and explicitly named socket fault points.
+ * The production listener serves CLI and daemon WS. A second Jetty listener shares the same
+ * services, credentials, Hub and PostgreSQL to let the tests inject faults into business responses.
  */
 internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = false, block: suspend GlobalLiveFixture.() -> Unit) {
     val storage = CloudTestServices.fromEnvironment()
@@ -79,7 +75,7 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
     val redisUri = storage.redisUri
     require(URI(redisUri).host == "127.0.0.1")
     SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { redis ->
-        withStage404LiveServer(env, useRedisTurns = useRedisTurns) { database, tokens, services, cloud, client, oldHttp, oldWs ->
+        withStage404LiveServer(env, useRedisTurns = useRedisTurns) { database, tokens, services, cloud, client, oldHttp, _ ->
             coroutineScope {
                 val config = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true)
                 val proxies = validateTransportConfig(config)
@@ -94,7 +90,7 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                 val detachEnvTokens = hub.addEnvironmentTokenRevocationListener { ids ->
                     for (tokenId in ids) subscriptions.revokeDevice(tokenId)
                 }
-                // Use the same live owner, invocation, environment and generation checks as the public root.
+                // This listener checks residency; CLI requests use the production listener's host liveness checks.
                 val authentication = CloudBusinessAuthentication(config, proxies, database, tokens, registry) { host ->
                     val owner = services.sessionRepository.openSessions.value[host.agentId]
                     owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
@@ -110,13 +106,13 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                 )
                 val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
                 val dropCreate = AtomicBoolean(false)
-                val eofGroups = AtomicBoolean(false)
-                val eofGroup = AtomicBoolean(false)
+                val eofGroupChanges = AtomicBoolean(false)
+                val eofCatalogChanges = AtomicBoolean(false)
                 val admission = CloudCommandAdmission(redis, "fhp04-${UUID.randomUUID()}")
                 val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, "fhp04-mux-${UUID.randomUUID()}")
                 val envTerminalStore = checkNotNull(hub.terminalStore)
                 val notice = launch { listenForBrowserRevocations(database) { subscriptions.reverifyActive(browserOnly = true) } }
-                val netty = embeddedServer(Jetty, configure = {
+                val jetty = embeddedServer(Jetty, configure = {
                     connector { host = "127.0.0.1"; port = 0 }
                     configureCloudJetty(enableHttp2 = true)
                 }) {
@@ -135,8 +131,8 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                             throw CancellationException("Test drops the real G45 receipt after handler completion")
                         }
                         val drop = when (path) {
-                            "/api/session-groups/changes" -> eofGroups
-                            "/api/session-groups/entries/changes" -> eofGroup
+                            "/api/session-groups/changes" -> eofGroupChanges
+                            "/api/session-catalog/changes" -> eofCatalogChanges
                             else -> null
                         }
                         if (drop != null && content is OutgoingContent.WriteChannelContent &&
@@ -149,7 +145,7 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                     routing {
                         installCloudHttpRoutes(config, proxies, database, tokens, registry, admin, password, passkey,
                             CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
-                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, access = { access }, observe = { event ->
+                        installCloudBusinessRoutes(authentication, subscriptions, admission, access = { access }, observe = { event ->
                             observations.add(event)
                             logBusinessObservation(event)
                         }) {
@@ -160,18 +156,18 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                     }
                 }
                 try {
-                    netty.startSuspend(wait = false)
-                    val origin = "http://127.0.0.1:${netty.engine.resolvedConnectors().single().port}"
+                    jetty.startSuspend(wait = false)
+                    val origin = "http://127.0.0.1:${jetty.engine.resolvedConnectors().single().port}"
                     val operator = tokens.createToken("global test operator", TokenRole.FrontendClient).plaintextToken
                     GlobalLiveFixture(database, tokens, services, cloud, client, oldHttp, origin, operator,
-                        observations, dropCreate, eofGroups, eofGroup).block()
+                        observations, dropCreate, eofGroupChanges, eofCatalogChanges).block()
                 } finally {
                     withContext(NonCancellable) {
                         detachEnvTokens()
                         notice.cancelAndJoin()
                         subscriptions.stop()
                         try {
-                            netty.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
+                            jetty.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
                         } finally {
                             subscriptionMultiplexer.close()
                         }
@@ -216,8 +212,8 @@ internal class GlobalLiveFixture(
     val operator: String,
     val observations: ConcurrentLinkedQueue<BusinessObservationEvent>,
     val dropCreate: AtomicBoolean,
-    val eofGroups: AtomicBoolean,
-    val eofGroup: AtomicBoolean,
+    val eofGroupChanges: AtomicBoolean,
+    val eofCatalogChanges: AtomicBoolean,
 ) {
     suspend fun <R> business(
         token: String = operator,
@@ -226,6 +222,12 @@ internal class GlobalLiveFixture(
     ): R = withBearerBusinessHttpClient(origin, token, { HttpClient(CIO, it) }, multiplexSubscriptions) {
         block(httpGlobalBusiness(it, NoTestOAuth))
     }
+
+    fun cliCommands(token: String = operator): TestCloudCliCommands =
+        TestCloudCliCommands(http, "$oldHttp$BusinessHttpPrefix", token)
+
+    suspend fun cli(vararg args: String, token: String = operator): TestCloudCliReply =
+        cliCommands(token).run(*args)
 
     suspend fun cookie(): String {
         val response = http.post("$origin/api/v1/auth/login") {

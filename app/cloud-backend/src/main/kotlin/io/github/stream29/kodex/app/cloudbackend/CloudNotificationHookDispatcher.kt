@@ -132,7 +132,7 @@ internal class CloudNotificationHookDispatcher(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    hookDispatcherLogger.warn(failure) { "Could not resolve notification hook event for agent=${event.agentId}." }
+                    hookDispatcherLogger.warn(failure.forDiagnosticLog()) { "Could not resolve notification hook event for agent=${event.agentId}." }
                     null
                 } ?: continue
                 val payloadJson = Json.encodeToString(Notification.serializer(), notification)
@@ -142,7 +142,7 @@ internal class CloudNotificationHookDispatcher(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
-                        hookDispatcherLogger.warn(failure) {
+                        hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
                             "Notification hook '${hook.name}' failed for env='${hook.environmentId}' agent=${event.agentId}."
                         }
                     }
@@ -203,7 +203,7 @@ private suspend fun executeRemoteHook(
     )
     if (result is RemoteExecutionResult.Failure) {
         hookDispatcherLogger.warn {
-            "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': ${result.agentFacingMessage}"
+            "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': ${result.agentFacingMessage.protectDiagnosticCredentials().singleLineDiagnostic()}"
         }
     }
 }

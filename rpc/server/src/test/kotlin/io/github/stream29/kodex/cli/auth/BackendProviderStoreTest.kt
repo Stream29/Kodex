@@ -313,10 +313,17 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 assertEquals(1L, afterRace.generation)
 
                 // Refresh failure marks RefreshFailed while preserving tokens, then next refresh recovers.
-                login.onRefresh = { OpenAiResult.Failure(OpenAiLoginError(503, "upstream busy")) }
+                login.onRefresh = {
+                    OpenAiResult.Failure(OpenAiLoginError(
+                        503, "opaque-with-no-label ".repeat(20) + "upstream busy: relogin-refresh",
+                    ))
+                }
                 store.refreshAllDueOAuth()
                 val failedRow = repo.findById(first.id)!!
                 assertEquals(ProviderHealth.RefreshFailed, failedRow.health)
+                val detail = requireNotNull(failedRow.lastError)
+                assertTrue("HTTP 503" in detail && "upstream busy" in detail)
+                assertFalse("opaque-with-no-label" in detail || "relogin-refresh" in detail)
                 assertTrue(failedRow.tokens!!.accessToken.endsWith(".relogin-access"))
                 assertEquals(OpenAiAuthState.Unavailable.RefreshFailed, store.defaultAuthState.value)
 

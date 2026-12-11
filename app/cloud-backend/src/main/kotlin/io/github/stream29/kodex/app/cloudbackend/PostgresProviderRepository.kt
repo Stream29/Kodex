@@ -48,7 +48,10 @@ private val CustomModelListSerializer = ListSerializer(CustomModelSpec.serialize
 internal class PostgresProviderRepository(
     private val database: PostgresDatabase,
 ) : ProviderRepository {
-    override suspend fun listAll(): List<StoredProvider> = withContext(database.ioDispatcher) {
+    private suspend fun <T> providerIo(operation: String, action: () -> T): T =
+        withContext(database.ioDispatcher) { credentialOperation(operation, action) }
+
+    override suspend fun listAll(): List<StoredProvider> = providerIo("Listing stored providers") {
         database.transaction {
             CloudProvidersTable
                 .selectAll()
@@ -57,11 +60,11 @@ internal class PostgresProviderRepository(
         }
     }
 
-    override suspend fun findById(id: String): StoredProvider? = withContext(database.ioDispatcher) {
+    override suspend fun findById(id: String): StoredProvider? = providerIo("Looking up stored provider ID") {
         database.transaction { findByIdLocked(id) }
     }
 
-    override suspend fun findByLabel(label: String): StoredProvider? = withContext(database.ioDispatcher) {
+    override suspend fun findByLabel(label: String): StoredProvider? = providerIo("Looking up stored provider label") {
         database.transaction {
             CloudProvidersTable
                 .selectAll()
@@ -77,10 +80,10 @@ internal class PostgresProviderRepository(
         label: String,
         payload: CredentialWritePayload,
         now: Instant,
-    ): ProviderMutationResult = withContext(database.ioDispatcher) {
+    ): ProviderMutationResult = providerIo("Creating OAuth provider") {
         val trimmed = label.trim()
         if (id.isBlank() || trimmed.isBlank()) {
-            return@withContext ProviderMutationResult.Invalid("id and label must not be blank.")
+            return@providerIo ProviderMutationResult.Invalid("id and label must not be blank.")
         }
         try {
             val inserted = database.transaction {
@@ -126,7 +129,7 @@ internal class PostgresProviderRepository(
         id: String,
         payload: CredentialWritePayload,
         now: Instant,
-    ): StoredProvider? = withContext(database.ioDispatcher) {
+    ): StoredProvider? = providerIo("Committing OAuth provider relogin") {
         database.transaction {
             val existing = findByIdLocked(id)?.takeIf { it.protocol == ProviderProtocol.ChatGptOAuth }
                 ?: return@transaction null
@@ -155,7 +158,7 @@ internal class PostgresProviderRepository(
         expectedGeneration: Long,
         payload: CredentialWritePayload,
         now: Instant,
-    ): StoredProvider? = withContext(database.ioDispatcher) {
+    ): StoredProvider? = providerIo("Committing OAuth provider refresh") {
         database.transaction {
             val updated = CloudProvidersTable.update({
                 (CloudProvidersTable.id eq id) and
@@ -184,7 +187,7 @@ internal class PostgresProviderRepository(
         expectedGeneration: Long,
         error: String,
         failedAt: Instant,
-    ): StoredProvider? = withContext(database.ioDispatcher) {
+    ): StoredProvider? = providerIo("Recording OAuth provider refresh failure") {
         database.transaction {
             val updated = CloudProvidersTable.update({
                 (CloudProvidersTable.id eq id) and
@@ -203,9 +206,9 @@ internal class PostgresProviderRepository(
     override suspend fun upsertCodexApi(
         request: UpsertCodexApiProviderRequest,
         now: Instant,
-    ): ProviderMutationResult = withContext(database.ioDispatcher) {
+    ): ProviderMutationResult = providerIo("Saving API provider") {
         validateProviderCapabilities(ProviderProtocol.CodexApi, request.capabilities)?.let {
-            return@withContext ProviderMutationResult.Invalid(it)
+            return@providerIo ProviderMutationResult.Invalid(it)
         }
         val trimmedLabel = request.label.trim()
         val trimmedBaseUrl = request.baseUrl.trim()
@@ -269,7 +272,7 @@ internal class PostgresProviderRepository(
     override suspend fun updateProvider(
         request: UpdateProviderRequest,
         now: Instant,
-    ): ProviderMutationResult = withContext(database.ioDispatcher) {
+    ): ProviderMutationResult = providerIo("Updating stored provider") {
         try {
             database.transaction {
                 val existing = findByIdLocked(request.id) ?: return@transaction ProviderMutationResult.NotFound
@@ -323,7 +326,7 @@ internal class PostgresProviderRepository(
         }
     }
 
-    override suspend fun delete(id: String): Boolean = withContext(database.ioDispatcher) {
+    override suspend fun delete(id: String): Boolean = providerIo("Deleting stored provider") {
         database.transaction {
             CloudProvidersTable.deleteWhere { CloudProvidersTable.id eq id } > 0
         }

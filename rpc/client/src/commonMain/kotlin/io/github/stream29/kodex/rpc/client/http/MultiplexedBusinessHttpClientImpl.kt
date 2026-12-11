@@ -224,7 +224,9 @@ internal class ClientSubscriptionMultiplexer(
                             textPayload.text as R
                         } else {
                             val snapPayload = step.payload as? MuxPayload.Snapshot ?: invalidReply("Expected multiplexed snapshot")
-                            decodeReply { BusinessJson.decodeFromElement(route.responseSerializer, snapPayload.element) }
+                            decodeReply("multiplexed snapshot for subscription ${sub.subId}") {
+                                BusinessJson.decodeFromElement(route.responseSerializer, snapPayload.element)
+                            }
                         }
                         ready = true
                         if (first.elapsedNow() >= BusinessSseKeepaliveInterval) healthy()
@@ -237,7 +239,7 @@ internal class ClientSubscriptionMultiplexer(
                                 if (!finite) throw BusinessTransportUnavailable("Multiplexed stream closed unexpectedly (EOF)")
                                 return true
                             }
-                            is MuxTerminal.SubError -> throw validateSubError(route, sub.requestId, term.error)
+                            is MuxTerminal.SubError -> throw validateSubError(route, sub, term.error)
                             is MuxTerminal.StreamRejected -> throw term.rejected
                             is MuxTerminal.TransportLost -> throw BusinessTransportUnavailable(term.reason, term.cause)
                         }
@@ -284,15 +286,20 @@ internal class ClientSubscriptionMultiplexer(
 
     private fun validateSubError(
         route: BusinessHttpRoute<*, *, *>,
-        expectedRequestId: String,
+        sub: ActiveClientSub,
         error: BusinessError,
     ): RejectedReply {
-        if (error.requestId != expectedRequestId ||
-            (error.code !in CommonErrors && error.code !in route.domainErrors)
-        ) {
-            invalidReply("Inconsistent multiplexed error ${error.code} (requestId=${error.requestId}, expected $expectedRequestId)")
+        val label = "multiplexed subscription ${sub.subId}"
+        if (error.requestId != sub.requestId) {
+            invalidReply("Inconsistent $label error: error request ID did not match this subscription")
         }
-        return RejectedReply(error, transient = error.code == BusinessErrorCode.UNAVAILABLE)
+        if (error.code !in CommonErrors && error.code !in route.domainErrors) {
+            invalidReply("Inconsistent $label error: error code ${error.code} is not declared for this route")
+        }
+        return RejectedReply(
+            error, transient = error.code == BusinessErrorCode.UNAVAILABLE,
+            detail = "Terminal error for $label (SSE HTTP ${GlobalBusinessRoutes.openSubscriptionStream.successStatus})",
+        )
     }
 
     private suspend fun runLoop() {
@@ -357,10 +364,17 @@ internal class ClientSubscriptionMultiplexer(
         }
     }
 
-    private suspend fun runSingleStreamSession(initialItems: List<BusinessSubscriptionItem>) = coroutineScope {
+    private suspend fun runSingleStreamSession(initialItems: List<BusinessSubscriptionItem>) {
         val openRoute = GlobalBusinessRoutes.openSubscriptionStream
-        val prepared = prepare(openRoute, Unit, OpenSubscriptionStreamRequest(initialItems))
-        val request = prepared.request()
+        val request = prepare(openRoute, Unit, OpenSubscriptionStreamRequest(initialItems)).request()
+        withReplyContext(openRoute.id, request.requestId) { readStreamSession(openRoute, request, initialItems) }
+    }
+
+    private suspend fun readStreamSession(
+        openRoute: BusinessHttpRoute<Unit, OpenSubscriptionStreamRequest, SubscriptionStreamFrame>,
+        request: BusinessHttpRequest,
+        initialItems: List<BusinessSubscriptionItem>,
+    ) = coroutineScope {
         val first = TimeSource.Monotonic.markNow()
         val firstBudget = openRoute.wait + BusinessHttpClientDeadlineGrace
         val idle = checkNotNull(openRoute.budget.streamIdleTimeout)
@@ -410,8 +424,10 @@ internal class ClientSubscriptionMultiplexer(
                         if (reported != null &&
                             reported.code in setOf(BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.FORBIDDEN, BusinessErrorCode.BUSY)
                         ) {
-                            throw RejectedReply(reported, transient = false, detail = "Multiplexed subscription update rejected",
-                                cause = callFailure)
+                            throw RejectedReply(
+                                reported, transient = false, routeId = callFailure.routeId,
+                                detail = "Multiplexed subscription update rejected at revision $rev", cause = callFailure,
+                            )
                         }
                         throw StreamResetSignal(callFailure)
                     } catch (failure: Throwable) {
@@ -424,7 +440,7 @@ internal class ClientSubscriptionMultiplexer(
             try {
                 while (true) {
                     val rawFrame = checkNotNull(reader.frame(openRoute.budget.responseBytes, idle, allowEof = false))
-                    val decoded = decodeReply {
+                    val decoded = decodeReply("multiplexed SSE frame (HTTP ${reply.status})") {
                         BusinessSse.decodeFrame(rawFrame, BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer())
                     }
                     when (decoded) {
@@ -458,7 +474,7 @@ internal class ClientSubscriptionMultiplexer(
             val rawFrame = checkNotNull(
                 reader.frame(openRoute.budget.responseBytes, deadline - TimeSource.Monotonic.markNow(), allowEof = false),
             )
-            val decoded = decodeReply {
+            val decoded = decodeReply("multiplexed opening SSE frame (HTTP ${reply.status})") {
                 BusinessSse.decodeFrame(rawFrame, BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer())
             }
             when (decoded) {

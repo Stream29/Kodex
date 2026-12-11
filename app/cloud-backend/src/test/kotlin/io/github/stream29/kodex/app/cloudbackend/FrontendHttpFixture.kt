@@ -20,7 +20,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
@@ -31,8 +30,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingDelta
-import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
-import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
@@ -272,8 +271,7 @@ internal class FrontendHttpFixture(
                 }
             }
         }
-        stream(GlobalBusinessRoutes.getSessionGroupNonceFlow) { _, group ->
-            if (group.cwd != "目录" || group.environmentId != "fixture") throw BusinessRejected(BusinessErrorCode.INVALID_REQUEST)
+        stream(GlobalBusinessRoutes.unifiedSessionCatalogNonce) { _, _ ->
             flow {
                 groupReaders.incrementAndGet()
                 try {
@@ -328,10 +326,10 @@ internal class FrontendHttpFixture(
             boundInvocation.set(body.expectedInvocationId)
             AgentCompletionReceipt(p.agentId)
         }
-        unary(AgentBusinessRoutes.spawnSubagent) { _, body ->
-            boundInvocation.set(body.source.invocationId)
+        unary(GlobalBusinessRoutes.spawnSession) { _, body ->
+            boundInvocation.set(body.source?.invocationId ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST))
             accepted.incrementAndGet()
-            SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
+            SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
         }
         unary(GlobalBusinessRoutes.getProviderCatalogs) { _, _ -> emptyList() }
         stream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }

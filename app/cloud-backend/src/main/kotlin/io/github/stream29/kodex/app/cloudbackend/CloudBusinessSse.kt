@@ -99,6 +99,7 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
         if (observation.remaining(spec.wait) == Duration.ZERO) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
         lease.ensureActive()
         response.header("X-Accel-Buffering", "no")
+        observation.observeTransport(this@writeBusinessStream)
         respond(object : OutgoingContent.WriteChannelContent() {
             override val contentType: ContentType = ContentType.parse(BusinessSseContentType)
             override val status: HttpStatusCode = HttpStatusCode.OK
@@ -112,6 +113,9 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                     } catch (failure: BusinessSubscriptionStopped) {
                         // If a frame was interrupted, don't append an error to its partial bytes.
                         throw BusinessInterruptedFrame(failure)
+                    } catch (failure: IOException) {
+                        if (failure is BusinessSlowWriter) throw failure
+                        throw BusinessFrameWriteFailure(failure)
                     }
                     if (first) {
                         first = false
@@ -127,7 +131,9 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                     while (true) {
                         val next = next(lease, updates, minOf(timing.keepalive, idle))
                         if (next == null) {
-                            if (timing.keepalive >= idle) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+                            if (timing.keepalive >= idle) {
+                                throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED, message = "Stream idle for $idle.")
+                            }
                             write(keepaliveBytes, businessFrame = false)
                         } else if (next.isClosed) {
                             next.exceptionOrNull()?.let { throw it }
@@ -138,20 +144,23 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                         }
                     }
                 } catch (failure: BusinessInterruptedFrame) {
+                    observation.observeWriteFailure(failure)
                     observation.error(failure.stopped, 200)
                     channel.cancel(failure)
-                    abortBusinessTransport()
+                    abortBusinessTransport(failure)
                 } catch (failure: BusinessSlowWriter) {
+                    observation.observeWriteFailure(failure)
                     observation.finish(BusinessOutcome.SlowWriter, 200, BusinessErrorCode.DEADLINE_EXCEEDED, BusinessSseLimitReason.SlowWriter)
                     channel.cancel(failure)
-                    abortBusinessTransport()
+                    abortBusinessTransport(failure)
                 } catch (failure: CancellationException) {
                     channel.cancel(failure)
                     throw failure
-                } catch (failure: IOException) {
+                } catch (failure: BusinessFrameWriteFailure) {
+                    observation.observeWriteFailure(failure)
                     observation.finish(BusinessOutcome.Cancelled, 200)
                     channel.cancel(failure)
-                    abortBusinessTransport()
+                    abortBusinessTransport(failure)
                 } catch (failure: Exception) {
                     // Known read/authorization error between complete frames; no second HTTP response.
                     val error = observation.error(failure, 200)
@@ -164,12 +173,13 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                         channel.cancel(cancelled)
                         throw cancelled
                     } catch (writeFailure: Exception) {
+                        observation.observeWriteFailure(writeFailure)
                         when (writeFailure) {
                             is BusinessSlowWriter -> observation.terminalWriteLimited(BusinessSseLimitReason.SlowWriter)
                             is BusinessRejected -> writeFailure.sseLimit?.let(observation::terminalWriteLimited)
                         }
                         channel.cancel(writeFailure)
-                        abortBusinessTransport()
+                        abortBusinessTransport(writeFailure)
                     }
                 }
             }
@@ -186,7 +196,9 @@ internal class BusinessFrame(val bytes: ByteArray, private val quota: AutoClosea
 
 internal fun CloudBusinessSubscriptions.encodeFrame(text: String, maxBytes: Int): BusinessFrame {
     val size = BusinessUtf8.byteCount(text)
-    if (size > maxBytes.toUInt()) throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
+    if (size > maxBytes.toUInt()) {
+        throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT, message = "SSE frame of $size bytes exceeds $maxBytes bytes.")
+    }
     val quota = reserveFrame(size.toInt())
     return try {
         BusinessFrame(text.encodeToByteArray(), quota)
@@ -207,14 +219,15 @@ private suspend fun <T> beforeFirst(
 @OptIn(ExperimentalCoroutinesApi::class)
 private suspend fun <R> next(lease: CloudBusinessSubscriptions.Lease, updates: Channel<R>, wait: Duration) =
     select {
-        lease.ended.onAwait { throw BusinessSubscriptionStopped(it) }
+        lease.ended.onAwait { throw it }
         updates.onReceiveCatching { it }
         onTimeout(wait.inWholeMilliseconds) { null }
     }
 
 internal suspend fun ByteWriteChannel.writeFrame(bytes: ByteArray, wait: Duration, beforeChunk: suspend () -> Unit = {}) {
-    if (withTimeoutOrNull(wait) { writeBusinessBytes(bytes, beforeChunk); true } != true) throw BusinessSlowWriter()
+    if (withTimeoutOrNull(wait) { writeBusinessBytes(bytes, beforeChunk); true } != true) throw BusinessSlowWriter(wait)
 }
 
-internal class BusinessSlowWriter : IOException()
-internal class BusinessInterruptedFrame(val stopped: BusinessSubscriptionStopped) : IOException()
+internal class BusinessSlowWriter(wait: Duration) : IOException("SSE socket write exceeded $wait.")
+internal class BusinessInterruptedFrame(val stopped: BusinessSubscriptionStopped) : IOException("SSE frame interrupted.", stopped)
+internal class BusinessFrameWriteFailure(cause: Throwable) : IOException("SSE frame write failed.", cause)

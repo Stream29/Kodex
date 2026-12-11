@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -71,9 +73,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.SessionSpawnSource
-import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
-import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
@@ -665,35 +664,28 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         remoteEnvId.value,
                                         services.sessionRepository.getAgentCwd(rootAgentId)?.environmentId,
                                     )
-                                    val groupPage = globalRpc.listSessionsInGroup(
-                                        cwd = remoteWorkspace.canonicalPath,
-                                        includeArchived = true,
-                                        limit = 20,
-                                        environmentId = remoteEnvId.value,
+                                    val remoteGroup = UnifiedSessionGroupQuery(
+                                        remoteEnvId.value, remoteWorkspace.canonicalPath, includeArchived = true, limit = 20,
                                     )
+                                    val groupPage = globalRpc.listUnifiedSessionsInGroup(remoteGroup)
                                     val catalogEntry = groupPage.entries.single { it.rootAgentId == rootAgentId }
-                                    assertEquals(remoteEnvId.value, catalogEntry.cwd.environmentId)
+                                    assertEquals(remoteEnvId.value, catalogEntry.environmentId)
 
                                     // 3. Spawn child subagent with remote subdirectory override; inherits environmentId
                                     val parentLease = TurnLeaseId(UUID.randomUUID().toString())
                                     val registry = checkNotNull(handle.agentCliRegistry)
-                                    val invocation = UUID.randomUUID().toString()
+                                    val invocation = services.sessionRepository.open(rootAgentId).runtime.invocationId
+                                    val remoteName = globalRpc.getEnvironments().single { it.environmentId == remoteEnvId }.displayName
                                     turnStore.startTurn(rootAgentId, parentLease)
                                     val subSpawn = try {
-                                        registry.issue(
+                                        val credential = registry.issue(
                                             AgentCliHostKey(rootAgentId, invocation, remoteEnvId,
                                                 checkNotNull(handle.environmentHub.activeGeneration(remoteEnvId))),
                                         )
-                                        assertIs<SubagentSpawnResult.Created>(
-                                            turns.spawnSubagent(
-                                                SubagentSpawnRequest(
-                                                    source = SessionSpawnSource(rootAgentId, invocation),
-                                                    message = "SUBAGENT_BOOTSTRAP_PROMPT",
-                                                    name = "remote-worker",
-                                                    cwd = AgentCwd(remoteEnvId.value, remoteSubdir.absolutePath),
-                                                ),
-                                            ),
-                                        )
+                                        TestCloudCliCommands(rpcHttpClient, baseHttps, credential.plaintextToken).run(
+                                            "agent", "spawn", "--name", "remote-worker", "--message", "SUBAGENT_BOOTSTRAP_PROMPT",
+                                            "--cwd", "$remoteName:${remoteSubdir.absolutePath}",
+                                        ).spawnedSubagent()
                                     } finally {
                                         registry.revokeByAgent(rootAgentId, invocation)
                                         turnStore.releaseAndWake(rootAgentId, parentLease)
@@ -768,11 +760,17 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                                     // After the interactive wake, one admitted Turn sees the offline notice,
                                     // changes daemon as authorized, runs a command and survives a second disconnect.
-                                    val newPage = globalRpc.getSessionGroupNonceFlow(
-                                        recoveryWorkspace.canonicalPath, recoveryEnvId.value,
+                                    val recoveryGroup = UnifiedSessionGroupQuery(
+                                        recoveryEnvId.value, recoveryWorkspace.canonicalPath, limit = 20,
                                     )
+                                    val newPage = globalRpc.unifiedSessionCatalogNonce()
                                     val newPageBaseline = newPage.first()
-                                    val newPageChanged = async(start = CoroutineStart.UNDISPATCHED) { newPage.first { it > newPageBaseline } }
+                                    val newPageChanged = async(start = CoroutineStart.UNDISPATCHED) {
+                                        newPage.first { nonce ->
+                                            nonce != newPageBaseline &&
+                                                globalRpc.listUnifiedSessionsInGroup(recoveryGroup).entries.any { it.rootAgentId == rootAgentId }
+                                        }
+                                    }
                                     val midflightDropJob = launch {
                                         withTimeout(45.seconds) {
                                             while (!disconnectStartedFile.isFile || disconnectStartedFile.readText().isBlank()) {
@@ -830,10 +828,8 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     assertEquals(remoteEnvId.value, services.sessionRepository.getAgentCwd(subSpawn.agentId)?.environmentId)
                                     assertEquals(rootAgentId, services.sessionRepository.getAgentRecord(subSpawn.agentId)?.parentAgentId)
                                     assertEquals(AgentCwd(recoveryEnvId.value, recoveryWorkspace.canonicalPath), rootStorage.getSettingsAt(latestIdx).cwd)
-                                    assertTrue(globalRpc.listSessionsInGroup(remoteWorkspace.canonicalPath, false, 20, remoteEnvId.value).entries.isEmpty())
-                                    assertEquals(listOf(rootAgentId), globalRpc.listSessionsInGroup(
-                                        recoveryWorkspace.canonicalPath, false, 20, recoveryEnvId.value,
-                                    ).entries.map { it.rootAgentId })
+                                    assertTrue(globalRpc.listUnifiedSessionsInGroup(remoteGroup.copy(includeArchived = false)).entries.isEmpty())
+                                    assertEquals(listOf(rootAgentId), globalRpc.listUnifiedSessionsInGroup(recoveryGroup).entries.map { it.rootAgentId })
                                     val commits = rootStorage
                                         .getFirstCommitsIn(0..latestIdx, AgentCommitType.WorkTypes, 200)
                                         .map { it.commit }

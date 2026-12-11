@@ -12,6 +12,8 @@ import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.server.OAuthAttemptOwner
 import io.github.stream29.kodex.rpc.server.OAuthAttemptProjection
 import io.github.stream29.kodex.rpc.server.OAuthAttemptProjectionSink
+import io.github.stream29.kodex.rpc.server.credentialFailure
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
@@ -35,6 +37,13 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 internal const val OAuthAttemptRedisRoot: String = "kodex:oauth-attempt:v1"
+private val redisOAuthLogger = KotlinLogging.logger {}
+
+private fun redisOAuthUnavailable(reason: String, failure: Throwable? = null): BusinessRejected =
+    BusinessRejected(BusinessErrorCode.UNAVAILABLE, message = reason, cause = failure?.let { credentialFailure(reason, it) })
+
+private fun missingOAuthResult(reason: String, failure: Throwable? = null): BusinessRejected =
+    BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE, message = reason, cause = failure?.let { credentialFailure(reason, it) })
 
 private val upsertOAuthAttempt = RedisLuaScript(
     """
@@ -144,7 +153,7 @@ internal class RedisOAuthAttemptStore(
     }
 
     override suspend fun publish(projection: OAuthAttemptProjection): Boolean {
-        if (closed.get() || redis == null) return false
+        if (closed.get() || redis == null) throw redisOAuthUnavailable("OAuth Redis handoff store is closed or not configured.")
         val nowMs = clock.now().toEpochMilliseconds()
         val isTerminal = projection.state is OAuthAttemptState.Terminal
         val physicalExpiresAtMs = if (isTerminal) {
@@ -180,38 +189,41 @@ internal class RedisOAuthAttemptStore(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            null
+        } catch (failure: Exception) {
+            throw redisOAuthUnavailable("Writing OAuth handoff to Redis", failure)
         }
+        if (receipt == null) throw redisOAuthUnavailable("No Redis OAuth handoff write receipt within 2 seconds; write outcome unknown.")
         if (receipt == 1L) {
             try {
-                withTimeoutOrNull(1.seconds) {
+                val notified = withTimeoutOrNull(1.seconds) {
                     connect().async()
                         .publish(notifyChannel(projection.ref), "${projection.ownerEpoch}:${projection.revision}")
                         .awaitRedisCancellable()
                 }
+                if (notified == null) redisOAuthLogger.warn { "Redis OAuth wakeup timed out after commit; readers will poll." }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
                 // Pub/Sub is a non-authoritative wakeup hint; readers poll on fallback.
+                redisOAuthLogger.warn(credentialFailure("Publishing Redis OAuth wakeup", failure)) { "Handoff committed; readers will poll." }
             }
         }
         return receipt == 1L || receipt == 2L
     }
 
     suspend fun read(ref: AttemptRef, owner: OAuthAttemptOwner): OAuthAttemptState {
-        if (closed.get() || redis == null) throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
+        if (closed.get() || redis == null) throw redisOAuthUnavailable("OAuth Redis handoff store is closed or not configured.")
         val fields = try {
             beforeRead(ref)
             withTimeoutOrNull(2.seconds) {
                 connect().async().hgetall(attemptKey(ref)).awaitRedisCancellable()
-            } ?: throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
+            } ?: throw redisOAuthUnavailable("Reading OAuth handoff from Redis timed out after 2 seconds.")
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (rejected: BusinessRejected) {
             throw rejected
-        } catch (_: Exception) {
-            throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
+        } catch (failure: Exception) {
+            throw redisOAuthUnavailable("Reading OAuth handoff from Redis", failure)
         }
 
         val nowMs = clock.now().toEpochMilliseconds()
@@ -220,29 +232,34 @@ internal class RedisOAuthAttemptStore(
             if (local != null && local.state is OAuthAttemptState.Terminal) {
                 val deadline = local.terminalDeadlineMs ?: 0L
                 if (nowMs > deadline) {
-                    throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
+                    throw missingOAuthResult("Local OAuth result retention deadline elapsed.")
                 }
                 if (!publish(local)) {
-                    throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
+                    throw redisOAuthUnavailable("Redis did not accept the local terminal OAuth handoff.")
                 }
                 return local.state
             }
-            throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
+            throw missingOAuthResult("No Redis handoff or retained local result for this OAuth attempt.")
         }
 
         val ownerEpoch = fields["ownerEpoch"]
-            ?: throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
+            ?: throw missingOAuthResult("Redis OAuth handoff has no ownerEpoch.")
         val isTerminal = fields["terminal"] == "1"
         val stateJson = fields["state"]
-            ?: throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
-        val state = runCatching { BusinessJson.decode(OAuthAttemptState.serializer(), stateJson) }
-            .getOrNull() ?: throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
-        val phaseDeadlineMs = fields["phaseDeadlineMs"]?.toLongOrNull() ?: 0L
+            ?: throw missingOAuthResult("Redis OAuth handoff has no state.")
+        val state = try {
+            BusinessJson.decode(OAuthAttemptState.serializer(), stateJson)
+        } catch (failure: Exception) {
+            throw missingOAuthResult("Decoding Redis OAuth handoff state", failure)
+        }
+        val phaseDeadlineMs = fields["phaseDeadlineMs"]?.toLongOrNull()
+            ?: throw missingOAuthResult("Missing or invalid phaseDeadlineMs in Redis OAuth handoff.")
         val terminalDeadlineMs = fields["terminalDeadlineMs"]?.takeIf { it.isNotBlank() }?.toLongOrNull()
 
         if (isTerminal) {
-            if (terminalDeadlineMs != null && nowMs > terminalDeadlineMs) {
-                throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
+            if (terminalDeadlineMs == null) throw missingOAuthResult("Missing or invalid terminalDeadlineMs in Redis OAuth handoff.")
+            if (nowMs > terminalDeadlineMs) {
+                throw missingOAuthResult("Redis OAuth terminal result retention deadline elapsed.")
             }
             return state
         }
@@ -253,10 +270,10 @@ internal class RedisOAuthAttemptStore(
             if (local != null && local.state is OAuthAttemptState.Terminal) {
                 val deadline = local.terminalDeadlineMs ?: 0L
                 if (nowMs > deadline) {
-                    throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
+                    throw missingOAuthResult("Local OAuth result retention deadline elapsed.")
                 }
                 if (!publish(local)) {
-                    throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
+                    throw redisOAuthUnavailable("Redis did not accept the local terminal OAuth handoff.")
                 }
                 return local.state
             }
@@ -266,7 +283,7 @@ internal class RedisOAuthAttemptStore(
         val retentionCutoffMs = phaseDeadlineMs + terminalRetention.inWholeMilliseconds
         if (!ownerAlive || nowMs > phaseDeadlineMs) {
             if (nowMs > retentionCutoffMs) {
-                throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
+                throw missingOAuthResult("OAuth attempt owner or phase expired and result retention deadline elapsed.")
             }
             return OAuthAttemptState.OutcomeUnknown
         }
@@ -275,8 +292,8 @@ internal class RedisOAuthAttemptStore(
     }
 
     fun observe(ref: AttemptRef, owner: OAuthAttemptOwner): Flow<OAuthAttemptState> = flow {
-        val bus = activePubSub ?: throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
-        if (closed.get() || redis == null) throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
+        val bus = activePubSub ?: throw redisOAuthUnavailable("OAuth Redis Pub/Sub is not configured.")
+        if (closed.get() || redis == null) throw redisOAuthUnavailable("OAuth Redis handoff store is closed or not configured.")
         try {
             bus.withSubscription(notifyChannel(ref)) { wakeups ->
                 var lastEmitted: OAuthAttemptState? = null
@@ -294,7 +311,7 @@ internal class RedisOAuthAttemptStore(
                     select {
                         wakeups.onReceiveCatching { result ->
                             if (result.isClosed) {
-                                throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
+                                throw redisOAuthUnavailable("Redis OAuth wakeup channel closed.", result.exceptionOrNull())
                             }
                         }
                         onTimeout(waitMs) {}
@@ -306,8 +323,8 @@ internal class RedisOAuthAttemptStore(
             throw cancelled
         } catch (rejected: BusinessRejected) {
             throw rejected
-        } catch (_: Exception) {
-            throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
+        } catch (failure: Exception) {
+            throw redisOAuthUnavailable("Observing Redis OAuth handoffs", failure)
         }
     }
 
@@ -317,10 +334,16 @@ internal class RedisOAuthAttemptStore(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        runCatching { ownedPubSub?.close() }
+        runCatching { ownedPubSub?.close() }.onFailure {
+            redisOAuthLogger.warn(credentialFailure("Closing OAuth Redis Pub/Sub", it)) { "OAuth Pub/Sub close failed." }
+        }
         connection?.let { conn ->
             connection = null
-            runCatching { conn.closeAsync() }
+            runCatching { conn.closeAsync().whenComplete { _, failure ->
+                if (failure != null) redisOAuthLogger.warn(credentialFailure("Closing OAuth Redis connection", failure)) { "Redis close failed." }
+            } }.onFailure {
+                redisOAuthLogger.warn(credentialFailure("Starting OAuth Redis connection close", it)) { "Redis close failed." }
+            }
         }
     }
 }

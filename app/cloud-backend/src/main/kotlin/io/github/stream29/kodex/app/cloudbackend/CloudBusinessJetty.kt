@@ -144,7 +144,12 @@ internal suspend fun <T> ApplicationCall.withClientDisconnectCancellation(
             watcherPending.set(false)
             if (!armed.get() || !scopeJob.isActive) return
             BufferUtil.clear(probe)
-            val read = runCatching { endPoint.fill(probe) }.getOrElse { -1 }
+            val read = try {
+                endPoint.fill(probe)
+            } catch (failure: Exception) {
+                failed(failure)
+                return
+            }
             if (read < 0 || endPoint.isInputShutdown || !endPoint.isOpen) {
                 armed.set(false)
                 scopeJob.cancel(CancellationException("Client disconnected"))
@@ -183,11 +188,11 @@ internal fun RoutingCall.businessHttp2Authority(): String? {
     return request.httpURI?.authority
 }
 
-internal fun ApplicationCall.abortBusinessTransport() {
+internal fun ApplicationCall.abortBusinessTransport(cause: Throwable? = null) {
     val engineCall = jettyCallOrNull() ?: return
     val response = JettyResponseField.get(engineCall.response) as? Response ?: return
     val originalRequest = Request.unWrap(response.request)
-    val failure = IOException("Business transport aborted")
+    val failure = IOException("Business transport aborted", cause?.forDiagnosticLog())
     if (originalRequest.connectionMetaData.httpVersion == HttpVersion.HTTP_2) {
         // HTTP/2 owns one HttpStream per stream; reset only this stream and never close the shared connection.
         originalRequest.fail(failure)

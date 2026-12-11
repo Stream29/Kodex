@@ -5,6 +5,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -32,6 +34,7 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
+import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
 import io.github.stream29.kodex.clientagent.ClientAgentDaemon
@@ -61,7 +64,6 @@ import io.github.stream29.kodex.openai.ResponseError
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
@@ -81,14 +83,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
-import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
-import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
-import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
-import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.server.BackendServices
+import io.github.stream29.kodex.rpc.server.AgentAskDisabled
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -130,6 +129,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
+import kotlinx.serialization.json.Json
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -166,6 +166,7 @@ private class ControlledTurnStore(val actual: TurnStore) : TurnStore by actual {
 
 private class AgentHttpFixture(
     val url: String,
+    val cliUrl: String,
     val services: BackendServices,
     val turns: ControlledTurnStore,
     val fixture: FrontendHttpFixture,
@@ -194,6 +195,15 @@ private class AgentHttpFixture(
             id, invocation ?: repo.openSessions.value.getValue(id).runtime.invocationId, testEnvironment,
             generation ?: checkNotNull(hub.activeGeneration(testEnvironment)),
         )).plaintextToken
+    suspend fun <R> withLiveCli(id: AgentId, block: suspend (TestCloudCliCommands) -> R): R {
+        val lease = TurnLeaseId(UUID.randomUUID().toString())
+        turns.actual.startTurn(id, lease)
+        return try {
+            HttpClient(CIO).use { http -> block(TestCloudCliCommands(http, cliUrl, cli(id))) }
+        } finally {
+            withContext(NonCancellable) { turns.actual.releaseAndWake(id, lease) }
+        }
+    }
     suspend fun <R> business(token: String = operator, block: suspend CoroutineScope.(TestBusinessPorts) -> R): R =
         withBearerBusinessHttpClient(url, token, { config -> HttpClient(CIO) { config(this) } }) {
             block(TestBusinessPorts(it))
@@ -337,7 +347,7 @@ private suspend fun withRealAgentHttp(
                         }
                         http.startSuspend(wait = false)
                         val url = "http://127.0.0.1:${http.engine.resolvedConnectors().single().port}"
-                        run(AgentHttpFixture(url, services, turns, f, hub, registry, drop, observations, daemon, seededProviderId))
+                        run(AgentHttpFixture(url, "http://127.0.0.1:${cloud.boundPort}", services, turns, f, hub, registry, drop, observations, daemon, seededProviderId))
                     } finally {
                         withContext(NonCancellable) {
                             subscriptions.stop()
@@ -455,12 +465,35 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
     test("stateless registrations deny unauthenticated and EnvironmentAgent; retired paths are absent") {
         withRealAgentHttp { f ->
             val peer = f.root()
-            val retainedIds = setOf("A01", "A08", "A09", "A10", "A11", "A19", "A20", "A21", "A34", "A35", "A36",
-                "A37", "A39", "A40", "A41", "A42", "A43")
+            val retainedIds = setOf("A08", "A09", "A10", "A11", "A34", "A35", "A36", "A37", "A40", "A41", "A42", "A43")
             val shipped = AgentBusinessRoutes.all.filter { it.id in retainedIds } + StatelessAgentRoutes.routes
             val endpoints = shipped.associate { (it.method to it.pathTemplate) to it.id } +
                 StatelessAgentRoutes.controls.associate { (it.method to it.pathTemplate) to it.id }
-            val retired = AgentBusinessRoutes.all.map { it.method to it.pathTemplate }.filterNot { it in endpoints }
+            // The retired descriptors no longer exist in AgentBusinessRoutes.
+            val retired = listOf(
+                BusinessHttpMethod.POST to "/api/subagents/spawn",
+                BusinessHttpMethod.POST to "/api/agents/{agentId}/keep-alive",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/history/cache-nonce",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/history/cache-nonce/changes",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/history/latest-index",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/history/latest-index/changes",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/state",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/state/changes",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/outputs/{nonce}/parts/{textKey}",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/pending-steer",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/pending-steer/changes",
+                BusinessHttpMethod.POST to "/api/agents/{agentId}/asks",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/asks/{askId}/await",
+                BusinessHttpMethod.POST to "/api/agents/{agentId}/provider/web-search",
+                BusinessHttpMethod.POST to "/api/agents/{agentId}/provider/images",
+                BusinessHttpMethod.POST to "/api/agents/{agentId}/turn/request-resume",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/turn/running",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/turn/running/changes",
+                BusinessHttpMethod.POST to "/api/agents/{agentId}/controls",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/controls/{commandId}/result",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/turn/lease",
+                BusinessHttpMethod.GET to "/api/agents/{agentId}/turn/lease/changes",
+            )
             val ops = mutableSetOf<String>()
             HttpClient(CIO).use { client ->
                 for ((method, template) in endpoints.keys + retired) {
@@ -671,7 +704,9 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                     assertEquals(invalidSwitch.commandId, turns.switchLlm(id, invalidSwitch).commandId)
                 }.code)
                 assertEquals(currentSettings.cwd, a.getWorkspace(id))
-                rejected(ASK_DISABLED, BusinessEffect.NotApplied) { a.createAskUser(other, questions) }
+                assertFailsWith<AgentAskDisabled> {
+                    f.services.agent.createAskUser(other, BusinessRequests.CreateAsk(questions, AskUserDeliveryMode.SteerTurn))
+                }
                 val reply = TurnControlRequests.SubmitAskUserAnswer("answer", answer)
                 rejected(ASK_NOT_FOUND, BusinessEffect.NotApplied) { turns.submitAskUserAnswer(id, AskId(0), reply) }
                 val askCreated = async(start = CoroutineStart.UNDISPATCHED) {
@@ -680,7 +715,11 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 f.business(cli) { own ->
                     assertEquals(turns.getHead(id), own.turns.getHead(id))
                     assertEquals(turns.getHead(other), own.turns.getHead(other))
-                    val entry = own.agent.createAskUser(id, questions)
+                    val entry = f.withLiveCli(id) { commands ->
+                        commands.run(
+                            "ask", "create", "--json", Json.encodeToString(RequestUserInputArgs.serializer(), questions),
+                        ).decode(AskUserEntry.serializer())
+                    }
                     assertEquals(entry.askId, assertIs<Notification.AskUserCreated>(askCreated.await()).entry.askId)
                     assertEquals(reply.commandId, turns.submitAskUserAnswer(id, entry.askId, reply).commandId)
                     rejected(ASK_ALREADY_ANSWERED, BusinessEffect.NotApplied) {
@@ -785,7 +824,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
         }
     }
 
-    test("A01 injects real CLI source; A64 commits completion before asynchronous parent delivery") {
+    test("CLI spawn verifies the source; A64 commits completion before asynchronous parent delivery") {
         val entered = CompletableDeferred<Unit>()
         val stopped = CompletableDeferred<Unit>()
         withRealAgentHttp(createClient = {
@@ -802,14 +841,18 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
             val parent = f.root()
             val parentLease = TurnLeaseId("subagent-parent-host")
             f.turns.actual.startTurn(parent, parentLease)
-            val request = SubagentSpawnRequest(SessionSpawnSource(parent, ""), "child", "delegate")
-            val child = f.business(f.cli(parent)) { ports ->
-                val a = ports.turns
-                assertEquals(
-                    SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource),
-                    a.spawnSubagent(request.copy(source = request.source.copy(invocationId = "stale"))),
-                )
-                assertIs<SubagentSpawnResult.Created>(a.spawnSubagent(request)).agentId
+            val child = HttpClient(CIO).use { http ->
+                val cli = TestCloudCliCommands(http, f.cliUrl, f.cli(parent))
+                TestCloudCliCommands(http, f.cliUrl, f.operator).run(
+                    "agent", "spawn", "--name", "child", "--message", "delegate",
+                    source = SessionSpawnSource(parent, "stale"),
+                ).assertOperationRejected("invalid_source")
+                val receipt = cli.run(
+                    "agent", "spawn", "--name", "child", "--message", "delegate",
+                    source = SessionSpawnSource(parent, "stale"),
+                ).spawnedSubagent()
+                assertEquals(parent, receipt.parentAgentId)
+                receipt.agentId
             }
             f.business { ports ->
                 val op = ports.turns
@@ -902,7 +945,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
         }
     }
 
-    test("A20 and A21 keep exact provider results without exposing encrypted search state or error text") {
+    test("CLI search and image keep provider results without exposing encrypted search state or error text") {
         val calls = AtomicInteger()
         val providerModel = AtomicReference<OpenAiModelId>()
         val secret = "provider-detail-must-not-cross-http"
@@ -920,24 +963,24 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
             }
         }) { f ->
             val id = f.root()
-            f.business(f.cli(id)) { ports ->
-                val a = ports.agent
-                val result = a.runWebSearch(id, SearchCommands())
+            f.withLiveCli(id) { cli ->
+                val result = cli.run("search", "--query", "fixture").requireSuccess()
                 assertEquals(OpenAiModelId("gpt-5.6-sol"), providerModel.get())
-                assertEquals("isolated search", result.output)
-                assertNull(result.encryptedOutput)
-                val failure = assertFailsWith<BusinessCallException> { a.runWebSearch(id, SearchCommands()) }
-                assertEquals(PROVIDER_FAILED, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
-                assertFalse(secret in failure.message.orEmpty())
-                val image = a.generateImage(id, ImageGenToolArguments(prompt = "isolated", referencedImagePaths = emptyList()))
-                assertEquals("AA==", image.base64)
-                assertEquals("image/png", image.mimeType)
-                rejected(UNSUPPORTED_IMAGE_INPUT, BusinessEffect.NotApplied) {
-                    a.generateImage(id, ImageGenToolArguments(prompt = "isolated", referencedImagePaths = listOf("/never-read")))
-                }
-                rejected(AGENT_NOT_FOUND, BusinessEffect.NotApplied) {
-                    a.runWebSearch(AgentId(Int.MAX_VALUE), SearchCommands())
-                }
+                assertEquals("isolated search\n", result)
+                val failure = cli.run("search", "--query", "fixture")
+                assertEquals(1, failure.exitCode)
+                assertFalse(secret in failure.body)
+                val image = assertIs<CliStreamFrame.FileOutput>(
+                    cli.run("image", "--prompt", "isolated").successfulFrames().single(),
+                )
+                assertEquals("AA==", image.dataBase64)
+                assertEquals("image/png", image.mediaType)
+                val missingUpload = cli.run("image", "--prompt", "isolated", "--image", "/never-read")
+                assertEquals(2, missingUpload.exitCode)
+                assertTrue("Missing uploaded input_files" in missingUpload.body)
+                val missingAgent = cli.run("search", "--query", "fixture", "--agent", Int.MAX_VALUE.toString())
+                assertEquals(1, missingAgent.exitCode)
+                assertEquals(2, calls.get(), "The missing Agent must not invoke the search provider")
             }
         }
     }

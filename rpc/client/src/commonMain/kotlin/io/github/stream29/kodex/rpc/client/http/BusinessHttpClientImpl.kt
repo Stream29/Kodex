@@ -16,7 +16,6 @@ import kotlinx.io.readByteArray
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
@@ -217,14 +216,18 @@ internal class RejectedReply(
         BusinessCallException(failure, routeId, diagnostic, cause, error ?: ambiguousCommandError)
 }
 
-private inline fun <T> withReplyContext(routeId: String, requestId: String, block: () -> T): T =
+internal inline fun <T> withReplyContext(routeId: String, requestId: String, block: () -> T): T =
     try { block() } catch (failure: RejectedReply) {
+        val sourceRoute = failure.routeId?.takeIf { it != routeId }
+        val detail = if (sourceRoute == null) failure.detail else listOfNotNull(
+            failure.detail, "source route=$sourceRoute; $routeId requestId=$requestId",
+        ).joinToString("; ")
         throw RejectedReply(
             failure.error, failure.transient, failure.ambiguousCommandError,
-            routeId, failure.detail, failure.cause, failure.requestId ?: requestId,
+            routeId, detail, failure.cause, failure.requestId ?: requestId,
         )
     } catch (failure: BusinessTransportUnavailable) {
-        throw BusinessTransportUnavailable("${failure.message}; requestId=$requestId", failure)
+        throw BusinessTransportUnavailable("HTTP call $routeId; requestId=$requestId", failure)
     }
 
 private suspend inline fun <T> sessionAttempt(
@@ -249,7 +252,14 @@ private suspend inline fun <T> sessionAttempt(
             if (request.nonReplayable) BusinessCallFailure.Unconfirmed else BusinessCallFailure.Transient,
             route.id, failure.diagnostic, failure.cause,
         )
-        else -> InvalidSessionHttpReply(route.id, request.requestId, failure.detail, failure.cause)
+        else -> InvalidSessionHttpReply(
+            route.id, request.requestId,
+            listOfNotNull(
+                if (failure.requestId == request.requestId) failure.detail else failure.diagnostic,
+                (failure.cause as? BusinessWireException)?.message,
+            ).joinToString("; ").ifEmpty { null },
+            failure.cause,
+        )
     }
 }
 
@@ -295,7 +305,7 @@ private fun unconfirmedReply(routeId: String, cause: Throwable, requestId: Strin
     RejectedReply(null, transient = true, routeId = routeId, cause = cause, requestId = requestId)
 
 internal suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest) {
-    val media = contentType?.substringBefore(';')?.trim()?.lowercase()
+    val media = replyMediaType()
     if (status == route.successStatus) {
         val expected = when (route.response) {
             BusinessHttpResponse.NoContent -> return
@@ -308,7 +318,7 @@ internal suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*
             pair.getOrNull(1)?.trim()?.trim('"')?.takeIf { pair[0].trim().equals("charset", ignoreCase = true) }
         }
         if (charset != null && !charset.equals("utf-8", ignoreCase = true)) {
-            throw unexpectedReply(route, request, "expected UTF-8, got charset=$charset")
+            throw unexpectedReply(route, request, "non-UTF-8 charset; expected UTF-8")
         }
         return
     }
@@ -317,60 +327,83 @@ internal suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*
         val error = try {
             BusinessJson.decode(BusinessError.serializer(), bytes)
         } catch (failure: IllegalArgumentException) {
-            throw unexpectedReply(route, request, "invalid JSON error response", bytes.decodeToString(0, minOf(512, bytes.size)), failure)
+            throw unexpectedReply(route, request, "invalid JSON error response", failure)
         }
         throw reportedError(route, request, this, error, committed = false)
     }
-    throw unexpectedReply(route, request, "expected HTTP ${route.successStatus}")
+    val reason = when {
+        status !in 400..599 -> "expected HTTP ${route.successStatus}"
+        media != BusinessJsonContentType -> "expected HTTP ${route.successStatus} or a JSON business error"
+        else -> "error response request ID did not match this request"
+    }
+    throw unexpectedReply(route, request, reason)
 }
+
+private fun BusinessHttpReply.replyMediaType(): String? = contentType?.substringBefore(';')?.trim()?.lowercase()
 
 private suspend fun BusinessHttpReply.unexpectedReply(
     route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest, reason: String,
-    body: String? = null, cause: Throwable? = null,
+    cause: Throwable? = null,
 ): RejectedReply {
-    var snippetFailure = cause
-    val snippet = ByteArray(512)
-    var size = 0
-    val text = body ?: run {
+    val content = when (val media = replyMediaType()) {
+        null -> "no Content-Type"
+        BusinessJsonContentType, "text/event-stream", "text/html", "text/plain" -> media
+        else -> "unrecognized Content-Type"
+    }
+    var diagnosticCause = cause
+    // Keep bounded, non-JSON intermediary diagnostics for directory reads. Do not sample responses
+    // to auth, provider, settings, or other requests that may carry secret-bearing payloads.
+    val sample = if (route.scope == BusinessScope.Directory && content in setOf("text/html", "text/plain")) {
+        val bytes = ByteArray(512)
+        var count = 0
         try {
-            timed(500.milliseconds, "reading HTTP error response sample") {
-                while (size < snippet.size) {
-                    val count = read(snippet, size, snippet.size - size)
-                    if (count <= 0) break
-                    size += count
+            timed(Duration.parse("500ms"), "reading HTTP error response sample") {
+                while (count < bytes.size) {
+                    val read = read(bytes, count, bytes.size - count)
+                    if (read <= 0) break
+                    count += read
                 }
             }
         } catch (failure: BusinessTransportUnavailable) {
-            snippetFailure = failure
+            diagnosticCause = failure
         }
-        snippet.decodeToString(0, size)
-    }
+        val text = bytes.decodeToString(0, count)
+        // A proxy body can still quote a request header or cookie. Omit the sample in that case,
+        // including references cut off at the end of the bounded read.
+        text.takeUnless { proxyCredentialMarker.containsMatchIn(it) }.orEmpty()
+    } else ""
     return RejectedReply(
         null, transient = status in setOf(502, 503, 504), routeId = route.id,
-        detail = "Unexpected HTTP $status (${contentType ?: "no Content-Type"}): $reason" +
-            if (text.isEmpty()) "" else "\n$text",
-        cause = snippetFailure, requestId = request.requestId,
+        detail = "Unexpected HTTP $status ($content): $reason" + if (sample.isEmpty()) "" else "\n$sample",
+        cause = diagnosticCause, requestId = request.requestId,
     )
 }
+
+private val proxyCredentialMarker = Regex(
+    """(?i)\b(?:authorization|bearer|cookie|kodex_session|api[_-]?key|password|token|secret|verifier)\b|sk-[a-z0-9_-]+|eyJ[a-z0-9_-]+""",
+)
 
 internal fun reportedError(
     route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest, reply: BusinessHttpReply, error: BusinessError,
     committed: Boolean,
 ): RejectedReply {
-    if (request.requestId != reply.requestId || error.requestId != request.requestId ||
-        (!committed && error.code.status != reply.status) ||
-        (error.code !in CommonErrors && error.code !in route.domainErrors &&
-            !(request.nonReplayable && error.code == BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED))
-    ) invalidReply(
-        "Inconsistent HTTP ${reply.status} error response (header requestId=${reply.requestId}): " +
-            formatBusinessCallFailureMessage(BusinessCallFailure.Reported(error)),
-    )
+    val invalid = when {
+        request.requestId != reply.requestId -> "response header request ID did not match this request"
+        error.requestId != request.requestId -> "error request ID did not match this request"
+        !committed && error.code.status != reply.status -> "error code ${error.code} requires HTTP ${error.code.status}"
+        error.code !in CommonErrors && error.code !in route.domainErrors &&
+            !(request.nonReplayable && error.code == BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED) ->
+            "error code ${error.code} is not declared for this route"
+        else -> null
+    }
+    if (invalid != null) invalidReply("Inconsistent HTTP ${reply.status} ${if (committed) "SSE error frame" else "error response"}: $invalid")
+    val detail = if (committed) "SSE terminal error (HTTP ${reply.status})" else null
     if (request.nonReplayable && (error.effect == BusinessEffect.Unknown || error.code in CommandUnconfirmedCodes)) {
         // An intermediary/engine might have resent the request after its first admission. Even a
         // validated 401 (e.g. after changing the password) cannot establish that it did not run.
-        return RejectedReply(null, transient = false, ambiguousCommandError = error, routeId = route.id)
+        return RejectedReply(null, transient = false, ambiguousCommandError = error, routeId = route.id, detail = detail)
     }
-    return RejectedReply(error, transient = error.code == BusinessErrorCode.UNAVAILABLE, routeId = route.id)
+    return RejectedReply(error, transient = error.code == BusinessErrorCode.UNAVAILABLE, routeId = route.id, detail = detail)
 }
 
 private val CommandUnconfirmedCodes = setOf(
@@ -416,7 +449,8 @@ internal class SseReader(private val reply: BusinessHttpReply) {
                 }
                 if (end == -1) {
                     if (allowEof && frame.size == 0L) return null
-                    throw BusinessTransportUnavailable("Unexpected EOF while reading SSE frame (HTTP ${reply.status})")
+                    val stage = if (frame.size == 0L) "before the next SSE frame" else "in an SSE frame after ${frame.size} bytes"
+                    throw BusinessTransportUnavailable("Unexpected EOF $stage (HTTP ${reply.status})")
                 }
                 pos = 0
             }

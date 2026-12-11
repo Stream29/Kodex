@@ -86,9 +86,9 @@ public class EnvironmentConnectionHub(
         val bridge = currentAcpBridge(live, frame.generation, frame.bridgeId) ?: return
         when (val state = frame.state) {
             AcpBridgeState.Ready -> bridge.markReady()
-            // A daemon's free-form message may contain stderr or other sensitive data.
             // Closing this transport notifies its provider through the incoming stream. A
             // generation-wide broadcast here can close a different or newly recovered bridge.
+            // The arbitrary process-exit message is not transport metadata and may be raw stderr.
             is AcpBridgeState.Exited -> bridge.end(AcpBridgeCloseCause.RemoteExit(state.exitCode))
         }
     }
@@ -99,8 +99,8 @@ public class EnvironmentConnectionHub(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            hubLogger.warn {
-                "ACP disconnect cleanup failed for ${live.environmentId}/${live.generation} (${failure.javaClass.simpleName})."
+            hubLogger.warn(failure.forDiagnosticLog()) {
+                "ACP disconnect cleanup failed for ${live.environmentId}/${live.generation}."
             }
         }
     }
@@ -406,27 +406,29 @@ public class EnvironmentConnectionHub(
     internal suspend fun detachSession(
         live: LiveAgentSession,
         reason: DisconnectReason,
+        details: String? = null,
     ) {
-        val message = disconnectedUnknownOutcomeMessage(live.environmentId, live.generation, reason)
+        val disconnect = EnvironmentDisconnect(reason, details)
+        val diagnostic = disconnect.describe(live.environmentId, live.generation)
         val failedHandles = mutableListOf<Pair<PendingCallHandle, RemoteCallState.FailedDisconnectedUnknownOutcome>>()
         val detachedTerminals = mutableListOf<RemoteTerminalHandle>()
         val orphanedBgTokenIds = mutableListOf<String>()
-        val shouldClose: Boolean
         val acpBridges: List<EnvironmentAcpTransport>
         synchronized(stateLock) {
+            if (live.closed) return
+            live.disconnect = disconnect
+            live.closed = true
             if (liveSessions[live.environmentId] === live) {
                 liveSessions.remove(live.environmentId)
                 stdioMcp.disconnectedLocked()
             }
-            shouldClose = !live.closed
-            live.closed = true
             acpBridges = live.acpBridges.values.toList()
             live.acpBridges.clear()
             for ((callId, handle) in live.pendingCalls) {
                 val failedState = RemoteCallState.FailedDisconnectedUnknownOutcome(
                     generation = live.generation,
                     reason = reason,
-                    message = message,
+                    message = diagnostic,
                 )
                 recordTerminalCallStateLocked(callId, failedState)
                 failedHandles.add(handle to failedState)
@@ -445,29 +447,39 @@ public class EnvironmentConnectionHub(
         }
         // End each transport before the first suspendable cleanup so its streams close even if
         // the disconnect handler is cancelled or terminal cleanup stalls.
-        for (bridge in acpBridges) bridge.end(AcpBridgeCloseCause.EnvironmentDisconnect(reason))
+        for (bridge in acpBridges) bridge.end(AcpBridgeCloseCause.EnvironmentDisconnect(diagnostic))
         // Mark all managed terminals on this connection unavailable BEFORE completing call deferreds
         // (never forging exitCode = -1, releasing stale residency immediately).
         for (terminal in detachedTerminals) {
-            runCatching { terminal.onConnectionLost(reason) }
-        }
-        runCatching {
-            terminalStore?.onConnectionDisconnected(live.environmentId, live.generation, reason)
+            try {
+                terminal.onConnectionLost(disconnect)
+            } catch (failure: Exception) {
+                hubLogger.warn(failure.forDiagnosticLog()) { "Could not mark terminal unavailable: ${diagnostic.singleLineDiagnostic()}" }
+            }
         }
         // Immediately revoke all in-memory AgentCli credentials bound to this connection generation.
         agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)
         for (tokenId in orphanedBgTokenIds) {
             agentCliRegistry.revokeByCredentialId(tokenId)
         }
-        for ((handle, failedState) in failedHandles) {
-            handle.deferred.complete(failedState)
-        }
-        if (shouldClose) {
-            withContext(NonCancellable) { notifyAcpDisconnected(live) }
-            closeLiveSession(
-                live = live,
-                closeReason = CloseReason(CloseReason.Codes.GOING_AWAY, reason.name),
-            )
+        withContext(NonCancellable) {
+            try {
+                terminalStore?.onConnectionDisconnected(live.environmentId, live.generation, reason, disconnect.details)
+            } catch (failure: Exception) {
+                hubLogger.warn(failure.forDiagnosticLog()) { "Terminal disconnect cleanup failed: ${diagnostic.singleLineDiagnostic()}" }
+            } finally {
+                for ((handle, failedState) in failedHandles) {
+                    handle.deferred.complete(failedState)
+                }
+            }
+            try {
+                notifyAcpDisconnected(live)
+            } finally {
+                closeLiveSession(
+                    live = live,
+                    closeReason = CloseReason(CloseReason.Codes.GOING_AWAY, reason.name),
+                )
+            }
         }
     }
 }

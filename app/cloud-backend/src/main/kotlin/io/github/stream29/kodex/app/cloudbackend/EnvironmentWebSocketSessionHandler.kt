@@ -44,6 +44,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.SerializationException
 import kotlin.time.Instant
 
 private val wsSessionLogger = KotlinLogging.logger {}
@@ -68,6 +69,7 @@ internal class LiveAgentSession(
     val supportsAcpClientProfiles: Boolean = false,
     val supportsAcpBridgeEnvironment: Boolean = false,
 ) {
+    @Volatile var disconnect: EnvironmentDisconnect? = null
     val maxConcurrentCalls: Int = capabilities.maxConcurrentCalls
     val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
     val terminals: MutableMap<Int, RemoteTerminalHandle> = mutableMapOf()
@@ -82,14 +84,24 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
     session: DefaultWebSocketServerSession,
     tokenContext: AuthenticatedTokenContext,
 ) {
-    val firstFrame = withTimeoutOrNull(HandshakeTimeoutMillis) {
-        session.incoming.receiveCatching().getOrNull()
+    val firstRead = withTimeoutOrNull(HandshakeTimeoutMillis) {
+        session.incoming.receiveCatching()
     }
+    val firstFrame = firstRead?.getOrNull()
     if (firstFrame !is Frame.Text) {
+        val reason = when {
+            firstRead == null -> "Timed out after ${HandshakeTimeoutMillis}ms waiting for agent_hello."
+            firstFrame == null -> listOfNotNull(
+                "Connection ended before agent_hello.",
+                readWebSocketCloseDiagnostic(session),
+                firstRead.exceptionOrNull()?.let { "Transport failure: ${it.businessDiagnostic()}" },
+            ).joinToString(" ")
+            else -> "Expected a text agent_hello frame, got ${firstFrame::class.simpleName}."
+        }
         sendHandshakeRejection(
             session = session,
             code = HandshakeErrorCode.INVALID_HELLO,
-            message = "First frame on /agent/v1/connect must be a text agent_hello frame.",
+            message = reason,
         )
         return
     }
@@ -98,11 +110,11 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
         wsConverter.deserialize<EnvironmentControlFrame>(firstFrame)
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (_: Exception) {
+    } catch (failure: Exception) {
         sendHandshakeRejection(
             session = session,
             code = HandshakeErrorCode.INVALID_HELLO,
-            message = "Malformed agent_hello frame.",
+            message = "Malformed agent_hello frame: ${describeEnvironmentFrameFailure(failure)}",
         )
         return
     }
@@ -117,6 +129,7 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
     }
     val loopJob = Job(currentCoroutineContext()[Job])
     var publishedSession: LiveAgentSession? = null
+    var transportFailure: Throwable? = null
 
     try {
         // Gate Hello admission and revokeEnvironment under a shared per-environment admission lock.
@@ -176,8 +189,11 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
             // of Welcome and failed welcomes never publish a live session.
             try {
                 session.sendOutboundControlFrame(welcome)
-            } catch (error: Throwable) {
+            } catch (error: Exception) {
                 if (error is CancellationException) throw error
+                wsSessionLogger.warn(error.forDiagnosticLog()) {
+                    "Could not send BackendWelcome to '${hello.environmentId}' generation=${nextGeneration.value}."
+                }
                 return@withLock null
             }
 
@@ -228,19 +244,65 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
         }
     } catch (cancel: CancellationException) {
         val current = publishedSession
+        if (current?.closed == false) transportFailure = cancel.cause
         if (current == null || !current.closed || !currentCoroutineContext().isActive) {
             throw cancel
         }
+    } catch (failure: Exception) {
+        if (publishedSession == null) throw failure
+        transportFailure = failure
     } finally {
         val current = publishedSession
         if (current != null) {
             withContext(NonCancellable) {
-                detachSession(current, DisconnectReason.SocketClosed)
-                withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+                if (!current.closed) {
+                    val details = listOfNotNull(
+                        readWebSocketCloseDiagnostic(session),
+                        transportFailure?.let { "Transport failure: ${it.businessDiagnostic()}" },
+                    ).joinToString(" ").ifBlank { "WebSocket ended without a close reason." }
+                    val disconnect = EnvironmentDisconnect(DisconnectReason.SocketClosed, details)
+                    val failure = transportFailure
+                    if (failure == null) {
+                        wsSessionLogger.debug { disconnect.describe(current.environmentId, current.generation).singleLineDiagnostic() }
+                    } else {
+                        wsSessionLogger.warn(failure.forDiagnosticLog()) {
+                            disconnect.describe(current.environmentId, current.generation).singleLineDiagnostic()
+                        }
+                    }
+                    detachSession(current, disconnect.reason, disconnect.details)
+                }
+                try {
+                    withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
+                } catch (failure: Exception) {
+                    wsSessionLogger.warn(failure.forDiagnosticLog()) { "Could not refresh environment inventory after disconnect." }
+                }
             }
         }
+        loopJob.cancel()
     }
 }
+
+private suspend fun readWebSocketCloseDiagnostic(session: DefaultWebSocketServerSession): String? =
+    try {
+        withTimeoutOrNull(CloseHandshakeTimeoutMillis) { session.closeReason.await() }?.let(::describeWebSocketClose)
+    } catch (failure: Exception) {
+        if (failure is CancellationException && !currentCoroutineContext().isActive) throw failure
+        "Could not read WebSocket close reason: ${failure.businessDiagnostic()}"
+    }
+
+internal fun describeWebSocketClose(close: CloseReason): String =
+    "WebSocket close code=${close.code}" +
+        close.message.takeIf(String::isNotBlank)
+            ?.let { ", reason=${it.protectEnvironmentDiagnostic().boundDiagnostic()}" }.orEmpty()
+
+/** Neither a converter wrapper nor a domain constructor may echo untrusted frame values. */
+internal fun describeEnvironmentFrameFailure(failure: Throwable): String =
+    generateSequence(failure) { it.cause?.takeUnless { cause -> cause === it } }
+        .take(8)
+        .map { cause ->
+            val type = cause.javaClass.simpleName.ifEmpty { cause.javaClass.name }
+            if (cause is SerializationException) "$type: ${cause.serializationDiagnostic()}" else type
+        }.joinToString("; caused by ")
 
 private fun CoroutineScope.launchSessionHeartbeatWatchdog(
     hub: EnvironmentConnectionHub,
@@ -260,7 +322,11 @@ private fun CoroutineScope.launchSessionHeartbeatWatchdog(
                 "Heartbeat timeout for environment '${newSession.environmentId}' " +
                     "generation=${newSession.generation} (idle=${elapsedSinceActivity}ms)"
             }
-            hub.detachSession(newSession, DisconnectReason.HeartbeatTimeout)
+            hub.detachSession(
+                newSession,
+                DisconnectReason.HeartbeatTimeout,
+                "No activity for ${elapsedSinceActivity}ms (timeout=${hub.config.deadTimeoutMillis}ms).",
+            )
             break
         }
         if (now - lastSentHeartbeatMs >= hub.config.heartbeatIntervalMillis) {
@@ -289,10 +355,10 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
             wsConverter.deserialize<EnvironmentControlFrame>(frame)
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            // A deserialization exception can quote the frame body.
+        } catch (failure: Exception) {
             wsSessionLogger.warn {
-                "Ignoring malformed control frame from '${receivingSession.environmentId}'."
+                "Ignoring malformed control frame from '${receivingSession.environmentId}' " +
+                    "generation=${receivingSession.generation.value}: ${describeEnvironmentFrameFailure(failure)}"
             }
             continue
         }
@@ -315,8 +381,15 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                 if (hub.shouldPersistEnvironmentHeartbeat(receivingSession.environmentId, receivedAtMs)) {
                     val heartbeatInstant = Instant.fromEpochMilliseconds(receivedAtMs)
                     launch(hub.tokenStore.ioDispatcher) {
-                        runCatching {
+                        try {
                             hub.tokenStore.updateEnvironmentHeartbeat(receivingSession.environmentId, heartbeatInstant)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            wsSessionLogger.warn(failure.forDiagnosticLog()) {
+                                "Could not persist heartbeat for '${receivingSession.environmentId}' " +
+                                    "generation=${receivingSession.generation.value}."
+                            }
                         }
                     }
                 }
@@ -335,11 +408,13 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                     }
                     continue
                 }
+                val reason = controlFrame.reason?.takeIf(String::isNotBlank)
+                    ?.let { "Agent is draining: ${it.protectEnvironmentDiagnostic().boundDiagnostic()}" }
                 wsSessionLogger.info {
                     "Environment '${receivingSession.environmentId}' generation=${receivingSession.generation} " +
-                        "is draining: ${controlFrame.reason ?: "no reason"}"
+                        "${reason?.singleLineDiagnostic() ?: "is draining."}"
                 }
-                hub.detachSession(receivingSession, DisconnectReason.AgentDraining)
+                hub.detachSession(receivingSession, DisconnectReason.AgentDraining, reason)
                 break
             }
 
@@ -495,10 +570,13 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
 
 private fun outcomeToRemoteCallState(outcome: EnvironmentCallOutcome): RemoteCallState = when (outcome) {
     is EnvironmentCallOutcome.Succeeded -> RemoteCallState.Succeeded(outcome.result)
-    is EnvironmentCallOutcome.ToolError -> RemoteCallState.FailedToolError(outcome.message, outcome.code)
-    is EnvironmentCallOutcome.Cancelled -> RemoteCallState.CancelledByBackend(outcome.reason)
+    is EnvironmentCallOutcome.ToolError -> RemoteCallState.FailedToolError(
+        outcome.message.protectEnvironmentDiagnostic(),
+        outcome.code?.protectEnvironmentDiagnostic(),
+    )
+    is EnvironmentCallOutcome.Cancelled -> RemoteCallState.CancelledByBackend(outcome.reason?.protectEnvironmentDiagnostic())
     is EnvironmentCallOutcome.DuplicateRejected -> RemoteCallState.FailedToolError(
-        message = outcome.message,
+        message = outcome.message.protectEnvironmentDiagnostic(),
         code = "DUPLICATE_CALL_ID",
     )
 }
@@ -509,9 +587,15 @@ internal suspend fun closeLiveSession(
 ) {
     live.closed = true
     live.outgoing.close()
-    runCatching {
+    try {
         withTimeoutOrNull(CloseHandshakeTimeoutMillis) {
             live.wsSession.close(closeReason)
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        wsSessionLogger.debug(failure.forDiagnosticLog()) {
+            "Could not send WebSocket close to '${live.environmentId}' generation=${live.generation.value}."
         }
     }
     live.sessionJob?.cancel(CancellationException("Environment session closed (${closeReason.message})"))
@@ -522,12 +606,17 @@ private suspend fun sendHandshakeRejection(
     code: HandshakeErrorCode,
     message: String,
 ) {
-    runCatching {
+    wsSessionLogger.debug { "Rejecting environment handshake (${code.name}): ${message.singleLineDiagnostic()}" }
+    try {
         val frame: EnvironmentControlFrame = EnvironmentControlFrame.HandshakeRejected(code = code, message = message)
         session.sendOutboundControlFrame(frame)
         withTimeoutOrNull(CloseHandshakeTimeoutMillis) {
             session.close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, code.name))
         }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        wsSessionLogger.debug(failure.forDiagnosticLog()) { "Could not send environment handshake rejection (${code.name})." }
     }
 }
 

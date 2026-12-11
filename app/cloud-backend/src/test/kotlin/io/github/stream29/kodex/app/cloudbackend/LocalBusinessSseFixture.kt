@@ -5,13 +5,13 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.jetty.jakarta.Jetty
@@ -53,9 +53,9 @@ internal const val localModels = "/api/providers/catalogs/changes"
 internal const val localUnary = "/api/providers/catalogs"
 internal const val localState = "/api/agents/37/turn/state/changes"
 internal const val localSchedules = "/api/schedules/changes"
-internal const val localFiniteAsk = "/api/agents/37/asks/1/await"
+internal val localTerminalRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+internal val localTerminalFollow = "/api/environments/terminals/${localTerminalRef.value}/output/follow?offset=0"
 internal const val localSidebar = "/api/session-groups/changes"
-internal const val localGroup = "/api/session-groups/entries/changes"
 internal const val localUnifiedCatalog = "/api/session-catalog/changes"
 
 internal class LocalBusinessSseFixture(
@@ -90,15 +90,15 @@ internal class LocalBusinessSseFixture(
         unary(GlobalBusinessRoutes.getProviderCatalogs) { _, _ -> emptyList() }
         stream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
         stream(GlobalBusinessRoutes.getSessionGroupsNonceFlow) { _, _ -> tick }
-        stream(GlobalBusinessRoutes.getSessionGroupNonceFlow) { _, _ -> tick }
         stream(GlobalBusinessRoutes.unifiedSessionCatalogNonce) { _, _ -> tick }
         stream(GlobalBusinessRoutes.getSchedulesFlow) { _, _ ->
             flow { tick.collect { emit(emptyList()) } }
         }
-        stream(AgentBusinessRoutes.awaitAskUserAnswer) { _, _ ->
+        stream(GlobalBusinessRoutes.followEnvironmentTerminalOutput) { p, _ ->
             flow {
-                emit(RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("a中🙂")))))
-                emit(RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("\r\n终")))))
+                emit(EnvironmentTerminalFollowChunk(p.ref, EnvironmentTerminalStatus.Running, text = "a中🙂", nextOffset = 8uL))
+                emit(EnvironmentTerminalFollowChunk(p.ref, EnvironmentTerminalStatus.Exited, exitCode = 0, text = "\r\n终",
+                    offset = 8uL, nextOffset = 13uL))
             }
         }
         stream(StatelessAgentRoutes.turnState) { p, _ ->
@@ -209,10 +209,6 @@ internal suspend fun HttpClient.openLocal(
     val request = HttpRequest.newBuilder(URI.create(fixture.url + path)).timeout(JavaDuration.ofSeconds(8))
         .header("X-Fixture-Credential", "$credential")
     track?.let { request.header("X-Fixture-Track", it) }
-    if (path == localGroup) {
-        request.header("Content-Type", "application/json")
-            .POST(HttpRequest.BodyPublishers.ofString("""{"cwd":"fixture","environmentId":"fixture"}"""))
-    }
     return LocalSseReply(sendAsync(request.build(), HttpResponse.BodyHandlers.ofInputStream()).await())
 }
 

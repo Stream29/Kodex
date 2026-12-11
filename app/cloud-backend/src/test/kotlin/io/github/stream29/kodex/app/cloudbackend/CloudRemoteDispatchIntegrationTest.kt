@@ -2,6 +2,10 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import kotlinx.serialization.json.jsonArray
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
@@ -18,8 +22,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
-import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
-import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
 import kotlinx.coroutines.flow.filterNotNull
@@ -779,9 +781,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             )
                             assertEquals(AgentCwd(b.value, sharedDir), switched.workspace)
                             assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
-                            val groups = ports.global.listSessionGroups()
-                            assertTrue(groups.any { it.cwd == AgentCwd(b.value, sharedDir) })
-                            assertFalse(groups.any { it.cwd == AgentCwd(a.value, sharedDir) })
+                            val groups = ports.global.listSessionGroupHeads()
+                            assertTrue(groups.any { it.environmentId == b.value && it.cwd == sharedDir })
+                            assertFalse(groups.any { it.environmentId == a.value && it.cwd == sharedDir })
                             assertFailsWith<UnifiedExecToolException> {
                                 oldTerminal.writeStdin("after-switch", false)
                             }
@@ -798,39 +800,50 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
 
                             // Spawn on A while the root is on B; the token must bind to A, not the root's host.
-                            val parentOwner = checkNotNull(services.sessionRepository.openSessions.value[created])
-                            val spawned = assertIs<SubagentSpawnResult.Created>(
-                                ports.agent.spawnSubagent(
-                                    SubagentSpawnRequest(
-                                        source = io.github.stream29.kodex.rpc.models.SessionSpawnSource(
-                                            created,
-                                            parentOwner.runtime.invocationId,
-                                        ),
-                                        message = "child task",
-                                        name = "worker",
-                                        cwd = AgentCwd(a.value, sharedDir),
-                                    ),
-                                ),
-                            )
+                            val parentOwner = services.sessionRepository.open(created)
+                            val registry = checkNotNull(handle.agentCliRegistry)
+                            val turnStore = services.sessionRepository.turnStore
+                            val parentLease = TurnLeaseId("workspace-spawn")
+                            turnStore.startTurn(created, parentLease)
+                            val parentToken = registry.issue(AgentCliHostKey(
+                                created, parentOwner.runtime.invocationId, b,
+                                checkNotNull(handle.environmentHub.activeGeneration(b)),
+                            ))
+                            val spawned = try {
+                                TestCloudCliCommands(http, baseHttp, parentToken.plaintextToken).run(
+                                    "agent", "spawn", "--name", "worker", "--message", "child task",
+                                    "--cwd", "Cloud test daemon ${a.value}:$sharedDir",
+                                ).spawnedSubagent()
+                            } finally {
+                                registry.revokeByCredentialId(parentToken.credentialId)
+                                withContext(NonCancellable) { turnStore.releaseAndWake(created, parentLease) }
+                            }
                             val childId = spawned.agentId
                             val childInitial = ports.agent.getWorkspace(childId)
                             assertEquals(AgentCwd(a.value, sharedDir), childInitial)
-                            val childOwner = checkNotNull(services.sessionRepository.openSessions.value[childId])
-                            val registry = checkNotNull(handle.agentCliRegistry)
+                            ports.turns.observeTurnState(childId).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
+                            val childOwner = services.sessionRepository.open(childId)
                             fun host(environment: EnvironmentId) = AgentCliHostKey(
                                 childId, childOwner.runtime.invocationId, environment,
                                 checkNotNull(handle.environmentHub.activeGeneration(environment)),
                             )
-                            val correct = registry.issue(host(a)).plaintextToken
-                            val wrong = registry.issue(host(b)).plaintextToken
-                            withTestBearerBusiness(baseHttp, correct) { assertEquals(childInitial, it.agent.getWorkspace(childId)) }
-                            withTestBearerBusiness(baseHttp, wrong) {
-                                assertEquals(BusinessErrorCode.UNAUTHENTICATED,
-                                    assertIs<BusinessCallFailure.Reported>(
-                                        assertFailsWith<BusinessCallException> { it.agent.getWorkspace(childId) }.failure,
-                                    ).error.code)
+                            val childLease = TurnLeaseId("workspace-credential-check")
+                            turnStore.startTurn(childId, childLease)
+                            val correct = registry.issue(host(a))
+                            val wrong = registry.issue(host(b))
+                            try {
+                                withTestBearerBusiness(baseHttp, correct.plaintextToken) { assertEquals(childInitial, it.agent.getWorkspace(childId)) }
+                                withTestBearerBusiness(baseHttp, wrong.plaintextToken) {
+                                    assertEquals(BusinessErrorCode.UNAUTHENTICATED,
+                                        assertIs<BusinessCallFailure.Reported>(
+                                            assertFailsWith<BusinessCallException> { it.agent.getWorkspace(childId) }.failure,
+                                        ).error.code)
+                                }
+                            } finally {
+                                registry.revokeByCredentialId(correct.credentialId)
+                                registry.revokeByCredentialId(wrong.credentialId)
+                                withContext(NonCancellable) { turnStore.releaseAndWake(childId, childLease) }
                             }
-                            ports.turns.observeTurnState(childId).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
                             val forgedChild = assertIs<AgentWorkspaceUpdateResult.Rejected>(
                                 ports.agent.compareAndSetWorkspace(
                                     childId,
@@ -848,7 +861,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             assertEquals(AgentCwd(b.value, childDir), ports.agent.getWorkspace(childId))
                             assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
                             assertEquals("B", childExec.execCommand(ExecCommandArguments("cat", "child-terminal", yieldTimeMillis = 5)).output)
-                            assertEquals(listOf(AgentCwd(b.value, sharedDir)), ports.global.listSessionGroups().map { it.cwd })
+                            assertEquals(listOf(b.value to sharedDir), ports.global.listSessionGroupHeads().map { it.environmentId to it.cwd })
 
                             val profile = ports.global.upsertAcpClientConfig(
                                 null, "Workspace ACP", a.value, "fixture-acp", emptyList(), emptyMap(),
@@ -868,7 +881,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             switch(created, AgentCwd(a.value, sharedDir))
                             assertEquals(AgentCwd(b.value, childDir), ports.agent.getWorkspace(childId))
                             switch(childId, AgentCwd(a.value, childDir))
-                            assertEquals(listOf(AgentCwd(a.value, sharedDir)), ports.global.listSessionGroups().map { it.cwd })
+                            assertEquals(listOf(a.value to sharedDir), ports.global.listSessionGroupHeads().map { it.environmentId to it.cwd })
                         }
                     }
                 }
@@ -1123,7 +1136,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 assertFalse("working_directory" in sessionInfo)
 
                 withTestCookieBusiness(baseHttp, cookiePair) { ports ->
-                    assertTrue(ports.global.getSessionCatalog(includeArchived = false).isEmpty())
+                    assertTrue(ports.global.listTaskSessions().entries.isEmpty())
                     val queryFailure = assertFailsWith<BusinessCallException> {
                         ports.global.queryAgentSql("SELECT 1")
                     }
@@ -1210,10 +1223,12 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
     test("cloud MCP config, push, tool call, reconnect and revoke round-trip over the environment socket") {
         val env = requireCloudTestPostgres()
         withTimeout(45.seconds) {
-            withStage404LiveServer(env = env) { _, tokenStore, services, handle, httpClient, _, baseWs ->
+            withStage404LiveServer(env = env) { _, tokenStore, services, handle, httpClient, baseHttp, baseWs ->
                 val id = EnvironmentId("mcp-workstation")
                 val capabilities = EnvironmentCapabilities(mcpStdio = true)
                 val global = services.global
+                val operator = tokenStore.createToken("MCP operator", TokenRole.FrontendClient)
+                val cli = TestCloudCliCommands(httpClient, baseHttp, operator.plaintextToken)
                 val initial = global.getSettings()
                 val stdio = McpServerConfiguration.Stdio("never-run-in-cloud", id.value)
                 val configured = initial.copy(mcpServers = mapOf(
@@ -1249,7 +1264,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val push = EnvironmentControlFrame.McpStdioStatePush(sync.generation, sync.revision, mapOf("remote" to state))
                     socket.sendControlFrame(push)
                     awaitState(McpClientState.Healthy)
-                    assertEquals(listOf(tool), global.listMcpTools())
+                    assertEquals(listOf(tool), cli.mcpStatus("remote").tools)
 
                     val described = configured.copy(
                         mcpServers = configured.mcpServers + ("remote" to stdio.copy(description = "Updated description")),
@@ -1266,7 +1281,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     coroutineScope {
                         val arguments = buildJsonObject { put("value", "remote-result") }
                         val result = CallToolResult(content = emptyList(), structuredContent = arguments)
-                        val call = async { global.callMcpTool("remote", "echo", arguments) }
+                        val call = async { cli.callMcpTool("remote", "echo", arguments) }
                         val frame = assertIs<EnvironmentControlFrame.DispatchCall>(socket.receiveNextNonHeartbeatFrame())
                         assertEquals(EnvironmentOperation.McpCallTool("remote", "echo", arguments), frame.operation)
                         socket.sendControlFrame(EnvironmentControlFrame.CallResult(
@@ -1297,8 +1312,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
 
                     assertTrue(global.revokeEnvironment(id))
                     awaitState(StdioEnvironmentOffline)
-                    assertEquals(listOf(tool), global.listMcpTools())
-                    assertEquals(true, global.callMcpTool("remote", "echo", buildJsonObject {}).isError)
+                    assertEquals(listOf(tool), cli.mcpStatus("remote").tools)
+                    val offline = cli.run("remote", "echo")
+                    assertEquals(1, offline.exitCode, offline.body)
+                    assertTrue("offline" in offline.body.lowercase(), offline.body)
                     val afterRevoke = edited.copy(mcpServers = edited.mcpServers + ("remote" to stdio.copy(description = "retained")))
                     assertTrue(global.compareAndSetSettings(edited, afterRevoke))
                     assertFailsWith<IllegalArgumentException> {
@@ -1406,11 +1423,20 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertFalse(overLimitFail.sideEffectsPossible)
 
                     // The injected AgentCli Bearer represents the user, including read-only SQL.
-                    withTestBearerBusiness(baseHttp, injectedToken) { ports ->
-                        assertTrue(ports.global.listSchedules(liveAgentId).isEmpty())
-                        val count = ports.global.queryAgentSql("SELECT COUNT(*) FROM agents")
-                        assertNull(count.error)
-                        assertEquals(listOf("count"), count.columns)
+                    val liveTurns = services.sessionRepository.turnStore
+                    val liveLease = TurnLeaseId("dispatch-cli-fixture")
+                    liveTurns.startTurn(liveAgentId, liveLease)
+                    try {
+                        withTestBearerBusiness(baseHttp, injectedToken) { ports ->
+                            val schedules = TestCloudCliCommands(httpClient, baseHttp, injectedToken)
+                                .run("schedule", "list", "--agent", liveAgentId.value.toString()).requireSuccess()
+                            assertTrue(Stage404Json.parseToJsonElement(schedules).jsonArray.isEmpty())
+                            val count = ports.global.queryAgentSql("SELECT COUNT(*) FROM agents")
+                            assertNull(count.error)
+                            assertEquals(listOf("count"), count.columns)
+                        }
+                    } finally {
+                        withContext(NonCancellable) { liveTurns.releaseAndWake(liveAgentId, liveLease) }
                     }
 
                     // Send Succeeded outcome
@@ -2063,7 +2089,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         ),
                     )
                     assertFalse(global.revokeEnvironment(EnvironmentId("never-registered-no-token")))
-                    assertTrue(global.listSessionGroups().isEmpty())
+                    assertTrue(global.listSessionGroupHeads().isEmpty())
 
                     val (connectedMac, _) = connectAgentAndWelcome(
                         httpClient,
@@ -2130,28 +2156,22 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
 
                     // The (environmentId, cwd) key keeps the groups and their pages distinct.
-                    val allGroups = global.listSessionGroups().filter { it.cwd.path == sharedPath }
+                    val allGroups = global.listSessionGroupHeads().filter { it.cwd == sharedPath }
                     assertEquals(2, allGroups.size)
                     assertEquals(
                         setOf(envMac.value, envLinux.value),
-                        allGroups.map { it.cwd.environmentId }.toSet(),
+                        allGroups.map { it.environmentId }.toSet(),
                     )
 
-                    val macPage = global.listSessionsInGroup(
-                        cwd = sharedPath,
-                        includeArchived = true,
-                        limit = 10,
-                        environmentId = envMac.value,
+                    val macPage = global.listUnifiedSessionsInGroup(
+                        UnifiedSessionGroupQuery(envMac.value, sharedPath, includeArchived = true, limit = 10),
                     )
-                    val linuxPage = global.listSessionsInGroup(
-                        cwd = sharedPath,
-                        includeArchived = true,
-                        limit = 10,
-                        environmentId = envLinux.value,
+                    val linuxPage = global.listUnifiedSessionsInGroup(
+                        UnifiedSessionGroupQuery(envLinux.value, sharedPath, includeArchived = true, limit = 10),
                     )
-                    assertEquals(envMac.value, macPage.cwd.environmentId)
+                    assertEquals(envMac.value, macPage.environmentId)
                     assertEquals(listOf(macRoot), macPage.entries.map { it.rootAgentId })
-                    assertEquals(envLinux.value, linuxPage.cwd.environmentId)
+                    assertEquals(envLinux.value, linuxPage.environmentId)
                     assertEquals(listOf(linuxRoot), linuxPage.entries.map { it.rootAgentId })
 
                     // Revoking this daemon must not affect the other daemon or rebind its sessions.

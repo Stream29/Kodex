@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -13,6 +15,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private val frontendErrorLogger = KotlinLogging.logger {}
 
 /**
  * Backend-owned admission and execution for frontend error observations.
@@ -36,8 +40,9 @@ internal class FrontendErrorQueue(
                     runHook(event.hooks, event.message)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
-                    // An individual hook failure must not stop later events or expose the message.
+                } catch (failure: Exception) {
+                    // Do not log the event; one failed hook must not stop later events.
+                    frontendErrorLogger.warn { "Frontend error hook failed: ${openAiFailureSummary(failure)}" }
                 }
             }
         } finally {

@@ -35,6 +35,7 @@ internal class BackendOAuthAttemptRegistry(
         val ref: AttemptRef? = null,
     ) {
         internal val result = CompletableDeferred<OAuthAttemptOutcome>()
+        internal var failure: CredentialDiagnostic? = null
         internal var phase = Phase.Preparing
         internal var worker: Job? = null
         internal var terminal: OAuthAttemptOutcome? = null

@@ -3,99 +3,141 @@ package io.github.stream29.kodex.app.cloudbackend
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.core.FakeCliCoreBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
+import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliImageCommand
+import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
+import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.CliStreamFrame
+import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.SearchCommands
-import io.github.stream29.kodex.openai.SearchQuery
 import io.github.stream29.kodex.openai.SearchResponse
-import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
-import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
-import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
-import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
-import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
-import io.github.stream29.kodex.rpc.server.GlobalProviderTools
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.jetty.jakarta.Jetty
+import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
-import io.ktor.server.testing.testApplication
-import kotlinx.coroutines.coroutineScope
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
 
 val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("G75/G76 route operator and live CLI requests without an Agent target; reject daemon credentials at admission") {
-        val calls = ConcurrentLinkedQueue<String>()
-        val nonces = ConcurrentHashMap.newKeySet<String>()
-        val provider = object : GlobalProviderTools {
-            override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse {
-                calls += "search:${commands.searchQuery?.single()?.q}"
+    test("CLI search and image use global routing for operators and verified Agent context for live Agent CLI callers") {
+        val calls = ConcurrentLinkedQueue<Pair<AgentId?, String>>()
+        val backend = object : CliCoreBackend by FakeCliCoreBackend() {
+            override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse {
+                calls += agentId to "search:${commands.searchQuery?.single()?.q}"
                 return SearchResponse(output = "search result")
             }
-
-            override suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload {
-                calls += "image:${arguments.prompt}"
-                return GeneratedImagePayload(base64 = "AQID")
+        }
+        val engine = createCliCoreEngine(backend) {
+            registerCliImageCommand { agentId, arguments ->
+                calls += agentId to "image:${arguments.prompt}"
+                GeneratedImagePayload(base64 = "AQID")
             }
         }
         val cliHost = AgentCliHostKey(AgentId(42), "current", EnvironmentId("dev"), ConnectionGeneration(1L))
-        coroutineScope {
-            val subscriptions = CloudBusinessSubscriptions(this, CloudBackendServerConfig())
-            try {
-                testApplication {
-                    application {
-                        routing {
-                            installCloudBusinessRoutes(
-                                authentication = { call ->
-                                    when (call.request.headers[HttpHeaders.Authorization]) {
-                                        "Bearer operator" -> CloudBusinessIdentity(BusinessCaller.OperatorBearer)
-                                        "Bearer browser-fixture" -> CloudBusinessIdentity(BusinessCaller.OperatorCookie)
-                                        "Bearer cli" -> CloudBusinessIdentity(
-                                            BusinessCaller.AgentCli,
-                                            BusinessCredential(BusinessCredentialKey.AgentCli("fixture-cli"), null, null) { true },
-                                            host = cliHost,
-                                        )
-                                        "Bearer env" -> CloudBusinessIdentity(BusinessCaller.EnvironmentAgent)
-                                        else -> CloudBusinessIdentity(BusinessCaller.Unauthenticated)
-                                    }
-                                },
-                                subscriptions = subscriptions,
-                                commandAdmission = { header -> check(nonces.add(checkNotNull(header?.singleOrNull()))) },
-                                access = { error("Global provider tools do not use access operations") },
-                                observe = {},
-                            ) { registerGlobalProviderTools(provider) }
+        val registry = AgentCliCredentialRegistry()
+        val cliToken = registry.issue(cliHost).plaintextToken
+        val now = Clock.System.now()
+        val operator = DeviceTokenRecord("operator-id", "Operator", createdAt = now)
+        val environment = DeviceTokenRecord("env-id", "Env", TokenRole.EnvironmentAgent, cliHost.environmentId, now)
+        val config = CloudBackendServerConfig(insecureHttp = true)
+        val auth = CloudBusinessAuthentication(
+            config = config,
+            proxies = validateTransportConfig(config),
+            agentCli = registry,
+            resolvePrincipal = { call ->
+                call.resolveOptionalSessionPrincipal(
+                    registry,
+                    verifyDevice = { token ->
+                        when (token) {
+                            "operator" -> operator
+                            "environment" -> environment
+                            else -> null
                         }
+                    },
+                    verifyBrowser = { id ->
+                        if (id == "browser") VerifiedBrowserSession(BrowserAuthMethod.DeviceToken, operator, now + 5.minutes) else null
+                    },
+                )
+            },
+            isBrowserActive = { it == "browser" },
+            isTokenActive = { it == operator.tokenId },
+            isLiveHost = { it == cliHost },
+        )
+        val server = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
+            installCloudSessionCredentials(config)
+            routing { route(BusinessHttpPrefix) { installCloudCliRoute(auth, engine) } }
+        }
+        try {
+            server.start(wait = false)
+            val baseUrl = "http://127.0.0.1:${server.engine.resolvedConnectors().single().port}"
+            HttpClient(CIO).use { client ->
+                suspend fun postCli(args: List<String>, configure: HttpRequestBuilder.() -> Unit = {}) =
+                    client.post("$baseUrl$BusinessHttpPrefix${CliWireProtocol.Path}") {
+                        contentType(ContentType.Application.Json)
+                        setBody(CliWireProtocol.encodeRequest(CliRequest(args, tty = false)))
+                        configure()
                     }
-                    for (token in listOf("operator", "cli", "browser-fixture")) {
-                        withBearerBusinessHttpClient("http://localhost", token, { configure -> createClient { configure(this) } }) { http ->
-                            val global = httpGlobalBusiness(http, httpOAuthAttemptBusiness(http))
-                            assertEquals(SearchResponse(output = "search result"),
-                                global.runGlobalWebSearch(SearchCommands(searchQuery = listOf(SearchQuery(q = "Kotlin")))))
-                            assertEquals(GeneratedImagePayload(base64 = "AQID"),
-                                global.generateGlobalImage(ImageGenToolArguments(prompt = "landscape")))
-                        }
-                    }
-                    for (route in listOf(GlobalBusinessRoutes.runGlobalWebSearch, GlobalBusinessRoutes.generateGlobalImage)) {
-                        val denied = client.post(route.pathTemplate) { header(HttpHeaders.Authorization, "Bearer env") }
-                        assertEquals(HttpStatusCode.Forbidden, denied.status)
-                        assertContains(denied.bodyAsText(), BusinessErrorCode.FORBIDDEN.name)
-                        assertEquals(HttpStatusCode.Unauthorized, client.post(route.pathTemplate).status)
-                    }
-                    assertEquals(6, nonces.size)
-                    assertEquals(listOf(
-                        "search:Kotlin", "image:landscape", "search:Kotlin", "image:landscape",
-                        "search:Kotlin", "image:landscape",
-                    ), calls.toList())
+
+                val search = listOf("search", "-q", "Kotlin")
+                val image = listOf("image", "-p", "landscape")
+                for (token in listOf("operator", cliToken)) {
+                    val commands = TestCloudCliCommands(client, baseUrl, token)
+                    assertEquals("search result\n", commands.run(*search.toTypedArray()).requireSuccess())
+
+                    val imageResponse = postCli(image) { header(HttpHeaders.Authorization, "Bearer $token") }
+                    assertEquals(ContentType.Text.EventStream, imageResponse.contentType()?.withoutParameters())
+                    val frames = TestCloudCliReply(
+                        imageResponse.status, imageResponse.headers[CliWireProtocol.ExitCodeHeader]?.toInt(), imageResponse.bodyAsText(),
+                    ).successfulFrames()
+                    assertEquals(listOf(CliStreamFrame.FileOutput("image.png", "image/png", "AQID")), frames)
                 }
-            } finally {
-                subscriptions.stop()
+                for (args in listOf(search, image)) {
+                    val deniedDaemon = postCli(args) { header(HttpHeaders.Authorization, "Bearer environment") }
+                    assertEquals(HttpStatusCode.Forbidden, deniedDaemon.status)
+                    assertContains(deniedDaemon.bodyAsText(), BusinessErrorCode.FORBIDDEN.name)
+
+                    val deniedBrowser = postCli(args) {
+                        header(HttpHeaders.Origin, baseUrl)
+                        header(BusinessCsrfHeader, BackendBusinessProtocol)
+                        header(HttpHeaders.Cookie, "$CloudSessionCookieName=browser")
+                    }
+                    assertEquals(HttpStatusCode.Forbidden, deniedBrowser.status)
+                    assertContains(deniedBrowser.bodyAsText(), BusinessErrorCode.FORBIDDEN.name)
+                    assertEquals(HttpStatusCode.Unauthorized, postCli(args).status)
+                }
+                assertEquals(
+                    listOf<Pair<AgentId?, String>>(
+                        null to "search:Kotlin", null to "image:landscape",
+                        cliHost.agentId to "search:Kotlin", cliHost.agentId to "image:landscape",
+                    ),
+                    calls.toList(),
+                )
             }
+        } finally {
+            server.stop(100, 1_000)
         }
     }
 }

@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
 import io.github.stream29.kodex.clientagent.ClientAgentDaemon
 import io.github.stream29.kodex.clientagent.ClientAgentSessionState
@@ -81,11 +82,11 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
         val pg = requireCloudTestPostgres()
         withMcpFixture(pg) { fixture ->
             val cli = fixture.cli
-            cli.awaitMcpState(StdioServer, StdioEnvironmentOffline)
-            cli.awaitMcpState(HttpServerName, McpClientState.Healthy)
-            val httpCatalog = cli.listMcpTools().single { it.serverName == HttpServerName }
+            fixture.mcpState.awaitMcpState(StdioServer, StdioEnvironmentOffline)
+            fixture.mcpState.awaitMcpState(HttpServerName, McpClientState.Healthy)
+            val httpCatalog = cli.mcpStatus(HttpServerName).tools.single()
             val firstGeneration = fixture.withEnvironmentB { wire, generation ->
-                val catalog = cli.listMcpTools().filter { it.serverName == StdioServer }
+                val catalog = cli.mcpStatus(StdioServer).tools
                 assertEquals(setOf("probe", "wait"), catalog.map { it.toolName }.toSet())
                 val probe = cli.callMcpTool(StdioServer, "probe", arguments("rpc"))
                 assertEquals("environment-b:rpc", probe.content.first().jsonObject.getValue("text").jsonPrimitive.content)
@@ -122,8 +123,8 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                     )
                     assertTrue(state.sideEffectsPossible)
                 }
-                cli.awaitMcpState(StdioServer, StdioEnvironmentOffline)
-                assertEquals(catalog, cli.listMcpTools().filter { it.serverName == StdioServer })
+                fixture.mcpState.awaitMcpState(StdioServer, StdioEnvironmentOffline)
+                assertEquals(catalog, cli.mcpStatus(StdioServer).tools)
                 assertHttpProbe(cli, "stdio-offline")
                 generation
             }
@@ -135,7 +136,7 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                         .content.first().jsonObject.getValue("text").jsonPrimitive.content,
                 )
                 assertEquals(listOf("cancel", "disconnect"), fixture.stdioStarts().map { it.getValue("label").jsonPrimitive.content })
-                assertEquals(httpCatalog, cli.listMcpTools().single { it.serverName == HttpServerName })
+                assertEquals(httpCatalog, cli.mcpStatus(HttpServerName).tools.single())
             }
         }
     }
@@ -194,7 +195,7 @@ private suspend fun GlobalBusiness.awaitMcpState(server: String, state: McpClien
         getMcpServersFlow().first { snapshot -> snapshot.any { it.serverName == server && it.connection == state } }
     }.single { it.serverName == server }
 
-private suspend fun assertHttpProbe(cli: GlobalBusiness, label: String) {
+private suspend fun assertHttpProbe(cli: TestCloudCliCommands, label: String) {
     val result = cli.callMcpTool(HttpServerName, "probe", arguments(label))
     assertNotEquals(true, result.isError)
     assertEquals("cloud-http:$label", result.content.single().jsonObject.getValue("text").jsonPrimitive.content)
@@ -212,7 +213,8 @@ private suspend fun <T : Any> awaitMarker(read: () -> T?): T = withTimeout(10.se
 private class McpFixture(
     val handle: CloudBackendHandle,
     val gateway: RemoteEnvironmentExecutionGateway,
-    val cli: GlobalBusiness,
+    val mcpState: GlobalBusiness,
+    val cli: TestCloudCliCommands,
     val aHome: File,
     val bHome: File,
     private val bToken: String,
@@ -252,13 +254,13 @@ private class McpFixture(
                 assertEquals(state.generation, firstPush.generation)
                 assertEquals(sync.revision, firstPush.revision)
                 assertEquals(setOf(StdioServer), firstPush.servers.keys)
-                val projection = cli.awaitMcpState(StdioServer, McpClientState.Initializing)
+                val projection = mcpState.awaitMcpState(StdioServer, McpClientState.Initializing)
                 assertEquals("Fixture on B", projection.description)
                 assertEquals(EnvironmentB.value, projection.stdioEnvironmentId)
                 assertTrue(FixtureCommandMarker in (projection.stdioCommand ?: ""))
                 assertFalse(FixtureCommandMarker in sync.toString())
                 wire.publish.complete(Unit)
-                cli.awaitMcpState(StdioServer, McpClientState.Healthy)
+                mcpState.awaitMcpState(StdioServer, McpClientState.Healthy)
                 block(wire, state.generation)
             } finally {
                 withContext(NonCancellable) { daemon.shutdown("MCP E2E cleanup") }
@@ -318,14 +320,22 @@ private suspend fun withMcpFixture(
                 val registry = checkNotNull(handle.agentCliRegistry)
                 val key = AgentCliHostKey(callerAgentId, callerOwner.runtime.invocationId, EnvironmentA, connected.generation)
                 val bearer = registry.issue(key)
-                withTestBearerBusiness(baseHttp, bearer.plaintextToken) { ports ->
-                    val gateway = RemoteEnvironmentExecutionGateway(
-                        hub = handle.environmentHub,
-                        environmentId = EnvironmentA,
-                        agentId = callerAgentId,
-                        invocationId = callerOwner.runtime.invocationId,
-                    )
-                    block(McpFixture(handle, gateway, ports.global, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
+                val turns = services.sessionRepository.turnStore
+                val lease = TurnLeaseId("mcp-fixture-host")
+                turns.startTurn(callerAgentId, lease)
+                try {
+                    withTestBearerBusiness(baseHttp, bearer.plaintextToken) { ports ->
+                        val gateway = RemoteEnvironmentExecutionGateway(
+                            hub = handle.environmentHub,
+                            environmentId = EnvironmentA,
+                            agentId = callerAgentId,
+                            invocationId = callerOwner.runtime.invocationId,
+                        )
+                        val cli = TestCloudCliCommands(httpClient, baseHttp, bearer.plaintextToken)
+                        block(McpFixture(handle, gateway, ports.global, cli, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
+                    }
+                } finally {
+                    withContext(NonCancellable) { turns.releaseAndWake(callerAgentId, lease) }
                 }
             } finally {
                 // Disconnecting A also revokes the bearer scoped to this generation.

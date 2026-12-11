@@ -118,13 +118,14 @@ internal class EnvironmentTerminalStore(
     // Connection generations are assigned by this backend process. Do not persist a
     // generation watermark across a process restart, where generation numbering can reset.
     private val ingressLocks = Array(64) { Mutex() }
-    private val disconnectedThrough = ConcurrentHashMap<EnvironmentId, Long>()
+    private data class DisconnectedGeneration(val generation: Long, val diagnostic: String)
+    private val disconnectedThrough = ConcurrentHashMap<EnvironmentId, DisconnectedGeneration>()
     private val staged = ConcurrentHashMap<SessionLookupKey, EarlyTerminalFrames>()
     private val deliveryLock = Mutex()
 
     private fun ingressLock(env: EnvironmentId) = ingressLocks[(env.hashCode() and Int.MAX_VALUE) % ingressLocks.size]
     private fun isDisconnected(env: EnvironmentId, gen: ConnectionGeneration) =
-        gen.value <= (disconnectedThrough[env] ?: 0L)
+        gen.value <= (disconnectedThrough[env]?.generation ?: 0L)
 
     private fun prefix(): String = keyPrefix.trimEnd(':')
     private fun metaKey(ref: EnvironmentTerminalRef) = "${prefix()}:meta:${ref.value}".encodeToByteArray()
@@ -192,7 +193,9 @@ internal class EnvironmentTerminalStore(
             appendOutput(ref, offset, bytes, now.toEpochMilliseconds())
         }
         if (hasDaemonSession && isDisconnected(reg.environmentId, reg.generation)) {
-            markDisconnectedByRef(ref)
+            val diagnostic = disconnectedThrough[reg.environmentId]
+                ?.takeIf { it.generation == reg.generation.value }?.diagnostic
+            markTerminal(ref, EnvironmentTerminalStatus.Disconnected, null, diagnostic)
         } else {
             early?.exitCode?.let { markExitedByRef(ref, it) }
         }
@@ -288,15 +291,19 @@ internal class EnvironmentTerminalStore(
     suspend fun onConnectionDisconnected(
         environmentId: EnvironmentId,
         generation: ConnectionGeneration,
-        @Suppress("UNUSED_PARAMETER") reason: DisconnectReason,
+        reason: DisconnectReason,
+        details: String? = null,
     ) {
+        val diagnostic = EnvironmentDisconnect(reason, details).describe(environmentId, generation)
         ingressLock(environmentId).withLock {
-            val watermark = disconnectedThrough.merge(environmentId, generation.value, ::maxOf)!!
+            val watermark = disconnectedThrough.merge(
+                environmentId, DisconnectedGeneration(generation.value, diagnostic),
+            ) { previous, next -> if (previous.generation >= next.generation) previous else next }!!.generation
             staged.keys.removeIf { it.environmentId == environmentId && it.generation.value <= watermark }
             for (raw in conn().async().smembers(envGenKey(environmentId, generation)).awaitRedisCancellable().orEmpty()) {
                 val ref = raw.decodeToString().takeIf(EnvironmentTerminalRef::isValid)?.let(::EnvironmentTerminalRef)
                     ?: continue
-                markTerminal(ref, EnvironmentTerminalStatus.Disconnected, null)
+                markTerminal(ref, EnvironmentTerminalStatus.Disconnected, null, diagnostic)
             }
         }
     }
@@ -305,6 +312,7 @@ internal class EnvironmentTerminalStore(
         ref: EnvironmentTerminalRef,
         status: EnvironmentTerminalStatus,
         exitCode: Int?,
+        diagnostic: String? = null,
     ) {
         val now = clock.now()
         val fields = readMeta(ref)
@@ -328,8 +336,17 @@ internal class EnvironmentTerminalStore(
                 postTerminalRetention.inWholeMilliseconds.coerceAtLeast(1L).toString().encodeToByteArray(),
                 channel(ref).encodeToByteArray(),
                 changesChannel().encodeToByteArray(),
+                diagnostic.orEmpty().encodeToByteArray(),
             ),
         )
+    }
+
+    internal suspend fun disconnectDiagnostic(ref: EnvironmentTerminalRef): String? {
+        val fields = readMeta(ref)
+        fields["disconnectDiagnostic"]?.takeIf(String::isNotBlank)?.let { return it }
+        val binding = fields.binding() ?: return null
+        return disconnectedThrough[binding.environmentId]
+            ?.takeIf { it.generation == binding.generation.value }?.diagnostic
     }
 
     /**
@@ -696,6 +713,7 @@ internal class EnvironmentTerminalStore(
             })
             redis.call('HSET', KEYS[6], ARGV[1], payload)
             redis.call('HSET', KEYS[1], 'status', ARGV[2], 'exitCode', ARGV[3], 'updatedAtMs', ARGV[4], 'expiresAtMs', ARGV[5], 'leaseDeadlineMs', '')
+            if ARGV[9] ~= '' then redis.call('HSET', KEYS[1], 'disconnectDiagnostic', ARGV[9]) end
             redis.call('PEXPIRE', KEYS[1], ttl)
             redis.call('PEXPIRE', KEYS[2], ttl)
             if KEYS[3] ~= '' and redis.call('GET', KEYS[3]) == ARGV[1] then redis.call('PEXPIRE', KEYS[3], ttl) end

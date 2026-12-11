@@ -90,16 +90,18 @@ public class PostgresUnifiedSettingsPersistence(
         }
     }
 
-    private fun decodeRow(backendRaw: String, frontendRaw: String): UnifiedSettings =
+    private fun <T> decodeColumn(serializer: kotlinx.serialization.KSerializer<T>, raw: String, column: String): T =
         try {
-            UnifiedSettings(
-                backend = cloudSettingsJson.decodeFromString(BackendSettings.serializer(), backendRaw),
-                frontend = cloudSettingsJson.decodeFromString(CliFrontendSettings.serializer(), frontendRaw),
-            )
-        } catch (_: Exception) {
-            // Never propagate JSON decoder diagnostics that may contain MCP credentials or hook commands.
-            throw IllegalArgumentException("Invalid unified settings JSON stored in cloud_settings.")
+            cloudSettingsJson.decodeFromString(serializer, raw)
+        } catch (failure: IllegalArgumentException) {
+            // Never attach a decoder exception that can quote a stored MCP credential.
+            throw IllegalArgumentException("Invalid cloud_settings.$column: ${failure.serializationDiagnostic()} (${failure.javaClass.simpleName}).")
         }
+
+    private fun decodeRow(backendRaw: String, frontendRaw: String): UnifiedSettings = UnifiedSettings(
+        backend = decodeColumn(BackendSettings.serializer(), backendRaw, "backend_json"),
+        frontend = decodeColumn(CliFrontendSettings.serializer(), frontendRaw, "frontend_json"),
+    )
 
     private companion object {
         const val SINGLETON_KEY: Int = 1

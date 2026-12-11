@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
 import io.github.stream29.kodex.openai.OpenAiDeviceCodePoll
@@ -40,7 +41,6 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
-import kotlinx.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -71,7 +71,6 @@ internal class BackendOwnedOAuth(
     private val callbackDeadline: Duration = 10.minutes,
     private val capacity: Int = 128,
     private val timeSource: TimeSource = TimeSource.Monotonic,
-    private val reportCleanupFailure: () -> Unit = {},
     private val clock: Clock = Clock.System,
     private val timing: OAuthAttemptTiming = OAuthAttemptTiming(prepareAndWait = callbackDeadline),
     private val persistenceTracker: OAuthPersistenceTracker? = null,
@@ -113,7 +112,7 @@ internal class BackendOwnedOAuth(
             emit(OAuthLoginEvent.Authorization(ready.await()))
             when (slot.result.await()) {
                 OAuthAttemptOutcome.Committed -> emit(OAuthLoginEvent.Committed)
-                OAuthAttemptOutcome.Failed -> error("Authorization failed.")
+                OAuthAttemptOutcome.Failed -> throw slot.failure ?: IllegalStateException("Authorization failed.")
                 OAuthAttemptOutcome.TimedOut -> error("Authorization timed out.")
                 OAuthAttemptOutcome.Cancelled -> error("Authorization was cancelled.")
                 OAuthAttemptOutcome.Released -> error("Authorization was released.")
@@ -145,14 +144,14 @@ internal class BackendOwnedOAuth(
 
     override suspend fun start(target: OAuthTarget, sink: OAuthAttemptProjectionSink): OAuthAttemptStarted {
         currentCoroutineContext().ensureActive()
-        if (!isActive) throw globalRejection(BusinessErrorCode.UNAVAILABLE, "OAuth backend is stopped.")
+        if (!isActive) throw oauthStartRejection(BusinessErrorCode.UNAVAILABLE, CredentialDiagnostic("OAuth backend is stopped."))
         val reservedWallMs = clock.now().toEpochMilliseconds()
         val reservedAt = timeSource.markNow()
         val waitBudget = prepareWaitBudget(target, hasRef = true)
         val slot = try {
             attempts.reserveWithRef(target, reservedWallMs + waitBudget.inWholeMilliseconds)
         } catch (rejected: OAuthReserveRejected) {
-            throw globalRejection(rejected.code, rejected.message ?: "OAuth target is busy.")
+            throw oauthStartRejection(rejected.code, CredentialDiagnostic(rejected.message ?: "OAuth target is busy."))
         }
         val ready = CompletableDeferred<OAuthAttemptStarted>()
         val readyDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -162,7 +161,7 @@ internal class BackendOwnedOAuth(
         worker.invokeOnCompletion { cause ->
             if (!ready.isCompleted) {
                 val rejection = (cause as? OAuthPreparationRejection)
-                    ?: OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "Authorization could not be prepared.")
+                    ?: OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "Authorization could not be prepared.", cause)
                 ready.completeExceptionally(rejection)
             }
         }
@@ -171,7 +170,7 @@ internal class BackendOwnedOAuth(
         try {
             attached = attempts.attachWorker(slot, worker)
             if (!attached) {
-                throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Authorization could not be prepared.")
+                throw oauthStartRejection(BusinessErrorCode.UNAVAILABLE, CredentialDiagnostic("OAuth worker could not be attached."))
             }
             worker.start()
             started = ready.await()
@@ -185,7 +184,7 @@ internal class BackendOwnedOAuth(
             }
             when (error) {
                 is CancellationException -> throw error
-                is OAuthPreparationRejection -> throw globalRejection(error.code, error.message)
+                is OAuthPreparationRejection -> throw oauthStartRejection(error.code, error.diagnostic)
                 else -> throw error
             }
         }
@@ -287,6 +286,7 @@ internal class BackendOwnedOAuth(
         var publishedWaiting = false
         var exchangeSucceeded = false
         var exchangeError: Throwable? = null
+        var stage = "OAuth preparation"
         try {
             val waitBudget = prepareWaitBudget(slot.target, hasRef = slot.ref != null)
             val remaining = waitBudget - elapsedBeforeStart
@@ -350,6 +350,7 @@ internal class BackendOwnedOAuth(
                     }
                 }
                 var deviceAuth: OpenAiDeviceCodeAuthorization? = null
+                stage = "OAuth device code polling"
                 while (deviceAuth == null) {
                     currentCoroutineContext().ensureActive()
                     val pollSnap = attempts.snapshotState(slot)
@@ -368,6 +369,8 @@ internal class BackendOwnedOAuth(
                             is OpenAiDeviceCodePoll.Authorized -> deviceAuth = poll.authorization
                         }
                         is OpenAiResult.Failure -> {
+                            slot.failure = pollResult.error.diagnostic("OAuth device authorization rejected")
+                            oauthLogger.warn { slot.failure?.message }
                             watchdog.cancel()
                             if (slot.ref != null) {
                                 val settled = settleAndPublishTerminal(
@@ -414,7 +417,7 @@ internal class BackendOwnedOAuth(
                         phaseDeadlineMs = preSnap.phaseDeadlineMs,
                         terminalDeadlineMs = null,
                     )
-                    processingPublishJob = owner.launch { activeSink.publish(processingProjection) }
+                    processingPublishJob = owner.launch { publishBestEffort(activeSink, processingProjection) }
                 }
 
                 val activeExchange = owner.async(start = CoroutineStart.UNDISPATCHED) {
@@ -427,6 +430,7 @@ internal class BackendOwnedOAuth(
                     }
                 }
                 exchangeJob = activeExchange
+                stage = "OAuth device authorization exchange and persistence"
                 exchangeWatchdog = owner.launch(start = CoroutineStart.UNDISPATCHED) {
                     timing.awaitDeadline(OAuthDeadlineStage.ExchangeAndPersist, timing.exchangeAndPersist)
                     if (attempts.markProcessingTimedOut(slot)) {
@@ -455,11 +459,13 @@ internal class BackendOwnedOAuth(
                 val targetCandidates = try {
                     candidates(slot.target)
                 } catch (failure: IllegalArgumentException) {
-                    throw OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid OAuth target.")
+                    throw OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid OAuth target", failure)
                 }
+                stage = "OAuth callback listener setup"
                 val opened = openTargetListener?.invoke(owner, slot.target, targetCandidates)
                     ?: openListener(owner, targetCandidates)
                 listener = opened
+                stage = "OAuth browser authorization preparation"
                 val prepared = try {
                     begin(slot.target, opened.redirectUri) { innerId = it }
                 } catch (failure: IllegalArgumentException) {
@@ -477,7 +483,7 @@ internal class BackendOwnedOAuth(
                 val state = try {
                     authorizationState(browserUrl, opened.redirectUri)
                 } catch (failure: IllegalArgumentException) {
-                    throw OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid authorization binding.")
+                    throw OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid authorization binding", failure)
                 }
                 check(state == waitingState(prepared.id)) { "OAuth state binding mismatch." }
                 check(attempts.waiting(slot)) { "OAuth attempt is no longer pending." }
@@ -511,6 +517,7 @@ internal class BackendOwnedOAuth(
                         refReady?.complete(OAuthAttemptStarted(slot.ref, OAuthChallenge.BrowserRedirect(browserUrl)))
                     }
                 }
+                stage = "OAuth callback listener wait"
                 opened.awaitCallback()
             }
             watchdog.cancel()
@@ -519,8 +526,17 @@ internal class BackendOwnedOAuth(
                 listener = null
             }
 
-            if (isProviderErrorCallback(callback)) {
-                runCatching { complete(requireNotNull(innerId), callback) }
+            val denial = callbackDenial(callback)
+            if (denial != null) {
+                try {
+                    complete(requireNotNull(innerId), callback)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    denial.addSuppressed(credentialFailure("Completing denied OAuth callback", failure))
+                }
+                slot.failure = denial
+                oauthLogger.warn(denial) { "OAuth callback denied." }
                 if (slot.ref != null) {
                     val settled = settleAndPublishTerminal(
                         slot = slot,
@@ -560,10 +576,11 @@ internal class BackendOwnedOAuth(
                     phaseDeadlineMs = preSnap.phaseDeadlineMs,
                     terminalDeadlineMs = null,
                 )
-                processingPublishJob = owner.launch { activeSink.publish(processingProjection) }
+                processingPublishJob = owner.launch { publishBestEffort(activeSink, processingProjection) }
             }
 
             val id = requireNotNull(innerId)
+            stage = "OAuth callback exchange and persistence"
             val activeExchange = owner.async(start = CoroutineStart.UNDISPATCHED) {
                 try {
                     complete(id, callback)
@@ -606,7 +623,7 @@ internal class BackendOwnedOAuth(
                 if (currentExchange != null && !currentExchange.isCompleted) {
                     if (attempts.explicitlyCancelled(slot) && !innerCleanedUp) {
                         innerCleanedUp = true
-                        innerId?.let { id -> owner.launch { runCatching { cancelInner(id) } } }
+                        innerId?.let { id -> owner.launch { cleanup("Cancelling inner OAuth attempt", slot) { cancelInner(id) } } }
                     }
                     currentExchange.cancel(cancelled)
                     if (slot.ref != null && owner.isActive) {
@@ -635,6 +652,9 @@ internal class BackendOwnedOAuth(
             }
             throw cancelled
         } catch (failure: Throwable) {
+            val diagnostic = if (failure is OAuthPreparationRejection) failure.diagnostic else credentialFailure(stage, failure)
+            slot.failure = diagnostic
+            oauthLogger.warn(diagnostic) { "OAuth attempt failed." }
             withContext(NonCancellable) {
                 exchangeWatchdog?.cancel()
                 processingPublishJob?.cancel()
@@ -657,10 +677,11 @@ internal class BackendOwnedOAuth(
                     }
                     if (refReady != null && !refReady.isCompleted) {
                         val rejection = (failure as? OAuthPreparationRejection)
-                            ?: OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, "Authorization could not be prepared.")
+                            ?: OAuthPreparationRejection(BusinessErrorCode.UNAVAILABLE, diagnostic)
                         refReady.completeExceptionally(rejection)
                     }
                 } else {
+                    legacyReady?.completeExceptionally(diagnostic)
                     attempts.finish(slot, OAuthAttemptOutcome.Failed)
                 }
             }
@@ -676,18 +697,19 @@ internal class BackendOwnedOAuth(
                 if (!innerCleanedUp) {
                     innerCleanedUp = true
                     innerId?.let { id ->
-                        try {
+                        cleanup("Cleaning up inner OAuth attempt", slot) {
                             if (explicit) cancelInner(id) else releaseInner(id)
-                        } catch (_: Throwable) { runCatching { reportCleanupFailure() } }
+                        }
                     }
                 }
-                runCatching { currentExchange?.join() }
+                currentExchange?.join()
                 trackedCode?.let { persistenceTracker?.clear(it) }
                 try {
-                    listener?.closeAndJoin()
-                    listenerClose?.await()
-                } catch (_: Throwable) { runCatching { reportCleanupFailure() } }
-                finally { attempts.retire(slot) }
+                    cleanup("Closing OAuth callback listener", slot) {
+                        listener?.closeAndJoin()
+                        listenerClose?.await()
+                    }
+                } finally { attempts.retire(slot) }
             }
         }
     }
@@ -793,7 +815,7 @@ internal class BackendOwnedOAuth(
         recordTerminalHandoff(projection, published = false, terminalDeadlineMs = terminalDeadlineMs)
         val activeSink = sink ?: attachedSink
         val published = if (activeSink != null) {
-            runCatching { activeSink.publish(projection) }.getOrDefault(false)
+            publishBestEffort(activeSink, projection)
         } else {
             false
         }
@@ -841,7 +863,7 @@ internal class BackendOwnedOAuth(
                 if (entry == null || entry.published) break
                 delay(backoffMs.coerceAtMost((deadlineMs - nowMs).coerceAtLeast(1L)))
                 val sink = explicitSink ?: attachedSink ?: break
-                val published = runCatching { sink.publish(projection) }.getOrDefault(false)
+                val published = publishBestEffort(sink, projection)
                 if (published) {
                     markTerminalPublished(projection.ref)
                     break
@@ -858,21 +880,51 @@ internal class BackendOwnedOAuth(
     )
 }
 
+private val oauthLogger = KotlinLogging.logger {}
+
+private fun oauthStartRejection(code: BusinessErrorCode, diagnostic: CredentialDiagnostic): IllegalArgumentException =
+    globalRejection(code, requireNotNull(diagnostic.message)).also { it.addSuppressed(diagnostic) }
+
+private suspend fun publishBestEffort(sink: OAuthAttemptProjectionSink, projection: OAuthAttemptProjection): Boolean = try {
+    sink.publish(projection)
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    oauthLogger.warn(credentialFailure("Publishing OAuth handoff revision ${projection.revision}", failure)) {
+        "Redis OAuth handoff write not confirmed."
+    }
+    false
+}
+
+private inline fun cleanup(stage: String, slot: BackendOAuthAttemptRegistry.Attempt, action: () -> Unit) {
+    try {
+        action()
+    } catch (failure: Throwable) {
+        val diagnostic = credentialFailure(stage, failure)
+        slot.failure?.addSuppressed(diagnostic)
+        oauthLogger.warn(diagnostic) { stage }
+    }
+}
+
 private class OAuthPreparationRejection(
     val code: BusinessErrorCode,
-    override val message: String,
-) : IllegalStateException(message)
+    val diagnostic: CredentialDiagnostic,
+) : IllegalStateException(diagnostic.message, diagnostic) {
+    override val message: String get() = requireNotNull(diagnostic.message)
+    constructor(code: BusinessErrorCode, message: String, failure: Throwable? = null) :
+        this(code, failure?.let { credentialFailure(message, it) } ?: CredentialDiagnostic(message))
+}
 
 private fun classifyPreparationArgumentFailure(failure: IllegalArgumentException): OAuthPreparationRejection {
-    val root = generateSequence<Throwable>(failure) { it.cause }.lastOrNull { it is GlobalOperationRejected }
+    val root = generateSequence<Throwable>(failure) { it.cause }.take(32).lastOrNull { it is GlobalOperationRejected }
     if (root is GlobalOperationRejected) {
-        return OAuthPreparationRejection(root.code, failure.message ?: "OAuth target is rejected.")
+        return OAuthPreparationRejection(root.code, "OAuth target rejected: ${root.code}", failure)
     }
     val msg = failure.message.orEmpty()
     return if ("already authorizing" in msg) {
-        OAuthPreparationRejection(BusinessErrorCode.OAUTH_BUSY, "This target is already authorizing.")
+        OAuthPreparationRejection(BusinessErrorCode.OAUTH_BUSY, "This target is already authorizing.", failure)
     } else {
-        OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid OAuth target.")
+        OAuthPreparationRejection(BusinessErrorCode.INVALID_OAUTH_TARGET, "Invalid OAuth target.", failure)
     }
 }
 
@@ -883,8 +935,11 @@ private fun isPreWritePersistenceRejection(failure: Throwable): Boolean =
             failure.message?.contains("changed during authorization") == true
         )
 
-private fun isProviderErrorCallback(rawCallbackUrl: String): Boolean =
-    runCatching { Url(rawCallbackUrl).parameters.getAll("error") != null }.getOrDefault(false)
+private fun callbackDenial(rawCallbackUrl: String): CredentialDiagnostic? {
+    val parameters = Url(rawCallbackUrl).parameters
+    val error = parameters["error"] ?: return null
+    return providerDenial("OAuth provider denied the callback", null, error, parameters["error_description"])
+}
 
 private fun extractCallbackCode(rawCallbackUrl: String): String? =
     runCatching { Url(rawCallbackUrl).parameters.getAll("code")?.singleOrNull() }.getOrNull()
@@ -893,7 +948,9 @@ private fun authorizationState(raw: String, redirectUri: String): String {
     require(raw.length <= 16_384 && raw.encodeToByteArray().size <= 16_384) {
         "Invalid authorization binding."
     }
-    val url = try { Url(raw) } catch (_: Throwable) { throw IllegalArgumentException("Invalid authorization binding.") }
+    val url = try { Url(raw) } catch (failure: Exception) {
+        throw IllegalArgumentException("Invalid authorization binding.", credentialFailure("Parsing authorization URL", failure))
+    }
     val state = url.parameters.getAll("state")?.singleOrNull()
     require(
         raw.startsWith("${url.protocol.name}://") && raw.none { it <= ' ' || it == '\u007f' } &&

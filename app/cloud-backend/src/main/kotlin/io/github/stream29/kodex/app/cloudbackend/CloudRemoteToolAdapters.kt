@@ -383,15 +383,26 @@ public class CloudEnvironmentRuntimeBridge(
         requireAbsoluteOrHome: Boolean,
     ): DirectoryValidationResult {
         if (query.path.isBlank() || '\u0000' in query.path) {
-            return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
+            return DirectoryValidationResult.Failure(
+                DirectoryQueryFailure.InvalidPath,
+                details = "Directory path must not be blank or contain a NUL character.",
+            )
         }
         if (hub == null) return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
-        val id = EnvironmentId(environmentId)
+        val id = try {
+            EnvironmentId(environmentId)
+        } catch (failure: IllegalArgumentException) {
+            return DirectoryValidationResult.Failure(DirectoryQueryFailure.UnknownEnvironment, details = failure.businessDiagnostic())
+        }
         val descriptor = hub.listEnvironments().firstOrNull { it.environmentId == id }
         descriptor.directoryAvailabilityFailure()?.let { return DirectoryValidationResult.Failure(it) }
         val gateway = RemoteEnvironmentExecutionGateway(hub, id)
         val targetPath = resolveRemoteQueryPath(query, checkNotNull(descriptor).osPlatform, requireAbsoluteOrHome)
-            ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidLaunchBase)
+            ?: return DirectoryValidationResult.Failure(
+                DirectoryQueryFailure.InvalidLaunchBase,
+                details = if (requireAbsoluteOrHome) "Changing environments requires an absolute or home-relative path."
+                else "The directory path could not be resolved against the daemon's launch base.",
+            )
         return when (val result = gateway.validateDirectory(EnvironmentOperation.ValidateDirectory(targetPath))) {
             is RemoteExecutionResult.Success -> {
                 val validated = result.value
@@ -402,10 +413,13 @@ public class CloudEnvironmentRuntimeBridge(
                     DirectoryValidationResult.Failure(
                         reason = DirectoryQueryFailure.NotDirectory,
                         parentDirectory = validated.nearestExistingAncestor,
+                        details = validated.error?.protectEnvironmentDiagnostic()?.takeIf(String::isNotBlank)
+                            ?: "Daemon did not return a canonical directory path.".takeIf { validated.valid },
                     )
                 }
             }
-            is RemoteExecutionResult.Failure -> DirectoryValidationResult.Failure(result.directoryFailure())
+            is RemoteExecutionResult.Failure ->
+                DirectoryValidationResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
         }
     }
 
@@ -413,13 +427,17 @@ public class CloudEnvironmentRuntimeBridge(
         environmentId: String,
         query: DirectoryQuery,
     ): DirectoryListResult {
-        val validated = validateEnvironmentDirectory(environmentId, query)
+        val hub = currentHub()
+        val validated = validateDirectory(hub, environmentId, query, requireAbsoluteOrHome = false)
         val canonicalDir = when (validated) {
             is DirectoryValidationResult.Directory -> validated.path
             is DirectoryValidationResult.Failure ->
-                return DirectoryListResult.Failure(validated.reason, validated.parentDirectory)
+                return DirectoryListResult.Failure(validated.reason, validated.parentDirectory, validated.details)
         }
-        val hub = currentHub() ?: return DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+        if (hub == null || currentHub() !== hub) return DirectoryListResult.Failure(
+            DirectoryQueryFailure.EnvironmentOffline,
+            details = "Environment connection hub changed after validating the directory.",
+        )
         val gateway = RemoteEnvironmentExecutionGateway(hub, EnvironmentId(environmentId))
         return when (val result = gateway.listDirectories(EnvironmentOperation.ListDirectories(canonicalDir))) {
             is RemoteExecutionResult.Success -> {
@@ -439,7 +457,8 @@ public class CloudEnvironmentRuntimeBridge(
                     children = children,
                 )
             }
-            is RemoteExecutionResult.Failure -> DirectoryListResult.Failure(result.directoryFailure())
+            is RemoteExecutionResult.Failure ->
+                DirectoryListResult.Failure(result.directoryFailure(), details = result.agentFacingMessage)
         }
     }
 }
@@ -575,7 +594,7 @@ internal class RemoteUnifiedExecClient(
                         if (earlyExit != null) {
                             remoteSession.onRemoteExited(earlyExit)
                         } else if (!registeredLive || registeredSummary?.status == EnvironmentTerminalStatus.Disconnected) {
-                            remoteSession.onConnectionLost(DisconnectReason.SocketClosed)
+                            remoteSession.onConnectionLost(live.disconnect ?: EnvironmentDisconnect(DisconnectReason.SocketClosed))
                             store?.markDisconnectedByRef(remoteSession.terminalId)
                         }
                         UnifiedExecOutput(
@@ -668,8 +687,8 @@ internal class RemoteUnifiedExecProcessSession(
         }
     }
 
-    override fun onConnectionLost(reason: DisconnectReason) {
-        markUnavailable("Remote environment '${environmentId.value}' disconnected ($reason); terminal ${terminalId.value} is unavailable.")
+    override fun onConnectionLost(disconnect: EnvironmentDisconnect) {
+        markUnavailable("${disconnect.describe(environmentId, ownerSession.generation)} Terminal ${terminalId.value} is unavailable.")
     }
 
     private fun markUnavailable(reasonText: String): Boolean {
@@ -781,7 +800,7 @@ internal class RemoteUnifiedExecProcessSession(
         if (exit != null) {
             onRemoteExited(exit)
         } else {
-            onConnectionLost(DisconnectReason.SocketClosed)
+            onConnectionLost(ownerSession.disconnect ?: EnvironmentDisconnect(DisconnectReason.SocketClosed))
         }
     }
 

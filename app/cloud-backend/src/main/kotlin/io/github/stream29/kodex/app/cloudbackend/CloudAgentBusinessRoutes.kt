@@ -113,7 +113,7 @@ private fun Exception.toAgentUnaryFailure(allowed: Set<BusinessErrorCode>, comma
     val mapped = toAgentBusinessFailure(allowed)
     return if (mapped === this && command &&
         this !is CancellationException && this !is PostgresFailure && this !is BusinessRejected) {
-        BusinessRejected(INTERNAL, BusinessEffect.Unknown)
+        BusinessRejected(INTERNAL, BusinessEffect.Unknown, cause = this)
     } else mapped
 }
 
@@ -146,8 +146,8 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentProviderFailed, is OpenAiResponseResultException -> PROVIDER_FAILED to null
         is AgentRunFailureReported -> AGENT_RUN_FAILURE_REPORTED to BusinessEffect.Accepted
         is SubagentCompletionNoticeFailed -> SUBAGENT_NOTICE_FAILED to BusinessEffect.Partial
-        is AgentPendingClearPartiallyCommitted -> return BusinessRejected(INTERNAL, BusinessEffect.Partial)
+        is AgentPendingClearPartiallyCommitted -> return BusinessRejected(INTERNAL, BusinessEffect.Partial, cause = this)
         else -> return this
     }
-    return if (code in allowed || code == INVALID_REQUEST || code == UNAVAILABLE) BusinessRejected(code, effect) else this
+    return if (code in allowed || code == INVALID_REQUEST || code == UNAVAILABLE) BusinessRejected(code, effect, cause = this) else this
 }

@@ -47,14 +47,6 @@ internal data class BackgroundShellKey(
     val sessionId: Int,
 )
 
-internal fun disconnectedUnknownOutcomeMessage(
-    environmentId: EnvironmentId,
-    generation: ConnectionGeneration,
-    reason: DisconnectReason,
-): String =
-    "Remote environment '${environmentId.value}' disconnected after dispatch " +
-        "(generation $generation, reason=$reason); side effects may have occurred."
-
 internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
     environmentId: EnvironmentId,
     operation: EnvironmentOperation,
@@ -81,7 +73,8 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
         when {
             live == null -> notDispatched(
                 NotDispatchedReason.EnvironmentOffline,
-                "Environment '${environmentId.value}' has no active connection.",
+                exactSession?.let { it.disconnect?.describe(environmentId, it.generation) }
+                    ?: "Environment '${environmentId.value}' has no active connection.",
             )
             isStdio && (stdioAdmission == null || !stdioMcp.admitsLocked(live, stdioAdmission)) -> notDispatched(
                 NotDispatchedReason.EnvironmentOffline,
@@ -115,7 +108,8 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
                         return@synchronized notDispatched(
                             if (sent.isClosed) NotDispatchedReason.EnvironmentOffline
                             else NotDispatchedReason.ConcurrencyLimitReached,
-                            "The remote MCP dispatch queue is unavailable.",
+                            sent.exceptionOrNull()?.let { "The remote MCP dispatch queue closed: ${it.businessDiagnostic()}" }
+                                ?: "The remote MCP dispatch queue is full.",
                         )
                     }
                 }
@@ -175,16 +169,12 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
             )
 
             frameSendAttempted = true
-            val sent = try {
+            try {
                 live.outgoing.send(dispatchFrame)
-                true
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (_: Throwable) {
-                false
-            }
-            if (!sent) {
-                detachSession(live, DisconnectReason.SocketClosed)
+            } catch (failure: Exception) {
+                detachSession(live, DisconnectReason.SocketClosed, "Dispatch send failed: ${failure.businessDiagnostic()}")
             }
         }
         val terminal = handle.deferred.await()
@@ -229,7 +219,7 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
                     val cancelFrame = EnvironmentControlFrame.CancelCall(
                         callId = effectiveCallId,
                         generation = handle.generation,
-                        reason = cancel.message ?: "Cancelled by backend",
+                        reason = cancel.message?.protectEnvironmentDiagnostic() ?: "Cancelled by backend",
                     )
                     runCatching {
                         withTimeoutOrNull(CancelFrameSendTimeoutMillis) {
@@ -270,29 +260,30 @@ public fun formatRemoteCallFailureForAgent(
     is RemoteCallState.FailedNotDispatched -> when (state.reason) {
         NotDispatchedReason.EnvironmentOffline ->
             "FAILED_NOT_DISPATCHED: Environment '${environmentId.value}' is offline/unavailable; " +
-                "command was NOT dispatched and no side effects occurred. (${state.message})"
+                "command was NOT dispatched and no side effects occurred. (${state.message.protectEnvironmentDiagnostic()})"
 
         NotDispatchedReason.ConcurrencyLimitReached ->
             "FAILED_NOT_DISPATCHED: Environment '${environmentId.value}' reached its concurrency limit; " +
-                "command was NOT dispatched and no side effects occurred. (${state.message})"
+                "command was NOT dispatched and no side effects occurred. (${state.message.protectEnvironmentDiagnostic()})"
 
         NotDispatchedReason.DuplicateCallId ->
             "FAILED_NOT_DISPATCHED: Duplicate execution call ID rejected before dispatch on environment " +
-                "'${environmentId.value}'; no side effects occurred. (${state.message})"
+                "'${environmentId.value}'; no side effects occurred. (${state.message.protectEnvironmentDiagnostic()})"
     }
 
     is RemoteCallState.FailedDisconnectedUnknownOutcome ->
         "FAILED_DISCONNECTED_UNKNOWN_OUTCOME: Environment '${environmentId.value}' disconnected after dispatch " +
-            "(generation ${state.generation}, reason=${state.reason}); side effects MAY have occurred. " +
-            "Do not assume the action did not happen."
+            "(generation ${state.generation.value}, reason=${state.reason}); side effects MAY have occurred. " +
+            "Do not assume the action did not happen. ${state.message.protectEnvironmentDiagnostic()}"
 
     is RemoteCallState.FailedToolError ->
         "FAILED_TOOL_ERROR: Remote execution failed on environment '${environmentId.value}'" +
-            "${state.code?.let { " [$it]" }.orEmpty()}: ${state.message}"
+            "${state.code?.let { " [${it.protectEnvironmentDiagnostic()}]" }.orEmpty()}: ${state.message.protectEnvironmentDiagnostic()}"
 
     is RemoteCallState.CancelledByBackend ->
         "CANCELLED_BY_BACKEND: Remote execution on environment '${environmentId.value}' was cancelled" +
-            "${state.reason?.let { " ($it)" }.orEmpty()}; side effects may have occurred before cancellation completed."
+            "${state.reason?.let { " (${it.protectEnvironmentDiagnostic()})" }.orEmpty()}; " +
+            "side effects may have occurred before cancellation completed."
 
     is RemoteCallState.Succeeded ->
         "Remote execution on environment '${environmentId.value}' succeeded."

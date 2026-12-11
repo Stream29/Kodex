@@ -7,6 +7,11 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 
+private val EnvironmentCredential = Regex("""(?<![A-Za-z0-9_])(?:kdx_(?:cli_)?[A-Za-z0-9_-]{43}|kdex_enr_[A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])""")
+
+internal fun String.protectEnvironmentDiagnostic(): String =
+    EnvironmentCredential.replace(protectDiagnosticCredentials(), "[redacted]")
+
 /**
  * Push notification emitted when an Environment Agent reports that a background terminal session
  * exited, allowing Cloud Backend components to observe `event_terminal_exited`.
@@ -32,7 +37,17 @@ internal interface RemoteTerminalHandle {
     val sessionId: Int
     val registrationNonce: String
     fun onRemoteExited(exitCode: Int)
-    fun onConnectionLost(reason: DisconnectReason)
+    fun onConnectionLost(disconnect: EnvironmentDisconnect)
+}
+
+/** Safe diagnostic context for one connection generation; not a new wire state. */
+internal data class EnvironmentDisconnect(
+    val reason: DisconnectReason,
+    val details: String? = null,
+) {
+    fun describe(environmentId: EnvironmentId, generation: ConnectionGeneration): String =
+        "Remote environment '${environmentId.value}' disconnected (generation ${generation.value}, reason=$reason)." +
+            details?.let { " ${it.protectEnvironmentDiagnostic().boundDiagnostic()}" }.orEmpty()
 }
 
 /**

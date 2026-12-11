@@ -53,7 +53,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.SerializationException
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.Base64
@@ -256,9 +255,9 @@ internal class CloudSubscriptionMultiplexer(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            null
-        } ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+        } catch (failure: Exception) {
+            rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Could not update subscription state in Redis.", failure)
+        } ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Subscription state update returned no Redis receipt within 5s.")
 
         when (code) {
             1L, 0L -> localSessions[ref]?.reconcileFromRedis { loadRedisDesired(ref) }
@@ -344,10 +343,10 @@ internal class CloudSubscriptionMultiplexer(
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
-                    null
+                } catch (failure: Exception) {
+                    rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Could not create subscription state in Redis.", failure)
                 }
-                if (created != 1L) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+                if (created != 1L) rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Redis did not confirm subscription state creation.")
 
                 val readyGate = CompletableDeferred<Boolean>()
                 wakeupJob = launch {
@@ -387,6 +386,7 @@ internal class CloudSubscriptionMultiplexer(
             if (observation.remaining(spec.wait) == Duration.ZERO) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
             lease.ensureActive()
             call.response.header("X-Accel-Buffering", "no")
+            observation.observeTransport(call)
             var pendingOpened: BusinessFrame? = openedFrame
             call.respond(object : OutgoingContent.WriteChannelContent() {
                 override val contentType: ContentType = ContentType.parse(BusinessSseContentType)
@@ -400,6 +400,9 @@ internal class CloudSubscriptionMultiplexer(
                             lease.whileValid { channel.writeFrame(bytes, timing.write, lease::ensureActive) }
                         } catch (stopped: BusinessSubscriptionStopped) {
                             throw BusinessInterruptedFrame(stopped)
+                        } catch (failure: IOException) {
+                            if (failure is BusinessSlowWriter) throw failure
+                            throw BusinessFrameWriteFailure(failure)
                         }
                         if (first) {
                             first = false
@@ -424,7 +427,7 @@ internal class CloudSubscriptionMultiplexer(
                                 idle
                             }
                             val next = select {
-                                lease.ended.onAwait { throw BusinessSubscriptionStopped(it) }
+                                lease.ended.onAwait { throw it }
                                 outbound.onReceiveCatching { it }
                                 onTimeout(selectWait.inWholeMilliseconds) { null }
                             }
@@ -442,20 +445,23 @@ internal class CloudSubscriptionMultiplexer(
                             }
                         }
                     } catch (failure: BusinessInterruptedFrame) {
+                        observation.observeWriteFailure(failure)
                         observation.error(failure.stopped, 200)
                         channel.cancel(failure)
-                        call.abortBusinessTransport()
+                        call.abortBusinessTransport(failure)
                     } catch (failure: BusinessSlowWriter) {
+                        observation.observeWriteFailure(failure)
                         observation.finish(BusinessOutcome.SlowWriter, 200, BusinessErrorCode.DEADLINE_EXCEEDED, BusinessSseLimitReason.SlowWriter)
                         channel.cancel(failure)
-                        call.abortBusinessTransport()
+                        call.abortBusinessTransport(failure)
                     } catch (failure: CancellationException) {
                         channel.cancel(failure)
                         throw failure
-                    } catch (failure: IOException) {
+                    } catch (failure: BusinessFrameWriteFailure) {
+                        observation.observeWriteFailure(failure)
                         observation.finish(BusinessOutcome.Cancelled, 200)
                         channel.cancel(failure)
-                        call.abortBusinessTransport()
+                        call.abortBusinessTransport(failure)
                     } catch (failure: Exception) {
                         val error = observation.error(failure, 200)
                         try {
@@ -467,12 +473,13 @@ internal class CloudSubscriptionMultiplexer(
                             channel.cancel(cancelled)
                             throw cancelled
                         } catch (writeFailure: Exception) {
+                            observation.observeWriteFailure(writeFailure)
                             when (writeFailure) {
                                 is BusinessSlowWriter -> observation.terminalWriteLimited(BusinessSseLimitReason.SlowWriter)
                                 is BusinessRejected -> writeFailure.sseLimit?.let(observation::terminalWriteLimited)
                             }
                             channel.cancel(writeFailure)
-                            call.abortBusinessTransport()
+                            call.abortBusinessTransport(writeFailure)
                         }
                     } finally {
                         pendingOpened?.close()
@@ -506,15 +513,20 @@ internal class CloudSubscriptionMultiplexer(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            return null
-        } ?: return null
+        } catch (failure: Exception) {
+            throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, message = "Could not read subscription state from Redis.", cause = failure)
+        } ?: throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, message = "Reading subscription state from Redis timed out after 3s.")
         if (raw.isEmpty()) return null
-        val revision = raw["_rev"]?.toLongOrNull() ?: return null
+        val revision = raw["_rev"]?.toLongOrNull()
+            ?: throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, message = "Redis subscription state lacks a valid revision.")
         val desired = LinkedHashMap<Long, BusinessSubscriptionItem>()
         for ((field, value) in raw) {
             if (!field.startsWith("sub:")) continue
-            val item = runCatching { BusinessJson.decode(BusinessSubscriptionItem.serializer(), value) }.getOrNull() ?: continue
+            val item = try {
+                BusinessJson.decode(BusinessSubscriptionItem.serializer(), value)
+            } catch (failure: IllegalArgumentException) {
+                throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, message = "Invalid Redis subscription entry.", cause = failure)
+            }
             desired[item.subId] = item
         }
         return RedisDesiredSnapshot(revision = revision, items = desired)
@@ -672,15 +684,11 @@ internal class LocalMultiplexedSession(
             rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
         }
 
-        val params: P = try {
+        val params: P = decodeRequest {
             spec.url.decode(
                 target.path.mapValues { listOf(it.value) },
                 target.query.mapValues { listOf(it.value) },
             )
-        } catch (_: SerializationException) {
-            rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-        } catch (_: IllegalArgumentException) {
-            rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         }
 
         val reqSerializer = spec.requestSerializer
@@ -693,12 +701,8 @@ internal class LocalMultiplexedSession(
             if (BusinessUtf8.byteCount(rawBody) > spec.requestBytes.toUInt()) {
                 rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
             }
-            try {
+            decodeRequest {
                 BusinessJson.decode(reqSerializer, rawBody)
-            } catch (_: SerializationException) {
-                rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-            } catch (_: IllegalArgumentException) {
-                rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
             }
         }
 

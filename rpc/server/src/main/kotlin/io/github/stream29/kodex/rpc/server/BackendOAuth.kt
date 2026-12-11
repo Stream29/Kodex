@@ -167,7 +167,7 @@ internal class BackendOAuth internal constructor(
         providers.validateLoginTarget(target.target)
         when (val result = openAi.requestDeviceCode()) {
             is OpenAiResult.Success -> result.value
-            is OpenAiResult.Failure -> error("OpenAI device code request failed: ${result.error.message}")
+            is OpenAiResult.Failure -> throw result.error.diagnostic("OpenAI device code request rejected")
         }
     }
 
@@ -192,7 +192,7 @@ internal class BackendOAuth internal constructor(
             )
         ) {
             is OpenAiResult.Success -> providers.commitOAuthLogin(target.target, result.value)
-            is OpenAiResult.Failure -> error("OpenAI login failed: ${result.error.message}")
+            is OpenAiResult.Failure -> throw result.error.diagnostic("OpenAI authorization code exchange rejected")
         }
     }
 

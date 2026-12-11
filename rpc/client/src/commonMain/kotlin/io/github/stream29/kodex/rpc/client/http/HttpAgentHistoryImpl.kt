@@ -103,11 +103,17 @@ private suspend inline fun <T> historyRead(read: () -> T): T = try {
     throw failure.asHistoryFailure()
 }
 
-/** Compatibility with the existing cache's *read-only* invalidation and window recovery.
- * Command errors retain BusinessCallFailure (including the precise effect). */
-private fun Throwable.asHistoryFailure(): Throwable =
-    when (((this as? BusinessCallException)?.failure as? BusinessCallFailure.Reported)?.error?.code) {
+/**
+ * Keep the existing cache invalidation types. The legacy RemoteException classes cannot take a
+ * cause; preserve the original call failure as suppressed instead of replacing its diagnostics.
+ * Command errors retain BusinessCallFailure (including the precise effect).
+ */
+internal fun Throwable.asHistoryFailure(): Throwable {
+    val failure = this as? BusinessCallException ?: return this
+    val translated = when ((failure.failure as? BusinessCallFailure.Reported)?.error?.code) {
         BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound()
         BusinessErrorCode.CACHE_NONCE_MISMATCH, BusinessErrorCode.REVERT_CLOCK_MISMATCH -> CacheNonceMismatch()
         else -> this
     }
+    return translated.also { if (it !== this) it.addSuppressed(failure) }
+}

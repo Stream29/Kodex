@@ -136,31 +136,31 @@ private fun CloudBusinessCall.requireCatalogOperator() {
 
 private suspend inline fun <T> globalOutcome(call: () -> T): T = try {
     call()
-} catch (_: AgentNotFound) {
-    rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
-} catch (_: AgentNotActive) {
-    rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
-} catch (_: SessionNotFound) {
-    rejectBusiness(BusinessErrorCode.SESSION_NOT_FOUND)
-} catch (_: CacheNonceMismatch) {
-    rejectBusiness(BusinessErrorCode.CACHE_NONCE_MISMATCH)
-} catch (_: SessionHasRunningSubagents) {
-    rejectBusiness(BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS)
+} catch (failure: AgentNotFound) {
+    rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND, cause = failure)
+} catch (failure: AgentNotActive) {
+    rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND, cause = failure)
+} catch (failure: SessionNotFound) {
+    rejectBusiness(BusinessErrorCode.SESSION_NOT_FOUND, cause = failure)
+} catch (failure: CacheNonceMismatch) {
+    rejectBusiness(BusinessErrorCode.CACHE_NONCE_MISMATCH, cause = failure)
+} catch (failure: SessionHasRunningSubagents) {
+    rejectBusiness(BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS, cause = failure)
 } catch (failure: AgentOperationRejected) {
-    throw BusinessRejected(failure.code, BusinessEffect.NotApplied)
+    rejectBusiness(failure.code, cause = failure)
 } catch (failure: IllegalArgumentException) {
     val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.last()
     when (val classified = original.cause) {
-        is InvalidFrontendSettings -> rejectBusiness(BusinessErrorCode.INVALID_SETTINGS)
-        is InvalidAccessDeviceTarget -> rejectBusiness(BusinessErrorCode.INVALID_ACCESS_TARGET)
-        is InvalidEnvironmentConnectRequest -> rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-        is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect)
+        is InvalidFrontendSettings -> rejectBusiness(BusinessErrorCode.INVALID_SETTINGS, cause = failure)
+        is InvalidAccessDeviceTarget -> rejectBusiness(BusinessErrorCode.INVALID_ACCESS_TARGET, cause = failure)
+        is InvalidEnvironmentConnectRequest -> rejectBusiness(BusinessErrorCode.INVALID_REQUEST, cause = failure)
+        is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect, cause = failure)
         is McpOperationRejected -> rejectBusiness(when (classified.reason) {
             McpOperationRejected.Reason.MissingServer -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
             McpOperationRejected.Reason.DisabledServer -> BusinessErrorCode.MCP_SERVER_DISABLED
             McpOperationRejected.Reason.ClientUnavailable -> BusinessErrorCode.UNAVAILABLE
             McpOperationRejected.Reason.OAuthBusy -> BusinessErrorCode.OAUTH_BUSY
-        })
+        }, cause = failure)
         else -> throw failure
     }
 }

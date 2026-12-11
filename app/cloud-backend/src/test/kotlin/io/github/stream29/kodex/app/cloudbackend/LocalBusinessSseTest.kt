@@ -6,11 +6,10 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
-import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -60,7 +59,7 @@ val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }
         }
     }
 
-    test("first-frame failure, late error and A39 finite EOF all release SSE capacity") {
+    test("first-frame failure, late error and terminal output EOF all release SSE capacity") {
         withLocalBusinessSse(HttpClient.Version.HTTP_1_1) { fixture, client ->
             client.openLocal(fixture, state(38)).use { it.checkHeadError(BusinessErrorCode.AGENT_NOT_FOUND) }
             awaitSseState { fixture.subscriptions.isIdle() }
@@ -69,31 +68,32 @@ val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertTrue(it.nextEvent().startsWith("event: snapshot\n"))
                 it.checkStateTerminal(BusinessErrorCode.AGENT_NOT_FOUND)
             }
-            client.openLocal(fixture, localFiniteAsk).use {
+            val terminalRoute = GlobalBusinessRoutes.followEnvironmentTerminalOutput
+            client.openLocal(fixture, localTerminalFollow).use {
                 assertEquals(200, it.status)
-                assertEquals(BusinessSseKeepalive, it.nextFrame())
                 val first = BusinessSse.decodeFrame(
-                    assertNotNull(it.nextFrame()).encodeToByteArray(),
+                    it.nextEvent().encodeToByteArray(),
                     BusinessSseEvent.Snapshot,
-                    AgentBusinessRoutes.awaitAskUserAnswer.responseSerializer,
+                    terminalRoute.responseSerializer,
                 )
                 assertEquals(
-                    RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("a中🙂")))),
-                    assertIs<BusinessSseFrame.Value<RequestUserInputResponse>>(first).value,
+                    EnvironmentTerminalFollowChunk(localTerminalRef, EnvironmentTerminalStatus.Running, text = "a中🙂", nextOffset = 8uL),
+                    assertIs<BusinessSseFrame.Value<EnvironmentTerminalFollowChunk>>(first).value,
                 )
                 val second = BusinessSse.decodeFrame(
-                    assertNotNull(it.nextFrame()).encodeToByteArray(),
+                    it.nextEvent().encodeToByteArray(),
                     BusinessSseEvent.Snapshot,
-                    AgentBusinessRoutes.awaitAskUserAnswer.responseSerializer,
+                    terminalRoute.responseSerializer,
                 )
                 assertEquals(
-                    RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("\r\n终")))),
-                    assertIs<BusinessSseFrame.Value<RequestUserInputResponse>>(second).value,
+                    EnvironmentTerminalFollowChunk(localTerminalRef, EnvironmentTerminalStatus.Exited, exitCode = 0, text = "\r\n终",
+                        offset = 8uL, nextOffset = 13uL),
+                    assertIs<BusinessSseFrame.Value<EnvironmentTerminalFollowChunk>>(second).value,
                 )
                 assertNull(it.nextFrame())
             }
             awaitSseState { fixture.subscriptions.isIdle() }
-            assertTrue(fixture.observations.any { it.operation == "A39" && it.outcome == BusinessOutcome.Eof })
+            assertTrue(fixture.observations.any { it.operation == terminalRoute.id && it.outcome == BusinessOutcome.Eof })
         }
     }
 

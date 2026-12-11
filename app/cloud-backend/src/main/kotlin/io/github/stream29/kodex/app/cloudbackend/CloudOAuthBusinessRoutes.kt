@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
+import io.github.stream29.kodex.rpc.server.CredentialDiagnostic
+import io.github.stream29.kodex.rpc.server.credentialFailure
 
 /**
  * Registers the 5 FHP-06 OAuth attempt routes (`G25`, `G27`, `OA-GET`, `OA-SSE`, `OA-REL`)
@@ -35,9 +37,11 @@ internal fun CloudBusinessRoutes.registerOAuthDomains(
 internal inline fun <T> oauthOutcome(call: () -> T): T = try {
     call()
 } catch (failure: IllegalArgumentException) {
-    val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.last()
+    val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.take(32).last()
+    val diagnostic = original.suppressed.filterIsInstance<CredentialDiagnostic>().firstOrNull()
+        ?: credentialFailure("Starting OAuth authorization", failure)
     when (val classified = original.cause) {
-        is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect)
-        else -> throw failure
+        is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect, message = diagnostic.message, cause = diagnostic)
+        else -> throw diagnostic
     }
 }

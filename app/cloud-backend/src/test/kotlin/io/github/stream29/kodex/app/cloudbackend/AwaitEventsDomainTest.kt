@@ -74,7 +74,7 @@ private class TestAwaitSources(ready: Boolean = false) {
 }
 
 val awaitEventsCoordinatorTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("one snapshot contains all four events already satisfied, with no subscriptions") {
+    test("one snapshot contains all events already satisfied, with no subscriptions") {
         val sources = TestAwaitSources(ready = true)
         val result = sources.coordinator.open(AwaitEventsRequest(examples.keys.toList())).single()
         assertEquals(AwaitEventsResult(examples.values.toList(), false, clock.now()), result)
@@ -112,10 +112,9 @@ val awaitEventsCoordinatorTest by testSuite(compartment = { TestCompartment.Real
         }
     }
 
-    test("shortest timeout wins and releases all subscriptions") {
+    test("one timeout expires and releases all subscriptions") {
         val sources = TestAwaitSources()
-        val request = AwaitEventsRequest(examples.keys.toList() +
-            listOf(CliAwaitEventInput.Timeout(30_000), CliAwaitEventInput.Timeout(80)))
+        val request = AwaitEventsRequest(examples.keys.toList() + CliAwaitEventInput.Timeout(80))
         withTimeout(5.seconds) {
             val result = sources.coordinator.open(request).single()
             assertEquals(AwaitEventsResult(emptyList(), true, clock.now()), result)

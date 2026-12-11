@@ -262,7 +262,6 @@ internal suspend fun <R> withBackendServicesCore(
                 pollOpenAiDeviceCode = oauth::pollOpenAiDeviceCode,
                 completeOpenAiDeviceCode = oauth::completeOpenAiDeviceCode,
                 callbackDeadline = oauthTiming.prepareAndWait,
-                reportCleanupFailure = { BackendLogger.warn { "OAuth resource cleanup failed." } },
                 clock = clock,
                 timing = oauthTiming,
                 persistenceTracker = persistenceTracker,

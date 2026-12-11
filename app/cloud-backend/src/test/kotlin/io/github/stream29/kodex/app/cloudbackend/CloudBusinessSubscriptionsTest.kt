@@ -8,7 +8,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
@@ -65,7 +64,6 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
             StatelessAgentRoutes.subscriptions.filter { it.awaitsFirstSnapshot() },
         )
         assertFalse(StatelessAgentRoutes.turnErrors.awaitsFirstSnapshot())
-        assertFalse(AgentBusinessRoutes.awaitAskUserAnswer.awaitsFirstSnapshot())
     }
 
     test("A53 requires a snapshot and validates within one cold collection") {

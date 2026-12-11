@@ -67,6 +67,7 @@ import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import java.util.UUID
 import kotlin.time.Instant
@@ -101,12 +102,14 @@ internal data class HealthzResponse(
 )
 
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 internal data class ReadyzResponse(
     val status: String,
     @SerialName("business_protocol") val businessProtocol: String,
     val postgres: Boolean,
     val redis: Boolean,
     @SerialName("turn_wakeup_worker") val turnWakeupWorker: Boolean,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val failures: Map<String, String> = emptyMap(),
 )
 
 @Serializable
@@ -168,14 +171,14 @@ internal fun Application.installCloudJsonAndStatusPages() {
             if (cause.hasPayloadTooLargeCause()) {
                 call.respondNoStore(HttpStatusCode.PayloadTooLarge, CloudErrorResponse("Request body exceeds $MaxJsonBodyBytes bytes."))
             } else {
-                call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("Invalid JSON request body."))
+                call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse(cause.requestBodyDiagnostic()))
             }
         }
         exception<ContentTransformationException> { call, cause ->
             if (cause.hasPayloadTooLargeCause()) {
                 call.respondNoStore(HttpStatusCode.PayloadTooLarge, CloudErrorResponse("Request body exceeds $MaxJsonBodyBytes bytes."))
             } else {
-                call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("Invalid JSON request body."))
+                call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse(cause.requestBodyDiagnostic()))
             }
         }
         exception<Throwable> { call, cause ->
@@ -183,15 +186,17 @@ internal fun Application.installCloudJsonAndStatusPages() {
             if (cause.hasPayloadTooLargeCause()) {
                 call.respondNoStore(HttpStatusCode.PayloadTooLarge, CloudErrorResponse("Request body exceeds $MaxJsonBodyBytes bytes."))
             } else {
-                if (call.request.path().isCloudApiPath()) {
-                    authPluginsLogger.error { "Unhandled Cloud API error" }
-                } else {
-                    authPluginsLogger.error(cause) { "Unhandled error on ${call.request.httpMethod.value} ${call.request.path()}" }
-                }
-                call.respondNoStore(HttpStatusCode.InternalServerError, CloudErrorResponse("Internal server error."))
+                val path = call.request.path().protectDiagnosticCredentials().singleLineDiagnostic()
+                authPluginsLogger.error(cause.forDiagnosticLog()) { "Unhandled error on ${call.request.httpMethod.value} $path" }
+                call.respondNoStore(HttpStatusCode.InternalServerError, CloudErrorResponse(cause.businessDiagnostic()))
             }
         }
     }
+}
+
+private fun Throwable.requestBodyDiagnostic(): String {
+    val failure = generateSequence(this) { it.cause }.take(16).firstOrNull { it is SerializationException }
+    return "Invalid JSON request body: ${failure?.serializationDiagnostic() ?: javaClass.simpleName}."
 }
 
 internal fun Application.installCloudCallObservabilityAndCompression() {

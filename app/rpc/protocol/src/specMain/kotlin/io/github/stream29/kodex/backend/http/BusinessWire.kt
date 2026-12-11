@@ -5,8 +5,10 @@ package io.github.stream29.kodex.backend.http
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.SerializationStrategy
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -21,6 +23,16 @@ public const val BusinessMaxUrlBytes: Int = 8 * 1024
 public const val BusinessControlAcceptedStatus: Int = 202
 /** One timestamp and UUIDv4 per explicit NeverReplay command, not a request correlation ID. */
 public const val BusinessCommandNonceHeader: String = "X-Kodex-Command-Nonce"
+
+/**
+ * Safe diagnostics for a rejected wire value. [details] contains `category` and `message`, plus
+ * `field` (a declared schema path), `offset` (a zero-based UTF-16 position when known), and
+ * `expected` where applicable. It never includes input values, unknown keys, or raw causes.
+ */
+public class BusinessWireException internal constructor(
+    message: String,
+    public val details: JsonObject,
+) : SerializationException(message)
 
 /** UTF-8 JSON, typed 64-bit decimal strings and padded Base64 bytes, without modifying legacy JSON. */
 public expect object BusinessJson {
@@ -129,40 +141,12 @@ public class BusinessCallException(
 ) : Exception(formatBusinessCallFailureMessage(failure, routeId, detail, cause), cause)
 
 /** Human-readable diagnostics; callers must not use this text to classify failures. */
-public fun formatBusinessCallFailureMessage(
+public expect fun formatBusinessCallFailureMessage(
     failure: BusinessCallFailure,
     routeId: String? = null,
     detail: String? = null,
     cause: Throwable? = null,
-): String = buildString {
-    if (routeId != null) append("[$routeId] ")
-    when (failure) {
-        is BusinessCallFailure.Reported -> {
-            val error = failure.error
-            append("HTTP ${error.code.status} ${error.code}")
-            error.effect?.let { append(" effect=$it") }
-            error.details?.let { append(" details=$it") }
-            if (error.requestId.isNotEmpty()) append(" requestId=${error.requestId}")
-        }
-        BusinessCallFailure.NotSent -> append("Request not sent")
-        BusinessCallFailure.Unconfirmed -> append("Request outcome unconfirmed")
-        BusinessCallFailure.Transient -> append("Transient failure")
-    }
-    if (!detail.isNullOrBlank()) append(": $detail")
-    var next = cause
-    val seen = mutableListOf<Throwable>()
-    while (next != null) {
-        val current = next
-        if (seen.any { it === current }) break
-        val diagnostic = current::class.simpleName.orEmpty().ifEmpty { "Throwable" } +
-            (current.message?.let { ": $it" } ?: "")
-        if (seen.none { it.message?.contains(diagnostic) == true }) {
-            append(if (seen.isEmpty() && detail.isNullOrBlank()) ": " else "; caused by ").append(diagnostic)
-        }
-        seen += current
-        next = current.cause
-    }
-}
+): String
 
 public enum class BusinessSseEvent(public val wireName: String) {
     Snapshot("snapshot"), Text("text"), Error("error"),

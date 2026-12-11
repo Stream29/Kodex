@@ -52,6 +52,7 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -73,6 +74,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -328,7 +331,11 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     PostgresDatabase.open(ctx.database.config, creds, readOnlyCredentials = creds).use { sqlDb ->
                         val sql = PostgresBackendAgentSqlService(sqlDb, sqlDb.ioDispatcher)
                         sql.expectFresh(source, "work later reverted", retainsResponses = true)
-                        val full = api.global.forkAgent(source)
+                        val full = HttpClient(CIO).use { http ->
+                            val cli = TestCloudCliCommands(http, "http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken)
+                            val receipt = cli.run("agent", "fork", "--agent", source.value.toString()).operationResult()
+                            AgentId(receipt.getValue("root_agent_id").jsonPrimitive.int)
+                        }
                         assertEquals(3, setOf(source, historical, full).size)
                         sql.expectFresh(historical, "continue historical fork", retainsResponses = false)
                         sql.expectFresh(full, "continue full fork", retainsResponses = true)
@@ -560,9 +567,18 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 )
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
                     fun question(id: String) = RequestUserInputArgs(listOf(RequestUserInputQuestion(id, "Fixture", "Choose a value")))
-                    val steer = api.turns.createAskUser(id, BusinessRequests.CreateAsk(question("steer"), AskUserDeliveryMode.SteerTurn))
-                    val sync = api.turns.createAskUser(id, BusinessRequests.CreateAsk(question("sync"), AskUserDeliveryMode.SynchronousCli))
-                    val syncWait = async { api.agent.awaitAskUserAnswer(id, sync.askId) }
+                    val agent = ctx.nodeB.services.agent
+                    val steer = agent.createAskUser(id, BusinessRequests.CreateAsk(question("steer"), AskUserDeliveryMode.SteerTurn))
+                    val sync = agent.createAskUser(id, BusinessRequests.CreateAsk(question("sync"), AskUserDeliveryMode.SynchronousCli))
+                    val syncWait = async {
+                        HttpClient(CIO).use { http ->
+                            val cli = TestCloudCliCommands(http, "http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken)
+                            val frames = cli.run("ask", "wait", "--agent", id.value.toString(), "--ask", sync.askId.value.toString())
+                                .successfulFrames()
+                            val stdout = assertIs<CliStreamFrame.Stdout>(frames.single())
+                            Json.decodeFromString(RequestUserInputResponse.serializer(), stdout.text)
+                        }
+                    }
 
                     for (target in listOf(responses, AgentProviderConfig.Acp("ask-target"))) {
                         val switched = ctx.switch(id, target, cwd)

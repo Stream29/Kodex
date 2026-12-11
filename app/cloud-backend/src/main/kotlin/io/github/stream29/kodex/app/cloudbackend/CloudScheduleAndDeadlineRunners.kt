@@ -36,7 +36,7 @@ internal fun launchCloudScheduleRunner(
         schedules.listenForChanges()
     }
     runRunnerLoop(isStopping, { error ->
-        runnerLogger.error(error) { "Cloud schedule runner failed; will retry." }
+        runnerLogger.error(error.forDiagnosticLog()) { "Cloud schedule runner failed; will retry." }
     }) {
         schedules.nextTriggerAt.transformLatest { nextTrigger ->
             if (nextTrigger == null) return@transformLatest

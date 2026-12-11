@@ -361,7 +361,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                                 assertTrue(global.isRootAgent(sessionId))
                                                 assertEquals(daemonId.value, agent.getWorkspace(sessionId).environmentId)
 
-                                                val catalog = global.getSessionCatalog(includeArchived = false)
+                                                val catalog = global.listTaskSessions().entries
                                                 assertTrue(catalog.any { it.rootAgentId == sessionId })
 
                                                 assertTrue(ports.turns.getHead(sessionId).headIndex >= 0)
