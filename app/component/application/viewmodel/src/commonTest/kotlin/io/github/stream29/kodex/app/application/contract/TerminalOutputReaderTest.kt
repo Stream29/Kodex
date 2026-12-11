@@ -110,6 +110,112 @@ val terminalOutputReaderTest by testSuite {
         }
     }
 
+    test("G66 reads the UTF-8-aligned head and tail across pages and displays the exact retention gap") {
+        runTest {
+            val prefix = "first error\n".padEnd(65_535, 'h')
+            val headText = "界" + "h".repeat(39_300)
+            val head = "$headText\u001b]0;unfinished".encodeToByteArray()
+            val tailText = "尾😀\n" + "t".repeat(104_800) + "\n"
+            val tail = tailText.replace("\n", "\r\n").encodeToByteArray()
+            val firstTailPageSize = 65_536 - head.size
+            val omitted = 870_000uL
+            val headCursor = 65_535uL
+            val tailCursor = headCursor + 65_536uL + omitted
+            val total = headCursor + head.size.toULong() + omitted + tail.size.toULong()
+            val reads = mutableListOf<ULong>()
+            val shell = TestTerminal { offset ->
+                reads += offset
+                when (offset) {
+                    0uL -> output(offset, prefix).copy(totalByteCount = total)
+                    headCursor -> StdoutSlice(head, tail.copyOf(firstTailPageSize), omitted, offset, tailCursor, total)
+                    in tailCursor until total -> {
+                        val start = firstTailPageSize + (offset - tailCursor).toInt()
+                        val end = minOf(start + 65_536, tail.size)
+                        StdoutSlice(tail.copyOfRange(start, end), byteArrayOf(), 0uL, offset,
+                            offset + (end - start).toULong(), total)
+                    }
+                    else -> error("Unexpected cursor $offset")
+                }
+            }.apply { exitCode.value = 7 }
+            val reader = TerminalOutputReader(shell, TestRegistry(shell))
+            reader.observe()
+
+            assertEquals(listOf(0uL, headCursor, tailCursor, tailCursor + 65_536uL), reads)
+            val state = reader.state.value
+            val gap = state.items.filterIsInstance<TerminalOutputItem.BackendOmission>().single()
+            val gapIndex = state.items.indexOf(gap)
+            assertEquals(omitted, gap.bytes)
+            assertEquals(prefix + headText, TerminalOutputState(state.items.take(gapIndex), state.phase).plainText())
+            assertEquals(tailText, TerminalOutputState(state.items.drop(gapIndex + 1), state.phase).plainText())
+            assertEquals(TerminalOutputPhase.Complete(7), state.phase)
+        }
+    }
+
+    test("G66 cursor realignment resets terminal controls and accounts for skipped boundary bytes") {
+        runTest {
+            // T08 may advance the returned offset past up to three UTF-8 continuation bytes.
+            val shell = TestTerminal { offset ->
+                when (offset) {
+                    0uL -> output(offset, "first\u001b]unfinished").copy(totalByteCount = 29uL)
+                    17uL -> output(20uL, "尾").copy(totalByteCount = 29uL)
+                    23uL -> StdoutSlice(byteArrayOf(), byteArrayOf(), 3uL, 26uL, 29uL, 29uL)
+                    else -> error("Unexpected cursor $offset")
+                }
+            }.apply { exitCode.value = 0 }
+            val reader = TerminalOutputReader(shell, TestRegistry(shell))
+            reader.observe()
+
+            assertEquals(
+                listOf(
+                    TerminalOutputItem.Text(1L, "first", false),
+                    TerminalOutputItem.BackendOmission(2L, 3uL),
+                    TerminalOutputItem.Text(3L, "尾", false),
+                    TerminalOutputItem.BackendOmission(4L, 6uL),
+                ),
+                reader.state.value.items,
+            )
+            assertEquals(TerminalOutputPhase.Complete(0), reader.state.value.phase)
+        }
+    }
+
+    test("a running G66 read can wait on an incomplete UTF-8 suffix without spinning or failing") {
+        runTest {
+            val calls = mutableListOf<Pair<Long, ULong>>()
+            val shell = TestTerminal { offset ->
+                calls += testScheduler.currentTime to offset
+                when (calls.size) {
+                    1 -> output(offset, "ready\n").copy(totalByteCount = 8uL)
+                    2 -> output(offset).copy(totalByteCount = 8uL)
+                    3 -> output(offset, "😀").copy(totalByteCount = 12uL)
+                    4 -> output(offset).copy(totalByteCount = 12uL)
+                    5 -> StdoutSlice(byteArrayOf(), byteArrayOf(), 2uL, offset, 12uL, 12uL)
+                    else -> error("Unexpected read")
+                }
+            }
+            val reader = TerminalOutputReader(shell, TestRegistry(shell))
+            val job = launch { reader.observe() }
+            runCurrent()
+            assertEquals(listOf(0L to 0uL, 0L to 6uL), calls)
+            assertEquals("ready\n", reader.state.value.plainText())
+            assertEquals(TerminalOutputPhase.Reading, reader.state.value.phase)
+
+            advanceTimeBy(200)
+            runCurrent()
+            assertEquals(listOf(0L to 0uL, 0L to 6uL, 200L to 6uL, 200L to 10uL), calls)
+            assertEquals("ready\n😀", reader.state.value.plainText())
+
+            advanceTimeBy(40)
+            shell.exitCode.value = 0
+            runCurrent()
+            job.join()
+            assertEquals(240L to 10uL, calls.last())
+            val state = reader.state.value
+            assertEquals(2uL, assertIs<TerminalOutputItem.BackendOmission>(state.items.last()).bytes)
+            assertEquals("ready\n😀", state.plainText())
+            assertEquals(TerminalOutputPhase.Complete(0), state.phase)
+        }
+    }
+
     test("the open line keeps its key and prior snapshots through appends; dense lines and wide log fragments stay bounded") {
         val window = TerminalOutputWindow()
         window.append('a'.code)
@@ -184,11 +290,20 @@ val terminalOutputReaderTest by testSuite {
                 assertEquals(1, broken.reads)
                 assertEquals(0, broken.closeCalls)
             }
-            val backwards = TestTerminal { offset -> output(offset + 1uL, "unsafe") }
-            val invalid = TerminalOutputReader(backwards, TestRegistry(backwards))
-            invalid.observe()
-            assertEquals(TerminalOutputPhase.ReadFailed, invalid.state.value.phase)
-            assertTrue(invalid.state.value.items.isEmpty())
+            repeat(3) { case ->
+                val broken = TestTerminal { offset ->
+                    if (offset == 0uL) output(offset, "safe").copy(totalByteCount = 20uL)
+                    else when (case) {
+                        0 -> output(offset - 1uL, "rewound").copy(totalByteCount = 20uL)
+                        1 -> output(offset + 4uL, "jumped").copy(totalByteCount = 20uL)
+                        else -> output(offset, "bad count").copy(totalByteCount = 20uL, omittedByteCount = 1uL)
+                    }
+                }
+                val invalid = TerminalOutputReader(broken, TestRegistry(broken))
+                invalid.observe()
+                assertEquals(TerminalOutputPhase.ReadFailed, invalid.state.value.phase)
+                assertEquals("safe", invalid.state.value.plainText())
+            }
         }
     }
 }

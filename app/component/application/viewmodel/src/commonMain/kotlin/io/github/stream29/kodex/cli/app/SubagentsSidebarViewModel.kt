@@ -52,25 +52,33 @@ internal class SubagentsSidebarViewModelImpl(
         val next = Observation(tab)
         observed = next
         mutableState.value = SubagentsSidebarState.Loading
-        next.subscription = scope.launch {
+        observeCatalog(next)
+    }
+
+    private fun observeCatalog(observation: Observation) {
+        observation.subscription = scope.launch {
             try {
                 catalog.changes().collect { event ->
-                    if (!isCurrent(next)) return@collect
+                    if (!isCurrent(observation)) return@collect
                     when (event) {
-                        SubagentsCatalogEvent.Refresh -> refresh(next)
-                        SubagentsCatalogEvent.Disconnected -> {
-                            next.connection++
-                            next.read?.cancel()
-                            mutableState.value = SubagentsSidebarState.Failed
-                        }
+                        SubagentsCatalogEvent.Refresh -> refresh(observation)
+                        SubagentsCatalogEvent.Disconnected -> disconnect(observation)
                     }
                 }
+                disconnect(observation)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (isCurrent(next)) mutableState.value = SubagentsSidebarState.Failed
+                disconnect(observation)
             }
         }
+    }
+
+    private fun disconnect(observation: Observation) {
+        if (!isCurrent(observation)) return
+        observation.connection++
+        observation.read?.cancel()
+        mutableState.value = SubagentsSidebarState.Failed
     }
 
     private fun isCurrent(observation: Observation): Boolean =
@@ -96,7 +104,12 @@ internal class SubagentsSidebarViewModelImpl(
 
     override fun retry() {
         val current = observed ?: return
-        if (isCurrent(current) && state.value == SubagentsSidebarState.Failed) refresh(current)
+        if (!isCurrent(current) || state.value != SubagentsSidebarState.Failed) return
+        if (current.subscription?.isActive == true) refresh(current)
+        else {
+            mutableState.value = SubagentsSidebarState.Loading
+            observeCatalog(current)
+        }
     }
 
     override suspend fun activate(from: SubagentsSidebarState.Ready, target: AgentId): Boolean {

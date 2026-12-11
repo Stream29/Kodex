@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
@@ -9,7 +8,6 @@ import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.cli.agent.canEditHistory
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexCommand
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -101,7 +99,13 @@ internal fun ApplicationViewModel.isSelectedHistoryAgent(tab: AgentTabViewModel,
         agent.lifecycle.value == AgentLifecycleState.Open && popup.value == ApplicationPopupState.Closed
 
 internal fun AgentViewModel.canEditBoundHistory(): Boolean =
-    coreSync.value == AgentCoreSyncState.Ready && state.value.canEditHistory(running.value)
+    lifecycle.value == AgentLifecycleState.Open && canEditHistory(coreSync.value, turnState.value)
+
+@Composable
+internal fun AgentViewModel.collectCanEditBoundHistory(): Boolean = key(ApplicationChildKey(this)) {
+    val open = lifecycle.collectAsState().value == AgentLifecycleState.Open
+    open && canEditHistory(coreSync.collectAsState().value, turnState.collectAsState().value)
+}
 
 internal suspend fun ApplicationViewModel.editHistory(
     tab: AgentTabViewModel, agent: AgentViewModel, index: Int, generation: Long,
@@ -112,7 +116,7 @@ internal suspend fun ApplicationViewModel.editHistory(
         HistoryIndexCommand.Revert -> agent.requestHistoryRevert(index + 1, generation)
         HistoryIndexCommand.Fork -> openSession(agent.forkHistory(index + 1, generation))
         HistoryIndexCommand.RevertAndEdit -> {
-            revertAndEdit(agent, index, generation, requireNotNull(text))
+            if (!agent.restoreDraftAfterRevert(index, generation, requireNotNull(text))) return
             withFrameNanos { }
             if (isSelectedHistoryAgent(tab, agent)) focus(agent)
         }

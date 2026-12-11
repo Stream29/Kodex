@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentturn.contract.TurnState
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -72,7 +74,7 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             }
             // A business Stop is handled by the backend; local errors use the separate frontend owner.
             assertEquals(1, lines(1).size)
-            agent.running.first { !it }
+            agent.turnState.first { it == TurnState.NotActive }
             app.reportUnhandledError(CancellationException("do not notify cancellation"))
             repeat(2) { app.reportUnhandledError(IOException("literal $(touch unwanted) \"failure\"")) }
             val observed = lines(3)
@@ -134,19 +136,19 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             val first = lines(1)
             assertEquals(1, first.size)
             assertTrue(first.single().contains("assistant"))
-            agent.running.first { !it }
+            agent.turnState.first { it == TurnState.NotActive }
             fail = true
             agent.submit(listOf(ContentItem.InputText("second")))
             val both = lines(2)
             assertEquals(2, both.size)
             assertTrue(both.last().contains("unhandled"))
             assertTrue(both.last().contains("test provider failure"))
-            agent.running.first { !it }
+            agent.turnState.first { it == TurnState.NotActive }
             agent.submit(listOf(ContentItem.InputText("same failure in a different run")))
             val repeated = lines(3)
             assertTrue(repeated.last().contains("stop_unhandled_error"),
                 "Separate failed runs must each notify, even when their diagnostics match.")
-            agent.running.first { !it }
+            agent.turnState.first { it == TurnState.NotActive }
             fail = false
             agent.submit(listOf(ContentItem.InputText("after failed run")))
             val after = lines(4)

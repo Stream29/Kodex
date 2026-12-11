@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.newsession
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -188,9 +189,15 @@ private class DefaultNewSessionViewModel(
         }
     }
 
-    override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? {
+    override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? =
+        submit(expectedRevision, sessions::open)
+
+    override suspend fun submit(
+        expectedRevision: Long,
+        open: suspend (AgentId) -> PersistedSessionViewModel,
+    ): PersistedSessionViewModel? {
         owner.ensureActive()
-        return draft.submit(expectedRevision, ::canUseAcp, sessions::open)
+        return draft.submit(expectedRevision, ::canUseAcp, open)
     }
 
     override fun close() { runtimeConfiguration.close(); draft.close(); owner.cancel() }

@@ -1,13 +1,11 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.TerminalOutputReader
-import io.github.stream29.kodex.cli.agent.canEditHistory
 import io.github.stream29.kodex.cli.historyindex.*
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import kotlinx.coroutines.CoroutineScope
@@ -224,15 +222,10 @@ public actual fun ApplicationSidebarOverlaysContent(
             val agent = selectedAgent
             val tab = application?.navigation?.collectAsState()?.value?.selectedTab
             val origin = menu.opening.interaction
-            val valid = origin.target.viewModel === agent?.historyIndex && origin.isPlaced && isSideVisible(menu.side)
+            val valid = agent != null && origin.target.viewModel === agent.historyIndex && origin.isPlaced && isSideVisible(menu.side)
             LaunchedEffect(menu, valid) { if (!valid) state.dismissMenu(menu) }
             if (valid) {
-                val canEdit = if (tab == null) false else {
-                    val coreSync by agent.coreSync.collectAsState()
-                    val running by agent.running.collectAsState()
-                    val runtime by agent.state.collectAsState()
-                    coreSync == AgentCoreSyncState.Ready && runtime.canEditHistory(running)
-                }
+                val canEdit = tab != null && agent.collectCanEditBoundHistory()
                 fun isCurrent(): Boolean = currentAgent === agent && currentVisibility(menu.side) && origin.isPlaced &&
                     origin.target.isCurrent() &&
                     (application == null || tab != null && application.isSelectedHistoryAgent(tab, agent))
@@ -241,10 +234,13 @@ public actual fun ApplicationSidebarOverlaysContent(
                     canEdit = canEdit,
                     admit = { state.menu === menu && isCurrent() },
                     edit = { command, target, text ->
-                        if (application != null && tab != null && isCurrent() &&
+                        if (application != null && tab != null && isCurrent() && target.isCurrent() &&
                             agent.canEditBoundHistory() && state.dismissMenu(menu)
                         ) scope.launch {
-                            if (!isCurrent() || !agent.canEditBoundHistory()) return@launch
+                            if (!currentVisibility(menu.side) || currentAgent !== agent ||
+                                !application.isSelectedHistoryAgent(tab, agent) ||
+                                !agent.canEditBoundHistory() || !target.isCurrent()
+                            ) return@launch
                             try { application.editHistory(tab, agent, target.index, target.generation, command, text, focus) }
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (failure: Throwable) { report(failure) }

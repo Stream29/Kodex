@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentturn.contract.TurnState
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.TestCompartment
@@ -244,7 +246,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                 val loginEffects = async(start = CoroutineStart.UNDISPATCHED) { login.viewModel.effects.firstOrNull() }
                 try {
                     assertFalse(loginEffects.isCompleted)
-                    assertNotNull(tab.rootAgent.value).running.first { it }
+                    assertNotNull(tab.rootAgent.value).turnState.first { it != TurnState.NotActive }
                     vm.shutdown()
                     assertEquals(ComposerLifecycle.Closed, singleton.composer.state.value.lifecycle)
                     assertTrue(singleton.runtimeConfiguration.state.value.closed)

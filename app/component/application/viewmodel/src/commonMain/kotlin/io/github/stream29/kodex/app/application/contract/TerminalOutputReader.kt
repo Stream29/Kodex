@@ -9,6 +9,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.github.stream29.kodex.utils.shellclient.retainedByteCount
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -27,6 +28,7 @@ import kotlinx.coroutines.yield
 
 private const val ReadLimit = 65_536u
 private const val IdleMillis = 200L
+private const val MaxUtf8BoundaryBytes = 3uL
 
 public actual class TerminalOutputReader public actual constructor(
     private val session: AgentShellSession,
@@ -71,19 +73,31 @@ public actual class TerminalOutputReader public actual constructor(
         val decoder = TerminalOutputDecoder(window::append)
         var offset = 0uL
         var total = 0uL
+        fun skip(bytes: ULong) {
+            if (bytes == 0uL) return
+            decoder.finish()
+            window.omit(bytes)
+        }
+
         try {
             while (registered()) {
                 val exitBeforeRead = session.exitCode.value
                 val slice = session.readOutput(offset, ReadLimit)
                 currentCoroutineContext().ensureActive()
                 if (!registered()) break
-                slice.checkCursor(offset, total)
-                decoder.feed(slice.head)
-                if (slice.omittedByteCount != 0uL) {
-                    decoder.finish()
-                    window.omit(slice.omittedByteCount)
+                slice.checkCursor(offset, total, exited = exitBeforeRead != null)
+
+                // G66 can round the start forward independently of the gap between head and tail.
+                val leadingOmission = slice.offset - offset
+                if (slice.head.isEmpty()) {
+                    skip(leadingOmission + slice.omittedByteCount)
+                } else {
+                    skip(leadingOmission)
+                    decoder.feed(slice.head)
+                    skip(slice.omittedByteCount)
                 }
                 decoder.feed(slice.tail)
+                val advanced = slice.nextOffset > offset
                 offset = slice.nextOffset
                 total = slice.totalByteCount
                 val drained = exitBeforeRead != null && offset == total
@@ -98,7 +112,7 @@ public actual class TerminalOutputReader public actual constructor(
                     }
                 }
                 if (drained) return
-                if (offset != total) yield()
+                if (advanced && offset != total) yield()
                 else withTimeoutOrNull(IdleMillis) { session.exitCode.first { it != null } }
             }
             finish(TerminalOutputPhase.Removed)
@@ -118,10 +132,16 @@ public actual class TerminalOutputReader public actual constructor(
     }
 }
 
-private fun StdoutSlice.checkCursor(expected: ULong, previousTotal: ULong) {
-    check(offset == expected && totalByteCount >= previousTotal && nextOffset in offset..totalByteCount)
-    val retained = head.size.toULong() + tail.size.toULong()
+private fun StdoutSlice.checkCursor(expected: ULong, previousTotal: ULong, exited: Boolean) {
+    check(offset >= expected && offset - expected <= MaxUtf8BoundaryBytes)
+    check(totalByteCount >= previousTotal && nextOffset in offset..totalByteCount)
+    val retained = retainedByteCount
     val advance = nextOffset - offset
     check(retained <= ReadLimit.toULong() && retained <= advance && advance - retained == omittedByteCount)
-    check(nextOffset > offset || nextOffset == totalByteCount)
+    // With this read limit, an anchored read can stall before the end only on an
+    // incomplete final code point. G66 accounts for those bytes once the process exits.
+    check(
+        nextOffset > expected || nextOffset == totalByteCount ||
+            (!exited && totalByteCount - nextOffset <= MaxUtf8BoundaryBytes)
+    )
 }

@@ -60,6 +60,8 @@ public interface ApplicationViewModel : AutoCloseable {
     /** Lazily owned global schedules catalog when the host supplies a schedules port. */
     public val schedulesCatalog: SchedulesCatalogViewModel? get() = null
     public val subagentsSidebar: SubagentsSidebarViewModel? get() = null
+    /** Live control rejection notices. The host may supply its existing notification host. */
+    public val toastHost: FrontendToastHost? get() = null
     /** The exclusive overlay; children are borrowed by its renderer. */
     public val popup: StateFlow<ApplicationPopupState>
 
@@ -135,8 +137,9 @@ public interface ApplicationViewModel : AutoCloseable {
      * Admission rejects duplicates before waiting for the application command mutex;
      * revision is checked again at the mutation boundary.
      *
-     * Accepted creation, append, resume admission, reset and navigation belong to
+     * Creation, append, 202 resume admission, reset and navigation belong to
      * the surviving frontend command owner, not the renderer's waiting coroutine.
+     * Acceptance is not a successful Turn; execution failures arrive via the live error feed.
      * Cancelling that wait does not cancel accepted work. A live waiter receives the
      * original failure; an abandoned wait routes failures through the owner's existing
      * CoroutineExceptionHandler (the host's reportUnhandledError outlet), never both.

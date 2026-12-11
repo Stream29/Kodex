@@ -5,7 +5,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
+import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
+import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
@@ -102,17 +105,13 @@ public actual fun ApplicationHistoryMenuContent(
     onFork: (ApplicationHistoryMenuOpening) -> Unit,
 ) {
     val current = opening ?: return
-    val state = current.agent.state.collectAsState().value
-    val running = current.agent.running.collectAsState().value
     val window = current.agent.history.historyItems.collectAsState().value
     val message = current.item as? MessageHistoryItemViewModel
     val messageState = message?.state?.collectAsState()?.value
     val display = current.displayOption.takeIf {
         (messageState as? MessageHistoryItemState.Ready)?.event is StableAssistantMessage
     }
-    val settings = current.agent.settings.collectAsState().value
-    val coreSync = current.agent.coreSync.collectAsState().value
-    val canEdit = canEditHistory(coreSync, settings.runner, state, running)
+    val canEdit = current.agent.collectCanEditBoundHistory()
     val targetMatches = current.tab === selectedTab && current.agent === selectedAgent &&
         (canEdit || display != null) && window.size > 0 && current.generation == window.generation &&
         current.agent.history.contains(current.generation, current.storageIndex)
@@ -137,23 +136,20 @@ public actual fun AgentHistoryRevertContent(agent: AgentViewModel?, renderer: Ap
     if (agent == null) return
     val action = agent.historyAction.collectAsState().value
     val confirm = action as? AgentHistoryActionState.ConfirmRevert ?: return
-    val state = agent.state.collectAsState().value
-    val running = agent.running.collectAsState().value
     val window = agent.history.historyItems.collectAsState().value
-    val settings = agent.settings.collectAsState().value
-    val coreSync = agent.coreSync.collectAsState().value
-    val matches = canEditHistory(coreSync, settings.runner, state, running) && confirm.expectedGeneration == window.generation
-    LaunchedEffect(agent, confirm.requestId, matches) { if (!matches) agent.dismissHistoryRevert(confirm.requestId) }
+    val matches = agent.collectCanEditBoundHistory() && confirm.expectedGeneration == window.generation
+    val ownerKey = ConfirmationKey(agent, confirm.requestId)
+    LaunchedEffect(ownerKey, matches) { if (!matches) agent.dismissHistoryRevert(confirm.requestId) }
     if (!matches) return
-    var mounted by remember(ConfirmationKey(agent, confirm.requestId)) { mutableStateOf(false) }
-    DisposableEffect(agent, confirm.requestId) {
+    var mounted by remember(ownerKey) { mutableStateOf(false) }
+    DisposableEffect(ownerKey) {
         mounted = true
         onDispose {
             mounted = false
             agent.dismissHistoryRevert(confirm.requestId)
         }
     }
-    key(ConfirmationKey(agent, confirm.requestId)) {
+    key(ownerKey) {
         renderer.RevertConfirmation(
             "Revert history to here?",
             listOf(
@@ -164,7 +160,9 @@ public actual fun AgentHistoryRevertContent(agent: AgentViewModel?, renderer: Ap
             onCancel = { agent.dismissHistoryRevert(confirm.requestId) },
             onConfirm = {
                 try {
-                    if (mounted && agent.historyAction.value === confirm) agent.confirmHistoryRevert(confirm.requestId)
+                    if (mounted && agent.historyAction.value === confirm && agent.canEditBoundHistory() &&
+                        agent.history.historyItems.value.generation == confirm.expectedGeneration
+                    ) agent.confirmHistoryRevert(confirm.requestId)
                 }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Throwable) { /* The Agent already reports rejected and failed reverts. */ }
@@ -179,8 +177,23 @@ public actual fun MessageHistoryItemState?.revertAndEditText(): String? {
 }
 
 public actual suspend fun revertAndEdit(agent: AgentViewModel, storageIndex: Int, generation: Long, text: String) {
-    agent.revertHistory(storageIndex, generation)
-    agent.composer.update(text)
+    agent.restoreDraftAfterRevert(storageIndex, generation, text)
+}
+
+internal suspend fun AgentViewModel.restoreDraftAfterRevert(storageIndex: Int, generation: Long, text: String): Boolean {
+    val editor = composer
+    val draft = editor.state.value
+    val expectedRevision = draft.revision
+    val wasSubmitting = draft.submission is ComposerSubmissionState.Submitting
+    // The inherited operation returns after observing the durable revert, not on HTTP 202.
+    revertHistory(storageIndex, generation)
+    coroutineContext.ensureActive()
+    val current = editor.state.value
+    if (wasSubmitting || lifecycle.value != AgentLifecycleState.Open || current.lifecycle != ComposerLifecycle.Open ||
+        current.revision != expectedRevision || current.submission is ComposerSubmissionState.Submitting
+    ) return false
+    editor.update(text)
+    return true
 }
 
 private class ConfirmationKey(private val owner: AgentViewModel, private val requestId: Long) {

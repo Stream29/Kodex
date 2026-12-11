@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.session.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
@@ -72,7 +73,9 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
      * and admits its resume. Empty (length zero), stale and in-flight duplicate calls return null
      * without queueing another creation. Nonzero whitespace is valid input.
      *
-     * Success clears only the consumed revision. Built-in creation resets an unedited directory
+     * Creation uses a deterministic entity receipt. Resume returns after admission (202), not execution;
+     * later rejection is reported by the Session's live TurnErrors stream.
+     * Admission clears only the consumed revision. Built-in creation resets an unedited directory
      * to the selected daemon's default; ACP creation keeps the selected workspace. Later edits are
      * never consumed by an old callback. Failure propagates, without replay, compensation,
      * deletion or forced navigation.
@@ -88,6 +91,12 @@ public interface NewSessionViewModel : ExecutionSettingsEditor, AutoCloseable {
      * An exception does not establish whether an entity or message was already persisted.
      */
     public suspend fun submit(expectedRevision: Long): PersistedSessionViewModel?
+
+    /** Opens the created tab and installs its live observations before admitting the first Turn. */
+    public suspend fun submit(
+        expectedRevision: Long,
+        open: suspend (AgentId) -> PersistedSessionViewModel,
+    ): PersistedSessionViewModel? = submit(expectedRevision)
 }
 
 /** Optional initial path and preferred daemon, plus the public endpoint used for onboarding. */

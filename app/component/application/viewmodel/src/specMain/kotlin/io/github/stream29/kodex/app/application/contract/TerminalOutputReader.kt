@@ -16,6 +16,7 @@ public sealed interface TerminalOutputItem {
         public val endsLine: Boolean,
     ) : TerminalOutputItem
 
+    /** Source bytes skipped by the backend at this position, not items evicted by the local window. */
     public data class BackendOmission(
         override val id: Long,
         public val bytes: ULong,

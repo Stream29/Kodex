@@ -42,6 +42,8 @@ public expect class DefaultNewSessionViewModelFactory(
 /**
  * Exact owner-bound draft operations. Submission admits only the captured Composer revision;
  * it must not replay accepted writes or consume a later cwd/edit after cancellation or recovery.
+ * Call the supplied open callback with the definitive creation receipt before admitting the
+ * first Turn. After 202, consume the captured draft without waiting for Turn execution.
  */
 public interface NewSessionDraftPort : AutoCloseable {
     public val settings: StateFlow<NewSessionDraftSettings>

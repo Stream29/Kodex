@@ -9,7 +9,7 @@ import kotlin.time.Instant
 public enum class SubagentsCatalogEvent { Refresh, Disconnected }
 
 public interface SubagentsCatalogPort {
-    /** A cold stream that emits Refresh on each initial/reconnect frame and catalog change. */
+    /** Independent SessionCatalog invalidations, not a sixth per-Agent kernel stream. */
     public fun changes(): Flow<SubagentsCatalogEvent>
     public suspend fun read(agentId: AgentId): SubagentsSnapshot
 }

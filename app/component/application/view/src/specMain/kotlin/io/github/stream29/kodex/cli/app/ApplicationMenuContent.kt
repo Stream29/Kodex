@@ -112,5 +112,8 @@ public expect fun AgentHistoryRevertContent(agent: AgentViewModel?, renderer: Ap
 /** Only original entirely textual User content can round-trip, retaining whitespace and newlines. */
 public expect fun MessageHistoryItemState?.revertAndEditText(): String?
 
-/** Reverts the captured owner before replacing its draft; never automatically submits or retries. */
+/**
+ * Waits for the captured owner's revert to take effect before refilling its draft.
+ * Never replaces a newer draft, automatically submits, or retries.
+ */
 public expect suspend fun revertAndEdit(agent: AgentViewModel, storageIndex: Int, generation: Long, text: String): Unit

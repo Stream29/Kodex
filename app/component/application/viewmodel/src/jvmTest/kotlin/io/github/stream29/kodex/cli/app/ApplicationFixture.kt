@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
@@ -15,7 +16,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -63,10 +64,10 @@ internal suspend fun ApplicationViewModel.submitTestSession(text: String = "fixt
     val session = (submitNewSession(newSession.composer.state.value.revision) as ApplicationTab.BuiltInAgent)
         .tab as PersistedSessionViewModel
     val agent = checkNotNull(session.rootAgent.value)
-    // running initially projects false before the asynchronous resume request arrives.
+    // The turn is initially inactive before asynchronous resume admission arrives.
     // Observe this fixture's answer first instead of racing that initial value.
-    agent.state.first { it == AgentStateValue.AssistantMessage }
-    agent.running.first { !it }
+    agent.state.first { it == AgentStateSnapshot.AssistantFinal }
+    agent.turnState.first { it == TurnState.NotActive }
     return session
 }
 

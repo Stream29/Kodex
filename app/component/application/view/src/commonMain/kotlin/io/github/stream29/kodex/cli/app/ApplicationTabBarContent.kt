@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
@@ -18,7 +19,9 @@ internal fun collectSessionTabRenderStates(
         key(ApplicationChildKey(target)) {
             val name = target.name.collectAsState().value
             val agent = target.agent.collectAsState().value
-            val running = agent?.running?.collectAsState()?.value ?: false
+            val running = agent?.let {
+                key(ApplicationChildKey(it)) { it.turnState.collectAsState().value != TurnState.NotActive }
+            } ?: false
             add(SessionTabRenderState(target, index == selectedIndex, name, running, agent))
         }
     }

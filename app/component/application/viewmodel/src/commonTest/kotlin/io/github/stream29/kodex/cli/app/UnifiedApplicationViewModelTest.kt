@@ -11,9 +11,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
+import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.application.contract.SubagentGroupKind
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogEvent
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
@@ -40,7 +45,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -55,6 +60,50 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 class UnifiedApplicationViewModelTest {
+    @Test
+    fun firstTurnRejectionIsObservedBeforeNavigationAndUntilTabCloses() = runTest {
+        val tab = FakePersistedSession(AgentId(42), subagentSettings())
+        val registry = FakeSessionRegistry(mapOf(tab.agentId to tab))
+        val errors = MutableSharedFlow<TurnError>()
+        val draft = FakeDraftPort(testEnvironment(), afterOpen = {
+            assertEquals(1, errors.subscriptionCount.value)
+            errors.emit(TurnError("first", "resume", "REJECTED", "First turn rejected"))
+        })
+        draft.selectProvider(draft.settings.value.cwd, subagentSettings().runner.providerConfig)
+        val vm = createApplicationViewModel(
+            sessions = registry,
+            newSessionFactory = DefaultNewSessionViewModelFactory(
+                { _, _ -> draft }, MutableStateFlow(emptyList()), registry, backgroundScope,
+            ),
+            settingsFactory = SettingsViewModelFactory { error("Unused") },
+            loginFactory = OpenAiLoginViewModelFactory { error("Unused") },
+            createDirectoryPicker = { _: String -> error("Unused") },
+            newSessionArguments = NewSessionViewModelArguments(),
+            ownerScope = backgroundScope,
+            turnErrors = { target -> assertSame(tab, target); errors },
+        )
+        try {
+            val revision = vm.newSession.composer.update("Start", 5)
+            assertSame(tab, assertIs<ApplicationTab.BuiltInAgent>(vm.submitNewSession(revision)).tab)
+            runCurrent()
+            val host = assertNotNull(vm.toastHost)
+            val initial = host.toasts.value.single()
+            assertEquals(FrontendToastSeverity.Error, initial.severity)
+            assertEquals("Agent #42: First turn rejected", initial.message)
+            assertEquals("", vm.newSession.composer.state.value.text)
+
+            vm.openNewSession()
+            errors.emit(TurnError("second", "compact", "REJECTED", "Compaction rejected"))
+            runCurrent()
+            assertEquals("Agent #42: Compaction rejected", host.toasts.value.last().message)
+            assertTrue(vm.closeTab(tab))
+            runCurrent()
+            assertEquals(0, errors.subscriptionCount.value)
+        } finally {
+            vm.shutdown()
+        }
+    }
+
     @Test
     fun subagentsGroupAndNavigateWithoutOpeningUnselectedRows() = runTest {
         val root = AgentId(1)
@@ -449,6 +498,15 @@ private class TestSubagentsPort(private val load: suspend (AgentId) -> Subagents
     }
 }
 
+private fun testEnvironment() = MutableStateFlow(listOf(EnvironmentDescriptor(
+    environmentId = EnvironmentId("env-1"),
+    displayName = "Local",
+    osPlatform = OsPlatform.Macos,
+    hostname = "local",
+    capabilities = EnvironmentCapabilities(),
+    status = EnvironmentStatus.Online,
+)))
+
 private fun sidebarApplication(
     registry: PersistedSessionViewModelRegistry,
     port: SubagentsCatalogPort,
@@ -456,16 +514,7 @@ private fun sidebarApplication(
 ) = createApplicationViewModel(
     sessions = registry,
     newSessionFactory = DefaultNewSessionViewModelFactory(
-        createDraft = { _, _ ->
-            FakeDraftPort(MutableStateFlow(listOf(EnvironmentDescriptor(
-                environmentId = EnvironmentId("env-1"),
-                displayName = "Local",
-                osPlatform = OsPlatform.Macos,
-                hostname = "local",
-                capabilities = EnvironmentCapabilities(),
-                status = EnvironmentStatus.Online,
-            ))))
-        },
+        createDraft = { _, _ -> FakeDraftPort(testEnvironment()) },
         models = MutableStateFlow(emptyList()),
         sessions = registry,
         scope = scope,
@@ -546,6 +595,7 @@ private class FakeDraftPort(
     override val environments: MutableStateFlow<List<EnvironmentDescriptor>>,
     override val providerCatalog: MutableStateFlow<List<ProviderCatalogEntry>> = MutableStateFlow(emptyList()),
     initialDefaults: KodexNewSessionSettings = KodexNewSessionSettings(),
+    private val afterOpen: suspend () -> Unit = {},
 ) : NewSessionDraftPort {
     var defaults = initialDefaults
     override val composer = FakeComposer()
@@ -593,8 +643,10 @@ private class FakeDraftPort(
         val selected = provider ?: return null
         if (selected is AgentProviderConfig.Acp && !canUseAcp(cwd, selected)) return null
         lastProvider = selected
+        val tab = open(AgentId(42))
+        afterOpen()
         composer.clear(expectedRevision)
-        return open(AgentId(42))
+        return tab
     }
 
     override fun close() = composer.close()
@@ -611,9 +663,10 @@ private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
     override val runtimeConfiguration = FakeRuntimeConfiguration()
     override val requestUserInput: RequestUserInputViewModel get() = error("Unused")
     override val shellSessions: AgentShellSessionRegistry get() = error("Unused")
-    override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.AssistantMessage)
-    override val running = MutableStateFlow(false)
-    override val latestIndex = MutableStateFlow(0)
+    override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
+    override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
+    override val head = MutableStateFlow(TimelineHead(RevertClock(0), 0))
+    override val timelineControlFeedback = MutableStateFlow<AgentTimelineControlFeedback?>(null)
     override val tokenCount = MutableStateFlow<Long?>(null)
     override val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
     override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)

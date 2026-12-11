@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
@@ -13,6 +14,8 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
+import io.github.stream29.kodex.app.application.contract.FrontendToastHost
+import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
@@ -44,9 +47,11 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ServiceTier
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -61,10 +66,12 @@ public actual fun createApplicationViewModel(
     sessionGroups: ApplicationSessionCatalog?,
     schedules: SchedulesCatalogPort?,
     subagents: SubagentsCatalogPort?,
+    turnErrors: (AgentTabViewModel) -> Flow<TurnError>,
+    toastHost: FrontendToastHost?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, { path, _ -> createDirectoryPicker(path) }, newSessionArguments,
-    ownerScope, sessionGroups, schedules, subagents,
+    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost,
 )
 
 public actual fun createApplicationViewModel(
@@ -78,10 +85,12 @@ public actual fun createApplicationViewModel(
     sessionGroups: ApplicationSessionCatalog?,
     schedules: SchedulesCatalogPort?,
     subagents: SubagentsCatalogPort?,
+    turnErrors: (AgentTabViewModel) -> Flow<TurnError>,
+    toastHost: FrontendToastHost?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, createDirectoryPicker, newSessionArguments,
-    ownerScope, sessionGroups, schedules, subagents,
+    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost,
 )
 
 /**
@@ -102,6 +111,8 @@ internal class ApplicationViewModelImpl(
     private val sessionGroups: ApplicationSessionCatalog? = null,
     private val schedules: SchedulesCatalogPort? = null,
     subagents: SubagentsCatalogPort? = null,
+    private val turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
+    toastHost: FrontendToastHost? = null,
 ) : ApplicationViewModel {
     constructor(
         sessions: PersistedSessionViewModelRegistry,
@@ -127,6 +138,9 @@ internal class ApplicationViewModelImpl(
     private val commandOwner = SupervisorJob(parent)
     private val commands = CoroutineScope(ownerScope.coroutineContext + commandOwner)
     private val closed = MutableStateFlow(false)
+    override val toastHost: FrontendToastHost = toastHost ?: FrontendToastHost(commands)
+    // Mutated under commandMutex. Tab selection never controls the error feed lifetime.
+    private val errorObservers = mutableMapOf<AgentId, Pair<AgentTabViewModel, Job>>()
     private val catalogActions = object : SessionGroupActions {
         override suspend fun open(row: SessionCatalogRow) {
             commandMutex.withLock {
@@ -259,6 +273,7 @@ internal class ApplicationViewModelImpl(
         check(index < 0 || (current.tabs[index] as ApplicationTab.BuiltInAgent).tab === opened) {
             "Registry changed the open handle for Agent ${opened.agentId}."
         }
+        observeTurnErrors(opened)
         val next = current.copy(
             tabs = if (index < 0) current.tabs + ApplicationTab.BuiltInAgent(opened) else current.tabs,
             selection = ApplicationTabSelection.SelectedTab(if (index < 0) current.tabs.size else index),
@@ -266,6 +281,30 @@ internal class ApplicationViewModelImpl(
         )
         publishNavigation(next)
         return mutableNavigation.value
+    }
+
+    private fun observeTurnErrors(tab: AgentTabViewModel) {
+        val previous = errorObservers[tab.agentId]
+        if (previous?.first === tab) return
+        previous?.second?.cancel()
+        val observer = commands.launch(start = CoroutineStart.UNDISPATCHED) {
+            turnErrors(tab).collect { error ->
+                ensureActive()
+                if (!closed.value) toastHost.show(
+                    "Agent #${tab.agentId.value}: ${error.message}",
+                    FrontendToastSeverity.Error,
+                    key = "turn-error:${tab.agentId.value}:${error.kind}:${error.code}:${error.message}",
+                )
+            }
+        }
+        errorObservers[tab.agentId] = tab to observer
+    }
+
+    private fun stopObservingTurnErrors(tab: AgentTabViewModel) {
+        val observer = errorObservers[tab.agentId]
+        if (observer?.first !== tab) return
+        errorObservers.remove(tab.agentId)
+        observer.second.cancel()
     }
 
     private fun publishNavigation(next: ApplicationNavigationState) {
@@ -399,10 +438,22 @@ internal class ApplicationViewModelImpl(
                 ensureOpen()
                 val input = newSession.composer.state.value
                 if (input.revision != expectedRevision || input.text.length == 0) return@withLock null
-                val persisted = newSession.submit(expectedRevision) ?: return@withLock null
-                currentCoroutineContext().ensureActive()
-                ensureOpen()
-                selectOpened(persisted).selectedApplicationTab
+                var pendingTab: PersistedSessionViewModel? = null
+                try {
+                    val persisted = newSession.submit(expectedRevision) { id ->
+                        sessions.open(id).also {
+                            pendingTab = it
+                            observeTurnErrors(it)
+                        }
+                    } ?: return@withLock null
+                    currentCoroutineContext().ensureActive()
+                    ensureOpen()
+                    selectOpened(persisted).selectedApplicationTab
+                } finally {
+                    pendingTab?.let { pending ->
+                        if (navigation.value.builtInTabs.none { it === pending }) stopObservingTurnErrors(pending)
+                    }
+                }
             }
         }
         accepted.invokeOnCompletion { submissionGate.unlock() }
@@ -668,6 +719,7 @@ internal class ApplicationViewModelImpl(
         closePopupOwnedBy(target)
         val remaining = current.tabs.toMutableList().apply { removeAt(index) }
         publishNavigation(current.afterRemoval(remaining))
+        stopObservingTurnErrors(target)
         withContext(NonCancellable) { sessions.releaseAgent(target) }
         return true
     }
@@ -713,6 +765,7 @@ internal class ApplicationViewModelImpl(
         if (!deleted) return false
         val remaining = current.tabs - removed.toSet()
         publishNavigation(current.afterRemoval(remaining))
+        removed.forEach { stopObservingTurnErrors(it.tab) }
         closeDeletePopupFor(rootAgentId)
         return true
     }
