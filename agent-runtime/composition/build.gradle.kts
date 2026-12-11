@@ -31,6 +31,7 @@ dependencies {
     implementation(libs.kotlinx.io.core)
     implementation(libs.kotlinx.serialization.json)
     testImplementation(project(":agent-state-test"))
+    testImplementation(project(":agent-turn-core"))
     testImplementation(project(":agent-turn-in-memory"))
     testImplementation(project(":agent-storage-core"))
     testImplementation(project(":openai-client-test"))

@@ -250,7 +250,7 @@ val switchLlmTest by testSuite {
         }
     }
 
-    test("switch succeeds while retaining an unanswered ask snapshot") {
+    test("switch succeeds while retaining a pending ask snapshot") {
         withSwitchFixture(before = listOf(user, assistant), cursor = responsesCursor) {
             val ask = state.createAskUser(
                 RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "confirm", header = "Confirm", question = "Proceed?"))),
@@ -261,7 +261,7 @@ val switchLlmTest by testSuite {
             assertSwitchBatch(switched, invalidated = true)
             assertEquals(snapshot, storage.getCommitAtOrBefore(switched.commitIndex, AgentCommitType.AskUserTypes))
             assertEquals(listOf(ask), storage.getAskUsersAt(switched.commitIndex))
-            assertNull(ask.answer)
+            assertTrue(ask.isPending)
         }
     }
 

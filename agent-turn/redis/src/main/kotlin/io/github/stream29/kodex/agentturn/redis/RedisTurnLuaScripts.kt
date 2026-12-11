@@ -203,7 +203,7 @@ private val SELECT_CONTROL = """
         if inspected then inspected[#inspected + 1] = raw end
         local kind = decodeRoutingControl(raw).type
         if kind ~= 'steer' and kind ~= 'await_timeout' then
-          if index > 1 and kind == 'resume' then return raw end
+          if index > 1 and (kind == 'resume' or kind == 'clear_pending') then return raw end
           return nil
         end
       end

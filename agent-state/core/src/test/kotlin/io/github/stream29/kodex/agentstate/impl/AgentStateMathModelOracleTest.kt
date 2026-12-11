@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitTrack
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -82,23 +83,24 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
     }
 
     test("oracle detects wrong safe-point queue-jump rule mutant and shrinks to minimal counterexample") {
-        val noisyTrace = listOf(
-            XaAction.BeginTurn,
-            XaAction.CommitObservationOnly(ObservationKind.Retry),
-            XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(1, 2)),
-            XaAction.EnqueueControl(ControlKind.Steer, EnqueueIdMode.New),
-            XaAction.EnqueueControl(ControlKind.Compact, EnqueueIdMode.New),
-            XaAction.EnqueueControl(ControlKind.Resume, EnqueueIdMode.New),
-            XaAction.SafePointStep,
-        )
-        val (minimal, failure) = shrinkMutantFailure(noisyTrace, MutantKind.WrongSafePointQueueJump)
-        assertTrue(
-            failure.message.orEmpty().contains("observation mismatch") ||
-                failure.message.orEmpty().contains("safepoint"),
-            "Unexpected failure: ${failure.message}",
-        )
-        assertTrue(minimal.size < noisyTrace.size, "Expected shrunk trace smaller than ${noisyTrace.size}, got $minimal")
-        assertEquals(XaAction.SafePointStep, minimal.last())
+        for (recovery in listOf(ControlKind.Resume, ControlKind.ClearPending)) {
+            val noisyTrace = listOf(
+                XaAction.BeginTurn,
+                XaAction.CommitObservationOnly(ObservationKind.Retry),
+                XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(1, 2)),
+                XaAction.EnqueueControl(ControlKind.AwaitTimeout, EnqueueIdMode.New),
+                XaAction.EnqueueControl(ControlKind.Steer, EnqueueIdMode.New),
+                XaAction.EnqueueControl(ControlKind.Compact, EnqueueIdMode.New),
+                XaAction.EnqueueControl(recovery, EnqueueIdMode.New),
+                XaAction.SafePointStep,
+            )
+            val (minimal, failure) = shrinkMutantFailure(noisyTrace, MutantKind.WrongSafePointQueueJump)
+            assertTrue(failure.message.orEmpty().contains("observation mismatch"), "Unexpected failure: ${failure.message}")
+            assertTrue(minimal.size < noisyTrace.size, "Expected shrunk trace smaller than ${noisyTrace.size}, got $minimal")
+            assertTrue(XaAction.EnqueueControl(ControlKind.Compact, EnqueueIdMode.New) in minimal)
+            assertTrue(XaAction.EnqueueControl(recovery, EnqueueIdMode.New) in minimal)
+            assertEquals(XaAction.SafePointStep, minimal.last())
+        }
     }
 }
 
@@ -112,6 +114,31 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.AnswerAskUser(slot = 1, expectWaitForAnswer = false),
         XaAction.AnswerAskUser(slot = 0, expectWaitForAnswer = true), // duplicate answer rejected
         XaAction.CommitMainTrack(MainTrackBatchKind.AssistantFinal(2)),
+    ),
+    "single AskUser cancellation is terminal and leaves the main frontier unchanged" to listOf(
+        XaAction.BeginTurn,
+        XaAction.CommitMainTrack(MainTrackBatchKind.UserText(1)),
+        XaAction.CreateAskUser(AskUserDeliveryMode.SteerTurn),
+        XaAction.CreateAskUser(AskUserDeliveryMode.SynchronousCli),
+        XaAction.CancelAskUser(slot = 3, AskUserCancellationReason.WaiterDisconnected), // missing
+        XaAction.CancelAskUser(slot = 0, AskUserCancellationReason.WaiterDisconnected),
+        XaAction.CancelAskUser(slot = 0, AskUserCancellationReason.AgentCompleted), // cannot change the reason
+        XaAction.AnswerAskUser(slot = 0, expectWaitForAnswer = false), // rejected without a wakeup
+        XaAction.AnswerAskUser(slot = 1, expectWaitForAnswer = true),
+        XaAction.CancelAskUser(slot = 1, AskUserCancellationReason.AgentCompleted), // already answered
+    ),
+    "batch AskUser cancellation closes only pending entries in a single snapshot" to listOf(
+        XaAction.CancelPendingAskUsers(AskUserCancellationReason.AgentCompleted), // empty snapshot
+        XaAction.CreateAskUser(AskUserDeliveryMode.SynchronousCli),
+        XaAction.AnswerAskUser(slot = 0, expectWaitForAnswer = true),
+        XaAction.CreateAskUser(AskUserDeliveryMode.SteerTurn),
+        XaAction.CancelAskUser(slot = 1, AskUserCancellationReason.WaiterDisconnected),
+        XaAction.CreateAskUser(AskUserDeliveryMode.SynchronousCli),
+        XaAction.CreateAskUser(AskUserDeliveryMode.SteerTurn),
+        XaAction.CancelPendingAskUsers(AskUserCancellationReason.AgentCompleted),
+        XaAction.CancelPendingAskUsers(AskUserCancellationReason.WaiterDisconnected), // already closed
+        XaAction.AnswerAskUser(slot = 2, expectWaitForAnswer = true),
+        XaAction.AnswerAskUser(slot = 3, expectWaitForAnswer = false), // rejected without a wakeup
     ),
     "all 8 durable phases plus H_meta and O noise" to listOf(
         XaAction.BeginTurn,
@@ -168,7 +195,7 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.CompleteToolCall(pickFromBack = false), // complete remaining first
         XaAction.CompleteToolCall(pickFromBack = false), // no pending tool -> rejected cleanly
     ),
-    "safe-point priority: Cancelling > ToolPending ResumeBehindSteers > strict FIFO" to listOf(
+    "safe-point priority: Cancelling > ToolPending prefix bypass > strict FIFO" to listOf(
         XaAction.BeginTurn,
         XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(1, 2)),
         XaAction.EnqueueControl(ControlKind.Steer, EnqueueIdMode.New),
@@ -184,6 +211,23 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.BeginTurn, // new lease
         XaAction.ClearPending(includeAwaits = true),
         XaAction.SafePointStep, // not ToolPending -> strict FIFO pops leading Steer
+    ),
+    "ToolPending selects the first recovery after an AwaitTimeout/Steer prefix, but never crosses Compact" to listOf(
+        XaAction.BeginTurn,
+        XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(1, 2)),
+        XaAction.EnqueueControl(ControlKind.AwaitTimeout, EnqueueIdMode.New),
+        XaAction.EnqueueControl(ControlKind.Steer, EnqueueIdMode.New),
+        XaAction.EnqueueControl(ControlKind.ClearPending, EnqueueIdMode.New),
+        XaAction.EnqueueControl(ControlKind.Resume, EnqueueIdMode.New),
+        XaAction.SafePointStep, // ClearPending first; cannot prefer the later Resume
+        XaAction.SafePointStep, // Resume, still behind the same prefix
+        XaAction.SafePointStep, // prefix only, so nothing dequeues
+        XaAction.EnqueueControl(ControlKind.Compact, EnqueueIdMode.New),
+        XaAction.EnqueueControl(ControlKind.ClearPending, EnqueueIdMode.New),
+        XaAction.SafePointStep, // Compact blocks ClearPending
+        XaAction.ClearPending(includeAwaits = false), // AwaitPending, bypass no longer applies
+        XaAction.SafePointStep, // FIFO pops AwaitTimeout
+        XaAction.SafePointStep, // FIFO pops Steer
     ),
     "revertTo advances revertClock, rewinds all tracks, and prunes stale epoch controls" to listOf(
         XaAction.BeginTurn,
@@ -233,6 +277,12 @@ private suspend fun assertFiveTrackAndFrontierInvariants(model: XaOracleModel, s
                 assertEquals(model.previousMainTrackIndex, frontier.mainTrackIndex, "Rejected AnswerAskUser must not advance MainTrackCommitIndex")
             }
             assertEquals(model.steerTurnWakeupCount, sut.steerTurnWakeupCount, "SteerTurn wakeup accounting mismatch")
+        }
+        is XaAction.CancelAskUser, is XaAction.CancelPendingAskUsers -> {
+            val commits = if (model.cancelledByAction.isEmpty()) 0 else 1
+            assertEquals(model.previousHeadIndex + commits, head.headIndex, "Cancellation appends a snapshot only when it closes an entry")
+            assertEquals(model.previousMainTrackIndex, frontier.mainTrackIndex, "Cancellation must not move the main track")
+            assertEquals(model.steerTurnWakeupCount, sut.steerTurnWakeupCount, "Cancellation must not wake a SteerTurn")
         }
         else -> Unit
     }

@@ -60,6 +60,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.candidateIndex
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
@@ -312,10 +313,23 @@ private class ComposedRuntime(
                     if (!release.released) {
                         val live = store.getTurnState(agentId) as? TurnState.Active
                         if (live?.leaseId == leaseId) {
-                            val recover = live.phase != TurnPhase.Cancelling &&
-                                (failure is BlockedPendingTools || (recoverInterruptedTurns &&
-                                    (failure is RecoverableTurnInterruptionException || failure is CancellationException)))
+                            val recover = live.phase != TurnPhase.Cancelling && recoverInterruptedTurns &&
+                                (failure is RecoverableTurnInterruptionException || failure is CancellationException)
                             if (!recover) {
+                                val frontier = storage.currentMainTrackFrontier()
+                                if (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex) is AgentState.ToolPending) {
+                                    // Use the lease's clock, not a newer clock observed in storage.
+                                    if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
+                                    val host = RuntimeProviderHost(
+                                        mutableStorage, store, agentId, leaseId, frontier, worker, controls,
+                                        dependencies.clock, streamPublisher,
+                                    ).pendingCleanupHost()
+                                    val current = host.currentFrontier()
+                                    val active = resolveProvider(current)
+                                    KodexAgentState(
+                                        mutableStorage, state::answerAskUser, AgentStateExecution(active, host), dependencies.clock,
+                                    ).clearPending(includeAwaits = false)
+                                }
                                 try {
                                     store.releaseAndWake(agentId, leaseId)
                                     release.released = true
@@ -326,8 +340,8 @@ private class ComposedRuntime(
                         }
                     }
                 } catch (cleanup: Exception) {
-                    if (failure == null) throw cleanup
-                    failure.addSuppressed(cleanup)
+                    if (failure != null && failure !== cleanup) cleanup.addSuppressed(failure)
+                    throw cleanup
                 } finally {
                     observation?.finish(outcome, ranTurn)
                 }
@@ -341,6 +355,12 @@ private class ComposedRuntime(
         var parked = false
     }
 
+    private suspend fun resolveProvider(frontier: MainTrackFrontier): AgentLlmProvider {
+        val settings = storage.getSettingsAt(frontier.mainTrackIndex)
+        return llmProviders.resolve(agentId, settings.cwd, settings.runner.providerConfig)
+            ?: throw RejectedControl("TARGET_UNAVAILABLE", "No provider is configured for the current binding.")
+    }
+
     private inner class TurnRunner(
         private val host: RuntimeProviderHost,
         private val controls: ControlsMirror,
@@ -351,11 +371,8 @@ private class ComposedRuntime(
         var ranTurn = false
             private set
 
-        private suspend fun provider(frontier: MainTrackFrontier? = null): AgentLlmProvider {
-            val settings = storage.getSettingsAt((frontier ?: host.currentFrontier()).mainTrackIndex)
-            return llmProviders.resolve(agentId, settings.cwd, settings.runner.providerConfig)
-                ?: throw RejectedControl("TARGET_UNAVAILABLE", "No provider is configured for the current binding.")
-        }
+        private suspend fun provider(frontier: MainTrackFrontier? = null): AgentLlmProvider =
+            resolveProvider(frontier ?: host.currentFrontier())
 
         suspend fun domain(active: AgentLlmProvider? = null): KodexAgentState =
             KodexAgentState(mutableStorage, state::answerAskUser, AgentStateExecution(active ?: provider(), host), dependencies.clock)
@@ -380,14 +397,10 @@ private class ComposedRuntime(
                 val frontier = host.currentFrontier()
                 val phase = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
                 val snapshot = controls.current()
-                var candidate = snapshot.commands.firstOrNull()
-                var selection = ControlSelection.Head
-                if (phase is AgentState.ToolPending && (candidate is TurnControl.Steer || candidate is TurnControl.AwaitTimeout)) {
-                    selection = ControlSelection.ResumeBehindSteers
-                    candidate = snapshot.commands.firstOrNull {
-                        it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout
-                    } as? TurnControl.Resume
-                }
+                val head = snapshot.commands.firstOrNull()
+                val selection = if (phase is AgentState.ToolPending && (head is TurnControl.Steer || head is TurnControl.AwaitTimeout))
+                    ControlSelection.ResumeBehindSteers else ControlSelection.Head
+                val candidate = snapshot.commands.getOrNull(snapshot.commands.candidateIndex(selection))
                 var inputs = emptyList<AgentCommit.Steerable>()
                 var selectedProvider: AgentLlmProvider? = null
                 var beforeInputs = frontier.mainTrackIndex
@@ -473,8 +486,10 @@ private class ComposedRuntime(
                                 continue
                             }
                             is TurnControl.ClearPending -> {
-                                if (phase is AgentState.ToolPending || phase is AgentState.AwaitPending) clear()
                                 dispatchTools = false
+                                continuation = false
+                                resumeReason = null
+                                if (phase is AgentState.ToolPending || phase is AgentState.AwaitPending) clear(command.includeAwaits)
                                 continue
                             }
                             is TurnControl.ReconfigureExecution -> {
@@ -573,10 +588,13 @@ private class ComposedRuntime(
                     continue
                 }
 
-                // If only blocked Steers or timeouts remain on a recovered ToolPending, leave the lease for
-                // Watchdog rather than re-running possibly interrupted tools or busy-loop waking.
-                if (phase is AgentState.ToolPending && snapshot.commands.isNotEmpty()) {
-                    throw BlockedPendingTools()
+                if (phase is AgentState.ToolPending) {
+                    // No runnable control owns this batch and no tool dispatch was armed.
+                    // Retire interrupted tools before returning to FIFO or publishing idle.
+                    domain().clearPending(includeAwaits = false)
+                    continuation = false
+                    resumeReason = null
+                    continue
                 }
                 if (finishIfIdle()) {
                     release.parked = phase is AgentState.AwaitPending
@@ -627,10 +645,10 @@ private class ComposedRuntime(
             }
         }
 
-        private suspend fun clear() {
+        private suspend fun clear(includeAwaits: Boolean) {
             var committed = false
             try {
-                domain().clearPending(includeAwaits = true) { committed = true }
+                domain().clearPending(includeAwaits) { committed = true }
             } catch (e: Exception) {
                 if (!committed || e is CancellationException || e is MainTrackFrontierMismatchException ||
                     e is RevertClockMismatchException || e is RecoverableTurnInterruptionException
@@ -709,6 +727,3 @@ private class ComposedRuntime(
         companion object Key : CoroutineContext.Key<OwnedTurn>
     }
 }
-
-private class BlockedPendingTools :
-    RecoverableTurnInterruptionException("Pending tools require a Resume before queued input.")

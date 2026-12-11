@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
+import io.github.stream29.kodex.agentturn.contract.candidateIndex
 import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -83,20 +84,12 @@ private class AgentSlot {
 
     fun snapshot() = ControlsSnapshot(version, controls.toList())
 
-    fun candidateIndex(selection: ControlSelection): Int = when (selection) {
-        ControlSelection.Head -> if (controls.isEmpty()) -1 else 0
-        ControlSelection.ResumeBehindSteers -> controls.indexOfFirst {
-            it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout
-        }
-            .takeIf { it > 0 && controls[it] is TurnControl.Resume } ?: -1
-    }
-
     fun claimHead(selection: ControlSelection): ControlClaim? =
-        controls.getOrNull(candidateIndex(selection))?.let { ControlClaim(it, version, selection) }
+        controls.getOrNull(controls.candidateIndex(selection))?.let { ControlClaim(it, version, selection) }
 
     fun dequeueHead(claim: ControlClaim): Boolean {
         if (version != claim.version) return false
-        val index = candidateIndex(claim.selection)
+        val index = controls.candidateIndex(claim.selection)
         if (controls.getOrNull(index)?.commandId != claim.control.commandId) return false
         controls.removeAt(index)
         controlsChanged()

@@ -144,18 +144,22 @@ public object TurnStoreContractTests {
             assertEquals(control, head.control)
             assertTrue(store.dequeueHead(agent, lease, head))
         }
-        val allowed = TurnControl.Resume("allowed")
-        for (control in listOf(s1.copy(commandId = "s3"), s2.copy(commandId = "s4"), allowed)) {
-            store.enqueueControl(agent, control)
+        for (allowed in listOf(TurnControl.Resume("allowed"), TurnControl.ClearPending("clear", null, includeAwaits = false))) {
+            val epoch = RevertClock(0)
+            val leading = listOf(steer("${allowed.commandId}-steer"), TurnControl.AwaitTimeout("${allowed.commandId}-await", epoch, "call"))
+            for (control in leading + allowed) store.enqueueControl(agent, control)
+            val originalHead = assertNotNull(store.claimHead(agent, lease))
+            val bypass = assertNotNull(store.claimHead(agent, lease, selection))
+            assertEquals(allowed, bypass.control)
+            assertEquals(selection, bypass.selection)
+            assertFalse(store.dequeueHead(agent, lease, bypass.copy(selection = ControlSelection.Head)))
+            assertTrue(store.dequeueHead(agent, lease, bypass))
+            assertFalse(store.dequeueHead(agent, lease, originalHead))
+            assertEquals(leading, store.listControlsWithVersion(agent).commands)
+            repeat(leading.size) {
+                assertTrue(store.dequeueHead(agent, lease, assertNotNull(store.claimHead(agent, lease))))
+            }
         }
-        val originalHead = assertNotNull(store.claimHead(agent, lease))
-        val bypass = assertNotNull(store.claimHead(agent, lease, selection))
-        assertEquals(allowed, bypass.control)
-        assertEquals(selection, bypass.selection)
-        assertFalse(store.dequeueHead(agent, lease, bypass.copy(selection = ControlSelection.Head)))
-        assertTrue(store.dequeueHead(agent, lease, bypass))
-        assertFalse(store.dequeueHead(agent, lease, originalHead))
-        assertEquals(listOf("s3", "s4"), store.listControlsWithVersion(agent).commands.map { it.commandId })
     }
 
     public suspend fun testPureStop(store: TurnStore) {

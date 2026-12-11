@@ -122,7 +122,7 @@ internal enum class BudgetBoundary(val deltaFromEstimated: Long?) {
     OverByOne(-1L), // budget = estimated - 1 => estimated = B + 1 (must reject)
 }
 
-internal enum class ControlKind { Steer, Resume, Compact, ClearPending }
+internal enum class ControlKind { Steer, AwaitTimeout, Resume, Compact, ClearPending }
 internal enum class EnqueueIdMode { New, SameIdSamePayload, SameIdDifferentPayload }
 internal enum class RevertTarget { Empty, InitialSettings, Middle, HeadNoOp }
 
@@ -133,6 +133,8 @@ internal sealed interface XaAction {
     data object AttemptStaleTurnClockWrite : XaAction
     data class CreateAskUser(val deliveryMode: AskUserDeliveryMode) : XaAction
     data class AnswerAskUser(val slot: Int, val expectWaitForAnswer: Boolean) : XaAction
+    data class CancelAskUser(val slot: Int, val reason: AskUserCancellationReason) : XaAction
+    data class CancelPendingAskUsers(val reason: AskUserCancellationReason) : XaAction
     data class CompleteToolCall(val pickFromBack: Boolean) : XaAction
     data class ClearPending(val includeAwaits: Boolean) : XaAction
     data class SwitchLlm(val target: SwitchTargetKind, val budget: BudgetBoundary) : XaAction
@@ -170,11 +172,13 @@ internal fun generateXaTrace(random: Random): List<XaAction> {
                     },
                 )
                 roll < 35 -> XaAction.CommitObservationOnly(ObservationKind.entries.random(random))
-                roll < 42 -> XaAction.AttemptStaleTurnClockWrite
+                roll < 40 -> XaAction.AttemptStaleTurnClockWrite
                 roll < 50 -> XaAction.CreateAskUser(
                     if (random.nextBoolean()) AskUserDeliveryMode.SynchronousCli else AskUserDeliveryMode.SteerTurn,
                 )
-                roll < 57 -> XaAction.AnswerAskUser(random.nextInt(0, 4), random.nextBoolean())
+                roll < 55 -> XaAction.AnswerAskUser(random.nextInt(0, 4), random.nextBoolean())
+                roll < 59 -> XaAction.CancelAskUser(random.nextInt(0, 4), AskUserCancellationReason.entries.random(random))
+                roll < 62 -> XaAction.CancelPendingAskUsers(AskUserCancellationReason.entries.random(random))
                 roll < 64 -> XaAction.CompleteToolCall(random.nextBoolean())
                 roll < 70 -> XaAction.ClearPending(random.nextBoolean())
                 roll < 82 -> XaAction.SwitchLlm(
@@ -213,6 +217,7 @@ internal data class XaObservation(
     val activeSettings: KodexAgentSettings?,
     val activeContinuation: ContinuationCursor?,
     val askUsers: List<AskUserEntry>,
+    val cancelledByAction: List<AskUserEntry>,
     val controls: ControlsSnapshot,
     val turnState: TurnState,
     val lastOutcome: String,
@@ -259,6 +264,8 @@ internal class XaOracleModel {
     var lastSwitchRejected: Boolean = false
     var lastOutcome: String = "init"
     var steerTurnWakeupCount: Int = 0
+    var cancelledByAction: List<AskUserEntry> = emptyList()
+        private set
 
     init {
         appendGroup(listOf(OracleInitialSettings, LlmRequestMeta.Initialization(0L)))
@@ -273,6 +280,7 @@ internal class XaOracleModel {
         activeSettings = settingsAt(mainTrackIndex),
         activeContinuation = activeContinuationAt(mainTrackIndex),
         askUsers = currentAskUsers(),
+        cancelledByAction = cancelledByAction,
         controls = ControlsSnapshot(controlVersion, controls.toList()),
         turnState = turnState,
         lastOutcome = lastOutcome,
@@ -287,6 +295,7 @@ internal class XaOracleModel {
         previousWindow = activeWindowAt(mainTrackIndex)
         previousCheckpointCount = hState.count { it.commit is StableContextCompaction || it.commit is StableSummaryCompaction }
         lastSwitchRejected = false
+        cancelledByAction = emptyList()
 
         when (action) {
             XaAction.BeginTurn -> {
@@ -331,8 +340,12 @@ internal class XaOracleModel {
                 val pos = existing.indexOfFirst { it.askId == targetId }
                 if (pos < 0) {
                     lastOutcome = "ask_answer_not_found:${targetId.value}"
-                } else if (existing[pos].answer != null) {
-                    lastOutcome = "ask_answer_already_answered:${targetId.value}"
+                } else if (!existing[pos].isPending) {
+                    lastOutcome = if (existing[pos].cancelled != null) {
+                        "ask_answer_already_cancelled:${targetId.value}"
+                    } else {
+                        "ask_answer_already_answered:${targetId.value}"
+                    }
                 } else {
                     val answered = existing[pos].copy(answer = AskUserAnswer(oracleAskResponse(targetId.value), OracleTimestamp))
                     val updated = existing.toMutableList().apply { set(pos, answered) }
@@ -342,6 +355,17 @@ internal class XaOracleModel {
                     }
                     lastOutcome = "ask_answered:${targetId.value}:${answered.deliveryMode}"
                 }
+            }
+
+            is XaAction.CancelAskUser -> {
+                val targetId = AskId(action.slot + 1)
+                cancelAsks(action.reason) { it.askId == targetId }
+                lastOutcome = "ask_cancel:${targetId.value}:${cancelledByAction.isNotEmpty()}"
+            }
+
+            is XaAction.CancelPendingAskUsers -> {
+                cancelAsks(action.reason) { true }
+                lastOutcome = "ask_cancel_pending:${cancelledByAction.size}"
             }
 
             is XaAction.CompleteToolCall -> {
@@ -421,6 +445,16 @@ internal class XaOracleModel {
 
             XaAction.SafePointStep -> applySafePointStep()
         }
+    }
+
+    private fun cancelAsks(reason: AskUserCancellationReason, matches: (AskUserEntry) -> Boolean) {
+        val existing = currentAskUsers()
+        val cancelled = existing.filter { it.isPending && matches(it) }.associate { entry ->
+            entry.askId to entry.copy(cancelled = AskUserCancellation(reason, OracleTimestamp))
+        }
+        if (cancelled.isEmpty()) return
+        appendGroup(listOf(AskUserSnapshot(existing.map { cancelled[it.askId] ?: it })))
+        cancelledByAction = cancelled.values.toList()
     }
 
     private fun applySwitchLlm(action: XaAction.SwitchLlm) {
@@ -531,11 +565,17 @@ internal class XaOracleModel {
             return
         }
         val phase = projectStateAt(mainTrackIndex)
-        val selectedIndex = if (phase is AgentState.ToolPending && controls.firstOrNull() is TurnControl.Steer) {
-            val firstNonSteer = controls.indexOfFirst { it !is TurnControl.Steer }
-            if (firstNonSteer > 0 && controls[firstNonSteer] is TurnControl.Resume) firstNonSteer else -1
-        } else {
-            if (controls.isNotEmpty()) 0 else -1
+        val head = controls.firstOrNull()
+        val selectedIndex = when {
+            head == null -> -1
+            phase !is AgentState.ToolPending || (head !is TurnControl.Steer && head !is TurnControl.AwaitTimeout) -> 0
+            else -> {
+                val firstNonPrefix = controls.indexOfFirst { it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout }
+                when (controls.getOrNull(firstNonPrefix)) {
+                    is TurnControl.Resume, is TurnControl.ClearPending -> firstNonPrefix
+                    else -> -1
+                }
+            }
         }
         if (selectedIndex < 0) {
             lastOutcome = "safepoint_none"
@@ -849,9 +889,10 @@ internal fun buildControl(commandId: String, kind: ControlKind, epoch: RevertClo
         targetEpoch = epoch,
         events = listOf(StableUserMessage(listOf(ContentItem.InputText("steer-$commandId")))),
     )
+    ControlKind.AwaitTimeout -> TurnControl.AwaitTimeout(commandId, epoch, callId = "await-$commandId")
     ControlKind.Resume -> TurnControl.Resume(commandId = commandId, targetEpoch = epoch)
     ControlKind.Compact -> TurnControl.Compact(commandId = commandId, targetEpoch = epoch)
-    ControlKind.ClearPending -> TurnControl.ClearPending(commandId = commandId, targetEpoch = epoch)
+    ControlKind.ClearPending -> TurnControl.ClearPending(commandId = commandId, targetEpoch = epoch, includeAwaits = false)
 }
 
 internal fun resolveRevertIndex(target: RevertTarget, headIndex: Int): Int = when (target) {

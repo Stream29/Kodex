@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
@@ -132,7 +133,7 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             assertTrue(host.history().none { it is StableError })
             assertEquals(MessagePhase.Commentary, host.history().filterIsInstance<StableAssistantMessage>().single().phase)
             assertEquals(first.sid, host.externalId())
-            if (pendingAsk != null) assertNull(host.storage.getAskUsersAt(host.storage.latestIndex()).single().answer)
+            if (pendingAsk != null) assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single().isPending)
 
             host.leading = null
             val followingTurn = host.accept(event)
@@ -273,6 +274,94 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
     }
 
     @Test
+    fun stopWhileNativeAskIsPendingCancelsAndPublishesBeforeWorkerExits() = runTest {
+        val host = seededHost("ext-live")
+        val wire = ProviderWire()
+        withProvider(host, { wire }) { provider ->
+            val running = launch { request(provider, host, host.accept(user("Long task"))) }
+            val prompt = wire.prompts.receive()
+            wire.emitNativeAsk(prompt.sid)
+            runCurrent()
+            val pending = host.storage.getAskUsersAt(host.storage.latestIndex()).single()
+            assertTrue(pending.isPending)
+            assertEquals(AskUserDeliveryMode.SteerTurn, pending.deliveryMode)
+
+            host.active = false
+            running.cancelAndJoin()
+
+            val head = host.storage.currentHead()
+            val ask = host.storage.getAskUsersAt(head.headIndex).single()
+            assertEquals(pending.askId, ask.askId)
+            assertFalse(ask.isPending)
+            assertEquals(AskUserCancellationReason.WaiterDisconnected, ask.cancelled?.reason)
+            assertEquals(listOf(head), host.publishedAskCleanupHeads)
+            assertEquals(listOf(prompt.sid), wire.cancellations)
+        }
+    }
+
+    @Test
+    fun retiringActiveBridgeCancelsAndPublishesPendingNativeAsk() = runTest {
+        assertRetiringBridgeSettlesAsk { closeAgent(AgentId(1)) }
+    }
+
+    @Test
+    fun disconnectingActiveBridgeCancelsAndPublishesPendingNativeAsk() = runTest {
+        assertRetiringBridgeSettlesAsk { onEnvironmentDisconnected("env-1", 1L) }
+    }
+
+    private suspend fun TestScope.assertRetiringBridgeSettlesAsk(retire: suspend DefaultAcpBridgeRegistry.() -> Unit) {
+        val host = seededHost("ext-live")
+        val wire = ProviderWire()
+        withProvider(host, { wire }) { provider ->
+            val running = async {
+                assertFailsWith<RecoverableTurnInterruptionException> { request(provider, host, host.accept(user("Long task"))) }
+            }
+            val prompt = wire.prompts.receive()
+            wire.emitNativeAsk(prompt.sid)
+            runCurrent()
+            val pending = host.storage.getAskUsersAt(host.storage.latestIndex()).single()
+            assertTrue(pending.isPending)
+
+            retire()
+            running.await()
+
+            val head = host.storage.currentHead()
+            val ask = host.storage.getAskUsersAt(head.headIndex).single()
+            assertEquals(pending.askId, ask.askId)
+            assertFalse(ask.isPending)
+            assertEquals(AskUserCancellationReason.WaiterDisconnected, ask.cancelled?.reason)
+            assertEquals(listOf(head), host.publishedAskCleanupHeads)
+        }
+    }
+
+    @Test
+    fun staleBridgeRetirementCannotCancelReplacementTurnAsks() = runTest {
+        val host = seededHost("ext-live")
+        val wire = ProviderWire()
+        withProvider(host, { wire }) { provider ->
+            val running = async {
+                assertFailsWith<RecoverableTurnInterruptionException> { request(provider, host, host.accept(user("Long task"))) }
+            }
+            wire.prompts.receive()
+            host.storage.beginTurn()
+            val replacementAsk = host.storage.createAskUser(testAskQuestion)
+            val head = host.storage.currentHead()
+
+            closeAgent(AgentId(1))
+            running.await()
+
+            assertEquals(head, host.storage.currentHead())
+            assertEquals(listOf(replacementAsk), host.storage.getAskUsersAt(head.headIndex))
+            assertTrue(host.publishedAskCleanupHeads.isEmpty())
+        }
+    }
+
+    private suspend fun ProviderWire.emitNativeAsk(sessionId: String) = update(
+        sessionId,
+        """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"pending","args":{"questions":[{"id":"q1","question":"Ship now?"}]}}""",
+    )
+
+    @Test
     fun cancelledLocalTurnFlushesPartialOutputButLeavesTerminationToRuntime() = runTest {
         val host = seededHost("ext-live")
         val wire = ProviderWire()
@@ -286,6 +375,7 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             assertEquals(MessagePhase.Commentary, host.history().filterIsInstance<StableAssistantMessage>().single().phase)
             assertEquals(prompt.sid, host.externalId())
             assertTrue(host.history().none { it is StableError })
+            assertTrue(host.publishedAskCleanupHeads.isEmpty())
         }
     }
 

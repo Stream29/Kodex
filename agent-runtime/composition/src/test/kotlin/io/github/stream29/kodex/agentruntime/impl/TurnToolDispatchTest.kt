@@ -1,43 +1,59 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
+import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
+import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
+import io.github.stream29.kodex.agentturn.core.TurnWatchdog
+import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.plan.updatePlanTool
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertContains
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -223,6 +239,150 @@ val turnToolDispatchTest by testSuite {
         }
     }
 
+    test("Stop during ExecuteTool clears ordinary pending tools before idle and does not sample again") {
+        coroutineScope {
+            val plan = pendingPlan("stopped")
+            val await = pendingAwait("parked")
+            val entered = CompletableDeferred<Unit>()
+            var requests = 0
+            mockOpenAiClient {}.use { client ->
+                val provider = completingProvider(ResponsesLlmProvider(client)) {
+                    assertEquals(1, ++requests, "Only the initial request that produced the tool may run")
+                    commit(currentFrontier(), listOf(UnstableSnapshot(listOf(plan, await))))
+                    RequestFinish.Continue
+                }
+                updatePlanTool().use { delegate ->
+                    val tool = object : Tool by delegate {
+                        override suspend fun handle(pending: PendingToolCall): Nothing {
+                            entered.complete(Unit)
+                            awaitCancellation()
+                        }
+                    }
+                    fixture(provider, tools = listOf(tool), recoverInterrupted = true) { f ->
+                        f.store.enqueueControl(testAgent, steer("start"))
+                        val worker = async { f.runtime.drainControls() }
+                        withTimeout(5_000) { entered.await() }
+                        val live = assertIs<TurnState.Active>(f.store.getTurnState(testAgent))
+                        assertEquals(TurnPhase.ExecuteTool, live.phase)
+                        val pendingWhenIdle = async(start = CoroutineStart.UNDISPATCHED) {
+                            f.store.subscribeTurnState(testAgent).first { it == TurnState.NotActive }
+                            f.storage.getUnstableAtOrNull(f.storage.latestIndex())
+                        }
+                        assertEquals(StopResult.Requested, f.store.signalCancel(testAgent, live.leaseId))
+                        assertFailsWith<CancellationException> { withTimeout(5_000) { worker.await() } }
+                        assertEquals(listOf(await), withTimeout(5_000) { pendingWhenIdle.await() })
+                        val result = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.PlanUpdate)).single()
+                        assertIs<StablePlanUpdateResult.Failure>(assertIs<StablePlanUpdate>(result.commit).result)
+                        assertEquals(1, requests, "Zero additional LLM requests after Stop")
+                    }
+                }
+            }
+        }
+    }
+
+    for (includeAwaits in listOf(false, true)) {
+        test("ClearPending(includeAwaits=$includeAwaits) bypasses leading inputs under ToolPending without sampling") {
+            coroutineScope {
+                mockOpenAiClient {}.use { client ->
+                    val responses = ResponsesLlmProvider(client)
+                    val clearedModes = mutableListOf<Boolean>()
+                    val provider = object : ScriptedProvider({ error("ClearPending must not sample") }) {
+                        override suspend fun clearPending(
+                            host: ProviderHost, message: String, includeAwaits: Boolean, onCommitted: (Int) -> Unit,
+                        ): Int {
+                            clearedModes += includeAwaits
+                            return responses.clearPending(host, message, includeAwaits, onCommitted)
+                        }
+                    }
+                    fixture(provider) { f ->
+                        val await = pendingAwait("parked")
+                        f.storage.append(UnstableSnapshot(listOf(pendingPlan("ordinary"), await)))
+                        val epoch = f.storage.currentHead().revertClock
+                        // The queued inputs must not themselves cause a sample.
+                        f.store.enqueueControl(testAgent, TurnControl.AwaitTimeout("unrelated-timeout", epoch, "absent"))
+                        f.store.enqueueControl(testAgent, steer("stale-steer").copy(targetEpoch = RevertClock(epoch.value + 1)))
+                        f.store.enqueueControl(testAgent, TurnControl.ClearPending("clear", epoch, includeAwaits = includeAwaits))
+                        f.runtime.drainControls()
+                        assertEquals(listOf(includeAwaits), clearedModes)
+                        assertEquals(if (includeAwaits) emptyList() else listOf(await), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
+                        assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+                        assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
+                        assertEquals(listOf("STALE_EPOCH"), f.errors.map { it.code })
+                    }
+                }
+            }
+        }
+    }
+
+    test("ClearPending drops continuation armed by an earlier Resume") {
+        coroutineScope {
+            fixture(ScriptedProvider({ error("ClearPending must discard the armed continuation") })) { f ->
+                f.storage.append(steer("prior-input").events.single())
+                f.store.enqueueControl(testAgent, TurnControl.Resume("resume"))
+                f.store.enqueueControl(testAgent, TurnControl.ClearPending("clear", null))
+                f.runtime.drainControls()
+                assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+                assertTrue(f.errors.isEmpty())
+            }
+        }
+    }
+
+    for (cancelling in listOf(true, false)) {
+        test("Watchdog recovers expired ToolPending with cancelling=$cancelling") {
+            coroutineScope {
+                var now = 0L
+                val sampled = mutableListOf<ResumeReason?>()
+                mockOpenAiClient {}.use { client ->
+                    val responses = ResponsesLlmProvider(client)
+                    val provider = object : AgentLlmProvider by responses {
+                        override suspend fun requestLlm(
+                            host: ProviderHost, turn: ProviderTurn,
+                            prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+                        ): RequestFinish {
+                            assertEquals(emptyList(), host.storage.getUnstableAtOrNull(host.storage.latestIndex()))
+                            sampled += turn.resumeReason
+                            return RequestFinish.Finish
+                        }
+                    }
+                    fixture(provider, nowMs = { now }) { f ->
+                        val leaseId = TurnLeaseId("crashed")
+                        f.store.startTurn(testAgent, leaseId)
+                        val (_, frontier) = f.storage.beginTurn()
+                        val running = TurnState.Active(leaseId, frontier.turnClock, TurnPhase.ExecuteTool)
+                        assertTrue(f.store.transitionTurnState(testAgent, TurnState.Active(leaseId), running))
+                        f.storage.append(UnstableSnapshot(listOf(pendingPlan("interrupted"))))
+                        if (cancelling) {
+                            assertEquals(StopResult.Requested, f.store.signalCancel(testAgent, leaseId))
+                            f.store.enqueueControl(
+                                testAgent, steer("stale-steer").copy(targetEpoch = RevertClock(frontier.revertClock.value + 1)),
+                            )
+                            f.store.enqueueControl(testAgent, TurnControl.AwaitTimeout("unrelated-timeout", frontier.revertClock, "absent"))
+                        }
+                        now += 30_000L
+                        val watchdog = TurnWatchdog(f.store) {
+                            val current = f.storage.currentMainTrackFrontier()
+                            assertIs<AgentState.ToolPending>(f.storage.getStateAt(current.revertClock, current.mainTrackIndex))
+                            TurnAgentSnapshot(current, WatchdogAgentPhase.ToolPending)
+                        }
+                        assertEquals(1, watchdog.reconcileExpired())
+                        val recovery = f.store.listControlsWithVersion(testAgent).commands.last()
+                        if (cancelling) {
+                            assertEquals(false, assertIs<TurnControl.ClearPending>(recovery).includeAwaits)
+                        } else {
+                            assertEquals(ResumeReason.RecoveryAfterDisconnect, assertIs<TurnControl.Resume>(recovery).reason)
+                        }
+                        f.runtime.drainControls()
+                        assertEquals(if (cancelling) emptyList() else listOf(ResumeReason.RecoveryAfterDisconnect), sampled)
+                        assertEquals(emptyList(), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
+                        assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+                        assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
+                        assertEquals(if (cancelling) listOf("STALE_EPOCH") else emptyList(), f.errors.map { it.code })
+                    }
+                }
+            }
+        }
+    }
+
     test("ClearPending retains the first native result on partial failure and a retry only visits remaining calls") {
         coroutineScope {
             mockOpenAiClient {}.use { client ->
@@ -241,7 +401,7 @@ val turnToolDispatchTest by testSuite {
                 }
                 fixture(provider) { f ->
                     val first = pendingPlan("one")
-                    val second = pendingPlan("two")
+                    val second = pendingAwait("two")
                     f.storage.append(UnstableSnapshot(listOf(first, second)))
                     val error = async(start = CoroutineStart.UNDISPATCHED) { f.store.subscribeTurnErrors(testAgent).first() }
                     f.store.enqueueControl(testAgent, TurnControl.ClearPending("first-clear", null))
@@ -254,8 +414,9 @@ val turnToolDispatchTest by testSuite {
                     f.store.enqueueControl(testAgent, TurnControl.ClearPending("retry-clear", null))
                     f.runtime.drainControls()
                     assertEquals(emptyList(), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
-                    val calls = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.PlanUpdate))
-                        .map { (it.commit as StablePlanUpdate).callId }
+                    val calls = f.storage.getCommitsIn(
+                        0..f.storage.latestIndex(), setOf(AgentCommitType.PlanUpdate, AgentCommitType.ToolAwaitEvent),
+                    ).map { (it.commit as AgentCommit.CompletedTool).callId }
                     assertEquals(listOf(first.callId, second.callId), calls)
                 }
             }

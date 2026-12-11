@@ -13,11 +13,13 @@ import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
+import io.github.stream29.kodex.agentstate.impl.AskUserWaiterCleanup
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -50,6 +52,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
+import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -168,15 +171,32 @@ public class AcpLlmProvider(
                 }
                 // Never publish a stream or send a prompt for a turn that lost ownership on attach.
                 writes.requireCurrent()
-                host.withStreamingOutput(writes.frontier) {
+                val finish = host.withStreamingOutput(writes.frontier) {
                     PromptOutput(writes, handle, this, continuation, isAgyCommand(client.command))
                         .execute(parts, attached is AcpAttachResult.Created)
                 }
+                // The prompt reply may win the race with transport retirement.
+                if (!handle.isAttachedTo(cursor.clientConfigId, cursor.cwd, cursor.externalSessionId)) {
+                    cancelDisconnectedAsks(host)
+                }
+                finish
             }
         } catch (failure: Exception) {
+            if (failure is CancellationException || failure is TurnCancellingException ||
+                failure is RecoverableTurnInterruptionException || failure.isExternalSessionMissing() ||
+                (!failure.isStaleWrite() && AcpBridgeHandle.isDisconnectError(failure))
+            ) {
+                // Stop cancels the worker. Retirement fails its active RPC; neither may leave
+                // the question open. The host checks the original lease and durable clocks.
+                failure.suppressCleanup { cancelDisconnectedAsks(host) }
+            }
             writes.recordFailure(failure)
             throw failure
         }
+    }
+
+    private suspend fun cancelDisconnectedAsks(host: ProviderHost) = withContext(NonCancellable) {
+        (host as? AskUserWaiterCleanup)?.cancelPendingAskUsers(AskUserCancellationReason.WaiterDisconnected)
     }
 
     private inner class PromptOutput(

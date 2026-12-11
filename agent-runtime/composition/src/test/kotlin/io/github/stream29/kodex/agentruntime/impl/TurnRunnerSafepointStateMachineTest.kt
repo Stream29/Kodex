@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentruntime.impl
 import de.infix.testBalloon.framework.core.TestSuiteScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
-import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -56,7 +55,6 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 private val defaultTurnRunnerSeeds: List<Long> = (1L..100L).toList()
@@ -85,12 +83,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         invariants = listOf(
             // Invariant 1: Lease ownership parity with TurnStore state.
             { model, sut ->
-                val state = sut.rawStore.getTurnState(testAgent)
-                if (model.leaseHeld) {
-                    assertIs<TurnState.Active>(state, "Expected active lease while BlockedPendingTools is unrecovered")
-                } else {
-                    assertEquals(TurnState.NotActive, state, "Lease must be released whenever not blocked on pending tools")
-                }
+                assertEquals(TurnState.NotActive, sut.rawStore.getTurnState(testAgent))
             },
             // Durable state and turn_clock agree with the reference model.
             { model, sut ->
@@ -110,7 +103,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
     )
 
     test("stateMachineSuite detects and shrinks a broken ToolPending bypass rule to a minimal counterexample") {
-        val buggyModel = { SafepointOracleModel(buggyAllowNonResumeBypass = true) }
+        val buggyModel = { SafepointOracleModel(buggyRequireResumeForBypass = true) }
         val trace = listOf(
             TurnRunnerAction.EnqueueReconfigure("noise-cfg", "m1"),
             TurnRunnerAction.Drain(),
@@ -137,11 +130,12 @@ val turnRunnerSafepointStateMachineTest by testSuite {
         }
         val report = failure.message.orEmpty()
         assertTrue("Minimal failing action trace:" in report, report)
-        // Noise actions before InjectPendingTool and the trailing Resume are irrelevant and must shrink away.
-        assertTrue("noise-cfg" !in report.substringAfter("Minimal failing action trace:"), report)
-        assertTrue("InjectPendingTool(callId=tool-1)" in report.substringAfter("Minimal failing action trace:"), report)
-        assertTrue("EnqueueSteer(id=s1)" in report.substringAfter("Minimal failing action trace:"), report)
-        assertTrue("EnqueueClearPending(id=cp1)" in report.substringAfter("Minimal failing action trace:"), report)
+        val minimal = report.substringAfter("Minimal failing action trace:").substringBefore('\n')
+        // The diagnostics after this line also show the original (unshrunk) divergence.
+        assertTrue("noise-cfg" !in minimal && "EnqueueResume" !in minimal, report)
+        assertTrue("InjectPendingTool(callId=tool-1)" in minimal, report)
+        assertTrue("EnqueueSteer(id=s1)" in minimal, report)
+        assertTrue("EnqueueClearPending(id=cp1)" in minimal, report)
     }
 }
 
@@ -176,7 +170,6 @@ private enum class StepOutcome {
     Finished,
     ParkedAwait,
     Cancelled,
-    BlockedPendingTools,
     AlreadyActive,
     WatchdogEvictedLease,
     WatchdogClaimedQueued,
@@ -201,6 +194,7 @@ private sealed interface TurnRunnerAction {
 private data class TurnRunnerObservation(
     val phase: ObservedPhase,
     val queue: List<String>,
+    val consumed: List<String>,
     val leaseHeld: Boolean,
     val turnClock: Long,
     val activeModel: String,
@@ -221,12 +215,12 @@ private sealed interface QueuedCmd {
 /**
  * Independent pure-Kotlin reference state machine for TurnRunner's safepoint priority:
  *   1. Cancelling preemption (leaves untouched queue in FIFO and releases the lease)
- *   2. ToolPending bypass (only Resume may bypass a prefix of Steer and AwaitTimeout)
+ *   2. ToolPending bypass (Resume or ClearPending may bypass a prefix of Steer and AwaitTimeout)
  *   3. Strict FIFO otherwise
  * AwaitPending parks without a lease or watchdog entry and wakes via the mailbox.
  */
 private class SafepointOracleModel(
-    private val buggyAllowNonResumeBypass: Boolean = false,
+    private val buggyRequireResumeForBypass: Boolean = false,
 ) {
     private enum class WatchdogState { None, QueuedWork, ExpiredTurnClaim }
 
@@ -234,6 +228,7 @@ private class SafepointOracleModel(
     private val pendingTools = mutableSetOf<String>()
     private var pendingAwait: String? = null
     private val queue = mutableListOf<QueuedCmd>()
+    private val consumed = mutableListOf<String>()
     private val admittedIds = mutableSetOf<String>()
     var leaseHeld: Boolean = false
         private set
@@ -253,6 +248,13 @@ private class SafepointOracleModel(
 
     private fun canRequestLlm(phase: ObservedPhase): Boolean =
         phase == ObservedPhase.UserMessage || phase == ObservedPhase.ToolCompleted
+
+    private fun settleOrdinaryTools() {
+        if (pendingTools.isNotEmpty()) {
+            pendingTools.clear()
+            basePhase = ObservedPhase.ToolCompleted
+        }
+    }
 
     fun apply(action: TurnRunnerAction) {
         when (action) {
@@ -320,7 +322,7 @@ private class SafepointOracleModel(
                 val next = queue.getOrNull(prefixLength)
                 when {
                     next is QueuedCmd.Resume -> prefixLength
-                    buggyAllowNonResumeBypass && next is QueuedCmd.ClearPending -> prefixLength
+                    !buggyRequireResumeForBypass && next is QueuedCmd.ClearPending -> prefixLength
                     else -> -1
                 }
             } else {
@@ -331,12 +333,14 @@ private class SafepointOracleModel(
             if (candidateIndex >= 0) {
                 if (cancelBeforeDequeueArmed) {
                     // Priority 1: Cancelling preempts before dequeue; queue stays untouched.
+                    settleOrdinaryTools()
                     leaseHeld = false
                     watchdogState = WatchdogState.None
                     lastOutcome = StepOutcome.Cancelled
                     return
                 }
                 val cmd = queue.removeAt(candidateIndex)
+                consumed += cmd.id
                 when (cmd) {
                     is QueuedCmd.Steer -> {
                         if (phase == ObservedPhase.AwaitPending) {
@@ -368,6 +372,7 @@ private class SafepointOracleModel(
                             pendingAwait = null
                             basePhase = ObservedPhase.ToolCompleted
                         }
+                        continuation = false
                         continue
                     }
                     is QueuedCmd.Reconfigure -> {
@@ -405,10 +410,10 @@ private class SafepointOracleModel(
                 continue
             }
 
-            if (phaseAfterCmd == ObservedPhase.ToolPending && queue.isNotEmpty()) {
-                // Blocked on ToolPending with non-bypassable controls; lease remains active for Watchdog.
-                lastOutcome = StepOutcome.BlockedPendingTools
-                return
+            if (phaseAfterCmd == ObservedPhase.ToolPending) {
+                settleOrdinaryTools()
+                continuation = false
+                continue
             }
 
             // Idle or AwaitPending park: release lease and remove watchdog entry.
@@ -422,6 +427,7 @@ private class SafepointOracleModel(
     fun observe(): TurnRunnerObservation = TurnRunnerObservation(
         phase = effectivePhase(),
         queue = queue.map { it.id },
+        consumed = consumed.toList(),
         leaseHeld = leaseHeld,
         turnClock = turnClock,
         activeModel = activeModel,
@@ -435,6 +441,7 @@ private class HookedTurnStore(
     val delegate: InMemoryTurnStore,
 ) : TurnStore by delegate {
     var cancelBeforeNextDequeue: Boolean = false
+    val consumed = mutableListOf<String>()
     val recordedErrors = mutableListOf<Pair<String, String>>()
 
     override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean {
@@ -442,7 +449,9 @@ private class HookedTurnStore(
             cancelBeforeNextDequeue = false
             delegate.signalCancel(agentId, leaseId)
         }
-        return delegate.dequeueHead(agentId, leaseId, claim)
+        return delegate.dequeueHead(agentId, leaseId, claim).also {
+            if (it) consumed += claim.control.commandId
+        }
     }
 
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
@@ -528,8 +537,6 @@ private class TurnRunnerSut(
                     StepOutcome.Cancelled
                 } catch (_: CancellationException) {
                     StepOutcome.Cancelled
-                } catch (_: RecoverableTurnInterruptionException) {
-                    StepOutcome.BlockedPendingTools
                 } finally {
                     store.cancelBeforeNextDequeue = false
                     nextSampleState.cancelDuringSample = false
@@ -560,6 +567,7 @@ private class TurnRunnerSut(
         return TurnRunnerObservation(
             phase = projectPhase(state),
             queue = commands,
+            consumed = store.consumed.toList(),
             leaseHeld = leaseHeld,
             turnClock = frontier.turnClock.value,
             activeModel = model,
@@ -708,7 +716,7 @@ private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMa
         TurnRunnerAction.Drain(),
         TurnRunnerAction.WatchdogEvict,
     ),
-    "toolpending-clearpending-behind-steer-does-not-bypass" to listOf(
+    "toolpending-clearpending-bypasses-steer" to listOf(
         TurnRunnerAction.InjectPendingTool("t1"),
         TurnRunnerAction.EnqueueSteer("s1"),
         TurnRunnerAction.EnqueueClearPending("cp1"),

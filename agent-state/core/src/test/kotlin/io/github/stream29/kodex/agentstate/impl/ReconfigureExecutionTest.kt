@@ -120,7 +120,7 @@ val reconfigureExecutionTest by testSuite {
             assertEquals(committed.copy(cwd = cwd), storage.getSettingsAt(moved.commitIndex))
             assertEquals(askSnapshot, storage.getCommitAtOrBefore(moved.commitIndex, AgentCommitType.AskUserTypes))
             assertEquals(listOf(ask), storage.getAskUsersAt(moved.commitIndex))
-            assertNull(ask.answer)
+            assertTrue(ask.isPending)
 
             val pending = oraclePendingReadMedia(1)
             storage.appendTestCommits(UnstableSnapshot(listOf(pending)))

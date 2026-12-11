@@ -14,6 +14,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstate.impl.AskUserWaiterCleanup
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
@@ -24,6 +26,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -112,13 +115,15 @@ internal suspend fun TestScope.withProvider(
     }
 }
 
-internal class TestHost(initial: KodexAgentSettings) : ProviderHost {
+internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWaiterCleanup {
     override val storage: MutableKodexAgentStorage = InMemoryKodexAgentStorage(initial, AgentId(1))
     val outputs = mutableListOf<List<AgentStreamEvent>>()
+    val publishedAskCleanupHeads = mutableListOf<TimelineHead>()
     var leading: AgentCommit.Steerable? = null
     var leadingReconfigure: TurnControl.ReconfigureExecution? = null
     var active = true
     var beforeSettlePending: suspend () -> Unit = {}
+    private var turnFrontier: MainTrackFrontier? = null
     private val steerObservations = MutableStateFlow(0)
     private val controlObservations = MutableStateFlow(0)
 
@@ -166,10 +171,19 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost {
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry =
         storage.createAskUser(questions, deliveryMode = deliveryMode)
 
+    override suspend fun cancelPendingAskUsers(reason: AskUserCancellationReason) {
+        currentCoroutineContext().ensureActive()
+        val expected = checkNotNull(turnFrontier)
+        val actual = storage.currentMainTrackFrontier()
+        if (expected.revertClock != actual.revertClock || expected.turnClock != actual.turnClock) return
+        if (storage.cancelPendingAskUsers(reason).isNotEmpty()) publishedAskCleanupHeads += storage.currentHead()
+    }
+
     suspend fun accept(vararg inputs: AgentCommit.Steerable): ProviderTurn {
-        val before = storage.beginTurn().second.mainTrackIndex
+        val frontier = storage.beginTurn().second
+        turnFrontier = frontier
         if (inputs.isNotEmpty()) storage.commit(inputs.toList())
-        return ProviderTurn(inputs.toList(), before)
+        return ProviderTurn(inputs.toList(), frontier.mainTrackIndex)
     }
 
     suspend fun settings() = storage.getSettingsAt(storage.latestIndex())

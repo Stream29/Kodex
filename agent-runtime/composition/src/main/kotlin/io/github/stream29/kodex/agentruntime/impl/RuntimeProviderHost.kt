@@ -2,8 +2,10 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
+import io.github.stream29.kodex.agentstate.impl.AskUserWaiterCleanup
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -91,7 +93,7 @@ internal class RuntimeProviderHost(
     private val controls: ControlsMirror,
     private val clock: Clock,
     private val streamPublisher: TurnStreamPublisher?,
-) : ProviderHost {
+) : ProviderHost, AskUserWaiterCleanup {
     override val storage: KodexAgentStorage get() = mutableStorage
     private val writes = Mutex()
     private var revertClock = initial.revertClock
@@ -101,12 +103,15 @@ internal class RuntimeProviderHost(
     private suspend fun ownState(): TurnState.Active {
         currentCoroutineContext().ensureActive()
         job.ensureActive()
-        val active = (store.getTurnState(agentId) as? TurnState.Active)
-            ?.takeIf { it.leaseId == leaseId && it.turnClock == turnClock }
-            ?: throw TurnOwnershipLost()
+        val active = ownedLease()
         if (active.phase == TurnPhase.Cancelling) throw TurnStopRequested()
         return active
     }
+
+    private suspend fun ownedLease(): TurnState.Active =
+        (store.getTurnState(agentId) as? TurnState.Active)
+            ?.takeIf { it.leaseId == leaseId && it.turnClock == turnClock }
+            ?: throw TurnOwnershipLost()
 
     override suspend fun requireActiveTurn() {
         ownState()
@@ -114,12 +119,27 @@ internal class RuntimeProviderHost(
 
     override suspend fun currentFrontier(): MainTrackFrontier = writes.withLock { ownedFrontier() }
 
-    private suspend fun ownedFrontier(): MainTrackFrontier {
-        ownState()
+    private suspend fun ownedFrontier(cleanup: Boolean = false): MainTrackFrontier {
+        if (cleanup) ownedLease() else ownState()
         return mutableStorage.currentMainTrackFrontier().also {
             if (it.revertClock != revertClock) throw RevertClockMismatchException(revertClock, it.revertClock)
             if (it.turnClock != turnClock) throw MainTrackFrontierMismatchException(turnClock, null, it)
         }
+    }
+
+    /** Used only after the worker joins. Allows pending settlement, not provider execution. */
+    fun pendingCleanupHost(): ProviderHost = object : ProviderHost by this@RuntimeProviderHost {
+        override suspend fun requireActiveTurn() {
+            ownedLease()
+        }
+
+        override suspend fun currentFrontier(): MainTrackFrontier = writes.withLock { ownedFrontier(cleanup = true) }
+
+        override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int =
+            commitAt(expected, commits, cleanup = true)
+
+        override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
+            settleAt(pending, completed, cleanup = true)
     }
 
     override fun observeLeadingSteer() = observeControl { hasValidLeadingSteer() }
@@ -209,8 +229,11 @@ internal class RuntimeProviderHost(
         }
     }
 
-    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int = writes.withLock {
-        val actual = ownedFrontier()
+    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int =
+        commitAt(expected, commits, cleanup = false)
+
+    private suspend fun commitAt(expected: MainTrackFrontier, commits: List<AgentCommit>, cleanup: Boolean): Int = writes.withLock {
+        val actual = ownedFrontier(cleanup)
         if (expected.revertClock != actual.revertClock) throw RevertClockMismatchException(expected.revertClock, actual.revertClock)
         if (expected != actual) throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
         mutableStorage.commitIfAt(
@@ -222,8 +245,11 @@ internal class RuntimeProviderHost(
     }
 
     override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
+        settleAt(pending, completed, cleanup = false)
+
+    private suspend fun settleAt(pending: PendingRecord, completed: AgentCommit.CompletedTool?, cleanup: Boolean): Int =
         writes.withLock {
-            val current = ownedFrontier()
+            val current = ownedFrontier(cleanup)
             mutableStorage.settlePendingIfAt(current.revertClock, turnClock, pending, completed, clock.now())
                 .also { publishHead() }
         }
@@ -247,6 +273,11 @@ internal class RuntimeProviderHost(
             val current = ownedFrontier()
             mutableStorage.createAskUser(questions, clock.now(), deliveryMode, current.revertClock).also { publishHead() }
         }
+
+    override suspend fun cancelPendingAskUsers(reason: AskUserCancellationReason) = writes.withLock {
+        ownedFrontier(cleanup = true)
+        if (mutableStorage.cancelPendingAskUsers(reason, clock.now()).isNotEmpty()) publishHead()
+    }
 
     private suspend fun publishHead() = store.publishHead(agentId, mutableStorage.currentHead())
 }

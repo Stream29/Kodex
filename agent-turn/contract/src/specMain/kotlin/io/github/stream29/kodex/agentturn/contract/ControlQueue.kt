@@ -19,8 +19,15 @@ public data class ControlsSnapshot(
 public enum class ControlSelection {
     Head,
 
-    /** Only for ordinary pending tools: select a Resume immediately after a nonempty Steer/AwaitTimeout prefix. */
+    /** Select Resume or ClearPending immediately after a nonempty Steer/AwaitTimeout prefix when tools are pending. */
     ResumeBehindSteers,
+}
+
+/** Selects the candidate for a versioned claim; this does not consume or reorder any control. */
+public fun List<TurnControl>.candidateIndex(selection: ControlSelection): Int = when (selection) {
+    ControlSelection.Head -> if (isEmpty()) -1 else 0
+    ControlSelection.ResumeBehindSteers -> indexOfFirst { it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout }
+        .takeIf { it > 0 && (this[it] is TurnControl.Resume || this[it] is TurnControl.ClearPending) } ?: -1
 }
 
 /** A candidate, not permission to execute. [TurnStore.dequeueHead] must still win its atomic CAS. */

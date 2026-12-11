@@ -15,6 +15,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -72,6 +75,7 @@ internal class XaSut(
     private var cmdSeq = 0
     private var currentLeaseId: TurnLeaseId? = null
     private var lastEnqueuedControl: TurnControl? = null
+    private var cancelledByAction: List<AskUserEntry> = emptyList()
     var lastOutcome: String = "init"
     var steerTurnWakeupCount: Int = 0
     var lastBudgetCheck: Triple<BudgetBoundary, Long, Long>? = null
@@ -89,6 +93,7 @@ internal class XaSut(
             activeSettings = if (mainIndex >= 0) storage.getSettingsAtOrNull(mainIndex) else null,
             activeContinuation = if (mainIndex >= 0) storage.latestActiveContinuation(head.revertClock.value, mainIndex)?.cursor else null,
             askUsers = if (head.headIndex >= 0) storage.getAskUsersAt(head.headIndex) else emptyList(),
+            cancelledByAction = cancelledByAction,
             controls = turnStore.listControlsWithVersion(OracleAgentId),
             turnState = turnStore.getTurnState(OracleAgentId),
             lastOutcome = lastOutcome,
@@ -97,6 +102,7 @@ internal class XaSut(
 
     suspend fun apply(action: XaAction) {
         lastBudgetCheck = null
+        cancelledByAction = emptyList()
         when (action) {
             XaAction.BeginTurn -> {
                 currentLeaseId?.let { turnStore.releaseAndWake(OracleAgentId, it) }
@@ -181,14 +187,24 @@ internal class XaSut(
                     },
                     onFailure = { err ->
                         when (err) {
-                            is io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound ->
-                                "ask_answer_not_found:${targetId.value}"
-                            is io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered ->
-                                "ask_answer_already_answered:${targetId.value}"
+                            is AskUserEntryNotFound -> "ask_answer_not_found:${targetId.value}"
+                            is AskUserAlreadyAnswered -> "ask_answer_already_answered:${targetId.value}"
+                            is AskUserAlreadyCancelled -> "ask_answer_already_cancelled:${targetId.value}"
                             else -> throw err
                         }
                     },
                 )
+            }
+
+            is XaAction.CancelAskUser -> {
+                val targetId = AskId(action.slot + 1)
+                cancelledByAction = listOfNotNull(storage.cancelAskUser(targetId, action.reason, OracleTimestamp))
+                lastOutcome = "ask_cancel:${targetId.value}:${cancelledByAction.isNotEmpty()}"
+            }
+
+            is XaAction.CancelPendingAskUsers -> {
+                cancelledByAction = storage.cancelPendingAskUsers(action.reason, OracleTimestamp)
+                lastOutcome = "ask_cancel_pending:${cancelledByAction.size}"
             }
 
             is XaAction.CompleteToolCall -> {
@@ -343,12 +359,13 @@ internal class XaSut(
         }
         val frontier = storage.currentMainTrackFrontier()
         val phase = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
-        val snapshot = turnStore.listControlsWithVersion(OracleAgentId)
-        val claim: ControlClaim? = if (phase is AgentState.ToolPending && snapshot.commands.firstOrNull() is TurnControl.Steer) {
-            turnStore.claimHead(OracleAgentId, leaseId, ControlSelection.ResumeBehindSteers)
+        val head = turnStore.listControlsWithVersion(OracleAgentId).commands.firstOrNull()
+        val selection = if (phase is AgentState.ToolPending && (head is TurnControl.Steer || head is TurnControl.AwaitTimeout)) {
+            ControlSelection.ResumeBehindSteers
         } else {
-            turnStore.claimHead(OracleAgentId, leaseId, ControlSelection.Head)
+            ControlSelection.Head
         }
+        val claim = turnStore.claimHead(OracleAgentId, leaseId, selection)
         if (claim == null) {
             lastOutcome = "safepoint_none"
             return
@@ -528,8 +545,8 @@ internal object OracleAcpSwitchCodec : SwitchCodec {
 }
 
 /**
- * Mutant [TurnStore] that wrongly allows `ResumeBehindSteers` to skip past non-Steer commands
- * (such as Compact) to reach a later Resume.
+ * Mutant [TurnStore] that wrongly skips a blocking non-prefix command
+ * (such as Compact) to reach a later Resume or ClearPending.
  */
 private class WrongQueueJumpTurnStoreMutant(
     private val delegate: TurnStore,
@@ -543,14 +560,11 @@ private class WrongQueueJumpTurnStoreMutant(
     }
 
     override suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection): ControlClaim? {
-        if (selection == ControlSelection.ResumeBehindSteers) {
-            val snap = listControlsWithVersion(agentId)
-            val wrongResume = snap.commands.drop(1).firstOrNull { it is TurnControl.Resume }
-            if (wrongResume != null) {
-                return ControlClaim(wrongResume, snap.version, selection)
-            }
-        }
-        return delegate.claimHead(agentId, leaseId, selection)
+        val claim = delegate.claimHead(agentId, leaseId, selection)
+        if (claim != null || selection != ControlSelection.ResumeBehindSteers) return claim
+        val snap = listControlsWithVersion(agentId)
+        val wrongRecovery = snap.commands.drop(1).firstOrNull { it is TurnControl.Resume || it is TurnControl.ClearPending }
+        return wrongRecovery?.let { ControlClaim(it, snap.version, selection) }
     }
 
     override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean {
