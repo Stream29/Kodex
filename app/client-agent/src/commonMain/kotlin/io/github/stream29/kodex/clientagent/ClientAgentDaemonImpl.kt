@@ -594,7 +594,10 @@ public actual class ClientAgentDaemon internal constructor(
                         frameInjectedEnv = frame.injectedEnv,
                         backendUrl = config.backendUrl,
                         osPlatform = config.osPlatform,
-                        executableDir = currentExecutableDirectory(),
+                        executableDir = resolveKodexCliDirectory(
+                            launcherBin = environmentVariable("KODEX_LAUNCHER_BIN"),
+                            fallbackExecutableDir = currentExecutableDirectory(),
+                        ),
                         hostPath = environmentVariable("PATH"),
                     )
                 } else {
@@ -905,6 +908,27 @@ private fun classifyHttpUpgradeRejection(failure: Throwable): ClientAgentSession
         )
         null -> null
     }
+
+internal fun resolveKodexCliDirectory(
+    launcherBin: String?,
+    fallbackExecutableDir: String?,
+): String? = parentDirectoryOf(launcherBin)
+    ?: fallbackExecutableDir?.trim()?.takeIf(String::isNotEmpty)
+
+internal fun parentDirectoryOf(path: String?): String? {
+    val trimmed = path?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    val normalized = trimmed.trimEnd('/', '\\')
+    if (normalized.isEmpty()) return null
+    val lastSep = maxOf(normalized.lastIndexOf('/'), normalized.lastIndexOf('\\'))
+    return when {
+        lastSep > 0 -> {
+            val parent = normalized.substring(0, lastSep)
+            if (parent.length == 2 && parent[1] == ':') "$parent\\" else parent
+        }
+        lastSep == 0 -> "/"
+        else -> null
+    }
+}
 
 internal fun buildClientAgentShellEnvironment(
     frameInjectedEnv: Map<String, String>,

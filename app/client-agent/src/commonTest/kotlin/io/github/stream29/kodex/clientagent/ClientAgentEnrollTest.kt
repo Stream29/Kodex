@@ -139,6 +139,7 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
         val tempRoot = createTempTestDirectory("kodex-enroll-cross")
         try {
             val macHome = Path(tempRoot, "mac-home")
+            val macLauncherDir = Path(macHome, ".local", "bin").toString()
             val macLauncher = Path(macHome, ".local", "bin", "kodex").toString()
             val macCommands = mutableListOf<String>()
             mockRedeemClient(OsPlatform.Macos, expectedDisplayName = null).use { client ->
@@ -160,10 +161,43 @@ val clientAgentEnrollTest by testSuite(compartment = { TestCompartment.RealTime 
                 assertEquals(0, exit)
             }
             val plist = SystemCoroutineFileSystem.readString(Path(macHome, "Library/LaunchAgents/io.github.stream29.kodex.daemon.plist"))
-            assertTrue("<string>$macLauncher</string>" in plist)
-            assertTrue("<string>daemon</string>" in plist)
-            assertTrue("<string>run</string>" in plist)
+            assertTrue("<string>/bin/zsh</string>" in plist)
+            assertTrue("<string>-lc</string>" in plist)
+            assertTrue(
+                "<string>case &quot;:\$PATH:&quot; in *:&apos;$macLauncherDir&apos;:*) ;; *) export PATH=&apos;$macLauncherDir&apos;&quot;\${PATH:+:\$PATH}&quot; ;; esac; exec &apos;$macLauncher&apos; daemon run</string>" in plist,
+                plist,
+            )
             assertTrue(macCommands.any { "launchctl bootstrap" in it })
+
+            val bashMacHome = Path(tempRoot, "mac-bash-home")
+            val bashConfigPath = Path(bashMacHome, "custom config", "auth.yml").toString()
+            mockRedeemClient(OsPlatform.Macos, expectedDisplayName = null).use { client ->
+                val exit = executeClientAgentEnrollInternal(
+                    options = ClientAgentEnrollOptions(
+                        backendUrl = "https://kodex.example/base",
+                        enrollmentToken = "enr_single_use_tok",
+                        hostname = "mac-bash",
+                        configPath = bashConfigPath,
+                    ),
+                    output = { _, _ -> },
+                    env = mapOf(
+                        "HOME" to bashMacHome.toString(),
+                        "KODEX_LAUNCHER_BIN" to macLauncher,
+                        "SHELL" to "/opt/homebrew/bin/bash",
+                    ).let { it::get },
+                    httpClient = client,
+                    osPlatform = OsPlatform.Macos,
+                    shellRunner = { _, _ -> EnrollShellOutcome(0, "") },
+                )
+                assertEquals(0, exit)
+            }
+            val bashPlist = SystemCoroutineFileSystem.readString(Path(bashMacHome, "Library/LaunchAgents/io.github.stream29.kodex.daemon.plist"))
+            assertTrue("<string>/bin/bash</string>" in bashPlist)
+            assertTrue("<string>-lc</string>" in bashPlist)
+            assertTrue("exec &apos;$macLauncher&apos; daemon run --config &apos;$bashConfigPath&apos;</string>" in bashPlist, bashPlist)
+            assertEquals("/bin/sh", resolveMacosDaemonLoginShell { key -> if (key == "SHELL") "/bin/sh" else null })
+            assertEquals("/bin/zsh", resolveMacosDaemonLoginShell { key -> if (key == "SHELL") "/opt/homebrew/bin/fish" else null })
+            assertEquals("/bin/zsh", resolveMacosDaemonLoginShell { null })
 
             val winHome = Path(tempRoot, "win-home")
             val winCommands = mutableListOf<String>()

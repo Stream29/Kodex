@@ -346,4 +346,50 @@ class ClientAgentConfigAndCliTest {
         assertEquals("/Users/stream/kodex-bin:/usr/local/bin:/usr/bin:/bin", enriched["PATH"])
         assertEquals("inv-123", enriched["KODEX_INVOCATION_ID"])
     }
+
+    @Test
+    fun resolveKodexCliDirectoryPrefersLauncherParentOverCoreCacheDir() {
+        assertEquals(
+            "/Users/stream/.local/bin",
+            resolveKodexCliDirectory(
+                launcherBin = "/Users/stream/.local/bin/kodex",
+                fallbackExecutableDir = "/Users/stream/.kodex/cache/bin/5b56df1f",
+            ),
+        )
+        assertEquals(
+            "/Users/stream/.kodex/cache/bin/5b56df1f",
+            resolveKodexCliDirectory(
+                launcherBin = null,
+                fallbackExecutableDir = "/Users/stream/.kodex/cache/bin/5b56df1f",
+            ),
+        )
+        assertEquals(
+            "/Users/stream/.kodex/cache/bin/5b56df1f",
+            resolveKodexCliDirectory(
+                launcherBin = "kodex",
+                fallbackExecutableDir = "/Users/stream/.kodex/cache/bin/5b56df1f",
+            ),
+        )
+        assertEquals(
+            "/",
+            resolveKodexCliDirectory(
+                launcherBin = "/kodex",
+                fallbackExecutableDir = "/Users/stream/.kodex/cache/bin/5b56df1f",
+            ),
+        )
+        assertEquals(
+            "C:\\Users\\stream\\AppData\\Local\\kodex\\bin",
+            resolveKodexCliDirectory(
+                launcherBin = "C:\\Users\\stream\\AppData\\Local\\kodex\\bin\\kodex.exe",
+                fallbackExecutableDir = "C:\\Users\\stream\\.kodex\\cache\\bin\\5b56df1f",
+            ),
+        )
+        assertEquals(
+            "C:\\",
+            resolveKodexCliDirectory(
+                launcherBin = "C:\\kodex.exe",
+                fallbackExecutableDir = null,
+            ),
+        )
+    }
 }

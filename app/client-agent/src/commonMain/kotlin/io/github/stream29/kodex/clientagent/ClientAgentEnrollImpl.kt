@@ -249,37 +249,32 @@ private suspend fun installAndStartDaemonService(
             val plistFile = Path(launchAgentsDir, "io.github.stream29.kodex.daemon.plist")
             fileSystem.createDirectories(launchAgentsDir)
             fileSystem.createDirectories(logsDir)
-            val argNodes = buildList {
-                add(xmlEscape(kodexBin.toString()))
-                add("daemon")
-                add("run")
-                if (explicitConfigPath) {
-                    add("--config")
-                    add(xmlEscape(configPath.toString()))
-                }
-            }.joinToString("\n        ") { "<string>$it</string>" }
-            val plist = """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-                <plist version="1.0">
-                <dict>
-                    <key>Label</key>
-                    <string>io.github.stream29.kodex.daemon</string>
-                    <key>ProgramArguments</key>
-                    <array>
-                        $argNodes
-                    </array>
-                    <key>RunAtLoad</key>
-                    <true/>
-                    <key>KeepAlive</key>
-                    <true/>
-                    <key>StandardOutPath</key>
-                    <string>${xmlEscape(Path(logsDir, "kodex-daemon.stdout.log").toString())}</string>
-                    <key>StandardErrorPath</key>
-                    <string>${xmlEscape(Path(logsDir, "kodex-daemon.stderr.log").toString())}</string>
-                </dict>
-                </plist>
-            """.trimIndent() + "\n"
+            val loginShell = resolveMacosDaemonLoginShell(env)
+            val execCmd = buildMacosDaemonExecCommand(kodexBin, configFlag)
+            val plist = buildString {
+                appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
+                appendLine("""<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">""")
+                appendLine("""<plist version="1.0">""")
+                appendLine("""<dict>""")
+                appendLine("""    <key>Label</key>""")
+                appendLine("""    <string>io.github.stream29.kodex.daemon</string>""")
+                appendLine("""    <key>ProgramArguments</key>""")
+                appendLine("""    <array>""")
+                appendLine("""        <string>${xmlEscape(loginShell)}</string>""")
+                appendLine("""        <string>-lc</string>""")
+                appendLine("""        <string>${xmlEscape(execCmd)}</string>""")
+                appendLine("""    </array>""")
+                appendLine("""    <key>RunAtLoad</key>""")
+                appendLine("""    <true/>""")
+                appendLine("""    <key>KeepAlive</key>""")
+                appendLine("""    <true/>""")
+                appendLine("""    <key>StandardOutPath</key>""")
+                appendLine("""    <string>${xmlEscape(Path(logsDir, "kodex-daemon.stdout.log").toString())}</string>""")
+                appendLine("""    <key>StandardErrorPath</key>""")
+                appendLine("""    <string>${xmlEscape(Path(logsDir, "kodex-daemon.stderr.log").toString())}</string>""")
+                appendLine("""</dict>""")
+                appendLine("""</plist>""")
+            }
             fileSystem.writeString(plistFile, plist)
             val uidRes = runner.run(
                 shell,
@@ -367,6 +362,23 @@ private fun defaultEnrollShellRunner(): EnrollShellRunner = EnrollShellRunner { 
             runCatching { client.close() }
         }
     }
+}
+
+internal fun resolveMacosDaemonLoginShell(env: (String) -> String?): String {
+    val raw = env("SHELL")?.trim()?.takeIf(String::isNotEmpty) ?: return "/bin/zsh"
+    val name = raw.trimEnd('/').substringAfterLast('/')
+    return when (name) {
+        "bash" -> "/bin/bash"
+        "sh" -> "/bin/sh"
+        else -> "/bin/zsh"
+    }
+}
+
+internal fun buildMacosDaemonExecCommand(kodexBin: Path, configFlag: String): String {
+    val execPart = "exec ${posixSingleQuote(kodexBin.toString())} daemon run$configFlag"
+    val binDir = parentDirectoryOf(kodexBin.toString()) ?: return execPart
+    val quotedDir = posixSingleQuote(binDir)
+    return "case \":\$PATH:\" in *:$quotedDir:*) ;; *) export PATH=$quotedDir\"\${PATH:+:\$PATH}\" ;; esac; $execPart"
 }
 
 private fun posixSingleQuote(value: String): String =
