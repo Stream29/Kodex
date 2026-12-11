@@ -24,6 +24,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.item.*
 import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
@@ -34,6 +35,7 @@ import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.applypatch.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -197,16 +199,30 @@ val offscreenHistoryItemsTest by testSuite {
         } }
     }
 
-    for (grouped in listOf(false, true)) {
-        test("terminal exit stays a single row and reveals the full command, grouped=$grouped") { offscreenTest {
-            val code = if (grouped) 23 else 0
+    for (outcome in listOf("legacy", "exited", "disconnected")) {
+        test("terminal exit stays a single row and reveals the full command, outcome=$outcome") { offscreenTest {
+            val grouped = outcome != "legacy"
             val command = "first\n" + "x".repeat(120) + "\nlast"
             val name = if (grouped) "检查作业 🧪 " + "long name".repeat(20) else "Inspect job"
-            val summary = "$name (exit $code)"
+            val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+            val (event, id, result) = when (outcome) {
+                "legacy" -> Triple(StableTerminalExitedEvent(37, name, command, 0), "#37", "exit 0")
+                "exited" -> Triple(
+                    StableTerminalExitedEvent(terminalId = terminal, name = name, command = command, exitCode = 23),
+                    terminal.value, "exit 23",
+                )
+                else -> Triple(
+                    StableTerminalExitedEvent(
+                        terminalId = terminal, name = name, command = command, status = StableTerminalExitedEvent.Status.Disconnected,
+                    ),
+                    terminal.value, "disconnected (exit code unknown)",
+                )
+            }
+            val summary = "$name (terminal $id: $result)"
             val child = object : MessageHistoryItemViewModel {
                 override val index = 4
                 override val state = MutableStateFlow(
-                    MessageHistoryItemState.Ready(StableTerminalExitedEvent(37, name, command, code), Duration.ZERO),
+                    MessageHistoryItemState.Ready(event, Duration.ZERO),
                 )
                 override suspend fun readTimestamp(): Instant? = null
             }
@@ -227,6 +243,11 @@ val offscreenHistoryItemsTest by testSuite {
                     scene.clickDescription("History group: Take 1 action")
                 }
                 scene.settle { scene.hasDescription(summary) }
+                val toggle = scene.nodes().single {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(summary) == true
+                }
+                val status = if (outcome == "legacy") "completed" else "failed"
+                assertEquals("$status; Collapsed", toggle.config.getOrNull(SemanticsProperties.StateDescription))
                 val layouts = mutableListOf<TextLayoutResult>()
                 assertTrue(assertNotNull(scene.text(summary).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
                 assertEquals(1, layouts.single().lineCount)
@@ -234,12 +255,67 @@ val offscreenHistoryItemsTest by testSuite {
                 assertFalse(scene.hasText(command))
                 scene.clickDescription(summary)
                 scene.settle { scene.hasText(command) && scene.hasText(name) }
+                assertTrue(scene.hasText("Terminal: $id"))
+                assertTrue(scene.hasText("Status: $result"))
                 assertFalse(scene.hasDescription("History tool: $summary"))
                 scene.clickDescription(summary)
                 scene.settle { !scene.hasText(command) && !scene.hasText(name) }
             } finally { scene.close() }
         } }
     }
+
+    test("message commit keeps an actionable disclosure while loading or retrying, but a leaf has none") { offscreenTest {
+        val failed = MessageCommitHistoryItemState.Failed(HistoryReadFailure(IllegalStateException("fixture failure")))
+        val loading = Job()
+        val item = object : MessageCommitHistoryItemViewModel {
+            override val commitIndex = 4
+            override val message = "Progress note\nSecond line"
+            override val workItemCount = 1
+            override val elapsed = 2.seconds
+            override val state = MutableStateFlow<MessageCommitHistoryItemState>(failed)
+            override fun toggle() {
+                state.value = when (state.value) {
+                    failed -> MessageCommitHistoryItemState.Expanding(loading)
+                    is MessageCommitHistoryItemState.Expanding -> {
+                        loading.cancel()
+                        MessageCommitHistoryItemState.Collapsed
+                    }
+                    else -> error("Unexpected fixture toggle")
+                }
+            }
+        }
+        val leaf = object : MessageCommitHistoryItemViewModel by item {
+            override val commitIndex = 5
+            override val message = "No actions were recorded"
+            override val workItemCount = 0
+            override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Leaf)
+            override fun toggle() = error("A leaf has no toggle")
+        }
+        val scene = OffscreenScene.create {
+            val renderer = rememberComposeHistoryItemRenderer()
+            HistoryItemContent(item, renderer)
+            HistoryItemContent(leaf, renderer)
+        }
+        try {
+            scene.settle { scene.hasText("Could not load commit actions: fixture failure") }
+            assertTrue(scene.hasText(item.message))
+            assertTrue(scene.hasText(leaf.message))
+            assertTrue(scene.hasText("(1 action) +2s"))
+            assertFalse(scene.hasText("(0 actions) +2s"))
+            assertEquals(1, scene.nodes().count { it.config.getOrNull(SemanticsActions.OnClick) != null })
+            scene.clickDescription("Commit actions")
+            scene.awaitAnimatedState("Commit actions", "Loading")
+            assertTrue(scene.hasText("(1 action) +2s Loading…"))
+            assertTrue(scene.hasText(item.message))
+            scene.clickDescription("Commit actions")
+            scene.settle { loading.isCancelled && scene.hasText("(1 action) +2s") }
+            assertIs<MessageCommitHistoryItemState.Collapsed>(item.state.value)
+        } finally {
+            scene.close()
+            loading.cancel()
+        }
+    } }
+
     for (dark in listOf(false, true)) {
         for (status in listOf("failed", "running", "streaming", "starting", "in_progress", "inprogress", "completed")) {
             test("lazy collapsed tool uses status color for title and elapsed dark=$dark status=$status") { offscreenTest {

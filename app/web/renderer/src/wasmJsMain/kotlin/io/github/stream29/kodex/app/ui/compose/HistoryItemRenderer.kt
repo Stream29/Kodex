@@ -47,6 +47,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ObservationHistoryItemViewModel
@@ -183,7 +184,7 @@ private class ComposeHistoryItemRenderer(
             onDispose { if (entryFocus?.get(item) === disclosure.requester) entryFocus.remove(item) }
         }
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
-        val inWorkGroup = LocalHistoryFrameState.current?.kind == HistoryFrameKind.WorkGroup
+        val depth = LocalHistoryNestingDepth.current
         val observationKind = (item as? ObservationHistoryItemViewModel)?.let {
             if (it.retryAttempt == null) ObservationRenderKind.Error else ObservationRenderKind.Retry
         }
@@ -245,31 +246,30 @@ private class ComposeHistoryItemRenderer(
                 LocalHistoryFrameState provides null,
                 LocalObservationKind provides observationKind,
             ) {
-                if (readyUser != null) {
-                    val userMessage = readyUser.event as StableUserMessage
-                    Column(Modifier.fillMaxWidth()) {
-                        UserMessageBubble(
-                            parts = userMessage.toUserBubbleParts(),
-                            elapsed = readyUser.elapsed,
-                            author = userMessage.subagentHistoryTitle(),
-                        )
-                        readyUser.turnDuration?.let { TurnMarker(it) }
-                    }
-                } else if (inWorkGroup) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .historyVerticalGuideLine(
-                                color = colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
-                                xOffset = 13.5.dp,
+                val row: @Composable () -> Unit = {
+                    if (readyUser != null) {
+                        val userMessage = readyUser.event as StableUserMessage
+                        Column(Modifier.fillMaxWidth()) {
+                            UserMessageBubble(
+                                parts = userMessage.toUserBubbleParts(),
+                                elapsed = readyUser.elapsed,
+                                author = userMessage.subagentHistoryTitle(),
                             )
-                            .padding(start = 16.dp)
-                            .testTag("history-workgroup-guide"),
-                    ) {
+                            readyUser.turnDuration?.let { TurnMarker(it) }
+                        }
+                    } else {
                         content()
                     }
+                }
+                if (depth == 0) {
+                    row()
                 } else {
-                    content()
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .historyNestingGuides(depth, colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha))
+                            .testTag(if (depth == 1) "history-workgroup-guide" else "history-message-commit-guide"),
+                        content = { row() },
+                    )
                 }
             }
         }
@@ -278,7 +278,6 @@ private class ComposeHistoryItemRenderer(
         group: WorkGroupHistoryItemViewModel, value: String, elapsed: Duration,
         disclosure: HistoryDisclosureState, onClick: () -> Unit,
     ) {
-        LocalHistoryFrameState.current?.kind = HistoryFrameKind.WorkGroup
         val colors = MaterialTheme.colorScheme
         CompactTextButton(
             onClick,
@@ -292,6 +291,44 @@ private class ComposeHistoryItemRenderer(
             CompositionLocalProvider(LocalInsideGroupHeading provides true) {
                 Box(Modifier.weight(1f).padding(start = 4.dp)) { ItemHeading(value, elapsed, HistoryTextStyle.Dim) }
             }
+        }
+    }
+    @Composable override fun MessageCommitHeading(
+        item: MessageCommitHistoryItemViewModel, disclosure: HistoryDisclosureState?, onToggle: () -> Unit,
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Text(item.message, HistoryTextStyle.Bold)
+            if (disclosure != null) {
+                val color = MaterialTheme.colorScheme.onSurfaceVariant
+                val actions = if (item.workItemCount == 1) "action" else "actions"
+                val loading = disclosure == HistoryDisclosureState.Loading
+                val metadata = "(${item.workItemCount} $actions)${item.elapsed.formatWebElapsedSuffix()}"
+                CompactTextButton(
+                    onToggle,
+                    Modifier.fillMaxWidth().semantics {
+                        contentDescription = "Commit actions"
+                        stateDescription = disclosure.name
+                    },
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        HistoryDisclosureIndicator(if (loading) HistoryDisclosureState.Expanded else disclosure, color)
+                        Text(
+                            if (loading) "$metadata Loading…" else metadata,
+                            color = color,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    @Composable override fun NestedItems(content: @Composable () -> Unit) {
+        CompositionLocalProvider(LocalHistoryNestingDepth provides (LocalHistoryNestingDepth.current + 1)) {
+            content()
         }
     }
     @Composable override fun Collapsed(

@@ -9,13 +9,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.runtime.*
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -23,6 +27,8 @@ import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActions
@@ -37,10 +43,102 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenHistoryTest by testSuite {
+    test("real history renders three levels, full commit notes, and exact context menu targets") { offscreenTest {
+        val stored = initializedTestStorage()
+        val message = "Prepare the renderer release\nKeep the complete multiline note, including naturally wrapped text and Unicode 漢字."
+        val tail = "Unsealed progress note"
+        fun action(name: String) = StableFallbackJsonTool(
+            name, name = name, arguments = JsonObject(emptyMap()), result = JsonPrimitive("Done"),
+        )
+        stored.commit(StableUserMessage(listOf(ContentItem.InputText("Start"))), timestamp = Instant.fromEpochSeconds(1))
+        val note = stored.appendMessageCommit(message, timestamp = Instant.fromEpochSeconds(2))
+        stored.commit(action("First nested action"), timestamp = Instant.fromEpochSeconds(3))
+        stored.commit(action("Second nested action"), timestamp = Instant.fromEpochSeconds(4))
+        stored.commit(
+            StableAssistantMessage(listOf(ContentItem.OutputText("Sealed work"))),
+            timestamp = Instant.fromEpochSeconds(5),
+        )
+        val unsealed = stored.appendMessageCommit(tail, timestamp = Instant.fromEpochSeconds(6))
+        stored.commit(action("Flat tail action"), timestamp = Instant.fromEpochSeconds(7))
+
+        val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
+        val model = createAgentHistoryViewModel(
+            AgentHistorySource(stored, MutableStateFlow(stored.latestIndex())), owner, MutableStateFlow(false),
+        )
+        val menuTargets = mutableListOf<Pair<Int, HistoryItemViewModel>>()
+        var scene: OffscreenScene? = null
+        try {
+            withTimeout(5_000) { model.loadState.first { it == AgentHistoryLoadState.Ready } }
+            val rendered = OffscreenScene.create(width = 280) {
+                AgentHistoryContent(
+                    model,
+                    rememberComposeHistoryListRenderer(
+                        remember { ComposeHistoryViewState() },
+                        onOpenContextMenu = { _, index, item, _ -> menuTargets += index to item },
+                    ),
+                )
+            }.also { scene = it }
+            val group = "History group: Take 2 actions"
+            val disclosure = "Commit actions"
+            val firstWork = "First nested action"
+            fun guideCount(tag: String) = rendered.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == tag }
+            rendered.settle { rendered.hasDescription(group) && rendered.hasText(tail) && rendered.hasText("Flat tail action") }
+            assertFalse(rendered.hasDescription(disclosure), "The unsealed tail note must not have a chevron.")
+            assertFalse(rendered.hasText(message))
+            assertEquals(0, guideCount("history-workgroup-guide"))
+            rendered.contextText(tail)
+            rendered.settle { menuTargets.size == 1 }
+            assertEquals(unsealed.index, menuTargets.single().first)
+            assertEquals(MessageCommitHistoryItemState.Leaf, assertIs<MessageCommitHistoryItemViewModel>(menuTargets.single().second).state.value)
+
+            rendered.clickDescription(group)
+            rendered.settle { rendered.hasText(message) && rendered.hasDescription(disclosure) }
+            assertEquals(1, guideCount("history-workgroup-guide"))
+            assertEquals(0, guideCount("history-message-commit-guide"))
+            assertEquals(16f, rendered.text(message).boundsInRoot.left - rendered.text(tail).boundsInRoot.left, 1f)
+            val layouts = mutableListOf<TextLayoutResult>()
+            assertTrue(assertNotNull(rendered.text(message).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
+            val layout = layouts.single()
+            assertEquals(message, layout.layoutInput.text.text)
+            assertTrue(layout.lineCount > 2, "The explicit second line should also soft-wrap at this width.")
+            assertFalse(layout.hasVisualOverflow)
+            assertTrue(rendered.nodes().any {
+                it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text.startsWith("(2 actions) +") } == true
+            })
+            assertFalse(rendered.hasText(firstWork))
+            rendered.clickDescription(disclosure)
+            rendered.settle { rendered.hasText(firstWork) && rendered.hasText("Second nested action") }
+            assertEquals(2, guideCount("history-message-commit-guide"))
+            assertEquals(32f, rendered.text(firstWork).boundsInRoot.left - rendered.text("Flat tail action").boundsInRoot.left, 1f)
+            assertTrue(rendered.text(message).boundsInRoot.bottom <= rendered.text(firstWork).boundsInRoot.top)
+
+            // The heading and each child keep separate anchors, even after disclosure.
+            rendered.contextText(message)
+            rendered.contextText(firstWork)
+            rendered.settle { menuTargets.size == 3 }
+            val (index, item) = menuTargets[1]
+            assertEquals(note.index, index)
+            val commit = assertIs<MessageCommitHistoryItemViewModel>(item)
+            assertEquals(note.index, commit.commitIndex)
+            assertEquals(note.index + 1, menuTargets.last().first)
+            rendered.clickDescription(disclosure)
+            rendered.settle { !rendered.hasText(firstWork) }
+            assertEquals(MessageCommitHistoryItemState.Collapsed, commit.state.value)
+            rendered.clickDescription(group)
+            rendered.settle { !rendered.hasText(message) && rendered.hasText(tail) }
+            assertTrue(rendered.hasText("Flat tail action"))
+        } finally {
+            scene?.close()
+            model.close()
+            owner.coroutineContext.job.cancelAndJoin()
+        }
+    } }
+
     test("real History owner pages around a raster viewport and acknowledges exact item and Latest effects") { offscreenTest {
         val stored = initializedTestStorage()
         for (index in 1..640) {

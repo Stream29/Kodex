@@ -41,12 +41,23 @@ internal val LocalSuppressAssistantHeading = staticCompositionLocalOf { false }
 internal val LocalInsideGroupHeading = staticCompositionLocalOf { false }
 internal val LocalInsideReasoningHeading = staticCompositionLocalOf { false }
 internal val LocalInsideStreamingItem = staticCompositionLocalOf { false }
+internal val LocalHistoryNestingDepth = staticCompositionLocalOf { 0 }
+
+private val HistoryNestIndent = 16.dp
+
+internal fun Modifier.historyNestingGuides(depth: Int, color: Color): Modifier {
+    var guides = this
+    repeat(depth) { level ->
+        guides = guides.historyVerticalGuideLine(color, xOffset = 13.5.dp + HistoryNestIndent * level)
+    }
+    return guides.padding(start = HistoryNestIndent * depth)
+}
 
 internal enum class ObservationRenderKind { Retry, Error }
 
 internal val LocalObservationKind = staticCompositionLocalOf<ObservationRenderKind?> { null }
 
-internal enum class HistoryFrameKind { Default, WorkGroup, Reasoning }
+internal enum class HistoryFrameKind { Default, Reasoning }
 
 internal class HistoryFrameState {
     var kind: HistoryFrameKind = HistoryFrameKind.Default

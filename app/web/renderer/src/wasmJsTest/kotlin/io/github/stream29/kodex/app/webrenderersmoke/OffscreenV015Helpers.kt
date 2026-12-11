@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -98,16 +97,19 @@ internal fun KodexAgentSettings.applyTestExecutionIntent(intent: ExecutionConfig
             val current = runner as AgentRunnerSettings.Responses
             copy(runner = current.copy(promptCacheKey = intent.value))
         }
-        is ExecutionConfigurationIntent.Patch.AcpOption -> {
+        is ExecutionConfigurationIntent.Patch.AcpOption ->
+            applyTestExecutionIntent(ExecutionConfigurationIntent.Patch.AcpOptions(mapOf(intent.id to intent.value)))
+        is ExecutionConfigurationIntent.Patch.AcpOptions -> {
             val current = runner as AgentRunnerSettings.Acp
-            val nextValue = intent.value
-            val updatedOverrides = if (nextValue == null) current.providerConfig.configOverrides - intent.id
-            else current.providerConfig.configOverrides + (intent.id to nextValue)
+            val updatedOverrides = current.providerConfig.configOverrides.toMutableMap()
+            for ((id, value) in intent.overrides) {
+                if (value == null) updatedOverrides.remove(id) else updatedOverrides[id] = value
+            }
             copy(runner = current.copy(providerConfig = current.providerConfig.copy(configOverrides = updatedOverrides)))
         }
         is ExecutionConfigurationIntent.Patch.Runner -> copy(
             runner = AgentRunnerSettings.fresh(intent.value.toProviderConfig(runner.providerConfig)),
         )
-        is ExecutionConfigurationIntent.Patch.Environment -> copy(cwd = AgentCwd(intent.value, cwd.path))
+        is ExecutionConfigurationIntent.Patch.Workspace -> copy(cwd = intent.cwd)
         is ExecutionConfigurationIntent.Patch.WorkingDirectory -> copy(cwd = cwd.copy(path = intent.value))
     }

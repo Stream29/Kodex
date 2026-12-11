@@ -52,13 +52,13 @@ import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
+import kotlin.time.Instant
 
 val offscreenV015RendererTest by testSuite {
     test("typed single-stream renders reasoning, commentary, final answer, and tool call args vertically without overlap") { offscreenTest {
@@ -243,7 +243,10 @@ val offscreenV015RendererTest by testSuite {
 
             // AwaitPending -> Clear pending only
             base.state.value = AgentStateSnapshot.AwaitPending(
-                listOf(PendingAwait("await-1", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "Wait for user"))),
+                listOf(PendingAwait(
+                    "await-1", arguments = AwaitEventArguments(message = "Wait for user", timeoutSeconds = 30),
+                    timeoutAt = Instant.fromEpochSeconds(30),
+                )),
             )
             scene.settle { scene.hasText("Clear pending") && !scene.hasText("Resume") }
 

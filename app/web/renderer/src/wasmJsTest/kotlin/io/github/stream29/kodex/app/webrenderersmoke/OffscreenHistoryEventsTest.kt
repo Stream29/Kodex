@@ -37,7 +37,6 @@ import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryContentRend
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.*
 import io.github.stream29.kodex.tool.unifiedexec.*
@@ -375,8 +374,6 @@ val offscreenHistoryEventsTest by testSuite {
     val pending = listOf(
         Triple(PendingAcpToolCall("function", title = "Running external", kind = "external", rawInput = JsonPrimitive("input")),
             "Running external", "Input"),
-        Triple(PendingSetCwd("set-cwd", rawCwd = "/workspace"),
-            "Changing working directory", "set_cwd"),
         Triple(PendingCommandExecution("exec", action = PendingCommandExecutionAction.ExecCommand(
             ExecCommandArguments("pwd", name = "Check cwd", yieldTimeMillis = 10_000))),
             "Check cwd", "Tool: exec_command"),
@@ -386,10 +383,7 @@ val offscreenHistoryEventsTest by testSuite {
             "Reading media: /image.png", "Tool: read_media"),
         Triple(PendingAwait(
             "await",
-            arguments = AwaitEventArguments(
-                events = listOf(AwaitEventInput.TerminalExited(3), AwaitEventInput.TerminalExited(5), AwaitEventInput.Timeout(3000)),
-                name = "等待作业完成 🧪",
-            ),
+            arguments = AwaitEventArguments(message = "等待作业完成 🧪", timeoutSeconds = 3),
             timeoutAt = Instant.fromEpochMilliseconds(3000),
         ),
             "等待作业完成 🧪", "Tool: await_event"),
@@ -407,16 +401,76 @@ val offscreenHistoryEventsTest by testSuite {
                 assertFalse(scene.hasText(case.third))
                 scene.clickDescription("History tool: ${case.second}")
                 scene.settle { scene.hasText(case.third) }
-                if (index == 3) assertFalse(scene.hasText("Process"))
+                if ((case.first as? PendingCommandExecution)?.action is PendingCommandExecutionAction.WriteStdin) {
+                    assertFalse(scene.hasText("Process"))
+                }
                 if (case.first is PendingAwait) {
                     scene.click("Arguments")
-                    scene.settle { scene.containsHistoryText("Timeout after 3000 ms") }
-                    assertTrue(scene.containsHistoryText("Terminal #3 exits"))
+                    scene.settle { scene.hasText("Timeout: 3 seconds") }
+                    assertFalse(scene.containsHistoryText("Event:"))
                 }
                 scene.frame()
             } finally { scene.close() }
         } }
     }
+
+    test("pending spawn_terminal shows running status, the assigned terminal and its deadline") { offscreenTest {
+        val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val began = Instant.fromEpochSeconds(10)
+        val deadline = began + 7.seconds
+        val pendingSpawn = PendingSpawnTerminalAwait(
+            "spawn", arguments = SpawnTerminalArguments("printf done", "Run fixture", timeout = 7),
+            terminalId = terminal, startedAt = began, timeoutAt = deadline,
+        )
+        val scene = OffscreenScene.create {
+            HistoryEventContent(pendingSpawn, rememberComposeHistoryContentRenderer())
+        }
+        try {
+            val description = "History tool: Run fixture"
+            scene.settle { scene.hasDescription(description) }
+            val toggle = scene.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(description) == true
+            }
+            assertEquals("running; Collapsed", toggle.config.getOrNull(SemanticsProperties.StateDescription))
+            scene.clickDescription(description)
+            scene.settle { scene.hasText("Tool: spawn_terminal") && scene.hasText("Process") && scene.hasText("Deadline") }
+            assertFalse(scene.hasText("Terminal: ${terminal.value}"))
+            scene.click("Process")
+            scene.click("Deadline")
+            scene.click("Arguments")
+            scene.settle {
+                scene.hasText("Terminal: ${terminal.value}") && scene.hasText("Deadline: $deadline") &&
+                    scene.hasText("Command: printf done") && scene.hasText("Timeout: 7 seconds")
+            }
+        } finally { scene.close() }
+    } }
+
+    test("recorded spawn_terminal shows the command and terminal result without live controls") { offscreenTest {
+        val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val event = StableCommandExecution(
+            "spawn", action = StableCommandExecutionAction.SpawnTerminal(
+                SpawnTerminalArguments("printf done", "Run fixture", timeout = 7, notifyOnExit = false),
+            ),
+            result = StableCommandExecutionResult.Output(
+                UnifiedExecOutput("fixture", 1.0, 0, 1, "Recorded output", terminal, TerminalExecutionStatus.Exited),
+            ),
+        )
+        val scene = OffscreenScene.create {
+            HistoryEventContent(event, rememberComposeHistoryContentRenderer())
+        }
+        try {
+            val description = "History tool: Run fixture"
+            scene.settle { scene.hasDescription(description) }
+            scene.clickDescription(description)
+            scene.settle {
+                scene.hasText("Tool: spawn_terminal") && scene.hasText("printf done") && scene.hasText("Recorded output")
+            }
+            assertTrue(scene.hasText("spawn_terminal; timeout=7 seconds; notify_on_exit=false"))
+            assertTrue(scene.containsHistoryText("terminal_id=${terminal.value}; status=exited; exit_code=0"))
+            assertFalse(scene.hasText("Process"))
+            assertFalse(scene.hasText("Deadline"))
+        } finally { scene.close() }
+    } }
 
     test("JSON fallback keeps lazy sections and suppresses inline media before rendering") { offscreenTest {
         val event = StableFallbackJsonTool("json", name = "external", arguments = emptyHistoryArguments,
@@ -446,9 +500,7 @@ val offscreenHistoryEventsTest by testSuite {
             "Search first", "hosted_web_search",
         ),
         Triple(
-            StableAwait("await", arguments = AwaitEventArguments(
-                events = listOf(AwaitEventInput.TerminalExited(7)), name = "Wait for fixture exit",
-            ),
+            StableAwait("await", arguments = AwaitEventArguments(message = "Wait for fixture exit", timeoutSeconds = 7),
                 result = StableAwaitEventResult.Output(AwaitEventOutput(Instant.fromEpochMilliseconds(0)))),
             "Wait for fixture exit", "timestamp: 1970-01-01T00:00:00Z",
         ),
@@ -459,9 +511,8 @@ val offscreenHistoryEventsTest by testSuite {
             "Wait for events", "events: User message\nAsk user answered\nSchedule triggered",
         ),
         Triple(
-            StableAwait("await-failed", arguments = AwaitEventArguments(
-                events = listOf(AwaitEventInput.TerminalExited(7)), name = "Wait for fixture exit",
-            ), result = StableAwaitEventResult.Failure("fixture wait failed")),
+            StableAwait("await-failed", arguments = AwaitEventArguments(message = "Wait for fixture exit", timeoutSeconds = 7),
+                result = StableAwaitEventResult.Failure("fixture wait failed")),
             "Wait for fixture exit", "error: fixture wait failed",
         ),
         Triple(
@@ -485,6 +536,11 @@ val offscreenHistoryEventsTest by testSuite {
                 assertFalse(scene.containsHistoryText("BASE64SECRET"))
                 assertFalse(scene.containsHistoryText("data:image/png;base64,SECRET"))
                 assertFalse(scene.hasText("Arguments"))
+                val await = case.first as? StableAwait
+                if (await?.arguments?.timeoutSeconds != null) {
+                    assertTrue(scene.hasText("timeout: 7 seconds"))
+                    assertFalse(scene.containsHistoryText("events:"))
+                }
                 if (index == 1) {
                     assertTrue(scene.hasText("Search first\nSearch second\nSearch third"))
                     assertFalse(scene.hasText("output"))
