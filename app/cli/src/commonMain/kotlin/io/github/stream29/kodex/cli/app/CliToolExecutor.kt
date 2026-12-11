@@ -56,10 +56,16 @@ internal suspend fun forwardCli(
     readStdin: () -> String?,
     output: (text: String, error: Boolean) -> Unit,
     resolveBackend: suspend (CliBackendTarget?) -> CloudBackendConfig = { resolveCloudBackendConfig(it, env) },
-    files: CliFileBridge = CliFileBridge {
-        val home = env("KODEX_HOME")?.trim()?.takeIf { it.isNotEmpty() && '\u0000' !in it }
-        Path(home?.let(::Path) ?: KodexHome, "media", "generated", "global")
-    },
+    files: CliFileBridge = CliFileBridge(
+        outputDirectory = {
+            val home = env("KODEX_HOME")?.trim()?.takeIf { it.isNotEmpty() && '\u0000' !in it }
+            Path(home?.let(::Path) ?: KodexHome, "media", "generated", "global")
+        },
+        mcpMediaRoot = {
+            val home = env("KODEX_HOME")?.trim()?.takeIf { it.isNotEmpty() && '\u0000' !in it }
+            Path(home?.let(::Path) ?: KodexHome, "media", "mcp")
+        },
+    ),
     withHttp: suspend (suspend (HttpClient) -> Int) -> Int = ::withCliHttpClient,
 ): Int {
     val invocation = splitCliInvocation(arguments)
@@ -71,7 +77,15 @@ internal suspend fun forwardCli(
         inputFiles = files.readInputs(invocation.imagePaths),
     )
     return withHttp { http ->
-        postCli(http, config, request, CliContextHeaders(env), output, files::writeOutput)
+        postCli(
+            http = http,
+            config = config,
+            request = request,
+            context = CliContextHeaders(env),
+            output = output,
+            writeFile = files::writeOutput,
+            materializeMcpResult = files::materializeMcpResult,
+        )
     }
 }
 
@@ -90,6 +104,7 @@ internal suspend fun postCli(
     output: (text: String, error: Boolean) -> Unit,
     writeFile: suspend (CliStreamFrame.FileOutput) -> Path,
     clock: TimeSource = TimeSource.Monotonic,
+    materializeMcpResult: suspend (serverName: String, body: String) -> String = { _, body -> body },
 ): Int {
     var segmentRequest = request
     var receiptDeadline: TimeMark? = null
@@ -136,7 +151,12 @@ internal suspend fun postCli(
                         if (rejected) throw CliResponseRejected(diagnostic)
                         error(diagnostic)
                     }
-                    val body = response.bodyAsText()
+                    val rawBody = response.bodyAsText()
+                    val body = if (code == 0 && rawBody.isNotEmpty() && isMcpToolInvocation(segmentRequest.args)) {
+                        materializeMcpResult(segmentRequest.args[0], rawBody)
+                    } else {
+                        rawBody
+                    }
                     if (body.isNotEmpty()) output(body, code != 0)
                     CliStreamFrame.Exit(code)
                 }
@@ -173,6 +193,31 @@ internal suspend fun postCli(
         }
     }
 }
+
+private val BuiltInCliNamespaces: Set<String> = setOf(
+    "acp",
+    "agent",
+    "ask",
+    "auth",
+    "daemon",
+    "environment",
+    "event",
+    "image",
+    "mcp",
+    "provider",
+    "schedule",
+    "search",
+    "session",
+    "terminal",
+    "tool",
+    "tui",
+    "web",
+)
+
+private fun isMcpToolInvocation(args: List<String>): Boolean =
+    args.size >= 2 &&
+        !args[0].startsWith("-") &&
+        args[0] !in BuiltInCliNamespaces
 
 private val ResumeReceiptGrace: Duration = 5.seconds
 
