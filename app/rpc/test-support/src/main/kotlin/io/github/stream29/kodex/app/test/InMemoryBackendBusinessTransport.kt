@@ -138,7 +138,6 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     unary(G.consumeProviderUsageReset) { p, body -> global.consumeProviderUsageReset(p.providerId, body.creditId) }
 
     // ACP Client Profiles
-    unary(G.listAcpEnvironments) { _, _ -> global.listAcpEnvironments() }
     unary(G.listAcpClientConfigs) { _, _ -> global.listAcpClientConfigs() }
     unary(G.upsertAcpClientConfig) { _, body ->
         global.upsertAcpClientConfig(body.id, body.name, body.environmentId, body.command, body.args, body.defaults)
@@ -154,14 +153,12 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     unary(G.cancelOAuthAttempt) { p, _ -> global.cancelOAuthAttempt(p.ref, oauth.sink) }
     unary(G.reportFrontendError) { _, body -> global.reportFrontendError(body.message) }
 
-    // MCP Servers & Tools
+    // MCP Servers
     unary(G.getMcpServers) { _, _ -> global.getMcpServers() }
     stream(G.getMcpServersFlow) { _, _ -> global.getMcpServersFlow() }
     unary(G.setMcpServerEnabled) { _, body -> global.setMcpServerEnabled(body.serverName, body.enabled) }
     unary(G.reconnectMcpServer) { _, body -> global.reconnectMcpServer(body.serverName) }
     unary(G.logoutMcpServer) { _, body -> global.logoutMcpServer(body.serverName) }
-    unary(G.listMcpTools) { _, _ -> global.listMcpTools() }
-    unary(G.callMcpTool) { _, body -> global.callMcpTool(body.serverName, body.toolName, body.arguments) }
 
     // Environments
     unary(G.getEnvironments) { _, _ -> global.getEnvironments() }
@@ -170,29 +167,20 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     unary(G.renameEnvironment) { _, body -> global.renameEnvironment(body.environmentId, body.displayName) }
 
     // Session Catalog & Lifecycle
-    unary(G.getSessionCatalog) { p, _ -> global.getSessionCatalog(p.includeArchived) }
     stream(G.getSessionGroupsNonceFlow) { _, _ -> global.getSessionGroupsNonceFlow() }
     stream(G.unifiedSessionCatalogNonce) { _, _ -> global.unifiedSessionCatalogNonce() }
     unary(G.listSessionGroupHeads) { _, _ -> global.listSessionGroupHeads() }
     unary(G.listUnifiedSessionsInGroup) { _, body -> global.listUnifiedSessionsInGroup(body) }
     unary(G.listTaskSessions) { _, body -> global.listTaskSessions(body) }
     unary(G.listSubagents) { p, _ -> global.listSubagents(p.agentId) }
-    unary(G.listSessionGroups) { _, _ -> global.listSessionGroups() }
-    stream(G.getSessionGroupNonceFlow) { _, body -> global.getSessionGroupNonceFlow(body.cwd, body.environmentId) }
-    unary(G.listSessionsInGroup) { _, body ->
-        global.listSessionsInGroup(body.cwd, body.includeArchived, body.limit, body.environmentId)
-    }
     unary(G.isRootAgent) { p, _ -> global.isRootAgent(p.agentId) }
     unary(G.spawnSession) { _, body -> global.spawnSession(body) }
     unary(G.archiveSession) { p, _ -> global.archiveSession(p.rootAgentId) }
     unary(G.unarchiveSession) { p, _ -> global.unarchiveSession(p.rootAgentId) }
-    unary(G.forkAgent) { p, _ -> global.forkAgent(p.agentId) }
     unary(G.forkAgentHistory) { p, body -> global.forkAgentHistory(p.agentId, body.untilExclusive, body.expectedCacheNonce) }
     unary(G.deleteSession) { p, _ -> global.deleteSession(p.rootAgentId) }
 
     // Schedules
-    unary(G.createSchedule) { p, body -> global.createSchedule(p.agentId, body.trigger, body.description) }
-    unary(G.listSchedules) { p, _ -> global.listSchedules(p.agentId) }
     unary(G.deleteSchedule) { _, body -> global.deleteSchedule(body.scheduleId) }
     unary(G.listAllSchedules) { _, _ -> global.listAllSchedules() }
     stream(G.getSchedule) { _, _ -> global.getSchedulesFlow() }
@@ -210,10 +198,6 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
             awaitCancellation()
         }
     }
-
-    // Global Provider Tools
-    unary(G.runGlobalWebSearch) { _, body -> backend.providerTools.runGlobalWebSearch(body.commands) }
-    unary(G.generateGlobalImage) { _, body -> backend.providerTools.generateGlobalImage(body.arguments) }
 
     // Access defaults (unbacked in pure in-memory fixture)
     unary(G.listDeviceTokens) { _, _ -> emptyList() }
@@ -249,9 +233,6 @@ private fun InMemoryBusinessRouter.registerStatelessAgentRoutes(backend: Backend
 
 private fun InMemoryBusinessRouter.registerSharedAgentRoutes(backend: BackendServices) {
     val agent = backend.agent
-    unary(A.spawnSubagent) { _, body -> agent.spawnSubagent(body) }
-    unary(A.getCacheNonce) { p, _ -> agent.getHead(p.agentId).revertClock.value }
-    unary(A.getLatestIndex) { p, _ -> agent.getHead(p.agentId).headIndex }
     unary(A.countCommitsIn) { p, body -> agent.countCommitsIn(p.agentId, body) }
     unary(A.getFirstCommitsIn) { p, body -> agent.getFirstCommitsIn(p.agentId, body) }
     unary(A.getLastCommitsIn) { p, body -> agent.getLastCommitsIn(p.agentId, body) }
@@ -262,10 +243,6 @@ private fun InMemoryBusinessRouter.registerSharedAgentRoutes(backend: BackendSer
     unary(A.getAcpConfigOptions) { p, _ -> agent.getAcpConfigOptions(p.agentId) }
     stream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }
     unary(A.setAcpConfigOption) { p, body -> agent.setAcpConfigOption(p.agentId, body.configId, body.value) }
-    unary(A.createAskUser) { p, body -> agent.createAskUser(p.agentId, body) }
-    stream(A.awaitAskUserAnswer) { p, _ -> flow { emit(agent.awaitAskUserAnswer(p.agentId, p.askId)) } }
-    unary(A.runWebSearch) { p, body -> agent.runWebSearch(p.agentId, body.commands) }
-    unary(A.generateImage) { p, body -> agent.generateImage(p.agentId, body.arguments) }
 }
 
 private class InMemoryBusinessRouter {

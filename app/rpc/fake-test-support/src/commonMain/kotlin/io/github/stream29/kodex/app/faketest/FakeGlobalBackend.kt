@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.faketest
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -186,14 +185,6 @@ internal class FakeGlobalBackend(
         unary(G.refreshProviderAccountUsage) { _, _ -> }
         unary(G.consumeProviderUsageReset) { _, _ -> rejectFakeRoute(BusinessErrorCode.UNAVAILABLE) }
 
-        unary(G.listAcpEnvironments) { _, _ ->
-            environmentsFlow.value.map {
-                AcpEnvironmentSummary(
-                    environmentName = it.displayName.ifBlank { it.environmentId.value },
-                    online = it.status == EnvironmentStatus.Online,
-                )
-            }
-        }
         unary(G.listAcpClientConfigs) { _, _ -> acpClientsFlow.value }
         unary(G.upsertAcpClientConfig) { _, b -> upsertAcpClientConfig(b) }
         unary(G.deleteAcpClientConfig) { _, b ->
@@ -217,8 +208,6 @@ internal class FakeGlobalBackend(
         unary(G.setMcpServerEnabled) { _, _ -> rejectFakeRoute(BusinessErrorCode.MCP_SERVER_NOT_FOUND) }
         unary(G.reconnectMcpServer) { _, _ -> }
         unary(G.logoutMcpServer) { _, _ -> }
-        unary(G.listMcpTools) { _, _ -> emptyList() }
-        unary(G.callMcpTool) { _, _ -> rejectFakeRoute(BusinessErrorCode.MCP_SERVER_NOT_FOUND) }
 
         unary(G.queryAgentSql) { _, _ ->
             AgentSqlQueryResult(
@@ -375,18 +364,7 @@ internal class FakeGlobalBackend(
         private var nextScheduleId = 1L
 
         fun register(routes: FakeBusinessRoutes) = with(routes) {
-            unary(G.getSessionCatalog) { p, _ -> sessionCatalog(p.includeArchived) }
             stream(G.getSessionGroupsNonceFlow) { _, _ -> kernel.groupsNonce }
-            unary(G.listSessionGroups) { _, _ -> listSessionGroups() }
-            stream(G.getSessionGroupNonceFlow) { _, b ->
-                flow {
-                    val state = kernel.mutex.withLock {
-                        kernel.groupNonceStateLocked(FakeSessionGroupKey(b.environmentId.trim(), b.cwd))
-                    }
-                    state.collect { emit(it) }
-                }
-            }
-            unary(G.listSessionsInGroup) { _, b -> listSessionsInGroup(b) }
             unary(G.listSessionGroupHeads) { _, _ -> listSessionGroupHeads() }
             unary(G.listUnifiedSessionsInGroup) { _, b -> listUnifiedSessionsInGroup(b) }
             unary(G.listTaskSessions) { _, b ->
@@ -401,12 +379,9 @@ internal class FakeGlobalBackend(
             unary(G.spawnSession) { _, b -> spawnSession(b) }
             unary(G.archiveSession) { p, _ -> setSessionArchived(p.rootAgentId, true) }
             unary(G.unarchiveSession) { p, _ -> setSessionArchived(p.rootAgentId, false) }
-            unary(G.forkAgent) { p, _ -> forkAgent(p.agentId, null) }
             unary(G.forkAgentHistory) { p, b -> forkAgent(p.agentId, b) }
             unary(G.deleteSession) { p, _ -> deleteSession(p.rootAgentId) }
 
-            unary(G.createSchedule) { p, b -> createSchedule(p.agentId, b) }
-            unary(G.listSchedules) { p, _ -> listSchedules(p.agentId) }
             unary(G.deleteSchedule) { _, b -> deleteSchedule(b.scheduleId) }
             unary(G.listAllSchedules) { _, _ -> listAllSchedules() }
             stream(G.getSchedulesFlow) { _, _ -> observeSessionCatalog().map { listAllSchedules() }.distinctUntilChanged() }

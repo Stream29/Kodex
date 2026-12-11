@@ -242,7 +242,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         backend.notifications.collect { notifications += it }
                     }
                     try {
-                        val ask = stateless.createAskUser(
+                        val ask = backend.agent.createAskUser(
                             rootId,
                             BusinessRequests.CreateAsk(
                                 arguments = RequestUserInputArgs(
@@ -263,7 +263,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
 
                         // 2. Subagent spawn + catalog + completion notifies parent.
                         val childSpawn = assertIs<SubagentSpawnResult.Created>(
-                            stateless.spawnSubagent(
+                            backend.agent.spawnSubagent(
                                 SubagentSpawnRequest(
                                     source = SessionSpawnSource(rootId, "fixture-invocation"),
                                     name = "Worker",
@@ -285,12 +285,16 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
 
                         // 3. Fork creates an independent root session.
                         stateless.observeTurnState(rootId).first { it == TurnState.NotActive }
-                        val forkedId = global.forkAgent(rootId)
+                        val forkedId = backend.global.forkAgent(rootId)
                         assertTrue(global.isRootAgent(forkedId))
 
                         // 4. Schedule runner fires a due schedule onto the forked root agent.
                         val headBeforeSchedule = stateless.getHead(forkedId)
-                        global.createSchedule(forkedId, ScheduleTriggerSpec.At(kotlin.time.Clock.System.now()), "run scheduled check")
+                        backend.global.createSchedule(
+                            forkedId,
+                            ScheduleTriggerSpec.At(kotlin.time.Clock.System.now()),
+                            "run scheduled check",
+                        )
                         stateless.observeHead(forkedId).first { it.headIndex > headBeforeSchedule.headIndex }
                         stateless.observeTurnState(forkedId).first { it == TurnState.NotActive }
                         assertNotNull(backend.sessionRepository.getAgentRecord(forkedId))

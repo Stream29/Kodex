@@ -265,9 +265,6 @@ internal class FakeAgentBackend(
         unary(S.clearPending) { p, b -> enqueue(p.agentId, TurnControl.ClearPending(b.commandId, b.targetEpoch)) }
         unary(S.stop) { p, b -> stop(p.agentId, b.expectedLeaseId) }
         unary(S.completeAgent) { p, b -> completeAgent(p.agentId, b.expectedInvocationId) }
-        unary(A.spawnSubagent) { _, b -> spawnSubagent(b) }
-        unary(A.createAskUser) { p, b -> createAsk(p.agentId, b) }
-        stream(A.awaitAskUserAnswer) { p, _ -> flow { emit(awaitAnswer(p.agentId, p.askId)) } }
         unary(A.countCommitsIn) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
             storage.countCommitsIn(b.fromInclusive..b.toInclusive, b.types, epoch)
         } }
@@ -290,8 +287,6 @@ internal class FakeAgentBackend(
         unary(A.getAcpConfigOptions) { p, _ -> requireAgent(p.agentId).acpConfigOptions.value }
         stream(A.getAcpConfigOptionsFlow) { p, _ -> observeAgent(p.agentId) { it.acpConfigOptions } }
         unary(A.setAcpConfigOption) { p, b -> setAcpOption(p.agentId, b.configId, b.value) }
-        unary(A.runWebSearch) { p, b -> requireAgent(p.agentId); search(b.commands) }
-        unary(A.generateImage) { p, _ -> requireAgent(p.agentId); rejectFakeRoute(PROVIDER_UNAVAILABLE) }
     }
 
     private suspend fun stateAt(position: AgentStatePosition): AgentStateSnapshot {

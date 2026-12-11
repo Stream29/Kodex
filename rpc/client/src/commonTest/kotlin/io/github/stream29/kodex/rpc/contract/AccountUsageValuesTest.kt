@@ -91,7 +91,7 @@ val accountUsageValuesTest by testSuite {
         ).jsonObject
         assertEquals(setOf("type", "snapshot"), encoded.keys)
         assertEquals(
-            setOf("rateLimits", "resetCredits", "tokenUsage", "unavailableSections", "fetchedAt"),
+            setOf("rateLimits", "resetCredits", "tokenUsage", "unavailableSections", "fetchedAt", "sectionFailures"),
             encoded.getValue("snapshot").jsonObject.keys,
         )
     }
