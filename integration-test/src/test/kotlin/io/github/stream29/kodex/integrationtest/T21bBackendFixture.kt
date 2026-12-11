@@ -1,8 +1,12 @@
 package io.github.stream29.kodex.integrationtest
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -60,6 +64,7 @@ internal class T21bBackendFixture : AutoCloseable {
         ProcessBuilder(listOf("bash", "-c", T21bSupervisor, "t21b-supervisor") + backendCommand(
             "serve", "--host", "127.0.0.1", "--port", "$port", "--insecure-http",
             "--redis-uri", "redis://127.0.0.1:56822/0", "--turn-key-prefix", turnKeyPrefix,
+            "--turn-lease-ttl-ms", "12000",
             "--command-admission-namespace", id,
         )).directory(scratch.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
             environment().putAll(backendEnv + mapOf(
@@ -132,6 +137,14 @@ internal class T21bBackendFixture : AutoCloseable {
         })
     }.build(), HttpResponse.BodyHandlers.ofString())
 
+    fun cliRequest(vararg args: String): HttpRequest.Builder =
+        requestBuilder("/api/cli").header("Content-Type", "application/json").POST(
+            HttpRequest.BodyPublishers.ofString(buildJsonObject {
+                put("args", JsonArray(args.map(::JsonPrimitive)))
+                put("tty", false)
+            }.toString()),
+        )
+
     fun restart() {
         stopBackend()
         startBackend()
@@ -158,10 +171,41 @@ internal class T21bBackendFixture : AutoCloseable {
             "fixture_admin" -> adminPassword
             else -> error("Not a fixture database role: $role")
         }
-        return command(listOf(
+        return command(psql(role, password), "SET search_path TO kodex, pg_temp;\n$statement\n")
+    }
+
+    private fun psql(role: String, password: String) = listOf(
             "docker", "exec", "-i", "-e", "PGPASSWORD=$password", pgContainer, "psql", "-XqAt",
             "-h", "127.0.0.1", "-U", role, "-d", "t21b", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
-        ), "SET search_path TO kodex, pg_temp;\n$statement\n")
+    )
+
+    /**
+     * Hold a transaction only while the test owns it. The readiness marker is printed
+     * after the lock is acquired; EOF rolls the transaction back, including on failure.
+     */
+    fun <T> withPgLock(lock: String, block: () -> T): T {
+        val transcript = Files.createTempFile(scratch, "pg-lock-", ".log")
+        try {
+            val holder = ProcessBuilder(psql("kodex_app", ownerPassword)).redirectErrorStream(true)
+                .redirectOutput(transcript.toFile()).start()
+            try {
+                holder.outputStream.write("SET search_path TO kodex, pg_temp;\nBEGIN;\n$lock;\nSELECT 'lock-held';\n".toByteArray())
+                holder.outputStream.flush()
+                await("fixture PG lock") {
+                    check(holder.isAlive) { transcript.readText() }
+                    transcript.readText().lineSequence().any { it == "lock-held" }
+                }
+                return block()
+            } finally {
+                holder.outputStream.close()
+                if (!holder.waitFor(5, TimeUnit.SECONDS)) {
+                    holder.destroyForcibly()
+                    check(holder.waitFor(5, TimeUnit.SECONDS)) { "Could not reap fixture psql" }
+                }
+            }
+        } finally {
+            Files.deleteIfExists(transcript)
+        }
     }
 
     fun redis(vararg args: String): String = command(listOf(
@@ -178,7 +222,7 @@ internal class T21bBackendFixture : AutoCloseable {
         "HOME" to scratch.toString(),
         "KODEX_HOME" to scratch.toString(),
         "PATH" to "${cliBin.parent}:/usr/bin:/bin",
-        "KODEX_BACKEND_URL" to "$baseUrl/api", "KODEX_BACKEND_TOKEN" to token,
+        "KODEX_BACKEND_URL" to baseUrl, "KODEX_BACKEND_TOKEN" to token,
     ) + env, timeoutSeconds)
 
     fun startCli(vararg args: String, token: String = deviceToken, pathPrefix: Path? = null): Process {

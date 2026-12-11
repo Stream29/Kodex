@@ -19,14 +19,12 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 private const val CliHelp = """{"args":["--help"],"tty":false}"""
-private val InternalTables = listOf("pending_event_waiters", "pg_wakeup_outbox", "sessions", "schedules")
+private val InternalTables = listOf("pg_wakeup_outbox", "sessions", "schedules")
 
 val PostCliSecurityE2eTest by testSuite {
-    test("the default backend origin accepts a device bearer on POST /cli") {
+    test("the native CLI accepts a device bearer at the default backend origin") {
         T21bBackendFixture().use { fixture ->
-            val response = fixture.request("POST", "/cli", CliHelp)
-            assertEquals(200, response.statusCode(), response.body())
-            assertEquals("0", response.headers().firstValue("X-Kodex-Cli-Exit-Code").orElse(null))
+            assertTrue(fixture.cli("--help", env = mapOf("KODEX_BACKEND_URL" to fixture.baseUrl)).ok().isNotBlank())
         }
     }
 
@@ -98,7 +96,7 @@ val PostCliSecurityE2eTest by testSuite {
     test("agent sql exposes public history but the real SQL role cannot read internal tables") {
         T21bBackendFixture().use { fixture ->
             fun query(statement: String) = fixture.cli(
-                "agent", "sql", "--stdin", stdin = statement, env = mapOf("KODEX_BACKEND_URL" to "${fixture.baseUrl}/api"),
+                "agent", "sql", "--stdin", stdin = statement, env = mapOf("KODEX_BACKEND_URL" to fixture.baseUrl),
             )
             for (table in InternalTables) {
                 val denial = fixture.sqlResult("SELECT count(*) FROM kodex.$table;", "kodex_sql_ro")

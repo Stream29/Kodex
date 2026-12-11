@@ -12,8 +12,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
@@ -33,6 +39,7 @@ import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
@@ -55,8 +62,6 @@ val PgV6ToV7CutoverDrillTest by testSuite(
     }
 }
 
-private const val PgPort = 55821
-private const val RedisPort = 56821
 private const val Database = "cutover"
 private const val Schema = "kodex"
 private const val Admin = "drill_admin"
@@ -72,6 +77,10 @@ private const val Acp = """{"type":"acp","clientConfigId":"drill-acp"}"""
 private const val AskQuestions = """{"questions":[{"id":"mode","header":"Mode","question":"Use the saved plan?"}]}"""
 private const val AskResponse = """{"answers":{"mode":{"answers":["yes"]}}}"""
 private const val Stamp = "2026-11-17T00:00:00Z"
+private const val LegacyAwait = """{"type":"await_event","call_id":"drill-await","arguments":{"name":"Wait for deadline","events":[{"type":"timeout","duration_ms":1000}]},"timeout_at":"2026-11-17T00:00:01Z","armed_for_agent_id":1}"""
+private const val LegacyCwdTarget = """{"environment_id":"drill-env","path":"/workspace/drill"}"""
+private const val LegacyCwdResult = """{"type":"success","previous":{"environment_id":"drill-env","path":"/workspace"},"updated":$LegacyCwdTarget}"""
+private const val LegacyPendingCwd = """{"type":"set_cwd","call_id":"cwd-pending","item_id":"fc_cwd_pending","raw_cwd":"drill-env:../notes"}"""
 private val StrictJson = Json(OpenAiJsonCodec) { ignoreUnknownKeys = false; isLenient = false }
 
 private class CutoverDrill(private val root: File, private val jar: File) {
@@ -195,7 +204,9 @@ private class CutoverDrill(private val root: File, private val jar: File) {
                      AND column_name IN ('owner_lease_id', 'owner_revision'))
         """).ok())
         assertEquals(expectedHistory, sql(HistoryAfterMigration).ok().lines(), "Legacy contents or ordinals changed")
-        val v7Rows = rows().size
+        val migrated = rows()
+        verifySetCwdMigration(migrated)
+        val v7Rows = migrated.size
         migrate().rejected("Expected PostgreSQL schema_version = 6, found 7")
         assertEquals("7", sql("SELECT version FROM kodex.schema_version").ok())
         assertEquals(v7Rows, rows().size)
@@ -205,7 +216,8 @@ private class CutoverDrill(private val root: File, private val jar: File) {
 
     private fun verifyBackend(scratch: File) {
         val tokenOutput = command(
-            backendCommand("token", "create", "--role", "frontend", "--label", "T21a cutover drill"),
+            backendCommand("token", "create", "--role", "frontend", "--label", "T21a cutover drill") +
+                listOf("--pg-port", scratch.resolve("pg-port").readText().trim()),
             directory = scratch,
             env = mapOf("HOME" to scratch.absolutePath, "KODEX_PG_PASSWORD" to ownerPassword),
         ).ok()
@@ -236,7 +248,8 @@ private class CutoverDrill(private val root: File, private val jar: File) {
             }, "Backend history for Agent $agent")
         }
         val asks = original.mapNotNull { it.commit as? AskUserSnapshot }.single().entries
-        assertEquals(listOf(10 to true, 11 to false), asks.map { it.askId.value to (it.answer != null) })
+        assertEquals(listOf(10 to false, 11 to true), asks.map { it.askId.value to it.isPending })
+        assertTrue(asks.all { it.cancelled == null }, "Legacy entries must not gain a cancellation")
         val cwd = AgentCwd("drill-env", "/workspace/drill")
         val responses = StableContinuation(
             ContinuationCursor.Responses("drill-responses", OpenAiModelId("gpt-5.2"), cwd, "turn-v6", "resp_v6"), 1,
@@ -248,7 +261,11 @@ private class CutoverDrill(private val root: File, private val jar: File) {
         assertEquals(listOf(1 to 6, 3 to 5), original.filter { it.commit is StableContinuation }.map { it.agent to it.index })
 
         val forkNonce = "${System.currentTimeMillis()}.${UUID.randomUUID()}"
-        val forkId = business("/api/agents/3/fork", token, null, forkNonce).jsonPrimitive.int
+        val forkBoundary = byAgent.getValue(3).last().index + 1
+        val forkId = business(
+            "/api/agents/3/history/fork", token,
+            """{"untilExclusive":$forkBoundary,"expectedCacheNonce":"1"}""", forkNonce,
+        ).jsonPrimitive.int
         assertTrue(forkId !in byAgent)
         val after = rows()
         assertEquals(original, after.filter { it.agent != forkId }, "Fork modified source history")
@@ -259,13 +276,52 @@ private class CutoverDrill(private val root: File, private val jar: File) {
         verifySqlRole(after.size)
         assertEquals("1", redis("XLEN", "$LegacyPrefix:wakeups"), "v7 changed the retained v6 wakeup stream")
         assertEquals("", redis("--scan", "--pattern", "$NewPrefix:{*}:controls"))
-        println("T21a: /readyz=200; ${roots.size} legacy sessions and ${original.size} rows strictly decoded; ACP 3 → $forkId writes Continuation.Invalid; SQL role denied all four internals")
+        println("T21a: /readyz=200; ${roots.size} legacy sessions and ${original.size} rows strictly decoded; ACP 3 → $forkId writes Continuation.Invalid; SQL role denied all three internals")
+    }
+
+    private fun verifySetCwdMigration(rows: List<CommitRow>) {
+        val history = rows.single { it.type == AgentCommitType.FallbackJsonTool }
+        assertEquals(Triple(1, 4, 0), Triple(history.agent, history.index, history.ordinal))
+        assertEquals(
+            StableFallbackJsonTool(
+                callId = "cwd-completed",
+                itemId = ResponseItemId("fc_cwd_completed"),
+                name = "set_cwd",
+                arguments = StrictJson.parseToJsonElement("""{"target":$LegacyCwdTarget,"legacy":true}"""),
+                result = StrictJson.parseToJsonElement(LegacyCwdResult),
+                success = true,
+            ),
+            history.commit,
+        )
+        val snapshotRow = rows.single { it.agent == 1 && it.index == 4 && it.type == AgentCommitType.UnstableSnapshot }
+        assertEquals(1, snapshotRow.ordinal)
+        val snapshot = assertIs<UnstableSnapshot>(snapshotRow.commit)
+        val (await, rejected) = snapshot.events.also { assertEquals(2, it.size) }
+        assertEquals("drill-await", assertIs<PendingAwait>(await).callId)
+        assertEquals(StrictJson.parseToJsonElement(LegacyAwait), StrictJson.parseToJsonElement(snapshotRow.payload).jsonArray.first())
+        val invalid = assertIs<PendingInvalidToolCall>(rejected)
+        assertEquals("cwd-pending", invalid.callId)
+        assertEquals(ResponseItemId("fc_cwd_pending"), invalid.itemId)
+        val invocation = assertIs<PendingInvalidToolInvocation.Function>(invalid.invocation)
+        assertEquals("set_cwd", invocation.name)
+        assertEquals(
+            StrictJson.parseToJsonElement("""{"cwd":"drill-env:../notes"}"""),
+            StrictJson.parseToJsonElement(invocation.arguments),
+        )
+        assertEquals("The built-in set_cwd tool has been retired.", invalid.message)
     }
 
     private fun verifySqlRole(commitCount: Int) {
         assertEquals("on", sql("SHOW transaction_read_only", Reader).ok())
         assertEquals(commitCount.toString(), sql("SELECT count(*) FROM kodex.agent_timeline_preview_view", Reader).ok())
-        for (table in listOf("event_promises", "await_select_groups", "pending_event_waiters", "pg_wakeup_outbox")) {
+        for (table in listOf("event_promises", "await_select_groups", "pending_event_waiters")) {
+            assertEquals("t", sql("SELECT to_regclass('kodex.$table') IS NULL").ok(), "$table survived the v7 cutover")
+        }
+        assertEquals("timestamp with time zone|NO", sql("""
+            SELECT data_type, is_nullable FROM information_schema.columns
+            WHERE table_schema = 'kodex' AND table_name = 'pg_wakeup_outbox' AND column_name = 'deliver_after'
+        """).ok())
+        for (table in listOf("pg_wakeup_outbox", "sessions", "schedules")) {
             val result = sql("SELECT * FROM kodex.$table LIMIT 1", Reader)
             result.rejected("42501")
             assertTrue(result.output.contains("permission denied for table $table"), result.output)
@@ -332,13 +388,13 @@ private class CutoverDrill(private val root: File, private val jar: File) {
 
     private fun backendCommand(vararg args: String) = listOf(
         java, "-Xmx384m", "-XX:ActiveProcessorCount=4", "-jar", jar.absolutePath, *args,
-        "--pg-host", "127.0.0.1", "--pg-port", "$PgPort", "--pg-database", Database, "--pg-schema", Schema, "--pg-user", Owner,
+        "--pg-host", "127.0.0.1", "--pg-database", Database, "--pg-schema", Schema, "--pg-user", Owner,
     )
 
     private fun startSupervisor(scratch: File, log: File): Process =
         ProcessBuilder(listOf("bash", "-c", Supervisor, "t21a-supervisor") + backendCommand(
             "serve", "--host", "127.0.0.1", "--port", "$port", "--insecure-http",
-            "--pg-ro-user", Reader, "--redis-uri", "redis://127.0.0.1:$RedisPort/0",
+            "--pg-ro-user", Reader,
             "--turn-key-prefix", NewPrefix, "--command-admission-namespace", id,
         )).directory(scratch).redirectErrorStream(true).redirectOutput(log).apply {
             environment().putAll(mapOf("DRILL_PG" to pg, "DRILL_REDIS" to redis,
@@ -456,10 +512,13 @@ private val Supervisor = """
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    docker run -d --pull=never --name "${'$'}DRILL_PG" -p 127.0.0.1:$PgPort:5432 \
+    docker run -d --pull=never --name "${'$'}DRILL_PG" -p 127.0.0.1::5432 \
         -e POSTGRES_DB=$Database -e POSTGRES_USER=$Admin -e POSTGRES_PASSWORD="${'$'}DRILL_ADMIN_PASSWORD" postgres:17-alpine
-    docker run -d --pull=never --name "${'$'}DRILL_REDIS" -p 127.0.0.1:$RedisPort:6379 redis:7-alpine \
+    docker run -d --pull=never --name "${'$'}DRILL_REDIS" -p 127.0.0.1::6379 redis:7-alpine \
         redis-server --appendonly yes --maxmemory-policy noeviction --requirepass "${'$'}DRILL_REDIS_PASSWORD"
+    pg_address=${'$'}(docker port "${'$'}DRILL_PG" 5432/tcp)
+    redis_address=${'$'}(docker port "${'$'}DRILL_REDIS" 6379/tcp)
+    printf '%s\n' "${'$'}{pg_address##*:}" >pg-port
 
     for attempt in {1..60}; do
         if docker exec -e PGPASSWORD="${'$'}DRILL_ADMIN_PASSWORD" "${'$'}DRILL_PG" \
@@ -475,7 +534,7 @@ private val Supervisor = """
     if read -r action && [ "${'$'}action" = serve ]; then
         env -i HOME="${'$'}PWD" KODEX_PG_PASSWORD="${'$'}DRILL_PG_PASSWORD" \
             KODEX_PG_RO_PASSWORD="${'$'}DRILL_RO_PASSWORD" KODEX_REDIS_PASSWORD="${'$'}DRILL_REDIS_PASSWORD" \
-            "${'$'}@" </dev/null >backend.log 2>&1 &
+            "${'$'}@" --pg-port "${'$'}{pg_address##*:}" --redis-uri "redis://${'$'}redis_address/0" </dev/null >backend.log 2>&1 &
         backend=${'$'}!
         read -r _ || true
     fi
@@ -526,7 +585,8 @@ private fun fixtureRows(): String {
             (1, 2, 'assistant_message_final', '$Stamp', '{"type":"assistant_message","phase":"final_answer","content":[{"type":"output_text","text":"Plan ready"}]}'),
             (1, 3, 'ask_user_snapshot', '$Stamp', '$asks'),
             (1, 3, 'event_ask_user', '$Stamp', '{"type":"event_ask_user","ask_id":10,"arguments":$AskQuestions,"response":$AskResponse}'),
-            (1, 4, 'unstable_snapshot', '$Stamp', '[{"type":"await_event","call_id":"drill-await","arguments":{"name":"Wait for deadline","events":[{"type":"timeout","duration_ms":1000}]},"timeout_at":"2026-11-17T00:00:01Z","armed_for_agent_id":1}]'),
+            (1, 4, 'tool_set_cwd', '$Stamp', '{"type":"set_cwd_tool_event","call_id":"cwd-completed","item_id":"fc_cwd_completed","target":$LegacyCwdTarget,"result":$LegacyCwdResult,"legacy":true}'),
+            (1, 4, 'unstable_snapshot', '$Stamp', '[$LegacyAwait,$LegacyPendingCwd]'),
             (2, 0, 'settings_snapshot', '$Stamp', '${settings("ACP child", acpRunner("reverted-external"))}'),
             (2, 1, 'user_message', '$Stamp', '{"type":"user_message","content":[{"type":"input_text","text":"Check the plan"}]}'),
             (3, 0, 'settings_snapshot', '$Stamp', '${settings("ACP root", responsesRunner)}'),
@@ -557,10 +617,12 @@ private val HistoryBeforeMigration = """
            created_at, CASE WHEN type = 'settings_snapshot' THEN payload_json::jsonb
              #- '{runner,turnState}' #- '{runner,previousResponseId}' #- '{runner,externalSessionId}'
            ELSE payload_json::jsonb END
-    FROM kodex.agent_commits ORDER BY agent_id, commit_index, type
+    FROM kodex.agent_commits WHERE (agent_id, commit_index) <> (1, 4)
+    ORDER BY agent_id, commit_index, type
 """.trimIndent()
 
 private val HistoryAfterMigration = """
     SELECT agent_id, commit_index, ordinal, type, created_at, payload_json::jsonb
-    FROM kodex.agent_commits WHERE type <> 'continuation' ORDER BY agent_id, commit_index, ordinal
+    FROM kodex.agent_commits WHERE type <> 'continuation' AND (agent_id, commit_index) <> (1, 4)
+    ORDER BY agent_id, commit_index, ordinal
 """.trimIndent()

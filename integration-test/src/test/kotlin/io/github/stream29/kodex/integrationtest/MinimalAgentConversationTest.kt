@@ -10,11 +10,12 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
-import io.github.stream29.kodex.agentstate.contract.KodexAgentState as KodexAgentStateContract
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstate.contract.forcedCompact
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -30,6 +31,8 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
@@ -63,12 +66,12 @@ import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolClient
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import kotlinx.coroutines.CoroutineScope
@@ -79,6 +82,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
+import java.util.UUID
 import kotlin.io.encoding.Base64
 import kotlin.random.Random
 import kotlin.test.assertEquals
@@ -87,7 +91,6 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.Instant
 
 private class RecordingOpenAiClient(
     private val delegate: OpenAiClient,
@@ -177,29 +180,33 @@ private data class RecordedCodexResponse(
     val request: ResponsesApiRequest,
 )
 
-internal fun KodexAgentStateContract.integrationResumableAgent(
+private fun integrationRuntime(
+    storage: InMemoryKodexAgentStorage,
+    turnStore: InMemoryTurnStore,
     client: OpenAiClient,
     modelCatalog: OpenAiModelCatalogStore,
+    enableMedia: Boolean = false,
 ): AgentRuntime =
-    buildMasterAgentRuntime(
+    KodexAgentState(storage, { _, _ -> error("Unexpected AskUser answer in conversation probe") }).buildMasterAgentRuntime(
         dependencies = KodexAgentDependencies(
             client = client,
             modelCatalog = modelCatalog,
             contextSettings = TestAgentContextSettings,
             shellSettings = MutableStateFlow(IntegrationShellSettings),
             toolSetFactory = { state, _, _ ->
-                val media = ReadMediaTools.createTool(ReadMediaToolClient(
+                val tools = if (!enableMedia) emptyList() else listOf(ReadMediaTools.createTool(ReadMediaToolClient(
                     workingDirectoryProvider = {
                         Path(state.storage.getSettingsAt(state.storage.latestIndex()).cwd.path)
                     },
-                ))
-                listOf(media) to IntegrationFixtureExecClient
+                )))
+                tools to IntegrationFixtureExecClient
             },
         ),
+        turnStore = turnStore,
     )
 
 private object IntegrationFixtureExecClient : UnifiedExecClient {
-    override val activeSessions = MutableStateFlow<Map<Int, UnifiedExecProcessSession>>(emptyMap())
+    override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>>(emptyMap())
 
     override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput =
         throw UnifiedExecToolException("The integration fixture provides only media reading.")
@@ -274,12 +281,30 @@ private fun ResponseItem.typeName(): String =
 
 internal fun testOpenAiModel(): OpenAiModelId = ResponsesTestModel
 
-private suspend fun KodexAgentStateContract.appendUserMessage(content: List<ContentItem>): Int {
-    return modify { it.commit(StableUserMessage(content)) }
+private suspend fun AgentRuntime.runControl(store: InMemoryTurnStore, control: TurnControl) {
+    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agentId, control))
+    withContext(Dispatchers.Default) { drainControls() }
 }
 
-private suspend fun KodexAgentStateContract.appendUserMessage(text: String): Int {
-    return appendUserMessage(listOf(ContentItem.InputText(text)))
+private suspend fun withConversationRuntime(
+    storage: InMemoryKodexAgentStorage,
+    client: OpenAiClient,
+    enableMedia: Boolean = false,
+    block: suspend (AgentRuntime, InMemoryTurnStore) -> Unit,
+) = InMemoryTurnStore().use { store ->
+    testModelCatalog().use { catalog ->
+        block(integrationRuntime(storage, store, client, catalog, enableMedia), store)
+    }
+}
+
+private suspend fun AgentRuntime.submit(store: InMemoryTurnStore, text: String) =
+    runControl(store, TurnControl.Steer(UUID.randomUUID().toString(), events = listOf(
+        StableUserMessage(listOf(ContentItem.InputText(text))),
+    )))
+
+private suspend fun InMemoryKodexAgentStorage.append(vararg commits: AgentCommit) {
+    val frontier = currentMainTrackFrontier()
+    commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits.toList())
 }
 
 private suspend fun InMemoryKodexAgentStorage.lastAssistantMessage(): String? {
@@ -367,20 +392,13 @@ val openAiStoryContinuationProbeTest by testSuite {
                     cwd = conversationCwd,
                     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(ConversationProviderId, testOpenAiModel())),
                 ),
+                AgentId(1),
             )
-            val agent = KodexAgentState(
-                client = client,
-                storage = storage,
-                contextSettings = TestAgentContextSettings,
-                turnStore = InMemoryTurnStore(),
-            )
-            try {
-                agent.appendUserMessage("请用中文讲一个两句以内的微型故事，只讲故事本身。")
-                agent.requestResponseApi()
+            withConversationRuntime(storage, client) { runtime, store ->
+                runtime.submit(store, "请用中文讲一个两句以内的微型故事，只讲故事本身。")
                 val firstStory = storage.lastAssistantMessage()
                     ?: fail("Expected the first response to contain an assistant story.")
-                agent.appendUserMessage("请基于上一段故事继续写两句以内，不要重讲开头。")
-                agent.requestResponseApi()
+                runtime.submit(store, "请基于上一段故事继续写两句以内，不要重讲开头。")
                 val continuation = storage.lastAssistantMessage()
                     ?: fail("Expected the second response to contain a continuation.")
 
@@ -400,8 +418,6 @@ val openAiStoryContinuationProbeTest by testSuite {
                     },
                     "Expected the second request to include the first assistant story from storage.",
                 )
-            } finally {
-                agent.cancelAndJoin()
             }
         }
     }
@@ -409,8 +425,13 @@ val openAiStoryContinuationProbeTest by testSuite {
 
 val openAiReadMediaToolRuntimeProbeTest by testSuite {
     testFixture {
-        val root = createReadMediaProbeRoot()
         val client = RecordingOpenAiClient(realOpenAiClient())
+        val root = try {
+            createReadMediaProbeRoot()
+        } catch (failure: Throwable) {
+            client.close()
+            throw failure
+        }
         object {
             val imageRoot = root
             val openAiClient = client
@@ -425,34 +446,20 @@ val openAiReadMediaToolRuntimeProbeTest by testSuite {
         test(
             "real tool runtime invokes static read_media and reads a local image",
             testConfig = TestConfig.testScope(isEnabled = true, timeout = 180.seconds),
-        ) { testScope ->
-            val modelCatalog = testModelCatalog()
-            var state: KodexAgentStateContract? = null
-            try {
-                val storage = InMemoryKodexAgentStorage(
-                    KodexAgentSettings(
-                        cwd = conversationCwd.copy(path = imageRoot.toString()),
-                        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(ConversationProviderId, testOpenAiModel())),
-                    ),
-                )
-                val createdState = testScope.KodexAgentState(
-                    client = openAiClient,
-                    storage = storage,
-                    contextSettings = TestAgentContextSettings,
-                    turnStore = InMemoryTurnStore(),
-                )
-                state = createdState
-                val runtime = createdState.integrationResumableAgent(openAiClient, modelCatalog)
-
-                createdState.appendUserMessage(
+        ) {
+            val storage = InMemoryKodexAgentStorage(
+                KodexAgentSettings(
+                    cwd = conversationCwd.copy(path = imageRoot.toString()),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(ConversationProviderId, testOpenAiModel())),
+                ),
+                AgentId(1),
+            )
+            withConversationRuntime(storage, openAiClient, enableMedia = true) { runtime, store ->
+                runtime.submit(store,
                     "Use the available media-reading tool named `read_media` to inspect the local " +
                         "image at relative path `$ReadMediaProbeFileName`. You must read the image " +
                         "with that tool before answering. Then reply with exactly $ReadMediaProbeMarker.",
                 )
-                withContext(Dispatchers.Default) {
-                    runtime.resume()
-                }
-
                 val history = storage.historyItems()
                 val readMediaCall = history
                     .filterIsInstance<ResponseItem.FunctionCall>()
@@ -479,13 +486,8 @@ val openAiReadMediaToolRuntimeProbeTest by testSuite {
                     storage.lastAssistantMessage().orEmpty().contains(ReadMediaProbeMarker),
                     "Expected a final assistant response after the image tool result.",
                 )
-                assertIs<KodexAgentStateValue.AssistantMessage>(createdState.state.value)
-            } finally {
-                try {
-                    state?.cancelAndJoin()
-                } finally {
-                    modelCatalog.close()
-                }
+                val head = storage.currentMainTrackFrontier()
+                assertEquals(AgentState.AssistantFinal, storage.getStateAt(head.revertClock, head.mainTrackIndex))
             }
         }
     }
@@ -509,28 +511,23 @@ val openAiForcedCompactProbeTest by testSuite {
                     ),
                     instructions = "Summarize the conversation into a compact continuation context.",
                 ),
+                AgentId(1),
             )
-            storage.commit(LlmRequestMeta.Initialization(0L), Instant.DISTANT_PAST)
-            storage.commit(
+            storage.append(LlmRequestMeta.Initialization(0L))
+            storage.append(
                 StableUserMessage(
                     userMessage(
                         "请记住：项目代号是 Cedar，目标是把 Kotlin agent state 的上下文压缩链路跑通。",
                     ).content,
                 ),
             )
-            storage.commit(
+            storage.append(
                 StableAssistantMessage(
                     assistantMessage("已记录 Cedar 项目的目标。").content,
                 ),
             )
-            val agent = KodexAgentState(
-                client = client,
-                storage = storage,
-                contextSettings = TestAgentContextSettings,
-                turnStore = InMemoryTurnStore(),
-            )
-            try {
-                val compactIndex = agent.forcedCompact()
+            withConversationRuntime(storage, client) { runtime, store ->
+                runtime.runControl(store, TurnControl.Compact(UUID.randomUUID().toString(), targetEpoch = null))
 
                 assertEquals(1, client.remoteCompactionV2Requests.size)
                 val request = client.remoteCompactionV2Requests.single()
@@ -540,12 +537,9 @@ val openAiForcedCompactProbeTest by testSuite {
                     request.request.input.last(),
                     "AgentState should project the remote-compaction trigger into the wire request.",
                 )
-                val contextCompaction =
-                    assertIs<StableContextCompaction>(storage.getCommitExact(compactIndex, AgentCommitType.IndexTypes)?.commit)
+                val contextCompaction = storage.getCommitExact(storage.latestIndex(), AgentCommitType.IndexTypes)
+                    .map { it.commit }.filterIsInstance<StableContextCompaction>().single()
                 assertTrue(contextCompaction.encryptedContent.isNotEmpty())
-                assertEquals(compactIndex, storage.latestIndex())
-            } finally {
-                agent.cancelAndJoin()
             }
         }
     }
