@@ -68,7 +68,7 @@ val scriptedAgentConversationTest by testSuite {
         }.use { client ->
             scope.ownedOpenAiModelCatalog(client).use { catalog ->
                 InMemoryTurnStore().use { store ->
-                    val runtime = runtimeForTest(storage, store, RecordingEventRouter(), catalog, client)
+                    val runtime = runtimeForTest(storage, store, catalog, client)
                     store.enqueueControl(testAgent, steer("greeting").copy(events = listOf(StableUserMessage(user.content))))
                     runtime.drainControls()
 

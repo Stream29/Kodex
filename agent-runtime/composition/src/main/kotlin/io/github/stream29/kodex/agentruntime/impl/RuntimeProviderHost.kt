@@ -1,13 +1,10 @@
 package io.github.stream29.kodex.agentruntime.impl
 
-import io.github.stream29.kodex.agentruntime.contract.EventRouter
-import io.github.stream29.kodex.agentruntime.contract.AwaitTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -92,7 +89,6 @@ internal class RuntimeProviderHost(
     initial: MainTrackFrontier,
     private val job: Job,
     private val controls: ControlsMirror,
-    private val eventRouter: EventRouter,
     private val clock: Clock,
     private val streamPublisher: TurnStreamPublisher?,
 ) : ProviderHost {
@@ -126,12 +122,27 @@ internal class RuntimeProviderHost(
         }
     }
 
-    override fun observeLeadingSteer() = controls.snapshots.filterNotNull().filter { hasValidLeadingSteer() }.map {}
+    override fun observeLeadingSteer() = observeControl { hasValidLeadingSteer() }
 
-    override suspend fun hasValidLeadingSteer(): Boolean {
+    override fun observePreemptingControl() = observeControl { hasValidPreemptingControl() }
+
+    private fun observeControl(isValid: suspend () -> Boolean) =
+        controls.snapshots.filterNotNull().filter { isValid() }.map {}
+
+    private suspend fun validHead(): TurnControl? {
         val frontier = currentFrontier()
-        val head = controls.current().commands.firstOrNull() as? TurnControl.Steer ?: return false
-        return head.events.isNotEmpty() && (head.targetEpoch == null || head.targetEpoch == frontier.revertClock)
+        return controls.current().commands.firstOrNull()?.takeIf {
+            it.targetEpoch == null || it.targetEpoch == frontier.revertClock
+        }
+    }
+
+    override suspend fun hasValidLeadingSteer(): Boolean =
+        (validHead() as? TurnControl.Steer)?.events?.isNotEmpty() == true
+
+    override suspend fun hasValidPreemptingControl(): Boolean = when (val head = validHead()) {
+        is TurnControl.Steer -> head.events.isNotEmpty()
+        is TurnControl.ReconfigureExecution -> true
+        else -> false
     }
 
     suspend fun phase(phase: TurnPhase) {
@@ -213,12 +224,15 @@ internal class RuntimeProviderHost(
     override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
         writes.withLock {
             val current = ownedFrontier()
-            mutableStorage.settlePendingIfAt(current.revertClock, turnClock, pending, completed, clock.now()).also {
-                if (pending is PendingAwait) {
-                    eventRouter.cancelWaitersForAgent(agentId, AwaitTarget(agentId, current.revertClock, pending.callId))
-                }
-                publishHead()
-            }
+            mutableStorage.settlePendingIfAt(current.revertClock, turnClock, pending, completed, clock.now())
+                .also { publishHead() }
+        }
+
+    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
+        writes.withLock {
+            val frontier = ownedFrontier()
+            mutableStorage.replacePendingIfAt(frontier.revertClock, turnClock, oldPending, newPending, clock.now())
+                .also { publishHead() }
         }
 
     suspend fun revert(untilExclusive: Int) = writes.withLock {

@@ -2,8 +2,7 @@ package io.github.stream29.kodex.agentruntime.composition
 
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
-import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
-import io.github.stream29.kodex.agentruntime.contract.EventRouter
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentruntime.impl.composeMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -18,13 +17,12 @@ public fun buildMasterAgentRuntime(
     storage: MutableKodexAgentStorage,
     answerAskUser: suspend (AskId, RequestUserInputResponse) -> AskUserEntry,
     dependencies: KodexAgentDependencies,
-    eventRouter: EventRouter,
     turnStore: TurnStore = checkNotNull(dependencies.turnStore),
     recoverInterruptedTurns: Boolean = false,
-    awaitLifecycleObserver: AwaitLifecycleObserver? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
     streamPublisher: TurnStreamPublisher? = null,
+    executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
 ): AgentRuntime = composeMasterAgentRuntime(
-    storage, answerAskUser, dependencies, eventRouter, turnStore, recoverInterruptedTurns,
-    awaitLifecycleObserver, acpBridgeRegistry, streamPublisher,
+    storage, answerAskUser, dependencies, turnStore, recoverInterruptedTurns,
+    acpBridgeRegistry, streamPublisher, executionReconfigureHooks,
 )

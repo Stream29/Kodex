@@ -1,20 +1,32 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.contract.EventSelection
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
+import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
+import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.SwitchCodec
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -22,7 +34,10 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -32,10 +47,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -44,17 +55,17 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 val turnRunnerTest by testSuite {
-    test("an empty wake binds a durable clock, never samples, and emits a fresh stopped edge") {
+    test("an empty wake binds a durable clock and releases without sampling") {
         coroutineScope {
             fixture(ScriptedProvider { error("Wake is not Resume") }) { f ->
                 repeat(2) {
@@ -64,7 +75,6 @@ val turnRunnerTest by testSuite {
                     assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
                 }
                 assertEquals(TurnClock(2), f.storage.currentMainTrackFrontier().turnClock)
-                assertEquals(listOf(stoppedEdge(testAgent, TurnClock(1)), stoppedEdge(testAgent, TurnClock(2))), f.router.emitted)
             }
         }
     }
@@ -106,7 +116,6 @@ val turnRunnerTest by testSuite {
                 assertFailsWith<CancellationException> { checkNotNull(lateWrite).invoke() }
                 assertEquals(listOf<AgentStreamEvent>(AgentStreamEvent.TextDelta(delta = "live")), frames)
                 assertEquals(replacement, assertIs<TurnState.Active>(f.store.getTurnState(testAgent)).leaseId)
-                assertEquals(emptyList(), f.router.emitted)
             }
         }
     }
@@ -124,7 +133,6 @@ val turnRunnerTest by testSuite {
                 assertFailsWith<CancellationException> { withTimeout(5_000) { work.await() } }
                 assertEquals(listOf(steer("next")), f.store.listControlsWithVersion(testAgent).commands)
                 assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
-                assertEquals(listOf(stoppedEdge(testAgent, TurnClock(1))), f.router.emitted)
             }
         }
     }
@@ -181,89 +189,76 @@ val turnRunnerTest by testSuite {
         }
     }
 
-    test("a durable await parks without a lease, watchdog entry, or resident coroutine; a fresh runner consumes the winner") {
+    test("a durable await parks without a lease, watchdog entry, or resident coroutine; mailbox input wakes it") {
         coroutineScope {
             val now = AtomicLong()
-            val terminal = EnvironmentTerminalRef.random()
-            fixture(ScriptedProvider(), nowMs = now::get) { f ->
-                val wait = waitingFor(terminal)
+            var requests = 0
+            fixture(ScriptedProvider { requests++; RequestFinish.Finish }, nowMs = now::get) { f ->
+                val wait = pendingAwait("wait")
                 f.storage.append(UnstableSnapshot(listOf(wait)))
                 val parent = coroutineContext[kotlinx.coroutines.Job]!!
                 val childrenBefore = parent.children.toSet()
                 f.runtime.drainControls()
                 assertEquals(childrenBefore, parent.children.toSet())
                 assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
-                assertEquals(wait.callId, f.router.groups.single().request.target?.pendingCallId)
+                val head = f.storage.currentHead()
+                assertEquals(listOf(wait), assertIs<AgentState.AwaitPending>(f.storage.getStateAt(head.revertClock, head.headIndex)).events)
+                assertEquals(0, requests)
                 now.set(30_000)
                 assertEquals(emptyList(), f.store.claimExpiredWatchdog())
 
-                f.router.emit("terminal:${terminal.value}:exited", buildJsonObject {
-                    put("status", "exited")
-                    put("exitCode", 0)
-                })
+                f.store.enqueueControl(testAgent, steer("wake"))
                 f.runtime.drainControls()
                 val stable = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.ToolAwaitEvent))
                     .single().commit
                 val output = assertIs<StableAwaitEventResult.Output>(assertIs<StableAwait>(stable).result).value
-                assertEquals(listOf(AwaitEventTrigger.TerminalExited(terminal, AwaitEventTrigger.TerminalExited.Status.Exited, 0)), output.triggered)
+                assertFalse(output.timedOut)
+                assertEquals(1, requests)
             }
         }
     }
 
-    test("an enqueue during await registration is seen before idle release") {
+    test("revert truncates history and prunes only the old queue generation") {
         coroutineScope {
-            val entered = CompletableDeferred<Unit>()
-            val resume = CompletableDeferred<Unit>()
-            val terminal = EnvironmentTerminalRef.random()
-            val samples = mutableListOf<String>()
-            fixture(ScriptedProvider { turn ->
-                samples += (turn.inputs.single() as io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage).content
-                    .filterIsInstance<ContentItem.InputText>().single().text
-                RequestFinish.Finish
-            }) { f ->
-                f.storage.append(UnstableSnapshot(listOf(waitingFor(terminal))))
-                f.router.onAwait = {
-                    entered.complete(Unit)
-                    resume.await()
-                }
-                val work = async { f.runtime.drainControls() }
-                withTimeout(5_000) { entered.await() }
-                f.store.enqueueControl(testAgent, steer("race"))
-                resume.complete(Unit)
-                withTimeout(5_000) { work.await() }
-                assertEquals(listOf("race"), samples)
-                assertEquals(EventSelection.Cancelled, f.router.groups.single().selection)
-                assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
-            }
-        }
-    }
-
-    test("revert truncates history, invalidates waiters transactionally, and prunes only the old queue generation") {
-        coroutineScope {
-            val router = RecordingEventRouter()
-            val backing = InMemoryKodexAgentStorage(testSettings, testAgent)
-            val storage = object : MutableKodexAgentStorage by backing {
-                override suspend fun revertTo(
-                    expectedRevertClock: RevertClock, expectedTurnClock: TurnClock, commitIndex: Int,
-                ): TimelineHead = backing.revertTo(expectedRevertClock, expectedTurnClock, commitIndex).also {
-                    // In-memory storage has no router tables; model the same storage transaction boundary as PG.
-                    router.cancelWaitersForAgent(testAgent)
-                }
-            }
-            fixture(ScriptedProvider { error("Revert must park") }, storage, router) { f ->
-                backing.append(UnstableSnapshot(listOf(waitingFor(EnvironmentTerminalRef.random()))))
+            fixture(ScriptedProvider { error("Revert must park") }) { f ->
+                f.storage.append(UnstableSnapshot(listOf(pendingAwait("reverted"))))
                 f.runtime.drainControls()
-                val old = backing.currentHead().revertClock
+                val old = f.storage.currentHead().revertClock
                 val new = RevertClock(old.value + 1)
                 f.store.enqueueControl(testAgent, TurnControl.Revert("revert", old, 1))
-                f.store.enqueueControl(testAgent, steer("old").copy(targetEpoch = old))
+                f.store.enqueueControl(testAgent, TurnControl.AwaitTimeout("pruned", old, "reverted"))
                 f.store.enqueueControl(testAgent, steer("new").copy(targetEpoch = new))
                 f.store.enqueueControl(testAgent, steer("unscoped"))
                 f.runtime.drainControls()
-                assertEquals(TimelineHead(new, 0), backing.currentHead())
-                assertEquals(EventSelection.Cancelled, router.groups.single().selection)
+                assertEquals(TimelineHead(new, 0), f.storage.currentHead())
                 assertEquals(listOf("new", "unscoped"), f.store.listControlsWithVersion(testAgent).commands.map { it.commandId })
                 assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+            }
+        }
+    }
+
+    test("unmatched, settled, and post-Revert timeouts are silent even when a new wait reuses the call ID") {
+        coroutineScope {
+            var requests = 0
+            fixture(ScriptedProvider { requests++; RequestFinish.Finish }) { f ->
+                val wait = pendingAwait("reused")
+                f.storage.append(UnstableSnapshot(listOf(wait)))
+                val old = f.storage.currentHead().revertClock
+                f.store.enqueueControl(testAgent, TurnControl.AwaitTimeout("unknown", old, "missing"))
+                f.store.enqueueControl(testAgent, TurnControl.AwaitTimeout("matching", old, wait.callId))
+                f.store.enqueueControl(testAgent, TurnControl.AwaitTimeout("settled", old, wait.callId))
+                f.runtime.drainControls()
+                assertEquals(1, requests)
+                f.store.enqueueControl(testAgent, TurnControl.Revert("revert", old, 1))
+                f.runtime.drainControls()
+                f.storage.append(UnstableSnapshot(listOf(wait)))
+                val before = f.storage.currentHead()
+                f.store.enqueueControl(testAgent, TurnControl.AwaitTimeout("late", old, wait.callId))
+                f.runtime.drainControls()
+                assertEquals(before, f.storage.currentHead())
+                assertEquals(1, requests)
+                assertTrue(f.errors.isEmpty())
+                assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
             }
         }
     }
@@ -299,6 +294,215 @@ val turnRunnerTest by testSuite {
         }
     }
 
+    test("a leading reconfiguration preempts RequestLlm and resumes under the committed settings") {
+        coroutineScope {
+            val entered = CompletableDeferred<Unit>()
+            var requests = 0
+            fixture(ScriptedProvider { turn ->
+                if (++requests == 1) {
+                    entered.complete(Unit)
+                    observePreemptingControl().first()
+                    assertTrue(hasValidPreemptingControl())
+                    assertFalse(hasValidLeadingSteer())
+                    RequestFinish.Continue
+                } else {
+                    assertEquals(ResumeReason.ExecutionReconfigured, turn.resumeReason)
+                    assertTrue(turn.inputs.isEmpty())
+                    assertEquals("/test/new", storage.getSettingsAt(storage.latestIndex()).cwd.path)
+                    RequestFinish.Finish
+                }
+            }) { f ->
+                f.store.enqueueControl(testAgent, steer("input"))
+                val work = async { f.runtime.drainControls() }
+                withTimeout(5_000) { entered.await() }
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Patch.WorkingDirectory("new")))
+                withTimeout(5_000) { work.await() }
+                assertEquals(2, requests)
+                assertTrue(f.errors.isEmpty())
+            }
+        }
+    }
+
+    test("reconfiguration cannot validate, settle, or resume a parked await") {
+        coroutineScope {
+            val hooks = testHooks { _, _, _, _ -> error("A parked await is not a reconfiguration safe point") }
+            fixture(ScriptedProvider { error("A parked await must not sample") }, reconfigureHooks = hooks) { f ->
+                f.storage.append(UnstableSnapshot(listOf(pendingAwait("parked"))))
+                val before = f.storage.currentHead()
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Patch.WorkingDirectory("new")))
+                f.runtime.drainControls()
+                assertEquals(before, f.storage.currentHead())
+                assertEquals(SwitchLlmRejection.PendingTools.name, f.errors.single().code)
+                assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+            }
+        }
+    }
+
+    test("the normalized binding is committed with the guard held and the callback runs after release") {
+        coroutineScope {
+            val calls = mutableListOf<String>()
+            val normalized = testSettings.cwd.copy(path = "/normalized")
+            val backing = InMemoryKodexAgentStorage(testSettings, testAgent)
+            val initial = backing.getSettingsAt(backing.latestIndex())
+            val sourceConfig = (initial.runner as AgentRunnerSettings.Responses).providerConfig
+            val config = sourceConfig.copy(providerId = "normalized")
+            val cursor = ContinuationCursor.Responses(sourceConfig.providerId, sourceConfig.model, initial.cwd, turnState = "test-cursor")
+            backing.append(
+                StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer),
+                StableContinuation(cursor, backing.currentHead().revertClock.value),
+            )
+            val storage = object : MutableKodexAgentStorage by backing {
+                override suspend fun commitIfAt(
+                    revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
+                    commits: List<AgentCommit>, timestamp: Instant,
+                ): Int {
+                    assertEquals(listOf("validate"), calls)
+                    return backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp).also { calls += "commit" }
+                }
+            }
+            val hooks = object : ExecutionReconfigureHooks by testHooks({ previous, cwd, _, continuation ->
+                assertEquals(initial, previous)
+                assertEquals("/test/requested", cwd.path)
+                assertEquals(cursor, continuation)
+                calls += "validate"
+                ExecutionReconfigureHooks.Validation.Accepted(normalized, config) { calls += "release" }
+            }) {
+                override suspend fun onReconfigured(
+                    agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,
+                ) {
+                    assertEquals(listOf("validate", "commit", "release"), calls)
+                    assertEquals(testAgent, agentId)
+                    assertEquals(initial, previous)
+                    assertEquals(normalized, applied.cwd)
+                    assertEquals(config, applied.runner.providerConfig)
+                    assertEquals(applied, backing.getSettingsAt(backing.latestIndex()))
+                    assertFalse(continuationReused)
+                    calls += "callback"
+                }
+            }
+            fixture(ScriptedProvider { error("Idle configuration must not sample") }, storage = storage, reconfigureHooks = hooks) { f ->
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Patch.WorkingDirectory("requested")))
+                f.runtime.drainControls()
+                assertEquals(listOf("validate", "commit", "release", "callback"), calls)
+                assertTrue(f.errors.isEmpty())
+            }
+        }
+    }
+
+    test("hook rejection preserves history and a switch rejection still releases the guard") {
+        coroutineScope {
+            for (accept in listOf(false, true)) {
+                var releases = 0
+                val hooks = testHooks { _, cwd, _, _ ->
+                    if (accept) ExecutionReconfigureHooks.Validation.Accepted(
+                        cwd, AgentProviderConfig.Acp("unavailable"),
+                    ) { releases++ }
+                    else ExecutionReconfigureHooks.Validation.Rejected(SwitchLlmRejection.InvalidWorkspace, "Not a directory")
+                }
+                fixture(ScriptedProvider { error("Idle configuration must not sample") }, reconfigureHooks = hooks) { f ->
+                    val before = f.storage.currentHead()
+                    // ACP target has no provider in this fixture.
+                    val target = ExecutionConfigurationIntent.Target(testSettings.cwd, ExecutionRunnerTarget.Acp("unavailable"))
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, target))
+                    f.runtime.drainControls()
+                    assertEquals(before, f.storage.currentHead())
+                    assertEquals(if (accept) 1 else 0, releases)
+                    val error = f.errors.single()
+                    assertEquals(if (accept) "TargetUnavailable" else "InvalidWorkspace", error.code)
+                    if (!accept) assertEquals("Not a directory", error.message)
+                }
+            }
+        }
+    }
+
+    test("cancellation during the switch attempt releases the admission guard without committing") {
+        coroutineScope {
+            val entered = CompletableDeferred<Unit>()
+            var releases = 0
+            val hooks = testHooks { _, cwd, config, _ ->
+                ExecutionReconfigureHooks.Validation.Accepted(cwd, config) { releases++ }
+            }
+            val delegate = ScriptedProvider { error("Idle configuration must not sample") }
+            val provider = object : AgentLlmProvider by delegate {
+                override val switchCodec = object : SwitchCodec by delegate.switchCodec {
+                    override suspend fun validateReplay(
+                        window: List<AgentCommit>, target: SwitchLlmRequest,
+                        targetSettings: KodexAgentSettings, nativeCheckpointProviderId: String?,
+                    ): Nothing {
+                        entered.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            }
+            fixture(provider, reconfigureHooks = hooks) { f ->
+                val before = f.storage.currentHead()
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("cfg", null, Patch.WorkingDirectory("new")))
+                val worker = async { f.runtime.drainControls() }
+                withTimeout(5_000) { entered.await() }
+                worker.cancel()
+                assertFailsWith<CancellationException> { worker.await() }
+                assertEquals(1, releases)
+                assertEquals(before, f.storage.currentHead())
+                assertTrue(f.errors.isEmpty())
+            }
+        }
+    }
+
+    test("ACP multi-option and single-option patches use the same guarded switch without sampling") {
+        coroutineScope {
+            val config = AgentProviderConfig.Acp("profile", mapOf("old" to "remove", "mode" to "slow"))
+            val storage = InMemoryKodexAgentStorage(testSettings.copy(runner = AgentRunnerSettings.Acp(config)), testAgent)
+            val cursor = ContinuationCursor.Acp(config.clientConfigId, testSettings.cwd, "external")
+            storage.append(
+                StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer),
+                StableContinuation(cursor, storage.currentHead().revertClock.value),
+            )
+            val delegate = ScriptedProvider { error("Idle ACP configuration must not sample") }
+            val provider = object : AgentLlmProvider by delegate {
+                override val switchCodec = object : SwitchCodec by delegate.switchCodec {
+                    override suspend fun canReuseContinuation(
+                        source: KodexAgentSettings, continuation: ContinuationCursor, target: SwitchLlmRequest,
+                    ): Boolean = continuation == cursor && target.cwd == source.cwd
+                }
+            }
+            val validated = mutableListOf<AgentProviderConfig>()
+            val appliedConfigs = mutableListOf<AgentProviderConfig>()
+            val hooks = object : ExecutionReconfigureHooks by testHooks({ _, cwd, target, continuation ->
+                assertEquals(cursor, continuation)
+                validated += target
+                ExecutionReconfigureHooks.Validation.Accepted(cwd, target)
+            }) {
+                override suspend fun onReconfigured(
+                    agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,
+                ) {
+                    assertTrue(continuationReused)
+                    appliedConfigs += applied.runner.providerConfig
+                }
+            }
+            fixture(storage = storage, reconfigureHooks = hooks, acpFactory = AcpProviderFactory { _, _, _, _ -> provider }) { f ->
+                val crossEnvironment = Patch.Workspace(testSettings.cwd.copy(environmentId = "other"))
+                val before = f.storage.currentHead()
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("workspace", null, crossEnvironment))
+                f.runtime.drainControls()
+                assertEquals(before, f.storage.currentHead())
+                assertEquals(SwitchLlmRejection.AcpEnvironmentMismatch.name, f.errors.single().code)
+                assertTrue(validated.isEmpty())
+                val multi = Patch.AcpOptions(mapOf("old" to null, "mode" to "fast", "added" to "yes"))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("multi", null, multi))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("single", null, Patch.AcpOption("mode", "safe")))
+                f.runtime.drainControls()
+                val expected = listOf(
+                    config.copy(configOverrides = mapOf("mode" to "fast", "added" to "yes")),
+                    config.copy(configOverrides = mapOf("mode" to "safe", "added" to "yes")),
+                )
+                assertEquals<List<AgentProviderConfig>>(expected, validated)
+                assertEquals(validated, appliedConfigs)
+                assertEquals(expected.last(), f.storage.getSettingsAt(f.storage.latestIndex()).runner.providerConfig)
+                assertEquals(1, f.errors.size)
+            }
+        }
+    }
+
     test("a recovery Resume whose inference already finished does not sample again") {
         coroutineScope {
             fixture(ScriptedProvider { error("Completed work must not replay") }) { f ->
@@ -313,10 +517,11 @@ val turnRunnerTest by testSuite {
     }
 }
 
-private fun waitingFor(terminal: EnvironmentTerminalRef) = PendingAwait(
-    "await-call",
-    arguments = AwaitEventArguments(
-        listOf(AwaitEventInput.TerminalExited(terminal), AwaitEventInput.UserMessage),
-        "wait for terminal or user input",
-    ),
-)
+private fun testHooks(
+    validate: suspend (KodexAgentSettings, AgentCwd, AgentProviderConfig, ContinuationCursor?) -> ExecutionReconfigureHooks.Validation,
+) = object : ExecutionReconfigureHooks {
+    override suspend fun validateAndNormalize(
+        agentId: AgentId, previous: KodexAgentSettings, targetCwd: AgentCwd,
+        targetConfig: AgentProviderConfig, continuation: ContinuationCursor?,
+    ) = validate(previous, targetCwd, targetConfig, continuation)
+}

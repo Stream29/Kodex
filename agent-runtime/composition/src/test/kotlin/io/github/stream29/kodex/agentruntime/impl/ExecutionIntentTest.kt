@@ -1,0 +1,63 @@
+package io.github.stream29.kodex.agentruntime.impl
+
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+
+private val epoch = RevertClock(0)
+private val acp = AgentProviderConfig.Acp("client", mapOf("keep" to "x", "change" to "old", "remove" to "y"))
+private val acpSettings = testSettings.copy(runner = AgentRunnerSettings.Acp(acp))
+
+val executionIntentTest by testSuite {
+    test("working directory patches resolve relative paths and preserve the runner for both protocols") {
+        for (settings in listOf(testSettings, acpSettings)) {
+            for ((input, expected) in listOf("child" to "/test/child", "/absolute" to "/absolute", "~/home" to "~/home")) {
+                val request = assertNotNull(settings.resolveIntent(Patch.WorkingDirectory(input), epoch, null))
+                assertEquals(settings.cwd.copy(path = expected), request.cwd)
+                assertEquals(settings.runner.providerConfig, request.providerConfig)
+            }
+        }
+        val windows = testSettings.copy(cwd = AgentCwd("windows", "C:\\repo"))
+        assertEquals("C:\\repo\\child", windows.resolveIntent(Patch.WorkingDirectory("child"), epoch, null)?.cwd?.path)
+    }
+
+    test("workspace changes keep the runner; cross-environment ACP and relative cross-environment paths are rejected") {
+        val sameEnvironment = Patch.Workspace(acpSettings.cwd.copy(path = "sibling"))
+        assertEquals(AgentCwd("test-env", "/test/sibling"), acpSettings.resolveIntent(sameEnvironment, epoch, null)?.cwd)
+        for (path in listOf("/dest", "~", "relative")) {
+            val target = AgentCwd("other-env", path)
+            val intent = Patch.Workspace(target)
+            assertEquals(SwitchLlmRejection.AcpEnvironmentMismatch.name, assertFailsWith<RejectedControl> {
+                acpSettings.resolveIntent(intent, epoch, null)
+            }.code)
+            if (path == "relative") {
+                assertEquals(SwitchLlmRejection.InvalidWorkspace.name, assertFailsWith<RejectedControl> {
+                    testSettings.resolveIntent(intent, epoch, null)
+                }.code)
+            } else {
+                val request = assertNotNull(testSettings.resolveIntent(intent, epoch, null))
+                assertEquals(target, request.cwd)
+                assertEquals(testSettings.runner.providerConfig, request.providerConfig)
+            }
+        }
+    }
+
+    test("ACP options update multiple keys atomically; the single-key patch has the same semantics") {
+        val intent = Patch.AcpOptions(mapOf("change" to "new", "remove" to null, "add" to "z"))
+        val config = acpSettings.resolveIntent(intent, epoch, null)?.providerConfig
+        assertEquals(acp.copy(configOverrides = mapOf("keep" to "x", "change" to "new", "add" to "z")), config)
+        assertNull(testSettings.resolveIntent(intent, epoch, null))
+        assertEquals(
+            acpSettings.resolveIntent(Patch.AcpOptions(mapOf("remove" to null)), epoch, null),
+            acpSettings.resolveIntent(Patch.AcpOption("remove", null), epoch, null),
+        )
+    }
+}

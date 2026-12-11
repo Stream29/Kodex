@@ -1,9 +1,6 @@
 package io.github.stream29.kodex.agentruntime.impl
 
-import io.github.stream29.kodex.agentruntime.contract.EventRouter
-import io.github.stream29.kodex.agentruntime.contract.EventSelection
-import io.github.stream29.kodex.agentruntime.contract.EventSelectionRequest
-import io.github.stream29.kodex.agentruntime.contract.AwaitTarget
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
@@ -25,6 +22,7 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -40,6 +38,8 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.tool.contract.Tool
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
@@ -50,10 +50,10 @@ import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.map
 import kotlinx.io.files.Path
-import kotlinx.serialization.json.JsonElement
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 internal val testAgent = AgentId(101)
 internal val testSettings = KodexAgentSettings(
@@ -70,10 +70,20 @@ internal fun steer(id: String) = TurnControl.Steer(id, events = listOf(
     StableUserMessage(listOf(ContentItem.InputText(id))),
 ))
 
+internal val testNow = Instant.parse("2026-12-11T00:00:00Z")
+
+internal fun testClock(instant: () -> Instant = { testNow }): Clock = object : Clock {
+    override fun now(): Instant = instant()
+}
+
+internal fun pendingAwait(id: String, timeout: Long = 1, now: Instant = testNow) = PendingAwait(
+    id, arguments = AwaitEventArguments(message = "Wait for mailbox input", timeoutSeconds = timeout),
+    timeoutAt = now + timeout.seconds,
+)
+
 internal fun runtimeForTest(
     storage: MutableKodexAgentStorage,
     store: TurnStore,
-    router: EventRouter,
     catalog: OpenAiModelCatalogStore,
     client: OpenAiClient,
     provider: AgentLlmProvider? = null,
@@ -82,6 +92,8 @@ internal fun runtimeForTest(
     clock: Clock = Clock.System,
     recoverInterrupted: Boolean = false,
     acpFactory: AcpProviderFactory? = null,
+    execClient: UnifiedExecClient = NoopUnifiedExecClient,
+    reconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
 ) = KodexAgentState(storage, { _, _ -> error("No AskUser answer expected.") }).buildMasterAgentRuntime(
     dependencies = KodexAgentDependencies(
         client = client,
@@ -90,32 +102,43 @@ internal fun runtimeForTest(
         shellSettings = MutableStateFlow(object : ShellSettings {
             override val shell = Shell(ShellType.Sh, Path("/bin/sh"))
         }),
-        toolSetFactory = { _, _, _ -> tools to NoopUnifiedExecClient },
+        toolSetFactory = { _, _, _ -> tools to execClient },
         clock = clock,
         acpProviderFactory = acpFactory,
     ),
-    eventRouter = router,
     turnStore = store,
     responsesProvider = provider,
     streamPublisher = publisher,
     recoverInterruptedTurns = recoverInterrupted,
+    executionReconfigureHooks = reconfigureHooks,
 )
 
 internal suspend fun <T> CoroutineScope.fixture(
     provider: AgentLlmProvider? = null,
     storage: MutableKodexAgentStorage = InMemoryKodexAgentStorage(testSettings, testAgent),
-    router: RecordingEventRouter = RecordingEventRouter(),
     nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
     tools: List<Tool> = emptyList(),
     publisher: TurnStreamPublisher? = null,
     recoverInterrupted: Boolean = false,
+    clock: Clock = Clock.System,
+    execClient: UnifiedExecClient = NoopUnifiedExecClient,
+    reconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
+    acpFactory: AcpProviderFactory? = null,
     block: suspend (RuntimeFixture) -> T,
 ): T = InMemoryTurnStore(nowMs = nowMs).use { store ->
     mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
         ownedOpenAiModelCatalog(client).use { catalog ->
-            val runtime = runtimeForTest(storage, store, router, catalog, client, provider, tools, publisher,
-                recoverInterrupted = recoverInterrupted)
-            block(RuntimeFixture(runtime, store, storage, router))
+            val errors = mutableListOf<TurnError>()
+            val recordingStore = object : TurnStore by store {
+                override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
+                    errors += error
+                    store.publishTurnError(agentId, error)
+                }
+            }
+            val runtime = runtimeForTest(storage, recordingStore, catalog, client, provider, tools, publisher,
+                clock = clock, recoverInterrupted = recoverInterrupted, execClient = execClient,
+                reconfigureHooks = reconfigureHooks, acpFactory = acpFactory)
+            block(RuntimeFixture(runtime, store, storage, errors))
         }
     }
 }
@@ -124,44 +147,8 @@ internal data class RuntimeFixture(
     val runtime: io.github.stream29.kodex.agentruntime.contract.AgentRuntime,
     val store: InMemoryTurnStore,
     val storage: MutableKodexAgentStorage,
-    val router: RecordingEventRouter,
+    val errors: List<TurnError>,
 )
-
-internal class RecordingEventRouter : EventRouter {
-    data class Group(val request: EventSelectionRequest, val selection: EventSelection)
-    private val selections = MutableStateFlow<Map<String, Group>>(emptyMap())
-    val groups get() = selections.value.values.toList()
-    val emitted = mutableListOf<String>()
-    var onAwait: suspend () -> Unit = {}
-
-    override suspend fun await(request: EventSelectionRequest): EventSelection {
-        onAwait()
-        return synchronized(this) {
-            selections.value[request.groupId]?.selection ?: EventSelection.Pending.also {
-                selections.value += request.groupId to Group(request, it)
-            }
-        }
-    }
-
-    override fun observe(groupId: String) = selections.map { it[groupId]?.selection }
-
-    override suspend fun emit(key: String, payload: JsonElement) = synchronized(this) {
-        emitted += key
-        selections.value = selections.value.mapValues { (_, group) ->
-            if (group.selection == EventSelection.Pending && key in group.request.eventKeys) {
-                group.copy(selection = EventSelection.Won.Event(key, payload))
-            } else group
-        }
-    }
-
-    override suspend fun cancelWaitersForAgent(agentId: AgentId, target: AwaitTarget?) = synchronized(this) {
-        selections.value = selections.value.mapValues { (_, group) ->
-            if (group.selection == EventSelection.Pending &&
-                group.request.target?.agentId == agentId && (target == null || group.request.target == target)
-            ) group.copy(selection = EventSelection.Cancelled) else group
-        }
-    }
-}
 
 internal open class ScriptedProvider(
     private val sample: suspend ProviderHost.(ProviderTurn) -> RequestFinish = { RequestFinish.Finish },
@@ -193,7 +180,7 @@ internal open class ScriptedProvider(
     ): Int = error("Unexpected pending cleanup.")
 }
 
-private object NoopUnifiedExecClient : UnifiedExecClient {
+internal object NoopUnifiedExecClient : UnifiedExecClient {
     override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>>(emptyMap())
     override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput = error("Unexpected terminal execution.")
     override fun close() = Unit

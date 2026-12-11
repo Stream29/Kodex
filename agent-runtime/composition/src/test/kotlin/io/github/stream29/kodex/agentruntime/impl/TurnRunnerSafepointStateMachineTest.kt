@@ -3,10 +3,6 @@ package io.github.stream29.kodex.agentruntime.impl
 import de.infix.testBalloon.framework.core.TestSuiteScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
-import io.github.stream29.kodex.agentruntime.contract.AwaitTarget
-import io.github.stream29.kodex.agentruntime.contract.EventRouter
-import io.github.stream29.kodex.agentruntime.contract.EventSelection
-import io.github.stream29.kodex.agentruntime.contract.EventSelectionRequest
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
@@ -47,9 +43,6 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -58,12 +51,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlin.test.assertEquals
@@ -104,19 +92,13 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                     assertEquals(TurnState.NotActive, state, "Lease must be released whenever not blocked on pending tools")
                 }
             },
-            // Invariant 2: Stopped-edge clocks are strictly increasing and bounded by turnClock.
-            { model, sut ->
-                val clocks = sut.stoppedEdgeClocks()
-                assertEquals(clocks, clocks.distinct().sorted(), "Stopped edges must be strictly increasing without duplicates")
-                assertTrue(clocks.all { it in 1L..model.turnClock }, "Stopped edges $clocks exceed turnClock=${model.turnClock}")
-            },
-            // Invariant 3: Durable 8-state projection and turn_clock agree with the reference model.
+            // Durable state and turn_clock agree with the reference model.
             { model, sut ->
                 val frontier = sut.storage.currentMainTrackFrontier()
                 assertEquals(model.turnClock, frontier.turnClock.value, "Durable turnClock mismatch")
                 assertEquals(model.effectivePhase(), projectPhase(sut.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)))
             },
-            // Invariant 4: Zero leaked child coroutines after Drain (including AwaitPending lease release).
+            // No leaked child coroutines after Drain, including AwaitPending lease release.
             { _, sut ->
                 assertEquals(0, sut.leakedChildrenCount, "TurnRunner must not leave resident child coroutines after drainControls")
             },
@@ -186,7 +168,7 @@ private enum class CancelPoint {
 
 private sealed interface SampleOutcome {
     data object Finish : SampleOutcome
-    data class ParkAwait(val callId: String, val terminalSlot: Int) : SampleOutcome
+    data class ParkAwait(val callId: String) : SampleOutcome
 }
 
 private enum class StepOutcome {
@@ -207,8 +189,8 @@ private sealed interface TurnRunnerAction {
     data class EnqueueClearPending(val id: String) : TurnRunnerAction
     data class EnqueueReconfigure(val id: String, val model: String) : TurnRunnerAction
     data class InjectPendingTool(val callId: String) : TurnRunnerAction
-    data class InjectPendingAwait(val callId: String, val terminalSlot: Int) : TurnRunnerAction
-    data class EmitTerminalExit(val terminalSlot: Int) : TurnRunnerAction
+    data class InjectPendingAwait(val callId: String) : TurnRunnerAction
+    data class EnqueueAwaitTimeout(val id: String, val callId: String) : TurnRunnerAction
     data class Drain(
         val cancelPoint: CancelPoint = CancelPoint.None,
         val sampleOutcome: SampleOutcome = SampleOutcome.Finish,
@@ -221,7 +203,6 @@ private data class TurnRunnerObservation(
     val queue: List<String>,
     val leaseHeld: Boolean,
     val turnClock: Long,
-    val stoppedEdges: List<Long>,
     val activeModel: String,
     val sampleInputs: List<List<String>>,
     val errorCodes: List<Pair<String, String>>,
@@ -231,6 +212,7 @@ private data class TurnRunnerObservation(
 private sealed interface QueuedCmd {
     val id: String
     data class Steer(override val id: String) : QueuedCmd
+    data class AwaitTimeout(override val id: String, val callId: String) : QueuedCmd
     data class Resume(override val id: String) : QueuedCmd
     data class ClearPending(override val id: String) : QueuedCmd
     data class Reconfigure(override val id: String, val model: String) : QueuedCmd
@@ -238,11 +220,10 @@ private sealed interface QueuedCmd {
 
 /**
  * Independent pure-Kotlin reference state machine for TurnRunner's safepoint priority:
- *   1. Cancelling preemption (leaves untouched queue in FIFO, releases lease, emits stopped edge)
- *   2. ToolPending bypass (when head is Steer, ONLY a Resume immediately after the leading Steer
- *      prefix may bypass; any non-Steer before Resume blocks bypass -> BlockedPendingTools)
+ *   1. Cancelling preemption (leaves untouched queue in FIFO and releases the lease)
+ *   2. ToolPending bypass (only Resume may bypass a prefix of Steer and AwaitTimeout)
  *   3. Strict FIFO otherwise
- * Plus AwaitPending lease release (zero lease, zero watchdog entry, stopped edge emitted, durable wakeup).
+ * AwaitPending parks without a lease or watchdog entry and wakes via the mailbox.
  */
 private class SafepointOracleModel(
     private val buggyAllowNonResumeBypass: Boolean = false,
@@ -251,8 +232,7 @@ private class SafepointOracleModel(
 
     private var basePhase: ObservedPhase = ObservedPhase.Empty
     private val pendingTools = mutableSetOf<String>()
-    private var pendingAwait: Pair<String, Int>? = null
-    private val emittedTerminals = mutableSetOf<Int>()
+    private var pendingAwait: String? = null
     private val queue = mutableListOf<QueuedCmd>()
     private val admittedIds = mutableSetOf<String>()
     var leaseHeld: Boolean = false
@@ -260,7 +240,6 @@ private class SafepointOracleModel(
     private var watchdogState: WatchdogState = WatchdogState.None
     var turnClock: Long = 0L
         private set
-    private val stoppedEdges = mutableListOf<Long>()
     private var activeModel: String = "test-model"
     private val sampleInputs = mutableListOf<List<String>>()
     private val errorCodes = mutableListOf<Pair<String, String>>()
@@ -289,14 +268,11 @@ private class SafepointOracleModel(
             }
             is TurnRunnerAction.InjectPendingAwait -> {
                 if (!leaseHeld && pendingAwait == null) {
-                    pendingAwait = action.callId to action.terminalSlot
+                    pendingAwait = action.callId
                 }
                 lastOutcome = StepOutcome.Ok
             }
-            is TurnRunnerAction.EmitTerminalExit -> {
-                emittedTerminals += action.terminalSlot
-                lastOutcome = StepOutcome.Ok
-            }
+            is TurnRunnerAction.EnqueueAwaitTimeout -> enqueue(QueuedCmd.AwaitTimeout(action.id, action.callId))
             is TurnRunnerAction.Drain -> applyDrain(action.cancelPoint, action.sampleOutcome)
             TurnRunnerAction.WatchdogEvict -> {
                 lastOutcome = when {
@@ -339,24 +315,12 @@ private class SafepointOracleModel(
 
         while (true) {
             val phase = effectivePhase()
-            if (phase == ObservedPhase.AwaitPending) {
-                val await = pendingAwait
-                if (await != null && await.second in emittedTerminals) {
-                    pendingAwait = null
-                    basePhase = ObservedPhase.ToolCompleted
-                    continuation = true
-                    continue
-                }
-            }
-
-            // Safepoint candidate selection:
-            // ToolPending with leading Steer allows ONLY the first Resume immediately following the leading Steer prefix.
-            val candidateIndex: Int = if (phase == ObservedPhase.ToolPending && queue.firstOrNull() is QueuedCmd.Steer) {
-                val firstNonSteer = queue.indexOfFirst { it !is QueuedCmd.Steer }
+            val prefixLength = queue.takeWhile { it is QueuedCmd.Steer || it is QueuedCmd.AwaitTimeout }.size
+            val candidateIndex: Int = if (phase == ObservedPhase.ToolPending && prefixLength > 0) {
+                val next = queue.getOrNull(prefixLength)
                 when {
-                    firstNonSteer <= 0 -> -1
-                    queue[firstNonSteer] is QueuedCmd.Resume -> firstNonSteer
-                    buggyAllowNonResumeBypass && queue[firstNonSteer] is QueuedCmd.ClearPending -> firstNonSteer
+                    next is QueuedCmd.Resume -> prefixLength
+                    buggyAllowNonResumeBypass && next is QueuedCmd.ClearPending -> prefixLength
                     else -> -1
                 }
             } else {
@@ -369,7 +333,6 @@ private class SafepointOracleModel(
                     // Priority 1: Cancelling preempts before dequeue; queue stays untouched.
                     leaseHeld = false
                     watchdogState = WatchdogState.None
-                    stoppedEdges += turnClock
                     lastOutcome = StepOutcome.Cancelled
                     return
                 }
@@ -382,6 +345,14 @@ private class SafepointOracleModel(
                         basePhase = ObservedPhase.UserMessage
                         inputs = listOf(cmd.id)
                         continuation = true
+                    }
+                    is QueuedCmd.AwaitTimeout -> {
+                        if (phase == ObservedPhase.AwaitPending && pendingAwait == cmd.callId) {
+                            pendingAwait = null
+                            basePhase = ObservedPhase.ToolCompleted
+                            continuation = true
+                        }
+                        continue
                     }
                     is QueuedCmd.Resume -> {
                         if (phase == ObservedPhase.ToolPending) {
@@ -416,7 +387,6 @@ private class SafepointOracleModel(
                     // Priority 1: Cancelling preempts during sampling; remaining queue stays untouched.
                     leaseHeld = false
                     watchdogState = WatchdogState.None
-                    stoppedEdges += turnClock
                     lastOutcome = StepOutcome.Cancelled
                     return
                 }
@@ -428,7 +398,7 @@ private class SafepointOracleModel(
                     }
                     is SampleOutcome.ParkAwait -> {
                         nextSampleOutcome = SampleOutcome.Finish
-                        pendingAwait = outcome.callId to outcome.terminalSlot
+                        pendingAwait = outcome.callId
                         continuation = true
                     }
                 }
@@ -441,10 +411,9 @@ private class SafepointOracleModel(
                 return
             }
 
-            // Idle or AwaitPending park: release lease, remove watchdog entry, emit stopped edge.
+            // Idle or AwaitPending park: release lease and remove watchdog entry.
             leaseHeld = false
             watchdogState = WatchdogState.None
-            stoppedEdges += turnClock
             lastOutcome = if (phaseAfterCmd == ObservedPhase.AwaitPending) StepOutcome.ParkedAwait else StepOutcome.Finished
             return
         }
@@ -455,59 +424,11 @@ private class SafepointOracleModel(
         queue = queue.map { it.id },
         leaseHeld = leaseHeld,
         turnClock = turnClock,
-        stoppedEdges = stoppedEdges.toList(),
         activeModel = activeModel,
         sampleInputs = sampleInputs.toList(),
         errorCodes = errorCodes.toList(),
         lastOutcome = lastOutcome,
     )
-}
-
-private class DurableTestEventRouter : EventRouter {
-    private data class Group(val request: EventSelectionRequest, val selection: EventSelection)
-
-    private val selections = MutableStateFlow<Map<String, Group>>(emptyMap())
-    private val emittedPayloads = mutableMapOf<String, JsonElement>()
-    val emittedKeys = mutableListOf<String>()
-
-    override suspend fun await(request: EventSelectionRequest): EventSelection = synchronized(this) {
-        selections.value[request.groupId]?.selection?.let { return@synchronized it }
-        val already = request.eventKeys.firstOrNull { it in emittedPayloads }
-        val initial = if (already != null) {
-            EventSelection.Won.Event(already, emittedPayloads.getValue(already))
-        } else {
-            EventSelection.Pending
-        }
-        selections.value += request.groupId to Group(request, initial)
-        initial
-    }
-
-    override fun observe(groupId: String) = selections.map { it[groupId]?.selection }
-
-    override suspend fun emit(key: String, payload: JsonElement) = synchronized(this) {
-        emittedKeys += key
-        emittedPayloads[key] = payload
-        selections.value = selections.value.mapValues { (_, group) ->
-            if (group.selection == EventSelection.Pending && key in group.request.eventKeys) {
-                group.copy(selection = EventSelection.Won.Event(key, payload))
-            } else {
-                group
-            }
-        }
-    }
-
-    override suspend fun cancelWaitersForAgent(agentId: AgentId, target: AwaitTarget?) = synchronized(this) {
-        selections.value = selections.value.mapValues { (_, group) ->
-            if (group.selection == EventSelection.Pending &&
-                group.request.target?.agentId == agentId &&
-                (target == null || group.request.target == target)
-            ) {
-                group.copy(selection = EventSelection.Cancelled)
-            } else {
-                group
-            }
-        }
-    }
 }
 
 private class HookedTurnStore(
@@ -535,9 +456,7 @@ private class TurnRunnerSut(
     val rawStore: InMemoryTurnStore,
     val store: HookedTurnStore,
     val storage: MutableKodexAgentStorage,
-    val router: DurableTestEventRouter,
     val nowMs: AtomicLong,
-    val terminals: List<EnvironmentTerminalRef>,
     private val sampleInputs: MutableList<List<String>>,
     private val nextSampleState: SampleController,
 ) {
@@ -580,26 +499,15 @@ private class TurnRunnerSut(
                 if (rawStore.getTurnState(testAgent) == TurnState.NotActive) {
                     val current = storage.getUnstableAtOrNull(storage.latestIndex()).orEmpty()
                     if (current.none { it is PendingAwait }) {
-                        val wait = PendingAwait(
-                            callId = action.callId,
-                            arguments = AwaitEventArguments(
-                                listOf(AwaitEventInput.TerminalExited(terminals[action.terminalSlot]), AwaitEventInput.UserMessage),
-                                "wait-${action.callId}",
-                            ),
-                        )
-                        storage.append(UnstableSnapshot(current + wait))
+                        storage.append(UnstableSnapshot(current + pendingAwait(action.callId)))
                     }
                 }
                 lastOutcome = StepOutcome.Ok
             }
-            is TurnRunnerAction.EmitTerminalExit -> {
-                val ref = terminals[action.terminalSlot]
-                router.emit(
-                    "terminal:${ref.value}:exited",
-                    buildJsonObject {
-                        put("status", "exited")
-                        put("exitCode", 0)
-                    },
+            is TurnRunnerAction.EnqueueAwaitTimeout -> {
+                rawStore.enqueueControl(
+                    testAgent,
+                    TurnControl.AwaitTimeout(action.id, storage.currentHead().revertClock, action.callId),
                 )
                 lastOutcome = StepOutcome.Ok
             }
@@ -642,16 +550,6 @@ private class TurnRunnerSut(
         }
     }
 
-    fun stoppedEdgeClocks(): List<Long> = router.emittedKeys.mapNotNull { key ->
-        val prefix = "agent:${testAgent.value}:turn:"
-        val suffix = ":stopped"
-        if (key.startsWith(prefix) && key.endsWith(suffix)) {
-            key.removePrefix(prefix).removeSuffix(suffix).toLongOrNull()
-        } else {
-            null
-        }
-    }
-
     suspend fun observe(): TurnRunnerObservation {
         val frontier = storage.currentMainTrackFrontier()
         val state = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
@@ -664,7 +562,6 @@ private class TurnRunnerSut(
             queue = commands,
             leaseHeld = leaseHeld,
             turnClock = frontier.turnClock.value,
-            stoppedEdges = stoppedEdgeClocks(),
             activeModel = model,
             sampleInputs = sampleInputs.toList(),
             errorCodes = store.recordedErrors.toList(),
@@ -687,8 +584,6 @@ private fun createTurnRunnerSut(infra: SharedTestInfra): TurnRunnerSut {
     val rawStore = InMemoryTurnStore(nowMs = now::get)
     val hookedStore = HookedTurnStore(rawStore)
     val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
-    val router = DurableTestEventRouter()
-    val terminals = List(4) { EnvironmentTerminalRef.random() }
     val sampleInputs = mutableListOf<List<String>>()
     val controller = SampleController()
     val responses = ResponsesLlmProvider(infra.client)
@@ -721,14 +616,7 @@ private fun createTurnRunnerSut(infra: SharedTestInfra): TurnRunnerSut {
             }
             is SampleOutcome.ParkAwait -> {
                 controller.nextOutcome = SampleOutcome.Finish
-                val wait = PendingAwait(
-                    callId = outcome.callId,
-                    arguments = AwaitEventArguments(
-                        listOf(AwaitEventInput.TerminalExited(terminals[outcome.terminalSlot]), AwaitEventInput.UserMessage),
-                        "park-${outcome.callId}",
-                    ),
-                )
-                commit(currentFrontier(), listOf(UnstableSnapshot(listOf(wait))))
+                commit(currentFrontier(), listOf(UnstableSnapshot(listOf(pendingAwait(outcome.callId)))))
                 RequestFinish.Continue
             }
         }
@@ -747,12 +635,11 @@ private fun createTurnRunnerSut(infra: SharedTestInfra): TurnRunnerSut {
     val runtime = runtimeForTest(
         storage = storage,
         store = hookedStore,
-        router = router,
         catalog = infra.catalog,
         client = infra.client,
         provider = provider,
     )
-    return TurnRunnerSut(runtime, rawStore, hookedStore, storage, router, now, terminals, sampleInputs, controller)
+    return TurnRunnerSut(runtime, rawStore, hookedStore, storage, now, sampleInputs, controller)
 }
 
 private fun projectPhase(state: AgentState): ObservedPhase = when (state) {
@@ -804,6 +691,14 @@ private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMa
         TurnRunnerAction.EnqueueSteer("s3"),
         TurnRunnerAction.Drain(),
     ),
+    "toolpending-resume-bypasses-mixed-prefix-before-timeout-settlement" to listOf(
+        TurnRunnerAction.InjectPendingAwait("aw"),
+        TurnRunnerAction.InjectPendingTool("t1"),
+        TurnRunnerAction.EnqueueAwaitTimeout("timeout", "aw"),
+        TurnRunnerAction.EnqueueSteer("s1"),
+        TurnRunnerAction.EnqueueResume("r1"),
+        TurnRunnerAction.Drain(),
+    ),
     "toolpending-non-steer-before-resume-blocks-bypass" to listOf(
         TurnRunnerAction.InjectPendingTool("t1"),
         TurnRunnerAction.EnqueueSteer("s1"),
@@ -830,23 +725,23 @@ private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMa
         TurnRunnerAction.Drain(),
     ),
     "toolpending-mixed-await-resume-transitions-to-awaitpending-and-releases-lease" to listOf(
-        TurnRunnerAction.InjectPendingAwait("aw1", terminalSlot = 0),
+        TurnRunnerAction.InjectPendingAwait("aw1"),
         TurnRunnerAction.InjectPendingTool("t1"),
         TurnRunnerAction.EnqueueResume("r1"),
         TurnRunnerAction.Drain(),
         TurnRunnerAction.WatchdogEvict,
-        TurnRunnerAction.EmitTerminalExit(terminalSlot = 0),
+        TurnRunnerAction.EnqueueAwaitTimeout("aw1-timeout", "aw1"),
         TurnRunnerAction.Drain(),
     ),
     "awaitpending-parks-releases-lease-no-watchdog-and-wakes-on-event" to listOf(
         TurnRunnerAction.EnqueueSteer("s1"),
-        TurnRunnerAction.Drain(sampleOutcome = SampleOutcome.ParkAwait("aw-park", terminalSlot = 1)),
+        TurnRunnerAction.Drain(sampleOutcome = SampleOutcome.ParkAwait("aw-park")),
         TurnRunnerAction.WatchdogEvict,
-        TurnRunnerAction.EmitTerminalExit(terminalSlot = 1),
+        TurnRunnerAction.EnqueueSteer("aw-park-wake"),
         TurnRunnerAction.Drain(),
     ),
     "awaitpending-steer-preempts-parked-await-strict-fifo" to listOf(
-        TurnRunnerAction.InjectPendingAwait("aw2", terminalSlot = 2),
+        TurnRunnerAction.InjectPendingAwait("aw2"),
         TurnRunnerAction.Drain(),
         TurnRunnerAction.WatchdogEvict,
         TurnRunnerAction.EnqueueSteer("s1"),
@@ -868,6 +763,7 @@ private fun generateSafepointTrace(random: Random): List<TurnRunnerAction> {
     val length = random.nextInt(12, 25)
     var seq = 0
     val models = listOf("model-a", "model-b", "model-c")
+    val waitCalls = mutableListOf("unmatched")
     return List(length) {
         val id = "cmd-${++seq}"
         when (random.nextInt(100)) {
@@ -876,8 +772,8 @@ private fun generateSafepointTrace(random: Random): List<TurnRunnerAction> {
             in 36..44 -> TurnRunnerAction.EnqueueClearPending("cp-$id")
             in 45..54 -> TurnRunnerAction.EnqueueReconfigure("cfg-$id", models[random.nextInt(models.size)])
             in 55..63 -> TurnRunnerAction.InjectPendingTool("tool-$id")
-            in 64..70 -> TurnRunnerAction.InjectPendingAwait("await-$id", random.nextInt(4))
-            in 71..77 -> TurnRunnerAction.EmitTerminalExit(random.nextInt(4))
+            in 64..70 -> TurnRunnerAction.InjectPendingAwait("await-$id".also(waitCalls::add))
+            in 71..77 -> TurnRunnerAction.EnqueueAwaitTimeout("timeout-$id", waitCalls.random(random))
             in 78..91 -> {
                 val cancel = when (random.nextInt(10)) {
                     0 -> CancelPoint.BeforeDequeue
@@ -885,7 +781,7 @@ private fun generateSafepointTrace(random: Random): List<TurnRunnerAction> {
                     else -> CancelPoint.None
                 }
                 val sample = if (cancel == CancelPoint.None && random.nextInt(4) == 0) {
-                    SampleOutcome.ParkAwait("park-$id", random.nextInt(4))
+                    SampleOutcome.ParkAwait("park-$id".also(waitCalls::add))
                 } else {
                     SampleOutcome.Finish
                 }

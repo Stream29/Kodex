@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentstate.contract.ResponsesExecutionOptions
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -39,18 +40,28 @@ internal fun KodexAgentSettings.resolveIntent(
         is Patch.Includes -> responses?.copy(include = intent.value)
         is Patch.Text -> responses?.copy(text = intent.value)
         is Patch.PromptCacheKey -> responses?.copy(promptCacheKey = intent.value)
-        is Patch.AcpOption -> acp?.let {
-            val config = it.providerConfig
-            val overrides = intent.value?.let { value -> config.configOverrides + (intent.id to value) }
-                ?: (config.configOverrides - intent.id)
-            it.copy(providerConfig = config.copy(configOverrides = overrides))
-        }
-        is Patch.Environment, is Patch.WorkingDirectory -> runner
+        is Patch.AcpOption -> acp?.applyOverrides(mapOf(intent.id to intent.value))
+        is Patch.AcpOptions -> acp?.applyOverrides(intent.overrides)
+        is Patch.Workspace, is Patch.WorkingDirectory -> runner
     } ?: return null
     val targetCwd = when (intent) {
         is ExecutionConfigurationIntent.Target -> intent.cwd
-        is Patch.Environment -> cwd.copy(environmentId = intent.value.takeIf(String::isNotBlank) ?: return null)
-        is Patch.WorkingDirectory -> cwd.copy(path = intent.value.takeIf(String::isNotBlank) ?: return null)
+        is Patch.Workspace -> {
+            if (intent.cwd.environmentId == cwd.environmentId) {
+                cwd.withResolvedPath(intent.cwd.path)
+            } else {
+                if (acp != null) throw RejectedControl(
+                    SwitchLlmRejection.AcpEnvironmentMismatch.name,
+                    "Changing an ACP workspace's environment requires a matching ACP runner target.",
+                )
+                if (!intent.cwd.path.isAbsoluteOrHome()) throw RejectedControl(
+                    SwitchLlmRejection.InvalidWorkspace.name,
+                    "A cross-environment workspace requires an absolute or home-relative path.",
+                )
+                intent.cwd
+            }
+        }
+        is Patch.WorkingDirectory -> cwd.withResolvedPath(intent.value)
         else -> cwd
     }
     return SwitchLlmRequest(
@@ -63,6 +74,31 @@ internal fun KodexAgentSettings.resolveIntent(
         },
     )
 }
+
+private fun AgentRunnerSettings.Acp.applyOverrides(overrides: Map<String, String?>): AgentRunnerSettings.Acp {
+    if (overrides.keys.any(String::isBlank)) throw RejectedControl("INVALID_PAYLOAD", "Configuration option ID is blank.")
+    val updated = providerConfig.configOverrides.toMutableMap()
+    for ((key, value) in overrides) {
+        if (value == null) updated.remove(key) else updated[key] = value
+    }
+    return copy(providerConfig = providerConfig.copy(configOverrides = updated))
+}
+
+private fun AgentCwd.withResolvedPath(target: String): AgentCwd {
+    if (target.isBlank()) throw RejectedControl(SwitchLlmRejection.InvalidWorkspace.name, "Working directory is blank.")
+    // The cwd belongs to a remote daemon. Don't use the backend's local filesystem or resolve symlinks here.
+    if (target.isAbsoluteOrHome()) return copy(path = target)
+    val windows = path.hasDriveRoot() || path.startsWith("\\\\")
+    val separator = if (windows) '\\' else '/'
+    val base = if (windows) path.trimEnd('/', '\\') else path.trimEnd('/')
+    return copy(path = "$base$separator$target")
+}
+
+private fun String.isAbsoluteOrHome(): Boolean =
+    startsWith('/') || startsWith("\\\\") || hasDriveRoot() || this == "~" || startsWith("~/") || startsWith("~\\")
+
+private fun String.hasDriveRoot(): Boolean =
+    length >= 3 && this[0].isLetter() && this[1] == ':' && this[2] in "/\\"
 
 private fun ExecutionRunnerTarget.bind(providerIdFallback: String?): AgentRunnerSettings? = when (this) {
     is ExecutionRunnerTarget.Responses -> (providerId ?: providerIdFallback)?.takeIf(String::isNotBlank)?.let {

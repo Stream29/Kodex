@@ -6,8 +6,7 @@ import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentLlmProviderRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
-import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
-import io.github.stream29.kodex.agentruntime.contract.EventRouter
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
@@ -34,14 +33,22 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -58,7 +65,10 @@ import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.resolvedAutoCompactionTokenLimit
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -71,12 +81,12 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
 private val logger = KotlinLogging.logger {}
@@ -85,20 +95,18 @@ internal fun composeMasterAgentRuntime(
     storage: MutableKodexAgentStorage,
     answerAskUser: suspend (AskId, RequestUserInputResponse) -> AskUserEntry,
     dependencies: KodexAgentDependencies,
-    eventRouter: EventRouter,
     turnStore: TurnStore,
     recoverInterruptedTurns: Boolean,
-    awaitLifecycleObserver: AwaitLifecycleObserver?,
     acpBridgeRegistry: AcpBridgeRegistry?,
     streamPublisher: TurnStreamPublisher?,
+    executionReconfigureHooks: ExecutionReconfigureHooks,
 ): AgentRuntime = KodexAgentState(storage, answerAskUser, clock = dependencies.clock).buildMasterAgentRuntime(
     dependencies = dependencies,
-    eventRouter = eventRouter,
     turnStore = turnStore,
     recoverInterruptedTurns = recoverInterruptedTurns,
-    awaitLifecycleObserver = awaitLifecycleObserver,
     acpBridgeRegistry = acpBridgeRegistry,
     streamPublisher = streamPublisher,
+    executionReconfigureHooks = executionReconfigureHooks,
 )
 
 /**
@@ -108,17 +116,16 @@ internal fun composeMasterAgentRuntime(
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
 public fun KodexAgentState.buildMasterAgentRuntime(
     dependencies: KodexAgentDependencies,
-    eventRouter: EventRouter,
     turnStore: TurnStore = checkNotNull(dependencies.turnStore),
     recoverInterruptedTurns: Boolean = false,
-    awaitLifecycleObserver: AwaitLifecycleObserver? = null,
     responsesProvider: AgentLlmProvider? = null,
     acpBridgeRegistry: AcpBridgeRegistry? = null,
     streamPublisher: TurnStreamPublisher? = null,
     defaultResponsesProviderId: String? = null,
+    executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
 ): AgentRuntime = ComposedRuntime(
-    this, dependencies, eventRouter, turnStore, recoverInterruptedTurns, awaitLifecycleObserver,
-    responsesProvider, acpBridgeRegistry, streamPublisher, defaultResponsesProviderId,
+    this, dependencies, turnStore, recoverInterruptedTurns,
+    responsesProvider, acpBridgeRegistry, streamPublisher, defaultResponsesProviderId, executionReconfigureHooks,
     Uuid.random().toString(),
 )
 
@@ -126,14 +133,13 @@ public fun KodexAgentState.buildMasterAgentRuntime(
 private class ComposedRuntime(
     private val state: KodexAgentState,
     private val dependencies: KodexAgentDependencies,
-    private val router: EventRouter,
     private val store: TurnStore,
     private val recoverInterruptedTurns: Boolean,
-    observer: AwaitLifecycleObserver?,
     private val responsesOverride: AgentLlmProvider?,
     private val acpBridgeRegistry: AcpBridgeRegistry?,
     private val streamPublisher: TurnStreamPublisher?,
     private val defaultResponsesProviderId: String?,
+    private val executionReconfigureHooks: ExecutionReconfigureHooks,
     override val invocationId: String,
 ) : AgentRuntime, KodexAgentState by state {
     private val mutableStorage = state.storage as? MutableKodexAgentStorage
@@ -144,7 +150,6 @@ private class ComposedRuntime(
     // this facade, which routes completions through the coroutine-local provider host.
     private val fixedTools by lazy { fixedTools(dependencies, invocationId) }
     override val unifiedExecToolClient: UnifiedExecClient get() = fixedTools.unifiedExecToolClient
-    private val awaits = TurnAwaitEvents(agentId, router, observer, { unifiedExecToolClient }, dependencies.clock)
 
     private val prefixResolver = AgentContextPrefixResolver(
         dependencies.contextSettings,
@@ -218,7 +223,6 @@ private class ComposedRuntime(
                 ?.takeIf { it.leaseId == leaseId } ?: throw TurnOwnershipLost()
             if (initial.phase == TurnPhase.Cancelling) throw TurnStopRequested()
             val (_, frontier) = mutableStorage.beginTurn()
-            release.turnClock = frontier.turnClock
             if (!store.transitionTurnState(agentId, initial, initial.copy(turnClock = frontier.turnClock))) {
                 if ((store.getTurnState(agentId) as? TurnState.Active)?.phase == TurnPhase.Cancelling) throw TurnStopRequested()
                 throw TurnOwnershipLost()
@@ -227,7 +231,7 @@ private class ComposedRuntime(
             controls.refresh()
             val host = RuntimeProviderHost(
                 mutableStorage, store, agentId, leaseId, frontier,
-                currentCoroutineContext().job, controls, router, dependencies.clock, streamPublisher,
+                currentCoroutineContext().job, controls, dependencies.clock, streamPublisher,
             )
             val observation = currentCoroutineContext()[TurnExecutionObserver]?.start?.invoke(agentId, leaseId.value, false)
                 .also { observation = it }
@@ -300,7 +304,7 @@ private class ComposedRuntime(
         } finally {
             withContext(NonCancellable) {
                 try {
-                    // Stop all callbacks before releasing the lease or emitting its stopped edge.
+                    // Stop all callbacks before releasing the lease.
                     worker.cancelAndJoin()
                     controlsObserver.cancelAndJoin()
                     leaseObserver.cancelAndJoin()
@@ -316,13 +320,10 @@ private class ComposedRuntime(
                                     store.releaseAndWake(agentId, leaseId)
                                     release.released = true
                                 } catch (_: TurnInvalidException) {
-                                    // Watchdog owns eviction and the old turn's stopped edge.
+                                    // Watchdog owns eviction.
                                 }
                             }
                         }
-                    }
-                    release.turnClock?.takeIf { release.released }?.let {
-                        router.emit(stoppedEdge(agentId, it), JsonNull)
                     }
                 } catch (cleanup: Exception) {
                     if (failure == null) throw cleanup
@@ -338,7 +339,6 @@ private class ComposedRuntime(
         @Volatile var finishing = false
         var released = false
         var parked = false
-        var turnClock: TurnClock? = null
     }
 
     private inner class TurnRunner(
@@ -379,16 +379,14 @@ private class ComposedRuntime(
             while (true) {
                 val frontier = host.currentFrontier()
                 val phase = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
-                if (phase is AgentState.AwaitPending && !host.hasValidLeadingSteer() && awaits.resolve(host, phase.events)) {
-                    continuation = true
-                    continue
-                }
                 val snapshot = controls.current()
                 var candidate = snapshot.commands.firstOrNull()
                 var selection = ControlSelection.Head
-                if (phase is AgentState.ToolPending && candidate is TurnControl.Steer) {
+                if (phase is AgentState.ToolPending && (candidate is TurnControl.Steer || candidate is TurnControl.AwaitTimeout)) {
                     selection = ControlSelection.ResumeBehindSteers
-                    candidate = snapshot.commands.firstOrNull { it !is TurnControl.Steer } as? TurnControl.Resume
+                    candidate = snapshot.commands.firstOrNull {
+                        it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout
+                    } as? TurnControl.Resume
                 }
                 var inputs = emptyList<AgentCommit.Steerable>()
                 var selectedProvider: AgentLlmProvider? = null
@@ -420,7 +418,11 @@ private class ComposedRuntime(
                             "Dequeue outcome is unknown for control ${command.commandId}: ${openAiFailureSummary(e)}", e,
                         )
                     }
-                    if (!validEpoch) {
+                    if (command is TurnControl.AwaitTimeout) {
+                        if (!validEpoch || phase !is AgentState.AwaitPending ||
+                            phase.events.none { it.callId == command.callId }
+                        ) continue
+                    } else if (!validEpoch) {
                         report(command, "STALE_EPOCH",
                             "Timeline epoch mismatch: expected ${command.targetEpoch?.value}, actual ${frontier.revertClock.value}.")
                         continue
@@ -434,13 +436,26 @@ private class ComposedRuntime(
                                 if (command.events.isEmpty()) continue
                                 val provider = selectedProvider
                                     ?: throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
-                                if (phase is AgentState.AwaitPending) {
-                                    awaits.completeForSteer(host, phase.events)
+                                val remainingEvents = if (phase is AgentState.AwaitPending) {
+                                    val settledTerminalIds = settleAwaits(phase.events, dependencies.clock.now()) { false }
                                     beforeInputs = host.currentFrontier().mainTrackIndex
-                                }
-                                domain(provider).consumeSteer(command.events)
-                                inputs = command.events
+                                    command.events.filterNot {
+                                        it is StableTerminalExitedEvent && it.terminalId in settledTerminalIds
+                                    }
+                                } else command.events
+                                if (remainingEvents.isNotEmpty()) domain(provider).consumeSteer(remainingEvents)
                                 continuation = true
+                                if (remainingEvents.isEmpty()) continue
+                                inputs = remainingEvents
+                            }
+                            is TurnControl.AwaitTimeout -> {
+                                check(phase is AgentState.AwaitPending)
+                                val now = dependencies.clock.now()
+                                settleAwaits(phase.events, now) {
+                                    it.callId == command.callId || it.timeoutAt?.let { deadline -> deadline <= now } == true
+                                }
+                                continuation = true
+                                continue
                             }
                             is TurnControl.Resume -> {
                                 if (frontier.mainTrackIndex < 0) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
@@ -463,7 +478,8 @@ private class ComposedRuntime(
                                 continue
                             }
                             is TurnControl.ReconfigureExecution -> {
-                                reconfigure(command, frontier)
+                                reconfigure(command, frontier, phase)
+                                if (continuation) resumeReason = ResumeReason.ExecutionReconfigured
                                 continue
                             }
                             is TurnControl.Revert -> {
@@ -475,7 +491,7 @@ private class ComposedRuntime(
                                     storage.getSettingsAt(frontier.mainTrackIndex).runner is AgentRunnerSettings.Acp &&
                                     acpBridgeRegistry == null
                                 ) throw RejectedControl("UNSUPPORTED", "ACP Revert requires bridge retirement support.")
-                                // Storage truncates all tracks and cancels old waiters in its revert transaction.
+                                // Storage truncates all tracks and cancels old timeouts in its revert transaction.
                                 withContext(NonCancellable) {
                                     val updated = host.revert(command.untilExclusive)
                                     reverted = true
@@ -524,9 +540,9 @@ private class ComposedRuntime(
                     val active = provider(frontier)
                     host.phase(TurnPhase.ExecuteTool)
                     KodexToolRuntime(
-                        storage, fixedTools.tools, logger,
+                        host, fixedTools.tools, unifiedExecToolClient, dependencies.clock, logger,
                         { active.completeToolCall(host, it) },
-                    ).handlePendingTools(phase, host::requireActiveTurn)
+                    ).handlePendingTools(phase)
                     host.phase(TurnPhase.Running)
                     dispatchTools = false
                     continuation = true
@@ -552,12 +568,12 @@ private class ComposedRuntime(
                             AgentCommitType.All - AgentCommitType.entries.filter { !it.track.invalidatesDisplayStream }.toSet(),
                             limit = 1, expectedRevertClock = after.revertClock,
                         ).isNotEmpty()
-                    if (result == RequestFinish.Finish || progress || host.hasValidLeadingSteer()) noProgress = 0
+                    if (result == RequestFinish.Finish || progress || host.hasValidPreemptingControl()) noProgress = 0
                     else check(++noProgress < 8) { "Provider made no progress after repeated continuations." }
                     continue
                 }
 
-                // If only blocked Steers remain on a recovered ToolPending, leave the lease for
+                // If only blocked Steers or timeouts remain on a recovered ToolPending, leave the lease for
                 // Watchdog rather than re-running possibly interrupted tools or busy-loop waking.
                 if (phase is AgentState.ToolPending && snapshot.commands.isNotEmpty()) {
                     throw BlockedPendingTools()
@@ -567,6 +583,38 @@ private class ComposedRuntime(
                     return
                 }
                 controls.refresh()
+            }
+        }
+
+        private suspend fun settleAwaits(
+            events: List<PendingAwaitRecord>,
+            now: Instant,
+            timedOut: (PendingAwaitRecord) -> Boolean,
+        ): Set<EnvironmentTerminalRef> = buildSet {
+            for (pending in events) {
+                val completed = when (pending) {
+                    is PendingAwait -> StableAwait(
+                        pending.callId, pending.itemId, pending.arguments,
+                        StableAwaitEventResult.Output(AwaitEventOutput(now, timedOut = timedOut(pending))),
+                    )
+                    is PendingSpawnTerminalAwait -> {
+                        host.requireActiveTurn()
+                        val snapshot = unifiedExecToolClient.snapshotTerminal(
+                            pending.terminalId, pending.arguments.maxOutputTokens, pending.startedAt, timedOut(pending),
+                        )
+                        if (snapshot?.status == TerminalExecutionStatus.Exited ||
+                            snapshot?.status == TerminalExecutionStatus.Disconnected
+                        ) add(pending.terminalId)
+                        StableCommandExecution(
+                            pending.callId, pending.itemId, StableCommandExecutionAction.SpawnTerminal(pending.arguments),
+                            if (snapshot != null) StableCommandExecutionResult.Output(snapshot)
+                            else StableCommandExecutionResult.Failure(
+                                "Terminal ${pending.terminalId.value} is no longer available.",
+                            ),
+                        )
+                    }
+                }
+                host.settlePending(pending, completed)
             }
         }
 
@@ -600,20 +648,40 @@ private class ComposedRuntime(
             ).isEmpty()
         }
 
-        private suspend fun reconfigure(command: TurnControl.ReconfigureExecution, frontier: MainTrackFrontier) {
+        private suspend fun reconfigure(
+            command: TurnControl.ReconfigureExecution,
+            frontier: MainTrackFrontier,
+            phase: AgentState,
+        ) {
             if (frontier.mainTrackIndex < 0) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
-            val settings = storage.getSettingsAt(frontier.mainTrackIndex)
-            val request = settings.resolveIntent(command.intent, frontier.revertClock, defaultResponsesProviderId)
+            if (phase is AgentState.AwaitPending || phase is AgentState.ToolPending) throw RejectedControl(
+                SwitchLlmRejection.PendingTools.name, "Cannot reconfigure execution with pending tools.",
+            )
+            val previous = storage.getSettingsAt(frontier.mainTrackIndex)
+            val request = previous.resolveIntent(command.intent, frontier.revertClock, defaultResponsesProviderId)
                 ?: throw RejectedControl("INVALID_PAYLOAD", "Execution intent is not applicable to the current runner.")
-            val option = command.intent as? ExecutionConfigurationIntent.Patch.AcpOption
-            val optionValue = option?.value
-            if (optionValue != null) {
-                if (option.id.isBlank()) throw RejectedControl("INVALID_PAYLOAD", "Configuration option ID is blank.")
-                provider(frontier).setConfigOption(host, option.id, optionValue)
-                return
+            val continuation = storage.latestActiveContinuation(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor
+            val accepted = when (val validation = executionReconfigureHooks.validateAndNormalize(
+                agentId, previous, request.cwd, request.providerConfig, continuation,
+            )) {
+                is ExecutionReconfigureHooks.Validation.Accepted -> validation
+                is ExecutionReconfigureHooks.Validation.Rejected ->
+                    throw RejectedControl(validation.reason.name, validation.detail)
             }
-            when (val result = switch(request)) {
-                is SwitchLlmResult.Applied -> Unit
+            val result = try {
+                val actual = host.currentFrontier()
+                if (actual != frontier) {
+                    throw MainTrackFrontierMismatchException(frontier.turnClock, frontier.mainTrackIndex, actual)
+                }
+                switch(request.copy(cwd = accepted.normalizedCwd, providerConfig = accepted.normalizedConfig))
+            } finally {
+                accepted.releaseGuard?.invoke()
+            }
+            when (result) {
+                is SwitchLlmResult.Applied -> withContext(NonCancellable) {
+                    val applied = storage.getSettingsAt(result.commitIndex)
+                    executionReconfigureHooks.onReconfigured(agentId, previous, applied, result.continuationReused)
+                }
                 is SwitchLlmResult.Rejected -> throw RejectedControl(
                     result.replayFailure?.let { "DIRECT_REPLAY:${it.name}" } ?: result.reason.name,
                     result.detail ?: "Execution switch rejected: ${result.reason}.",

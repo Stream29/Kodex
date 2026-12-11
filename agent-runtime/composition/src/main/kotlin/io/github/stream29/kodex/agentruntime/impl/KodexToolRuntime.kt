@@ -2,41 +2,53 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.oshai.kotlinlogging.KLogger
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.ToolName
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.utils.logging.tool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Dispatches pending local tools against a static borrowed [tools] catalog.
  */
 internal class KodexToolRuntime(
-    private val storage: KodexAgentStorage,
+    private val host: ProviderHost,
     tools: List<Tool>,
+    private val unifiedExecToolClient: UnifiedExecClient,
+    private val clock: Clock,
     private val logger: KLogger,
     private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Int,
 ) {
     private val toolsByName: Map<ToolName, Tool> = ToolRouting.index(tools)
 
-    suspend fun handlePendingTools(pending: AgentState.ToolPending, requireActiveTurn: suspend () -> Unit) {
+    suspend fun handlePendingTools(pending: AgentState.ToolPending) {
         for (pendingEvent in pending.events) {
-            requireActiveTurn()
+            host.requireActiveTurn()
             when (pendingEvent) {
-                is PendingAwait -> Unit
+                is PendingAwaitRecord -> Unit
                 is PendingInvalidToolCall -> {
                     logger
                         .tool(pendingEvent.toolName, pendingEvent.callId)
@@ -48,17 +60,50 @@ internal class KodexToolRuntime(
 
                 is PendingToolCall -> {
                     val toolName = ToolRouting.requireName(pendingEvent)
-                    val tool = toolsByName[toolName]
                     val toolLogger = logger.tool(toolName.toString(), pendingEvent.callId)
+                    val spawn = (pendingEvent as? PendingCommandExecution)?.action as? PendingCommandExecutionAction.SpawnTerminal
                     toolLogger.runToolCall {
-                        handleToolCall(pendingEvent) {
-                            tool?.handle(pendingEvent)
-                                ?: pendingEvent.toFailedToolEvent("Unsupported tool call: $toolName")
+                        if (spawn != null) {
+                            spawnTerminal(pendingEvent, spawn.arguments)
+                        } else {
+                            handleToolCall(pendingEvent) {
+                                toolsByName[toolName]?.handle(pendingEvent)
+                                    ?: pendingEvent.toFailedToolEvent("Unsupported tool call: $toolName")
+                            }
                         }
                     }
                 }
                 else -> Unit
             }
+        }
+    }
+
+    private suspend fun KLogger.spawnTerminal(pending: PendingToolCall, args: SpawnTerminalArguments) {
+        suspend fun complete(result: StableCommandExecutionResult) {
+            completeToolCall(StableCommandExecution(
+                pending.callId, pending.itemId, StableCommandExecutionAction.SpawnTerminal(args), result,
+            ))
+        }
+
+        val start = try {
+            unifiedExecToolClient.spawnTerminal(args)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            error(failure) { "Terminal start failed." }
+            complete(StableCommandExecutionResult.Failure(openAiFailureSummary(failure)))
+            return
+        }
+        val immediate = start.immediateResult
+        if (immediate != null) {
+            complete(StableCommandExecutionResult.Output(immediate))
+        } else {
+            check(args.timeout > 0) { "A zero-timeout terminal start must return an immediate result." }
+            val now = clock.now()
+            host.replacePending(pending, PendingSpawnTerminalAwait(
+                pending.callId, pending.itemId, args, start.terminalId, startedAt = now, timeoutAt = now + args.timeout.seconds,
+            ))
         }
     }
 
@@ -84,6 +129,7 @@ internal class KodexToolRuntime(
             pending.toFailedToolEvent(openAiFailureSummary(failure))
         }
         // State-bound tools may atomically persist their own specialized output.
+        val storage = host.storage
         val remainsPending = storage.getUnstableAtOrNull(storage.currentMainTrackFrontier().mainTrackIndex)
             ?.contains(pending) == true
         if (remainsPending) {
