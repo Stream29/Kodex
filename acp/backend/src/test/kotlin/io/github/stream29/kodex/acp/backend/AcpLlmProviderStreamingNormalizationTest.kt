@@ -1,0 +1,268 @@
+package io.github.stream29.kodex.acp.backend
+
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.WebSearchAction
+import io.github.stream29.kodex.utils.applypatch.AddFileHunk
+import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AcpLlmProviderStreamingNormalizationTest {
+    @Test
+    fun inProgressAskNeverPublishesAToolRowAndFollowingAssistantTextIsPreserved() = runTest {
+        val host = seededHost("ext-live")
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"in_progress"}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"ask","status":"in_progress","args":{"questions":[{"id":"q1","question":"Ship now?","options":["yes","no"]}]}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"ask","status":"completed"}""")
+            update(prompt.sid, """{"sessionUpdate":"assistant_message","content":{"text":"Ship now? \n"}}""")
+            complete(prompt, "end_turn")
+        })
+        withProvider(host, { wire }) { provider ->
+            assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Use tools"))))
+            val commits = host.history()
+            val ask = host.storage.getAskUsersAt(host.storage.latestIndex()).single()
+            assertEquals("q1", ask.questions.questions.single().id)
+            assertEquals(AskUserDeliveryMode.SteerTurn, ask.deliveryMode)
+            assertTrue(commits.none { it is StableAcpToolCall || it is UnstableSnapshot })
+            assertEquals(listOf(ContentItem.OutputText("Ship now? \n")), commits.filterIsInstance<StableAssistantMessage>().single().content)
+        }
+    }
+
+    @Test
+    fun nativeAskCreationUsesOnlyTheParallelTrackAndDoesNotPreemptThePrompt() = runTest {
+        val host = seededHost("ext-live")
+        val wire = ProviderWire()
+        withProvider(host, { wire }) { provider ->
+            val running = async { request(provider, host, host.accept(user("Work"))) }
+            val prompt = wire.prompts.receive()
+            val before = host.currentFrontier()
+            wire.update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"pending","args":{"questions":[{"id":"q1","question":"Ship now?"}]}}""")
+            runCurrent()
+            assertEquals(before, host.currentFrontier())
+            assertEquals(AskUserDeliveryMode.SteerTurn, host.storage.getAskUsersAt(host.storage.latestIndex()).single().deliveryMode)
+            assertTrue(wire.cancellations.isEmpty())
+            wire.answer(prompt, "Done")
+            assertEquals(RequestFinish.Finish, running.await())
+        }
+    }
+
+    @Test
+    fun oneTypedStreamKeepsTextAndThoughtInWireOrderButNeverPublishesTools() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"agent_thought_chunk","content":{"text":"Thinking"}}""")
+            update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"text":"Working"}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"remote","title":"Observe","status":"in_progress"}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"remote","status":"completed"}""")
+            answer(prompt, "Done")
+        })
+        withProvider(host, { wire }) { provider ->
+            assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Work"))))
+            val stream = host.outputs.single()
+            assertEquals(
+                listOf("Thinking", "Working", "Done"),
+                stream.mapNotNull { event ->
+                    when (event) {
+                        is AgentStreamEvent.ReasoningDelta -> event.delta
+                        is AgentStreamEvent.TextDelta -> event.delta
+                        else -> null
+                    }
+                },
+            )
+            assertEquals(3, stream.count { it == AgentStreamEvent.PartEnded })
+            assertTrue(stream.none { it is AgentStreamEvent.ToolCallStarted || it is AgentStreamEvent.ToolStatusChanged })
+            val history = host.history()
+            assertEquals(listOf(MessagePhase.Commentary, MessagePhase.FinalAnswer), history.filterIsInstance<StableAssistantMessage>().map { it.phase })
+            assertEquals("remote", history.filterIsInstance<StableAcpToolCall>().single().toolCallId)
+        }
+    }
+
+    @Test
+    fun commandNormalizationPreservesNonZeroExitAndStripsDecodedNul() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"cmd","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"printf test","toolSummary":"Print\ntext\u0000"}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed","rawOutput":{"stdout":"a\u0000b\\u0000","stderr":"permission denied","message":"Spawn failed","error":{"code":"EACCES"},"exit_code":7}}""")
+            answer(prompt, "Done")
+        })
+        withProvider(host, { wire }) { provider ->
+            request(provider, host, host.accept(user("Run command")))
+            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingCommandExecution>().single()
+            val completed = host.history().filterIsInstance<StableCommandExecution>().single()
+            val args = assertIs<StableCommandExecutionAction.ExecCommand>(completed.action).arguments
+            assertEquals(pending.callId, completed.callId)
+            assertEquals("printf test", args.command)
+            assertEquals("Print text", args.name)
+            val result = assertIs<StableCommandExecutionResult.Output>(completed.result).value
+            assertEquals(7, result.exitCode)
+            assertEquals("ab\\u0000\npermission denied\nSpawn failed\n{\"code\":\"EACCES\"}", result.output)
+        }
+    }
+
+    @Test
+    fun editUsesStandardDiffOrAgyInputsAndFallsBackForUnknownOverwrite() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"diff","kind":"edit","status":"in_progress","content":[{"type":"diff","path":"/repo/file","oldText":"old\n","newText":"new\n"}]}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"diff","status":"completed","rawOutput":{}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"edit","name":"edit_file","status":"completed","rawInput":{"Path":"/repo/file","Edits":[{"Target":"new","Replacement":"first"},{"Target":"second","Replacement":""}]}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"write","name":"write_file","status":"completed","rawInput":{"Path":"/repo/new","Content":"hello\n","Overwrite":false}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"overwrite","name":"write_file","status":"completed","rawInput":{"Path":"/repo/file","Content":"replacement\n","Overwrite":true}}""")
+            answer(prompt, "Done")
+        })
+        withProvider(host, { wire }) { provider ->
+            request(provider, host, host.accept(user("Edit files")))
+            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingPatch>().single()
+            val patches = host.history().filterIsInstance<StablePatch>().associateBy { it.callId }
+            assertEquals(pending.diff, patches.getValue("diff").diff)
+            val standard = assertIs<UpdateFileHunk>(pending.diff.hunks.single()).chunks.single()
+            assertEquals(listOf("old"), standard.oldLines)
+            assertEquals(listOf("new"), standard.newLines)
+            val edits = assertIs<UpdateFileHunk>(patches.getValue("edit").diff.hunks.single()).chunks
+            assertEquals(listOf(listOf("first"), emptyList()), edits.map { it.newLines })
+            assertEquals("hello\n", assertIs<AddFileHunk>(patches.getValue("write").diff.hunks.single()).contents)
+            assertTrue(patches.values.all { it.result is StablePatchToolExecutionResult.Success })
+            assertEquals("overwrite", host.history().filterIsInstance<StableAcpToolCall>().single().toolCallId)
+        }
+    }
+
+    @Test
+    fun invalidNativePatchDiagnosticStaysInProjectedSummary() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"bad","kind":"edit","status":"completed","content":[{"type":"diff","path":"/repo/file","oldText":"old\r\n","newText":"new\r\n"}]}""")
+            answer(prompt, "Done")
+        })
+        withProvider(host, { wire }) { provider ->
+            request(provider, host, host.accept(user("Edit")))
+            val call = host.history().filterIsInstance<StableAcpToolCall>().single()
+            assertEquals("bad", call.toolCallId)
+            assertTrue("CR or CRLF line endings" in call.summary.orEmpty(), call.summary)
+            assertTrue(call.content.orEmpty().isNotEmpty())
+        }
+    }
+
+    @Test
+    fun nativePlanAndUpdateStepsProjectTerminalStatesAndKeepActivePlanInSettings() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"plan","entries":[{"content":"Build","status":"in_progress"},{"content":"Optional","status":"skipped"}]}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"steps","name":"update_steps","status":"in_progress","rawInput":{"steps":[{"title":"Build","status":"failed"},{"title":"Optional","status":"skipped"},{"title":"Verify","status":"pending"}]}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"steps","status":"completed"}""")
+            answer(prompt, "Done")
+        })
+        withProvider(host, { wire }) { provider ->
+            request(provider, host, host.accept(user("Make a plan")))
+            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingPlanUpdate>().single()
+            val plans = host.history().filterIsInstance<StablePlanUpdate>()
+            assertEquals(2, plans.size)
+            assertEquals(listOf(StepStatus.InProgress, StepStatus.Completed), plans.first().arguments.plan.map { it.status })
+            val tool = plans.last()
+            assertEquals("steps", tool.callId)
+            assertEquals(pending.arguments, tool.arguments)
+            assertEquals(listOf(StepStatus.Completed, StepStatus.Completed, StepStatus.Pending), tool.arguments.plan.map { it.status })
+            assertEquals("Build: failed\nOptional: skipped", tool.arguments.explanation)
+            assertEquals(tool.arguments, host.settings().plan)
+        }
+    }
+
+    @Test
+    fun searchProjectsItsQueryAndFallbackKeepsStandardPayloadsInPendingAndStableRecords() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"search","kind":"search","status":"completed","rawInput":{"Query":"Kotlin coroutines"}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"unknown-search","kind":"search","status":"in_progress","content":[{"type":"terminal","terminalId":"term"},{"type":"content","content":{"type":"text","text":"some\u0000 text"}}],"locations":[{"path":"/a\u0000/b","line":7}]}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"unknown-search","status":"completed","rawOutput":{"nest":[{"a\u0000b":"c\u0000d","bool":true,"number":9,"empty":null}]}}""")
+            answer(prompt, "Done")
+        })
+        withProvider(host, { wire }) { provider ->
+            request(provider, host, host.accept(user("Search docs")))
+            val search = host.history().filterIsInstance<StableWebSearchCall>().single()
+            assertEquals("Kotlin coroutines", assertIs<WebSearchAction.Search>(search.item.action).query)
+            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingAcpToolCall>().single()
+            val fallback = host.history().filterIsInstance<StableAcpToolCall>().single()
+            assertEquals("unknown-search", fallback.toolCallId)
+            assertEquals(pending.content, fallback.content)
+            assertEquals(pending.locations, fallback.locations)
+            assertEquals("/a/b", fallback.locations?.single()?.jsonObject?.get("path")?.jsonPrimitive?.content)
+            assertTrue("some text" in pending.content.toString())
+            assertEquals("""{"nest":[{"ab":"cd","bool":true,"number":9,"empty":null}]}""", fallback.rawOutput.toString())
+        }
+    }
+
+    @Test
+    fun nonNormalStopReasonsAreObservedWithoutMakingPartialTextFinal() = runTest {
+        for (reason in listOf("max_tokens", "max_turn_requests", "refusal")) {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"text":"Partial answer"}}""")
+                complete(prompt, reason)
+            })
+            withProvider(host, { wire }) { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Answer"))))
+                assertTrue(host.history().filterIsInstance<StableError>().single().message.contains(reason))
+                val partial = host.history().filterIsInstance<StableAssistantMessage>().single()
+                assertEquals(MessagePhase.Commentary, partial.phase)
+                assertEquals(listOf(ContentItem.OutputText("Partial answer")), partial.content)
+            }
+        }
+    }
+
+    @Test
+    fun knownAgyQuotaNoticeIsTaggedAfterChunksAreAssembled() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"text":"⚠ 5-hour third-"}}""")
+            answer(prompt, "party usage limit reached. Try again later.")
+        })
+        withProvider(host, { wire }, command = "agy") { provider ->
+            request(provider, host, host.accept(user("Work")))
+            val notice = host.history().filterIsInstance<StableAssistantMessage>().single()
+            assertEquals("quota_limit", notice.alertKind)
+            assertEquals(listOf(ContentItem.OutputText("⚠ 5-hour third-party usage limit reached. Try again later.")), notice.content)
+        }
+    }
+
+    @Test
+    fun steerFormattingPreservesUserMedia() {
+        val input = StableUserMessage(
+            listOf(ContentItem.InputText("Inspect this"), ContentItem.InputImage("data:image/png;base64,iVBORw0KGgo=")),
+        )
+        assertEquals(
+            listOf(AcpPromptPart.Text("Inspect this"), AcpPromptPart.Image("image/png", "iVBORw0KGgo=")),
+            formatSteerAsPromptParts(listOf(input)),
+        )
+    }
+}
