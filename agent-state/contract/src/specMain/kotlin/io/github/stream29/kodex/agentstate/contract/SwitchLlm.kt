@@ -74,6 +74,8 @@ public enum class SwitchLlmRejection {
     TargetUnavailable,
     MigrationFailed,
     Unsupported,
+    AcpEnvironmentMismatch,
+    InvalidWorkspace,
 }
 
 /**

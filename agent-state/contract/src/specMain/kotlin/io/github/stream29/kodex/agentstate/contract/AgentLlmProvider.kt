@@ -8,7 +8,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
@@ -39,7 +41,7 @@ public interface AgentLlmProvider {
 
     /**
      * Runs sampling with bounded, provider-owned retries and automatic compaction. [prefix] is
-     * lazy so ACP need not resolve it. On steer preemption, return [RequestFinish.Continue] at
+     * lazy so ACP need not resolve it. On control preemption, return [RequestFinish.Continue] at
      * the safe point without consuming the queue. Only hand off tools once the call set is closed.
      */
     public suspend fun requestLlm(
@@ -92,15 +94,29 @@ public interface ProviderHost {
 
     /**
      * A level-triggered view: checks the live queue on collection and on changes. Signals only
-     * when [hasValidLeadingSteer] holds. Signals do not reserve or consume the head.
+     * when [hasValidLeadingSteer] holds, for AwaitPending wakeup and takeover.
+     * Signals do not reserve or consume the head.
      */
     public fun observeLeadingSteer(): Flow<Unit>
 
     /**
-     * Checks the live queue head: a nonempty steer for the current revert clock.
-     * A non-steer head blocks later items. Input type is irrelevant.
+     * Checks only the live queue head for a nonempty [TurnControl.Steer] whose target epoch
+     * is null or matches the current revert clock. Input type is irrelevant.
      */
     public suspend fun hasValidLeadingSteer(): Boolean
+
+    /**
+     * Checks the live queue on collection and on changes. Signals when
+     * [hasValidPreemptingControl] holds, without reserving or consuming the head.
+     */
+    public fun observePreemptingControl(): Flow<Unit>
+
+    /**
+     * Checks only the live queue head for a nonempty [TurnControl.Steer] or
+     * [TurnControl.ReconfigureExecution]. Its target epoch must be null or match the current
+     * revert clock. Used for sampling preemption, not AwaitPending takeover.
+     */
+    public suspend fun hasValidPreemptingControl(): Boolean
 
     /**
      * Publishes at most one ordered output stream at [expected]. The host attaches the
@@ -122,6 +138,13 @@ public interface ProviderHost {
      * Null [completed] retires an orphan record that has no replayable result.
      */
     public suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int
+
+    /**
+     * Delegates to [MutableKodexAgentStorage.replacePendingIfAt] with both active durable clocks.
+     * Replaces the exact [oldPending] in place with [newPending] and returns the new snapshot's
+     * commit index. Other records are untouched; a missing or changed record is rejected.
+     */
+    public suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int
 
     /** Records a provider-raised question using the host's normal ask persistence and delivery. */
     public suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry

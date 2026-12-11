@@ -3,7 +3,7 @@ package io.github.stream29.kodex.agentstate.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitTrack
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -18,11 +18,11 @@ public sealed interface AgentState {
     /** A mixed pending batch stays in this phase until the last ordinary record is settled. */
     public data class ToolPending(public val events: List<PendingRecord>) : AgentState {
         init {
-            require(events.any { it !is PendingAwait })
+            require(events.any { it !is PendingAwaitRecord })
         }
     }
 
-    public data class AwaitPending(public val events: List<PendingAwait>) : AgentState {
+    public data class AwaitPending(public val events: List<PendingAwaitRecord>) : AgentState {
         init {
             require(events.isNotEmpty())
         }
@@ -56,7 +56,7 @@ public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commit
         range, AgentCommitType.UnstableTypes, limit = 1, expectedRevertClock = revertClock,
     ).lastOrNull()?.commit as? UnstableSnapshot)?.events.orEmpty()
     if (pending.isNotEmpty()) {
-        val awaits = pending.filterIsInstance<PendingAwait>()
+        val awaits = pending.filterIsInstance<PendingAwaitRecord>()
         return if (awaits.size == pending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(pending)
     }
     val latest = getLastCommitsIn(
@@ -79,7 +79,6 @@ public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commit
         AgentCommitType.ToolAwaitEvent,
         AgentCommitType.ToolPatch,
         AgentCommitType.ToolReadMedia,
-        AgentCommitType.ToolSetCwd,
         AgentCommitType.FallbackJsonTool,
         AgentCommitType.AcpToolCall,
         AgentCommitType.ToolInvalidCall,
