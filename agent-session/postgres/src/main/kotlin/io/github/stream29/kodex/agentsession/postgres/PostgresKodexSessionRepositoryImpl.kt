@@ -1,19 +1,15 @@
-@file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
-
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
-
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
+import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
-import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
-import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
+import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
+import io.github.stream29.kodex.agentruntime.contract.EventRouter
+import io.github.stream29.kodex.agentruntime.impl.TurnStreamPublisher
 import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
-import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionRenewalInterval
-import io.github.stream29.kodex.agentsession.contract.DefaultKodexSessionTtl
-import io.github.stream29.kodex.agentsession.contract.IndexedAgentStopEvent
+import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
@@ -48,16 +44,13 @@ import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.queryAgentAwaitDeadline
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentCwd
 import io.github.stream29.kodex.agentstorage.postgres.recomputeAgentExecution
-import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.coroutines.closeOnFailure
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -69,18 +62,12 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -94,8 +81,6 @@ import org.jetbrains.exposed.v1.jdbc.select
 import kotlinx.serialization.json.JsonElement
 import kotlin.time.Duration
 import kotlin.time.TimeMark
-import kotlin.time.TimeSource
-import kotlin.uuid.Uuid
 
 private val RepositoryLogger = KotlinLogging.logger {}
 
@@ -105,9 +90,12 @@ public class PostgresKodexSessionRepository internal constructor(
     private val dependencies: KodexAgentDependencies,
     override val turnStore: TurnStore,
     private val dispatcher: CoroutineDispatcher,
-    initialInventory: RepositoryInventory,
     private val catalogNotifier: SessionCatalogNotifier,
     private val emitCompletionInTransaction: JdbcTransaction.(String, JsonElement) -> Unit,
+    private val answerAskUser: AskUserAnswerTransaction,
+    private val eventRouter: EventRouter,
+    private val acpBridgeRegistry: AcpBridgeRegistry?,
+    private val streamPublisher: TurnStreamPublisher?,
     sessionTtl: Duration,
     origin: TimeMark,
     onTurnActiveRenewal: suspend () -> Unit,
@@ -133,17 +121,9 @@ public class PostgresKodexSessionRepository internal constructor(
         catalogNotifier = catalogNotifier,
         requireOpen = ::requireOpen,
         publish = ::publishCatalogChange,
-        initialInventory = initialInventory,
-    )
-    private val mutableStopEvents = MutableSharedFlow<IndexedAgentStopEvent>(
-        replay = 0,
-        extraBufferCapacity = 64,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
 
     public override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = residency.openSessions
-    public override val pendingAwaitDeadlines: StateFlow<Map<AgentId, PendingAwaitDeadline>> = projections.pendingAwaitDeadlines
-    public override val stopEvents: Flow<IndexedAgentStopEvent> = mutableStopEvents.asSharedFlow()
     public val sessionGroupsNonce: Flow<Long> = projections.catalogNonce
     /** Invalidates root and child catalog metadata, committed history and running state. */
     public val sessionCatalogNonce: Flow<Long> = projections.catalogNonce
@@ -221,10 +201,7 @@ public class PostgresKodexSessionRepository internal constructor(
             agentId = record.agentId,
             dispatcher = dispatcher,
             requireAccess = requireAccess,
-            onHistoryChanged = { types ->
-                if (record.parentAgentId != null) historyInvalidations.trySend(Unit)
-                if (types == null || AgentCommitType.UnstableSnapshot in types) projections.refreshDeadline(record.agentId)
-            },
+            onHistoryChanged = { if (record.parentAgentId != null) historyInvalidations.trySend(Unit) },
             onSessionGroupsChanged = { historyInvalidations.trySend(Unit) },
         )
 
@@ -244,8 +221,8 @@ public class PostgresKodexSessionRepository internal constructor(
         expectedOwner: KodexAgentSession? = null,
     ): StoredAgent =
         lifecycleMutex.withLock {
-            if (expectedOwner != null && residency.activeSessionOrNullLocked(parentAgentId) !== expectedOwner) {
-                throw AgentResumeNotAdmittedException()
+            check(expectedOwner == null || residency.activeSessionOrNullLocked(parentAgentId) === expectedOwner) {
+                "Parent Agent $parentAgentId session owner changed."
             }
             dbTransaction { createChild(parentAgentId, cwd, providerConfig) }
                 .also { publishCatalogChange() }
@@ -256,7 +233,6 @@ public class PostgresKodexSessionRepository internal constructor(
         val removed = dbTransaction { discardUninitializedChild(agentId) != null }
         if (removed) {
             publishCatalogChange()
-            projections.removeDeadline(agentId)
             residency.closeLocked(agentId)
         }
         removed
@@ -395,36 +371,30 @@ public class PostgresKodexSessionRepository internal constructor(
         openLocked(record)
     }
 
-    public override suspend fun openForAwaitDeadline(
-        agentId: AgentId,
-        expected: PendingAwaitDeadline,
-    ): KodexAgentSession? = lifecycleMutex.withLock {
-        if (pendingAwaitDeadlines.value[agentId] != expected) return@withLock null
-        val (record, persistedDeadline) = projections.withLockOnDispatcher {
-            requireOpen()
-            if (pendingAwaitDeadlines.value[agentId] != expected) return@withLockOnDispatcher null to null
-            database.suspendTransaction(dispatcher) {
-                val rec = get(agentId)
-                val stored = if (rec != null) queryAgentAwaitDeadline(agentId)?.toPendingAwaitDeadline() else null
-                rec to stored
-            }
-        }
-        if (record == null || record.rootAgentId in deletingRoots) {
-            projections.removeDeadline(agentId)
-            return@withLock null
-        }
-        if (persistedDeadline != expected) {
-            projections.setDeadline(agentId, persistedDeadline)
-            return@withLock null
-        }
-        openLocked(record)
+    /** Opens an uncached TurnRunner facade without taking or renewing session residency. */
+    public suspend fun newRuntime(agentId: AgentId): AgentRuntime? = lifecycleMutex.withLock {
+        val record = dbTransaction { get(agentId) } ?: return@withLock null
+        if (record.completed || record.rootAgentId in deletingRoots) return@withLock null
+        runtimeFor(openStorage(record, ::requireOpen))
     }
+
+    private fun runtimeFor(storage: PostgresAgentStorage): AgentRuntime = KodexAgentState(
+        storage = storage,
+        answerAskUser = { askId, response -> answerAskUser.answer(storage, askId, response) },
+        clock = dependencies.clock,
+    ).buildMasterAgentRuntime(
+        dependencies = dependencies,
+        eventRouter = eventRouter,
+        turnStore = turnStore,
+        recoverInterruptedTurns = true,
+        awaitLifecycleObserver = coroutineContext[AwaitLifecycleObserverContext]?.observer,
+        acpBridgeRegistry = acpBridgeRegistry,
+        streamPublisher = streamPublisher,
+    )
 
     private suspend fun openLocked(record: StoredAgent): KodexAgentSession {
         val agentId = record.agentId
         residency.reuseOrCleanupLocked(agentId)?.let { return it }
-
-
         val storageScope = CoroutineScope(coroutineContext.minusKey(Job) + SupervisorJob())
         val sessionScope = supervisorChildScope()
         return try {
@@ -432,45 +402,7 @@ public class PostgresKodexSessionRepository internal constructor(
                 requireOpen()
                 check(storageScope.isActive) { "Session storage is closed" }
             }
-            val state = sessionScope.KodexAgentState(
-                client = dependencies.client,
-                storage = storage,
-                contextSettings = dependencies.contextSettings,
-                clock = dependencies.clock,
-                turnStore = turnStore,
-                additionalToolSpecs = dependencies.additionalToolSpecs,
-                registeredEnvironmentNames = dependencies.registeredEnvironmentNames,
-                providerResolver = dependencies.providerResolver,
-                modelResolver = dependencies.modelResolver,
-                remoteContextProvider = dependencies.remoteContextProvider?.let { provider ->
-                    { id, _, sources ->
-                        provider(id, storage.getWorkspace(), sources)
-                    }
-                },
-            )
-            val runtime = withContext(dispatcher) {
-                requireOpen()
-                state.buildMasterAgentRuntime(
-                    dependencies = dependencies,
-                    admitTurn = { claim ->
-                        lifecycleMutex.withLock {
-                            val owner = residency.activeSessionOrNullLocked(agentId)
-                            if (owner?.coroutineContext?.get(Job) !== sessionScope.coroutineContext[Job]) {
-                                throw AgentResumeNotAdmittedException()
-                            }
-                            claim()
-                        }
-                    },
-                    turnStore = turnStore,
-                    recoverInterruptedTurns = true,
-                )
-            }
-            sessionScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                runtime.stopEvents.collect { stopEvent ->
-                    mutableStopEvents.tryEmit(IndexedAgentStopEvent(record.rootAgentId, stopEvent, agentId))
-                }
-            }
-            val session = PostgresSession(sessionScope, record.rootAgentId, storage, runtime)
+            val session = PostgresSession(sessionScope, record.rootAgentId, storage, runtimeFor(storage))
             residency.installLocked(agentId, session, storageScope)
         } catch (failure: Throwable) {
             withContext(NonCancellable) {
@@ -484,7 +416,7 @@ public class PostgresKodexSessionRepository internal constructor(
     public suspend fun resync() {
         lifecycleMutex.withLock {
             for (agentId in openSessions.value.keys) refreshTimelineLocked(agentId)
-            projections.resyncAll()
+            publishCatalogChange()
         }
     }
 
@@ -495,13 +427,8 @@ public class PostgresKodexSessionRepository internal constructor(
         } catch (error: NoSuchElementException) {
             val exists = database.suspendTransaction(dispatcher) { get(agentId) != null }
             if (exists) throw error
-            evictDeletedLocked(agentId)
+            residency.closeLocked(agentId)
         }
-    }
-
-    private suspend fun evictDeletedLocked(agentId: AgentId) {
-        residency.closeLocked(agentId)
-        projections.withLockOnDispatcher { projections.removeDeadline(agentId) }
     }
 
     public override suspend fun closeSession(rootAgentId: AgentId): Unit = lifecycleMutex.withLock {
@@ -539,15 +466,13 @@ public class PostgresKodexSessionRepository internal constructor(
                 lifecycleMutex.withLock {
                     projections.withLockOnDispatcher {
                         requireOpen()
-                        val (deletedIds, onSchedulesDeleted) = database.suspendTransaction(dispatcher) {
+                        val onSchedulesDeleted = database.suspendTransaction(dispatcher) {
                             lockAgent(rootAgentId)
                             requireRoot(rootAgentId)
-                            val deletedIds = idsInSession(rootAgentId)
                             val onSchedulesDeleted = onDeleteInTransaction(this, rootAgentId)
                             AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value }
-                            deletedIds to onSchedulesDeleted
+                            onSchedulesDeleted
                         }
-                        projections.removeDeadlines(deletedIds.toSet())
                         publishCatalogChange()
                         onSchedulesDeleted()
                     }

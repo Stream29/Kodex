@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentruntime.contract.PendingAwaitDeadline
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archiveRoot
@@ -12,9 +10,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionCatalogRow
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
-import io.github.stream29.kodex.agentstorage.postgres.StoredAgentAwaitDeadline
-import io.github.stream29.kodex.agentstorage.postgres.queryAgentAwaitDeadline
-import io.github.stream29.kodex.agentstorage.postgres.queryAllAgentAwaitDeadlines
 import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionCatalogRow
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -22,22 +17,14 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
-
-private val AwaitProjectionLogger = KotlinLogging.logger {}
-
-internal data class RepositoryInventory(val deadlines: Map<AgentId, PendingAwaitDeadline>)
 
 internal class PostgresSessionProjections(
     private val database: PostgresDatabase,
@@ -46,11 +33,8 @@ internal class PostgresSessionProjections(
     private val catalogNotifier: SessionCatalogNotifier,
     private val requireOpen: () -> Unit,
     private val publish: suspend () -> Unit,
-    initialInventory: RepositoryInventory,
 ) {
-    val mutex: Mutex = Mutex()
-    private val mutableAwaitDeadlines = MutableStateFlow(initialInventory.deadlines)
-    val pendingAwaitDeadlines = mutableAwaitDeadlines.asStateFlow()
+    private val mutex = Mutex()
 
     @Volatile
     var closed: Boolean = false
@@ -66,35 +50,6 @@ internal class PostgresSessionProjections(
     val catalogNonce: Flow<Long> = flow {
         var nonce = 0L
         catalogNotifier.subscribeChanges().collect { emit(nonce++) }
-    }
-
-    fun setDeadline(agentId: AgentId, deadline: PendingAwaitDeadline?) {
-        mutableAwaitDeadlines.update { if (deadline == null) it - agentId else it + (agentId to deadline) }
-    }
-
-    fun removeDeadline(agentId: AgentId) = setDeadline(agentId, null)
-
-    fun removeDeadlines(agentIds: Set<AgentId>) {
-        mutableAwaitDeadlines.update { it - agentIds }
-    }
-
-    fun refreshDeadline(agentId: AgentId) {
-        val deadline = try {
-            database.transaction { queryAgentAwaitDeadline(agentId) }?.toPendingAwaitDeadline()
-        } catch (error: Exception) {
-            AwaitProjectionLogger.error(error) { "Cannot refresh await_event deadline for Agent $agentId." }
-            return
-        }
-        setDeadline(agentId, deadline)
-    }
-
-    suspend fun resyncAll() {
-        mutex.withLock {
-            if (closed) return
-            val deadlines = database.suspendTransaction(dispatcher) { queryAwaitDeadlines() }
-            mutableAwaitDeadlines.value = deadlines
-        }
-        publish()
     }
 
     suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> {
@@ -178,9 +133,3 @@ internal class PostgresSessionProjections(
             override suspend fun unarchive() = archive(rootAgentId, false)
         }
 }
-
-internal fun StoredAgentAwaitDeadline.toPendingAwaitDeadline(): PendingAwaitDeadline =
-    PendingAwaitDeadline(snapshotIndex = snapshotCommitIndex, callId = callId, timeoutAt = deadline)
-
-internal fun JdbcTransaction.queryAwaitDeadlines(): Map<AgentId, PendingAwaitDeadline> =
-    queryAllAgentAwaitDeadlines().associate { it.agentId to it.toPendingAwaitDeadline() }

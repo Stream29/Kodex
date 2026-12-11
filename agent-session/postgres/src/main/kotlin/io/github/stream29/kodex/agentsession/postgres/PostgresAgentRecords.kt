@@ -175,7 +175,7 @@ internal object PostgresAgentRecords {
 
     fun JdbcTransaction.markChildCompleted(
         agentId: AgentId,
-        emitInTransaction: JdbcTransaction.(String, JsonElement) -> Unit = JdbcTransaction::emitCompletionEvent,
+        emitInTransaction: JdbcTransaction.(String, JsonElement) -> Unit,
     ): AgentId? {
         val locked = AgentsTable
             .select(AgentsTable.parentAgentId, AgentsTable.completed)

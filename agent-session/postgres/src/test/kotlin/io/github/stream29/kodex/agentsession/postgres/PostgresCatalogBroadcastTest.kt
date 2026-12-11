@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentsession.postgres
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -32,7 +31,7 @@ val postgresCatalogBroadcastTest by testSuite(compartment = { TestCompartment.Re
         withIsolatedSessionPostgres { db ->
             SharedRedisClient.open(config).use { redisA ->
                 SharedRedisClient.open(config).use { redisB ->
-                    testKodexAgentDependencies().use { dependencies ->
+                    withPgDependencies { dependencies ->
                         coroutineScope {
                             PostgresKodexSessionRepository(db, dependencies, catalogNotifier = SessionGroupNonces(redisA)).use { a ->
                                 PostgresKodexSessionRepository(db, dependencies, catalogNotifier = SessionGroupNonces(redisB)).use { b ->
