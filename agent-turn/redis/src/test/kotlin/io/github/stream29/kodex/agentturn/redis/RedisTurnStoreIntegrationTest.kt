@@ -4,10 +4,12 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -16,6 +18,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
+import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
@@ -141,6 +144,29 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
     test("admission fingerprint ignores observations and survives dequeue") {
         redis().withStore(block = contract::testAdmissionFingerprint)
     }
+    test("AwaitTimeout deduplicates by commandId before and after dequeue") {
+        redis().withStore { store ->
+            val agent = AgentId(1)
+            val timeout = TurnControl.AwaitTimeout("await-timeout:1:call", RevertClock(1), "call")
+            val retry = timeout.copy(traceparent = "retry-trace", enqueuedAtEpochMs = 2L)
+            val other = timeout.copy(commandId = "other-command-id")
+
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, timeout))
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, retry))
+            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, timeout.copy(callId = "other-call")))
+            assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, timeout.copy(targetEpoch = RevertClock(2))))
+            assertEquals(ControlsSnapshot(1L, listOf(timeout)), store.listControlsWithVersion(agent))
+
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, other))
+            assertEquals(ControlsSnapshot(2L, listOf(timeout, other)), store.listControlsWithVersion(agent))
+            val lease = store.startTurn(agent, TurnLeaseId("owner")).leaseId
+            val claim = assertNotNull(store.claimHead(agent, lease))
+            assertEquals(timeout, claim.control)
+            assertTrue(store.dequeueHead(agent, lease, claim))
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, retry))
+            assertEquals(ControlsSnapshot(3L, listOf(other)), store.listControlsWithVersion(agent))
+        }
+    }
     test("Redis expires the admission fingerprint") {
         val ttlMs = 1_000L
         redis().withStore(dedupTtlMs = ttlMs) { contract.testDeduplicationExpires(it, ttlMs) { ms -> delay(ms) } }
@@ -148,8 +174,49 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
     test("dequeue checks lease, version and command") {
         redis().withStore(block = contract::testDequeueCas)
     }
-    test("Resume bypasses only a leading Steer prefix") {
+    test("Resume bypasses a leading Steer prefix but not a Compact") {
         redis().withStore(block = contract::testResumeBehindSteers)
+    }
+    val timeout = TurnControl.AwaitTimeout("await-timeout:1:call", RevertClock(1), "call")
+    val steer = TurnControl.Steer("steer", events = listOf(StableUserMessage(listOf(ContentItem.InputText("input")))))
+    val resume = TurnControl.Resume("resume")
+    for ((name, prefix) in listOf(
+        "AwaitTimeout, Steer" to listOf(timeout, steer),
+        "Steer, AwaitTimeout" to listOf(steer, timeout),
+    )) {
+        test("ToolPending: ResumeBehindSteers claims Resume after [$name] without reordering them") {
+            redis().withStore { store ->
+                val agent = AgentId(1)
+                val lease = store.startTurn(agent, TurnLeaseId("owner")).leaseId
+                val queued = prefix + resume
+                for (control in queued) assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, control))
+
+                // The runtime chooses ResumeBehindSteers in ToolPending; Redis doesn't store that durable state.
+                val claim = assertNotNull(store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers))
+                assertEquals(resume, claim.control)
+                assertEquals(queued, store.listControlsWithVersion(agent).commands)
+                assertTrue(store.dequeueHead(agent, lease, claim))
+                assertEquals(prefix, store.listControlsWithVersion(agent).commands)
+            }
+        }
+    }
+    test("AwaitPending: Head claims AwaitTimeout in FIFO order") {
+        redis().withStore { store ->
+            val agent = AgentId(1)
+            val laterTimeout = timeout.copy(commandId = "await-timeout:1:later", callId = "later")
+            val queued = listOf(steer, timeout, laterTimeout, resume)
+            for (control in queued) assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, control))
+            val lease = store.startTurn(agent, TurnLeaseId("owner")).leaseId
+
+            // AwaitPending uses Head; neither a timeout nor a Resume may jump ahead.
+            for (control in queued) {
+                val claim = assertNotNull(store.claimHead(agent, lease, ControlSelection.Head))
+                assertEquals(control, claim.control)
+                assertTrue(store.dequeueHead(agent, lease, claim))
+            }
+            assertNull(store.claimHead(agent, lease))
+            assertTrue(store.finishTurnIfIdle(agent, lease))
+        }
     }
     test("Stop parks the FIFO without moving commands") {
         redis().withStore(block = contract::testPureStop)

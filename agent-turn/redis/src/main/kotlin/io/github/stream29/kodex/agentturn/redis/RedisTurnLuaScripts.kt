@@ -202,7 +202,7 @@ private val SELECT_CONTROL = """
       for index, raw in ipairs(redis.call('LRANGE', controls, 0, -1)) do
         if inspected then inspected[#inspected + 1] = raw end
         local kind = decodeRoutingControl(raw).type
-        if kind ~= 'steer' then
+        if kind ~= 'steer' and kind ~= 'await_timeout' then
           if index > 1 and kind == 'resume' then return raw end
           return nil
         end
@@ -230,7 +230,7 @@ internal val LUA_DEQUEUE_HEAD = turnScript("""
     if ARGV[8] == 'Head' then
       redis.call('LPOP', controls)
     else
-      -- The selected Resume follows only Steers, so this raw entry cannot appear earlier.
+      -- The selected Resume follows only Steers and AwaitTimeouts, so it cannot appear earlier.
       redis.call('LREM', controls, 1, raw)
     end
     controlsChanged()
