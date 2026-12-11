@@ -11,16 +11,12 @@ import com.jakewharton.mosaic.ui.Column
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testSuite
 import de.infix.testBalloon.framework.core.testScope
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.cli.components.LazyListLayoutInfo
-import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineStart
@@ -52,21 +48,12 @@ val agentHistoryBoundedWindowTest by testSuite {
             // A round trip visits 2,000 rows across multi-item pages. This is a
             // hang guard, not a platform-independent throughput benchmark.
             val navigationBudget = 300.seconds
-            val storage = InMemoryKodexAgentStorage.empty()
+            val storage = mosaicHistoryStorage(List(itemCount) { "$it" })
             val modelOwner = supervisorChildScope()
             var ownedModel: AgentHistoryViewModel? = null
             try {
-                repeat(itemCount) { position ->
-                    storage.commit(
-                        listOf(
-                            StableUserMessage(
-                                content = listOf(ContentItem.InputText("$position")),
-                            ),
-                        ),
-                    )
-                }
                 val model = createAgentHistoryViewModel(
-                    AgentHistorySource(storage, storage.latestIndexFlow, kotlinx.coroutines.flow.MutableStateFlow(KodexAgentStateValue.Empty)),
+                    storage.mosaicHistorySource(),
                     modelOwner, kotlinx.coroutines.flow.MutableStateFlow(false),
                 ).also { ownedModel = it }
                 val viewState = AgentHistoryViewState()
@@ -319,31 +306,35 @@ internal fun HistoryItemWindow.isMeasuredHistoryWindow(
 ): Boolean {
     val prefix = if (hasNewer) 1 else 0
     val suffix = if (hasOlder) 1 else 0
-    val visibleRows = layout.visibleItemsInfo.filter { it.key is MessageHistoryItemViewModel }
+    val visibleRows = layout.visibleItemsInfo.mapNotNull { row ->
+        val position = row.index - prefix
+        if (position !in 0 until size || row.key != keyAt(position)) return@mapNotNull null
+        (peek(position) as? MessageHistoryItemViewModel)?.let { row to it }
+    }
     return model.historyItems.value === this &&
         model.loadState.value == AgentHistoryLoadState.Ready &&
         layout.totalItemsCount == prefix + size + suffix &&
         visibleRows.isNotEmpty() &&
-        (!requireScrollable || (canScrollBackward && visibleRows.all { row ->
-            (row.key as MessageHistoryItemViewModel).state.value is MessageHistoryItemState.Ready
+        (!requireScrollable || (canScrollBackward && visibleRows.all { (_, item) ->
+            item.state.value is MessageHistoryItemState.Ready
         })) &&
         // Both message-only fixtures use single-line User payloads: header + content = 2 rows.
         // Unlike an initial-only wait, every navigation handoff must reject an unloaded visible
         // row and Ready that still borrows its previously measured one-line Loading geometry.
-        (!requireReadyRows || visibleRows.all { row ->
-            (row.key as MessageHistoryItemViewModel).state.value is MessageHistoryItemState.Ready &&
+        (!requireReadyRows || visibleRows.all { (row, item) ->
+            item.state.value is MessageHistoryItemState.Ready &&
                 row.size == 2
         }) &&
-        visibleRows.all { row ->
+        layout.visibleItemsInfo.all { row ->
             val position = row.index - prefix
-            position in 0 until size && peek(position) === row.key
+            position !in 0 until size || keyAt(position) == row.key
         } &&
         // Optional barrier for controlled one-line-message gates: Ready can precede the frame
         // collecting it, and an offscreen payload can be Ready without being input-visible.
         (inputTarget == null || (
             inputTarget.state.value is MessageHistoryItemState.Ready &&
-                visibleRows.any { row ->
-                    row.key === inputTarget && row.size > 0 &&
+                visibleRows.any { (row, item) ->
+                    item === inputTarget && row.size > 0 &&
                         (expectedTargetHeight == null || row.size == expectedTargetHeight) &&
                         row.offset < layout.viewportEndOffset &&
                         row.offset + row.size > layout.viewportStartOffset

@@ -77,7 +77,7 @@ val composerViewTest by testSuite {
         }
     }
 
-    test("failed submission retains the draft without an inline failure banner") {
+    test("failed submission shows the failure and retains the draft for explicit retry") {
         val error = RenderComposerModel(
             ComposerState(
                 ownerId = ComposerOwnerId("agent-a"),
@@ -95,7 +95,7 @@ val composerViewTest by testSuite {
                 }
             }
             assertFalse("Unable to submit:" in errorSnapshot, errorSnapshot)
-            assertFalse("append failed" in errorSnapshot, errorSnapshot)
+            assertTrue("append failed" in errorSnapshot, errorSnapshot)
             assertTrue("retry explicitly" in errorSnapshot, errorSnapshot)
             assertEquals(ComposerMode.Error, error.state.value.mode)
         }
@@ -269,7 +269,7 @@ val composerViewTest by testSuite {
                     }
                 }
                 assertTrue(requester.requestFocus())
-                model.state.value = model.state.value.copy(submission = ComposerSubmissionState.Submitting)
+                model.state.value = model.state.value.copy(submission = ComposerSubmissionState.Submitting("submit"))
                 while ("Submitting…" !in awaitSnapshot()) {}
                 assertFalse(sessionsFocused, "Submitting must not move focus to Sessions")
                 sendKeyEvent(KeyboardEvent('x'.code))
@@ -299,7 +299,7 @@ val composerViewTest by testSuite {
             ComposerState(
                 ownerId = ComposerOwnerId("agent-a"),
                 text = "draft",
-                submission = ComposerSubmissionState.Submitting,
+                submission = ComposerSubmissionState.Submitting("submit"),
             ),
         )
         var sessionsClicked by mutableStateOf(0)

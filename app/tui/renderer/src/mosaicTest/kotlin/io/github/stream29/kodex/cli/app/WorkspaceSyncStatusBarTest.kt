@@ -10,6 +10,7 @@ import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
@@ -23,8 +24,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,7 +38,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-val WorkspaceSyncStatusBarTest by testSuite {
+val WorkspaceSyncStatusBarTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("unsynced status bar keeps last confirmed workspace, blocks directory picker, retries, and clears on synced") {
         val fixture = startRpcFrontendFixture(this)
         try {
@@ -69,8 +71,8 @@ val WorkspaceSyncStatusBarTest by testSuite {
                     WithMosaicComponentRenderers {
                         AgentRuntimeStatusContent(
                             viewModel = agent,
-                            state = AgentStateValue.AssistantMessage,
-                            running = false,
+                            state = AgentStateSnapshot.AssistantFinal,
+                            turnState = TurnState.NotActive,
                             settings = settings,
                             metrics = AgentStatusMetrics(128L, null, null),
                             renderer = MosaicAgentStatusRenderer(
@@ -93,8 +95,8 @@ val WorkspaceSyncStatusBarTest by testSuite {
                 assertEquals(
                     agentRuntimeStatusBarRows(
                         columns = columns,
-                        state = AgentStateValue.AssistantMessage,
-                        running = false,
+                        state = AgentStateSnapshot.AssistantFinal,
+                        turnState = TurnState.NotActive,
                         settings = settings,
                         metrics = AgentStatusMetrics(128L, null, null),
                         environmentId = "macbook",
@@ -119,8 +121,8 @@ val WorkspaceSyncStatusBarTest by testSuite {
                 assertEquals(
                     agentRuntimeStatusBarRows(
                         columns = columns,
-                        state = AgentStateValue.AssistantMessage,
-                        running = false,
+                        state = AgentStateSnapshot.AssistantFinal,
+                        turnState = TurnState.NotActive,
                         settings = settings,
                         metrics = AgentStatusMetrics(128L, null, null),
                         environmentId = "macbook",
@@ -146,8 +148,8 @@ val WorkspaceSyncStatusBarTest by testSuite {
                 assertEquals(
                     agentRuntimeStatusBarRows(
                         columns = columns,
-                        state = AgentStateValue.AssistantMessage,
-                        running = false,
+                        state = AgentStateSnapshot.AssistantFinal,
+                        turnState = TurnState.NotActive,
                         settings = settings,
                         metrics = AgentStatusMetrics(128L, null, null),
                         environmentId = "macbook",
@@ -193,8 +195,8 @@ val WorkspaceSyncStatusBarTest by testSuite {
                             WithMosaicComponentRenderers {
                                 AgentRuntimeStatusContent(
                                     viewModel = agent,
-                                    state = AgentStateValue.AssistantMessage,
-                                    running = false,
+                                    state = AgentStateSnapshot.AssistantFinal,
+                                    turnState = TurnState.NotActive,
                                     settings = settings,
                                     metrics = AgentStatusMetrics(256L, null, null),
                                     renderer = MosaicAgentStatusRenderer(
@@ -212,8 +214,8 @@ val WorkspaceSyncStatusBarTest by testSuite {
                         assertEquals(
                             agentRuntimeStatusBarRows(
                                 columns = columns,
-                                state = AgentStateValue.AssistantMessage,
-                                running = false,
+                                state = AgentStateSnapshot.AssistantFinal,
+                                turnState = TurnState.NotActive,
                                 settings = settings,
                                 metrics = AgentStatusMetrics(256L, null, null),
                                 environmentId = "macbook",

@@ -10,8 +10,11 @@ import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
@@ -63,6 +66,8 @@ val sessionRenameAdapterTest by testSuite {
 }
 
 private class RenameSettingsSource(revision: Long, name: String) : SessionSettingsDataSource {
+    override val controlsSnapshot = MutableStateFlow<ControlsSnapshot?>(ControlsSnapshot(0, emptyList()))
+    override val turnErrors = emptyFlow<TurnError>()
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Available(
         SessionSettingsSnapshot(
             revision = revision,
@@ -89,13 +94,10 @@ private class RenameSettingsSource(revision: Long, name: String) : SessionSettin
         return true
     }
     override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings) = true
-    override suspend fun tryReconfigureExecution(
+    override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult = ReconfigureAgentExecutionResult.Updated(
-        commitIndex = 1,
-        workspace = request.targetCwd,
-        runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
-    )
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted? = error("Rename must not submit execution configuration")
     override fun close() { closed = true }
 }

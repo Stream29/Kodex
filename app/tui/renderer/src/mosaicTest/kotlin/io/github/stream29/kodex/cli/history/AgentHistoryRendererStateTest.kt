@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.cli.history
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -17,15 +15,10 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
@@ -269,19 +262,9 @@ val agentHistoryRendererStateTest by testSuite {
 
     test("real VM navigation accepted before mount renders and acknowledges its exact target") {
         coroutineScope {
-            val storage = InMemoryKodexAgentStorage(
-                KodexAgentSettings(
-                    cwd = AgentCwd("fixture", "."),
-                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
-                ),
-            )
-            for (index in 1..30) {
-                storage.commit(
-                    listOf(StableUserMessage(listOf(ContentItem.InputText("row-$index")))),
-                )
-            }
+            val storage = mosaicHistoryStorage((1..30).map { "row-$it" })
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(storage, storage.latestIndexFlow, MutableStateFlow(KodexAgentStateValue.Empty)),
+                storage.mosaicHistorySource(),
                 supervisorChildScope(), MutableStateFlow(false),
             )
             val viewState = AgentHistoryViewState()
@@ -295,6 +278,9 @@ val agentHistoryRendererStateTest by testSuite {
                 }
                 val effect = model.pendingScrollEffect.value!!
                 val target = (effect.target as HistoryScrollTarget.Item).item
+                val window = model.historyItems.value
+                val position = (0 until window.size).single { window.peek(it) === target }
+                val targetKey = window.keyAt(position)
                 assertSame(effect, model.pendingScrollEffect.value)
                 runMosaicTest {
                     var output = setContentAndSnapshot {
@@ -309,7 +295,7 @@ val agentHistoryRendererStateTest by testSuite {
                     }
                     assertNull(model.pendingScrollEffect.value)
                     assertTrue("row-3" in output, "Late mount must show the accepted storage target:\n$output")
-                    assertTrue(viewState.listState.layoutInfo.visibleItemsInfo.any { it.key === target })
+                    assertTrue(viewState.listState.layoutInfo.visibleItemsInfo.any { it.key == targetKey })
                 }
             } finally {
                 model.close()

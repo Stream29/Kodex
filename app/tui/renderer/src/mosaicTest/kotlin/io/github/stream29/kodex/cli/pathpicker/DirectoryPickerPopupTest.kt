@@ -18,16 +18,16 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerBrowser
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerEffect
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerFailure
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerListing
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadResult
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerState
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerValidationResult
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -464,30 +464,27 @@ private class DirectoryPickerViewModels {
 private class InMemoryDirectoryPickerBrowser(
     private val directories: Set<Path>,
 ) : DirectoryPickerBrowser {
-    override suspend fun validate(directory: String): DirectoryPickerValidationResult {
+    override suspend fun validate(directory: String): DirectoryValidationResult {
         val path = Path(directory)
         return if (path in directories) {
-            DirectoryPickerValidationResult.Success(path.toString())
+            DirectoryValidationResult.Directory(path.toString())
         } else {
-            DirectoryPickerValidationResult.Failure(DirectoryPickerFailure.NotDirectory(directory), path.parent?.toString())
+            DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, path.parent?.toString())
         }
     }
 
-    override suspend fun load(directory: String): DirectoryPickerLoadResult {
+    override suspend fun load(directory: String): DirectoryListResult {
         val path = Path(directory)
         if (path !in directories) {
-            return DirectoryPickerLoadResult.Failure(DirectoryPickerFailure.NotDirectory(directory), path.parent?.toString())
+            return DirectoryListResult.Failure(DirectoryQueryFailure.NotDirectory, path.parent?.toString())
         }
         val children = directories
             .filter { it.parent == path }
             .sortedWith(compareBy<Path> { it.name.lowercase() }.thenBy(Path::toString))
-        return DirectoryPickerLoadResult.Success(
-            DirectoryPickerListing(
-                directory = path.toString(),
-                children = children.map(Path::toString),
-                parentDirectory = path.parent?.toString(),
-                childNames = children.associate { it.toString() to it.name },
-            ),
+        return DirectoryListResult.Directories(
+            path.toString(),
+            path.parent?.toString(),
+            children.map { BackendChildDirectory(it.toString(), it.name) },
         )
     }
 }

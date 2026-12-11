@@ -34,6 +34,8 @@ import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
+import io.github.stream29.kodex.app.application.contract.TerminalOutputReader
+import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.LazyListState
 import io.github.stream29.kodex.cli.components.DefaultTuiColorScheme
 import io.github.stream29.kodex.cli.components.TuiDropdownState
@@ -59,6 +61,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -69,7 +72,46 @@ import kotlin.math.roundToInt
 private const val TestCollapsedButtonColumns: Int = SessionSidebarCollapsedButtonColumns
 private const val TestCollapsedButtonRows: Int = SessionSidebarCollapsedButtonRows
 
-val sessionSidebarTest by testSuite {
+val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("terminal inspector renders the backend omission between retained head and tail") {
+        val head = "retained head\n".encodeToByteArray()
+        val tail = "retained tail\n".encodeToByteArray()
+        val omitted = 1234uL
+        val total = head.size.toULong() + omitted + tail.size.toULong()
+        val session = TestAgentShellSession(7, "test command").apply {
+            read = { offset, _ ->
+                when (offset) {
+                    0uL -> StdoutSlice(head, tail, omitted, 0uL, total, total)
+                    total -> StdoutSlice(byteArrayOf(), byteArrayOf(), 0uL, total, total, total)
+                    else -> error("Unexpected output cursor $offset")
+                }
+            }
+            exitCode.value = 0
+            completed.value = true
+        }
+        val registry = object : AgentShellSessionRegistry {
+            override val activeSessions = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(7 to session))
+        }
+        val reader = TerminalOutputReader(session, registry)
+        runMosaicTest {
+            setContentAndSnapshot {
+                WithMosaicComponentRenderers {
+                    TuiPopupHost(Modifier.width(76).height(16)) {
+                        LaunchedEffect(reader) { reader.observe() }
+                        MosaicTerminalOutput(76, 16, "Output", "test command", reader.state) {}
+                    }
+                }
+            }
+            val snapshot = awaitSnapshotContaining("Exit code 0")
+            val lines = snapshot.lines()
+            val headRow = lines.indexOfFirst { "retained head" in it }
+            val noticeRow = lines.indexOfFirst { "1234 bytes omitted by backend" in it }
+            val tailRow = lines.indexOfFirst { "retained tail" in it }
+            assertTrue(headRow >= 0 && noticeRow == headRow + 1 && tailRow == noticeRow + 1, snapshot)
+            assertFalse('\u00B7' in snapshot, snapshot)
+        }
+    }
+
     for ((columns, rows) in listOf(30 to 9, 76 to 16)) {
         test("terminal output dialog follows, pages, and returns to the original menu at ${columns}x$rows") {
             val fixture = startRpcFrontendFixture(this)

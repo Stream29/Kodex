@@ -30,7 +30,6 @@ kotlin {
             implementation(project(":app-rpc"))
             implementation(project(":app-component-session-contract"))
             implementation(project(":app-rpc-fake-test-support"))
-            implementation(project(":rpc-in-memory"))
             implementation(project(":utils-kotlinx-io-coroutines"))
             implementation(project(":agent-storage-core"))
             implementation(project(":agent-storage-in-memory"))

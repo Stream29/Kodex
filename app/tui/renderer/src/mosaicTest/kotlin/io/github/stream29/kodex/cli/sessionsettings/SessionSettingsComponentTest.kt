@@ -28,9 +28,11 @@ import io.github.stream29.kodex.cli.settings.rememberChoiceDropdowns
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryPopup
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -133,7 +135,7 @@ val sessionSettingsComponentTest by testSuite {
                 clickText(snapshot, "Reasoning [medium]", "Reasoning [".length)
                 snapshotWith("[minimal")
                 sendKeyEvent(KeyboardEvent(codepoint = 27))
-                snapshot = snapshotWith("Identity")
+                snapshot = snapshotWith("Identity", absent = "[minimal")
                 assertFalse("[minimal" in snapshot, snapshot)
                 assertEquals(1, ports.writes.size)
             }
@@ -325,13 +327,13 @@ private suspend fun withRenderer(
     try { action(vm, browsers) } finally { vm.close(); scope.cancel() }
 }
 
-private suspend fun TestMosaic<String>.snapshotWith(expected: String): String {
+private suspend fun TestMosaic<String>.snapshotWith(expected: String, absent: String? = null): String {
     var snapshot = ""
     repeat(5) {
         snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
             draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
         }
-        if (expected in snapshot) return snapshot
+        if (expected in snapshot && (absent == null || absent !in snapshot)) return snapshot
     }
     assertTrue(expected in snapshot, snapshot)
     return snapshot
@@ -367,6 +369,8 @@ private class SessionRenderSource : SessionSettingsDataSource {
         editable = true,
     )
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Available(initial))
+    override val controlsSnapshot = MutableStateFlow<ControlsSnapshot?>(ControlsSnapshot(0, emptyList()))
+    override val turnErrors = emptyFlow<TurnError>()
     val writes = mutableListOf<Pair<Long, KodexAgentSettings>>()
     val renames = mutableListOf<Pair<Long, String>>()
     var closes = 0
@@ -386,29 +390,34 @@ private class SessionRenderSource : SessionSettingsDataSource {
         )
         return true
     }
-    override suspend fun tryReconfigureExecution(
+    override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult {
-        val current = (state.value as? SessionSettingsDataState.Available)?.snapshot
-            ?: return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch)
-        if (current.revision != expectedRevision || !current.editable) {
-            return ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch)
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted? {
+        val current = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return null
+        if (current.revision != expectedRevision || !current.editable) return null
+        val settings = current.settings
+        val runner = settings.runner as AgentRunnerSettings.Responses
+        val config = runner.providerConfig
+        val updated = when (intent) {
+            is ExecutionConfigurationIntent.Patch.Model -> settings.copy(runner = runner.copy(providerConfig = config.copy(model = intent.value)))
+            is ExecutionConfigurationIntent.Patch.ReasoningOptions ->
+                settings.copy(runner = runner.copy(
+                    providerConfig = config.copy(reasoningEffort = intent.value.effort),
+                    reasoningSummary = intent.value.summary,
+                    reasoningContext = intent.value.context,
+                ))
+            is ExecutionConfigurationIntent.Patch.Tier ->
+                settings.copy(runner = runner.copy(providerConfig = config.copy(serviceTier = intent.value)))
+            is ExecutionConfigurationIntent.Patch.WorkingDirectory -> settings.copy(cwd = settings.cwd.copy(path = intent.value))
+            else -> error("Unexpected execution configuration: $intent")
         }
-        val updated = current.settings.copy(
-
-            cwd = request.targetCwd,
-            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
-        )
         writes += expectedRevision to updated
         state.value = SessionSettingsDataState.Available(
             current.copy(revision = current.revision + 1, settings = updated),
         )
-        return ReconfigureAgentExecutionResult.Updated(
-            commitIndex = 1,
-            workspace = request.targetCwd,
-            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
-        )
+        return TurnControlAccepted(commandId)
     }
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean {
         val current = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false

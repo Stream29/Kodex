@@ -80,7 +80,7 @@ val runtimeConfigurationRendererTest by testSuite {
             }
             chooseFast()
             awaitRuntimeCondition { failures.size == 1 }
-            assertEquals("The current turn is still running. Try again after it finishes.", failures.single().message)
+            assertEquals("Backend busy", failures.single().message)
             assertEquals(ServiceTier.Default, vm.responsesRunner.tier)
             vm.modelFailure = unexpected
             chooseFast()
@@ -91,7 +91,8 @@ val runtimeConfigurationRendererTest by testSuite {
             chooseFast()
             awaitSnapshotContaining("[test-model max fast]")
             assertEquals(3, vm.tuples.size)
-            assertEquals(2, failures.size)
+            awaitRuntimeCondition { failures.size == 3 }
+            assertEquals("Configuration applied.", failures.last().message)
         }
     }
 
@@ -114,7 +115,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(60).height(12)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = ::expectAppliedNotice)
                 }
             }
             }
@@ -148,7 +149,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(60).height(8)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = ::expectAppliedNotice)
                 }
             }
             }
@@ -176,7 +177,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(32).height(14)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = ::expectAppliedNotice)
                 }
             }
             }
@@ -265,7 +266,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(65).height(12)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = ::expectAppliedNotice)
                 }
             }
             }
@@ -640,6 +641,10 @@ private suspend fun TestMosaic<String>.awaitSnapshotContaining(expected: String)
     }
     assertTrue(expected in latest, latest)
     return latest
+}
+
+private fun expectAppliedNotice(notice: Throwable) {
+    assertEquals("Configuration applied.", notice.message)
 }
 
 private suspend fun TestMosaic<String>.awaitRuntimeCondition(condition: () -> Boolean) {

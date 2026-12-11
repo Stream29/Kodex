@@ -12,7 +12,12 @@ import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture as startRpcFrontendFixture
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
@@ -24,41 +29,55 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("busy recovery displays reconnecting instead of the previous running controls") {
+    test("busy recovery replaces metrics and disables the displayed Stop control") {
         val fixture = startRpcFrontendFixture(this)
         try {
             val underlying = requireNotNull(fixture.create().rootAgent.value)
+            var stops = 0
             val agent = object : AgentViewModel by underlying {
                 override val coreSync = MutableStateFlow(AgentCoreSyncState.Busy)
+                override fun cancel() { stops++ }
             }
             for (columns in listOf(40, 60, 80)) {
                 runMosaicTest {
-                    val state = AgentStateValue.Compacting
+                    val state = AgentStateSnapshot.UserMessage
+                    val turn = TurnState.Active(TurnLeaseId("status-test"), TurnClock(1), TurnPhase.Compacting)
                     val settings = agent.settings.value
                     val snapshot = setContentAndSnapshot {
                         io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                             AgentRuntimeStatusContent(
-                                agent, state, true, settings, AgentStatusMetrics(123L, null, null),
+                                agent, state, turn, settings, AgentStatusMetrics(123L, null, null),
                                 MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
                                 {}, {},
                             )
                         }
                     }
                     assertTrue("Backend busy; reconnecting…" in snapshot, snapshot)
-                    assertFalse("[Stop]" in snapshot || "123t" in snapshot, snapshot)
+                    assertFalse("123t" in snapshot, snapshot)
+                    val row = snapshot.lines().indexOfFirst { "[Stop]" in it }
+                    assertTrue(row >= 0, snapshot)
+                    val column = snapshot.lines()[row].indexOf("[Stop]") + 1
+                    sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                    sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Release))
+                    withTimeoutOrNull(100) { awaitSnapshot() }
+                    assertEquals(0, stops)
                     assertEquals(
                         agentRuntimeStatusBarRows(
-                            columns, state, true, settings, AgentStatusMetrics(123L, null, null),
+                            columns, state, turn, settings, AgentStatusMetrics(123L, null, null),
                             agent.environmentId.value, agent.environment.value, coreSync = AgentCoreSyncState.Busy,
                         ),
                         snapshot.lines().size,
@@ -67,12 +86,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
             }
         } finally { fixture.closeAndJoin() }
     }
-    test("runningAgentHidesOnlyCompact") {
-        assertTrue(compactVisible(false))
-        assertFalse(compactVisible(true))
-    }
-
-    test("Agent status controls preserve exact callbacks counters and wrapped row measurements") {
+    test("all eight durable states and an active turn render exact controls, callbacks and measured rows") {
         val fixture = startRpcFrontendFixture(this)
         try {
             val real = requireNotNull(fixture.create().rootAgent.value)
@@ -85,29 +99,43 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                 override fun forceCompact() { commands += "compact" }
             }
             val settings = agent.settings.value
-            val pending = AgentStateValue.ToolPending(listOf(PendingReadMedia(
+            val pending = AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
                 "media", arguments = ReadMediaToolArguments("sample.png"),
             )))
+            val await = AgentStateSnapshot.AwaitPending(listOf(PendingAwait(
+                "await", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "test wait"),
+            )))
+            val idle = TurnState.NotActive
+            val active = TurnState.Active(TurnLeaseId("status-test"), TurnClock(1), TurnPhase.Compacting)
+            val resume = "Resume" to "resume"
+            val compact = "Compact" to "compact"
+            val clear = "Clear pending" to "clear"
             listOf(
-                Triple(AgentStateValue.UserMessage, false, listOf("Resume" to "resume", "Compact" to "compact")),
-                Triple(AgentStateValue.Compacting, true, listOf("Stop" to "stop")),
-                Triple(pending, false, listOf("Clear pending" to "clear")),
-            ).forEach { (state, running, actions) ->
+                Triple(AgentStateSnapshot.Empty, idle, emptyList()),
+                Triple(AgentStateSnapshot.UserMessage, idle, listOf(resume, compact)),
+                Triple(AgentStateSnapshot.AssistantCommentary, idle, listOf(resume, compact)),
+                Triple(AgentStateSnapshot.AssistantFinal, idle, listOf(compact)),
+                Triple(pending, idle, listOf(resume, clear)),
+                Triple(await, idle, listOf(clear)),
+                Triple(AgentStateSnapshot.ToolCompleted, idle, listOf(resume, compact)),
+                Triple(AgentStateSnapshot.Compacted, idle, listOf(compact)),
+                Triple(AgentStateSnapshot.UserMessage, active, listOf("Stop" to "stop")),
+            ).forEach { (state, turn, actions) ->
                 listOf(44, 60, 80, 120).forEach { columns ->
                     runMosaicTest {
                         val snapshot = setContentAndSnapshot {
-                            io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                            AgentRuntimeStatusContent(
-                                agent, state, running, settings, AgentStatusMetrics(123L, null, null),
-                                MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
-                                {}, {},
-                            )
-                        }
+                            WithMosaicComponentRenderers {
+                                AgentRuntimeStatusContent(
+                                    agent, state, turn, settings, AgentStatusMetrics(123L, null, null),
+                                    MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
+                                    {}, {},
+                                )
+                            }
                         }
                         assertTrue("123t" in snapshot, snapshot)
                         assertEquals(
                             agentRuntimeStatusBarRows(
-                                columns, state, running, settings, AgentStatusMetrics(123L, null, null),
+                                columns, state, turn, settings, AgentStatusMetrics(123L, null, null),
                                 agent.environmentId.value, agent.environment.value,
                             ),
                             snapshot.lines().size,
@@ -115,7 +143,9 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                         )
                         assertTrue(snapshot.lines().all { it.length <= columns - 1 }, snapshot)
                         assertTrue(snapshot.lines().first().endsWith("[Settings]"), snapshot)
-                        if (running) assertFalse("[Compact]" in snapshot, snapshot)
+                        val labels = listOf("Stop", "Resume", "Compact", "Clear pending")
+                        assertEquals(actions.map { it.first }.toSet(), labels.filter { "[$it]" in snapshot }.toSet(), snapshot)
+                        assertFalse('\u00B7' in snapshot, snapshot)
                         actions.forEach { (label, command) ->
                             val row = snapshot.lines().indexOfFirst { "[$label]" in it }
                             assertTrue(row >= 0, snapshot)
@@ -139,14 +169,17 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
         try {
             val tab = fixture.create()
             val real = requireNotNull(tab.rootAgent.value)
-            fixture.services.runtime.submit(tab.rootAgentId, listOf(ContentItem.InputText("Metrics history")))
+            fixture.agentBusiness.submit(
+                tab.rootAgentId,
+                TurnControlRequests.Submit("metrics-history", listOf(ContentItem.InputText("Metrics history"))),
+            )
             real.composer.update("Metrics draft")
             val settings = real.settings.value
             val runnerModel = (settings.runner as AgentRunnerSettings.Responses).providerConfig.model
             val sample = ResponseTpsSample(40, 2_000_000_000)
             val agent = object : AgentViewModel by real {
-                override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.AssistantMessage)
-                override val running = MutableStateFlow(false)
+                override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantCommentary)
+                override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
                 override val models = MutableStateFlow(listOf(
                     ModelInfo(runnerModel, "Test", contextWindow = 256_000, effectiveContextWindowPercent = 100),
                 ))
@@ -177,7 +210,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                         while ("Metrics history" !in snapshot) snapshot = awaitSnapshot(5.seconds)
                     }
                     val measured = agentRuntimeStatusBarRows(
-                        columns, agent.state.value, false, settings, metrics, agent.environmentId.value, agent.environment.value,
+                        columns, agent.state.value, agent.turnState.value, settings, metrics, agent.environmentId.value, agent.environment.value,
                     )
                     val lines = snapshot.lines()
                     val statusIndex = lines.indexOfFirst { "[Settings]" in it }
@@ -214,8 +247,8 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                             io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                                 AgentRuntimeStatusContent(
                                     viewModel = agent,
-                                    state = AgentStateValue.AssistantMessage,
-                                    running = false,
+                                    state = AgentStateSnapshot.AssistantFinal,
+                                    turnState = TurnState.NotActive,
                                     settings = settings,
                                     metrics = AgentStatusMetrics(256L, null, null),
                                     renderer = MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
@@ -229,8 +262,8 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                         assertEquals(
                             agentRuntimeStatusBarRows(
                                 columns = columns,
-                                state = AgentStateValue.AssistantMessage,
-                                running = false,
+                                state = AgentStateSnapshot.AssistantFinal,
+                                turnState = TurnState.NotActive,
                                 settings = settings,
                                 metrics = AgentStatusMetrics(256L, null, null),
                                 environmentId = "macbook",

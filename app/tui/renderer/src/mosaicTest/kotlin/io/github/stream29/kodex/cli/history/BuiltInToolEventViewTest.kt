@@ -16,6 +16,7 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
@@ -355,6 +356,6 @@ private fun commandEvent(arguments: ExecCommandArguments): StableCommandExecutio
         "command",
         action = StableCommandExecutionAction.ExecCommand(arguments),
         result = StableCommandExecutionResult.Output(
-            UnifiedExecOutput("chunk-secret", 0.0, 0, 98765, 0, "[output truncated]"),
+            UnifiedExecOutput("chunk-secret", 0.0, 0, 0, "[output truncated]", EnvironmentTerminalRef.random()),
         ),
     )

@@ -55,7 +55,7 @@ val requestUserInputOptionsTest by testSuite {
     test("submittingRendersFrozenAnswersAndSubmittingLabel") {
         val state = pendingState(listOf(requestQuestion("scope", "Scope", "Alpha"))).copy(
             answers = mapOf("scope" to RequestUserInputDraftAnswer.Option("Alpha")),
-            submission = RequestUserInputSubmissionState.Submitting,
+            submission = RequestUserInputSubmissionState.Submitting("answer"),
         )
         runMosaicTest {
             val snapshot = setContentAndSnapshot {
@@ -72,6 +72,7 @@ val requestUserInputOptionsTest by testSuite {
     test("panelStartsWithTheQuestionWithoutARedundantTitle") {
         val state = RequestUserInputState.Pending(
             askId = AskId(1),
+            waitForAnswer = true,
             arguments = RequestUserInputArgs(
                 questions = listOf(
                     RequestUserInputQuestion(
@@ -132,6 +133,7 @@ val requestUserInputOptionsTest by testSuite {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 val state = RequestUserInputState.Pending(
                     askId = AskId(1),
+                    waitForAnswer = true,
                     arguments = RequestUserInputArgs(listOf(question)),
                     answers = answer?.let { mapOf(question.id to it) }.orEmpty(),
                 )
@@ -279,6 +281,7 @@ private fun pendingState(
     questions: List<RequestUserInputQuestion>,
 ): RequestUserInputState.Pending = RequestUserInputState.Pending(
     askId = AskId(1),
+    waitForAnswer = true,
     arguments = RequestUserInputArgs(questions),
 )
 

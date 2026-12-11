@@ -1,8 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -21,32 +18,35 @@ import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
-import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
-import io.github.stream29.kodex.app.faketest.fakeDeleteTestDirectory as deleteTestDirectory
+import io.github.stream29.kodex.app.faketest.FakeRpcFrontendFixture
 import io.github.stream29.kodex.app.faketest.fakeTestAnswer as testAnswer
-import io.github.stream29.kodex.app.faketest.withFakeBackendServices
+import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
-import io.github.stream29.kodex.cli.agent.canEditHistory
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPopupHost
-import io.github.stream29.kodex.cli.rpc.*
+import io.github.stream29.kodex.cli.rpc.RpcSessionView
+import io.github.stream29.kodex.cli.rpc.SessionViewStatus
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.client.RestoringRpcClient
-import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
-import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.io.files.Path
-import kotlinx.io.files.SystemTemporaryDirectory
-import kotlinx.rpc.RpcCall
-import kotlinx.rpc.RpcClient
-import kotlin.random.Random
 import kotlin.test.*
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -59,19 +59,12 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
         val entered = CompletableDeferred<Unit>()
         val proceed = CompletableDeferred<Unit>()
         var submits = 0
-        composerHost(decorate = { delegate ->
-            object : RpcClient by delegate {
-                override suspend fun <T> call(call: RpcCall): T {
-                    when (call.callableName) {
-                        "submit" -> {
-                            submits++
-                            entered.complete(Unit)
-                            proceed.await()
-                            error("injected submit failure")
-                        }
-                    }
-                    return delegate.call(call)
-                }
+        composerHost(beforeCommand = { route ->
+            if (route.id == StatelessAgentRoutes.submit.id) {
+                submits++
+                entered.complete(Unit)
+                proceed.await()
+                error("injected submit failure")
             }
         }) {
             val agent = requireNotNull(session.rootAgent.value)
@@ -90,7 +83,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 proceed.complete(Unit)
                 failures.first { it.size == 1 }
                 val snapshot = snapshotMatching { "Submitting…" !in it }
-                assertFalse("injected submit failure" in snapshot, snapshot)
+                assertContains(snapshot, "injected submit failure")
                 assertFalse("Session operation failed." in snapshot, snapshot)
                 assertFalse("Unable to submit:" in snapshot, snapshot)
                 assertEquals("  keep this draft  ", agent.composer.state.value.text)
@@ -103,19 +96,17 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertSame(binding, view.current())
                 assertSame(agent, session.rootAgent.value)
-                assertEquals(AgentStateValue.Empty, services.runtime.getState(view.agentId))
+                assertEquals(AgentStateSnapshot.Empty, storedState())
             }
         }
     }
 
     test("real host resume reports failure without an inline error and keeps Session Ready") {
         var resumes = 0
-        composerHost(seedUserMessage = "persist once", decorate = { delegate ->
-            object : RpcClient by delegate {
-                override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "resume") { resumes++; error("injected resume failure") }
-                    return delegate.call(call)
-                }
+        composerHost(seedUserMessage = "persist once", beforeCommand = { route ->
+            if (route.id == StatelessAgentRoutes.resume.id) {
+                resumes++
+                error("injected resume failure")
             }
         }) {
             val agent = requireNotNull(session.rootAgent.value)
@@ -133,18 +124,18 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertFalse("injected resume failure" in snapshot, snapshot)
                 assertFalse("Session operation failed." in snapshot, snapshot)
                 assertFalse("Unable to submit:" in snapshot, snapshot)
-                assertEquals(AgentStateValue.UserMessage, services.runtime.getState(view.agentId))
+                assertEquals(AgentStateSnapshot.UserMessage, storedState())
                 assertEquals(1, resumes)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertSame(binding, view.current())
                 assertSame(agent, view.rootAgent.value)
                 assertSame(agent, session.rootAgent.value)
                 assertIs<AgentLifecycleState.Open>(agent.lifecycle.value)
-                assertEquals(1, services.runtime.getLatestIndex(view.agentId)) // No retry or compensating append.
+                assertEquals(1, fixture.backend.agent.getHead(view.agentId).headIndex) // No retry or compensating append.
                 // The binding is still usable, not merely a transient Ready snapshot.
                 agent.rename("usable after failure")
                 agent.settings.first { it.name == "usable after failure" }
-                assertEquals(2, services.runtime.getLatestIndex(view.agentId))
+                assertEquals(2, fixture.backend.agent.getHead(view.agentId).headIndex)
             }
         }
     }
@@ -178,7 +169,10 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 binding.submit(listOf(ContentItem.InputText("start")))
                 entered.await()
                 agent.composer.state.first { it.running }
-                binding.submit(listOf(ContentItem.InputText("earlier")))
+                fixture.agentBusiness.submit(
+                    view.agentId,
+                    TurnControlRequests.Submit("earlier-steer", listOf(ContentItem.InputText("earlier"))),
+                )
                 agent.pendingSteer.first { it.size == 1 }
                 agent.composer.update("next steer")
                 withTimeout(5.seconds) { preempted.await() }
@@ -203,37 +197,58 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 allowCancellation.complete(Unit)
                 finish.complete(Unit)
             }
-            withTimeout(5.seconds) { agent.running.first { !it } }
+            withTimeout(5.seconds) { agent.turnState.first { it == TurnState.NotActive } }
             val agentId = view.agentId
-            val nonce = services.runtime.getCacheNonce(agentId)
-            val latest = services.runtime.getLatestIndex(agentId)
-            val messages = services.runtime.getFirstCommitsIn(
-                agentId,
-                nonce,
-                1,
-                latest,
-                io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType.IndexTypes,
+            val head = fixture.backend.agent.getHead(agentId)
+            val messages = fixture.backend.client.unary(
+                AgentBusinessRoutes.getFirstCommitsIn,
+                BusinessParameters.Agent(agentId),
+                BusinessRequests.HistoryPage(head.revertClock.value, 1, head.headIndex, setOf(AgentCommitType.UserMessage)),
             ).map { it.commit }
                 .filterIsInstance<StableUserMessage>()
                 .map { it.content }
             val expected: List<List<ContentItem>> =
                 listOf("start", "earlier", "next steer").map { listOf(ContentItem.InputText(it)) }
             assertEquals(expected, messages)
-            assertEquals(2, requests)
+            // The stateless FIFO runs each admitted steer separately after preempting the first response.
+            assertEquals(3, requests)
             assertTrue(view.current().pendingSteer.value.isEmpty())
         }
     }
 
-    test("real host Enter inactive submit replaces binding without replaying accepted submit") {
+    test("real host does not replay an unconfirmed submit after Head reconnects in the same binding") {
         var submits = 0
-        composerHost(seedUserMessage = "accepted once", decorate = { delegate ->
-            object : RpcClient by delegate {
-                override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "submit" && ++submits == 1) throw SessionNotActive()
-                    return delegate.call(call)
+        var headSubscriptions = 0
+        val disconnect = CompletableDeferred<Unit>()
+        val reconnect = CompletableDeferred<Unit>()
+        composerHost(
+            seedUserMessage = "accepted once",
+            decorate = { delegate ->
+                object : BusinessHttpClient by delegate {
+                    override fun <P, B, R> snapshots(
+                        route: BusinessHttpRoute<P, B, R>, parameters: P, body: B,
+                    ): Flow<R> {
+                        val upstream = delegate.snapshots(route, parameters, body)
+                        if (route != StatelessAgentRoutes.headChanges) return upstream
+                        return flow {
+                            if (++headSubscriptions == 1) {
+                                emit(upstream.first())
+                                disconnect.await()
+                                throw BusinessCallException(BusinessCallFailure.Transient)
+                            }
+                            reconnect.await()
+                            emitAll(upstream)
+                        }
+                    }
                 }
-            }
-        }) {
+            },
+            beforeCommand = { route ->
+                if (route.id == StatelessAgentRoutes.submit.id && ++submits == 1) {
+                    disconnect.complete(Unit)
+                    throw BusinessCallException(BusinessCallFailure.Unconfirmed)
+                }
+            },
+        ) {
             val agent = requireNotNull(session.rootAgent.value)
             val oldBinding = view.current()
             agent.composer.update("not replayed")
@@ -245,14 +260,21 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertTrue(focus.requestFocus())
                 sendKeyEvent(KeyboardEvent(13))
                 awaitSnapshot()
-                val recovered = view.binding.filterNotNull().first { it !== oldBinding }
-                view.status.first { it == SessionViewStatus.Ready }
-                session.rootAgent.filterNotNull().first { it !== agent }
+                agent.coreSync.first { it == AgentCoreSyncState.Reconnecting }
+                reconnect.complete(Unit)
+                agent.coreSync.first { it == AgentCoreSyncState.Ready }
                 assertEquals(1, submits)
-                assertEquals(AgentStateValue.UserMessage, recovered.state.value)
-                assertEquals(ComposerLifecycle.Closed, agent.composer.state.value.lifecycle)
-                assertFailsWith<CancellationException> { oldBinding.resume() }
-                agent.composer.submit(agent.composer.state.value.revision)
+                assertEquals(2, headSubscriptions)
+                assertEquals(AgentStateSnapshot.UserMessage, storedState())
+                assertEquals(1, fixture.backend.agent.getHead(view.agentId).headIndex)
+                assertSame(oldBinding, view.current())
+                assertSame(agent, session.rootAgent.value)
+                assertEquals(SessionViewStatus.Ready, view.status.value)
+                assertEquals(ComposerLifecycle.Open, agent.composer.state.value.lifecycle)
+                assertEquals("not replayed", agent.composer.state.value.text)
+                agent.rename("usable after reconnect")
+                agent.settings.first { it.name == "usable after reconnect" }
+                assertEquals(1, submits)
             }
         }
     }
@@ -260,16 +282,11 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
     test("real host Enter cancelled submit is not reported as ordinary failure") {
         val entered = CompletableDeferred<Unit>()
         val proceed = CompletableDeferred<Unit>()
-        composerHost(decorate = { delegate ->
-            object : RpcClient by delegate {
-                override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "submit") {
-                        entered.complete(Unit)
-                        proceed.await()
-                        throw CancellationException("injected command cancellation")
-                    }
-                    return delegate.call(call)
-                }
+        composerHost(beforeCommand = { route ->
+            if (route.id == StatelessAgentRoutes.submit.id) {
+                entered.complete(Unit)
+                proceed.await()
+                throw CancellationException("injected command cancellation")
             }
         }) {
             val agent = requireNotNull(session.rootAgent.value)
@@ -293,7 +310,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals("retained on cancellation", agent.composer.state.value.text)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertSame(binding, view.current())
-                assertEquals(AgentStateValue.Empty, services.runtime.getState(view.agentId))
+                assertEquals(AgentStateSnapshot.Empty, storedState())
             }
         }
     }
@@ -303,14 +320,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
         val proceed = CompletableDeferred<Unit>()
         var submits = 0
         composerHost(
-            decorate = { delegate ->
-                object : RpcClient by delegate {
-                    override suspend fun <T> call(call: RpcCall): T {
-                        if (call.callableName == "submit") submits++
-                        return delegate.call(call)
-                    }
-                }
-            },
+            beforeCommand = { route -> if (route.id == StatelessAgentRoutes.submit.id) submits++ },
             response = {
                 entered.complete(Unit)
                 proceed.await()
@@ -336,7 +346,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 visible = false
                 snapshotContaining("renderer removed")
                 proceed.complete(Unit)
-                agent.state.first { it == AgentStateValue.AssistantMessage }
+                agent.state.first { it == AgentStateSnapshot.AssistantFinal }
                 assertEquals(1, submits)
                 assertSame(agent, session.rootAgent.value)
                 assertEquals(SessionViewStatus.Ready, view.status.value)
@@ -351,7 +361,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
             val agent = requireNotNull(session.rootAgent.value)
             val index = 1
             agent.history.historyItems.first { it.size > 0 && agent.history.contains(it.generation, index) }
-            agent.state.first { it.canEditHistory(agent.running.value) }
+            agent.coreSync.first { canEditHistory(it, agent.turnState.value) }
             val callbacks = mutableListOf<Triple<Long, Int, HistoryItemViewModel>>()
             runComposerHostMosaicTest {
                 val focus = FocusRequester()
@@ -374,13 +384,37 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 try { awaitSnapshot(100.milliseconds) } catch (_: TimeoutCancellationException) { }
                 assertTrue(callbacks.isNotEmpty(),
                     "No history action at ($column,$row), state=${agent.state.value}, " +
-                        "running=${agent.running.value}:\n$snapshot")
+                        "turn=${agent.turnState.value}:\n$snapshot")
                 assertEquals(1, callbacks.size)
                 val (generation, storageIndex, item) = callbacks.single()
                 assertEquals(window.generation, generation)
                 assertEquals(index, storageIndex)
                 assertTrue((0 until window.size).any { window.peek(it) === item })
                 assertTrue(agent.history.contains(generation, storageIndex))
+            }
+        }
+    }
+
+    test("Agent screen drops the reverted row and rejects an action with the old RevertClock") {
+        composerHost(seedUserMessage = "discarded history row") {
+            val agent = requireNotNull(session.rootAgent.value)
+            val previous = agent.head.value
+            runComposerHostMosaicTest {
+                val focus = FocusRequester()
+                setContentAndSnapshot {
+                    io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { RepairHost(agent, focus) }
+                }
+                snapshotContaining("discarded history row")
+                assertTrue(agent.history.contains(previous.revertClock.value, 1))
+                agent.revertHistory(1, previous.revertClock.value)
+                agent.history.historyItems.first { it.generation != previous.revertClock.value }
+                agent.turnState.first { it == TurnState.NotActive }
+                snapshotMatching { "discarded history row" !in it }
+                assertFalse(agent.history.contains(previous.revertClock.value, 1))
+                assertFailsWith<RevertClockMismatchException> {
+                    agent.revertHistory(1, previous.revertClock.value)
+                }
+                assertEquals(previous.revertClock.value + 1, agent.head.value.revertClock.value)
             }
         }
     }
@@ -430,11 +464,18 @@ private suspend fun TestMosaic<String>.snapshotMatching(predicate: (String) -> B
     }
 
 private class ComposerHostFixture(
-    val services: RpcServices,
-    val session: PersistedSessionViewModel,
+    val fixture: FakeRpcFrontendFixture,
     val view: RpcSessionView,
-    val failures: StateFlow<List<Throwable>>,
-)
+) {
+    val session get() = view
+    val failures get() = fixture.failures
+
+    suspend fun storedState(): AgentStateSnapshot {
+        val agent = fixture.backend.agent
+        val head = agent.getHead(view.agentId)
+        return agent.getStateAt(AgentStatePosition(view.agentId, head.revertClock, head.headIndex))
+    }
+}
 
 /**
  * Focused host fixture: real backend, transport, binding and persisted root Agent.
@@ -443,35 +484,39 @@ private class ComposerHostFixture(
  */
 private suspend fun composerHost(
     seedUserMessage: String? = null,
-    decorate: (RpcClient) -> RpcClient = { it },
+    decorate: (BusinessHttpClient) -> BusinessHttpClient = { it },
+    beforeCommand: suspend (BusinessHttpRoute<*, *, *>) -> Unit = {},
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
     block: suspend ComposerHostFixture.() -> Unit,
-) = withContext(composerHostDispatcher) { withTimeout(40.seconds) {
-    val root = Path(SystemTemporaryDirectory, "kodex-composer-host-${Random.nextLong()}")
-    try {
+) = withContext(composerHostDispatcher) {
+    withTimeout(40.seconds) {
         var seededIndex: AgentId? = null
-        withFakeBackendServices(
-            home = root,
-            defaults = fakeDefaultBackendSettings(OpenAiModelId("test-model")),
+        val fixture = startFakeRpcFrontendFixture(
+            scope = this,
+            frontendDispatcher = composerHostDispatcher,
             response = response,
-            seed = { backend ->
+            seed = { backend, root ->
                 seededIndex = seedUserMessage?.let { message ->
                     backend.seedHistory(root, "Test Session", mapOf(1 to StableUserMessage(listOf(ContentItem.InputText(message)))))
                 }
             },
-        ) { backend ->
-            withInMemoryRpc(backend::register) { raw ->
-                val services = RpcServices(decorate(RestoringRpcClient(raw)))
-                val models = MutableStateFlow(services.global.getModels())
-                val failures = MutableStateFlow<List<Throwable>>(emptyList())
-                val views = RpcSessionViews(this, services, models,
-                    reportUnhandledError = { error -> failures.update { it + error } })
-                try {
-                    val index = seededIndex ?: services.global.spawnSession(SessionSpawnRequest(cwd = AgentCwd("test-daemon", root.toString()))).let { (it as SessionSpawnResult.Created).rootAgentId }
-                    val view = views.open(index)
-                    ComposerHostFixture(services, view, view, failures).block()
-                } finally { withContext(NonCancellable) { views.shutdown() } }
-            }
+            decorate = { raw ->
+                val delegate = decorate(raw)
+                object : BusinessHttpClient by delegate {
+                    override suspend fun <P, B, R> unary(
+                        route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+                    ): R {
+                        beforeCommand(route)
+                        return delegate.unary(route, parameters, body, mayRetry)
+                    }
+                }
+            },
+        )
+        try {
+            val view = seededIndex?.let { fixture.views.open(it) } ?: fixture.create() as RpcSessionView
+            ComposerHostFixture(fixture, view).block()
+        } finally {
+            fixture.closeAndJoin()
         }
-    } finally { withContext(NonCancellable) { deleteTestDirectory(root) } }
-} }
+    }
+}

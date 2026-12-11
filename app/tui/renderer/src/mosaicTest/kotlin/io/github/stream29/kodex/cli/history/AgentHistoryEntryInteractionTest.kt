@@ -51,9 +51,12 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -61,6 +64,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 private val ansiSnapshots = SnapshotStrategy { mosaic ->
@@ -88,8 +92,8 @@ val agentHistoryEntryInteractionTest by testSuite {
             override fun checkOut(generation: Long, index: Int): Boolean = error("Enter must not scroll the parent")
             override fun close() { isActive = false }
         }
-        val opened = mutableListOf<Pair<HistoryIndexTarget, AgentId>>()
-        val navigation = HistoryIndexNavigation(owner, { target, agent -> opened.add(target to agent) })
+        val opened = Channel<Pair<HistoryIndexTarget, AgentId>>(Channel.UNLIMITED)
+        val navigation = HistoryIndexNavigation(owner, { target, agent -> check(opened.trySend(target to agent).isSuccess) })
         val title = "Subagent Reviewer (#37) created"
         val items = listOf(spawn, completion, legacy, letter, FakeTool(index = 8))
         runMosaicTest {
@@ -104,14 +108,17 @@ val agentHistoryEntryInteractionTest by testSuite {
                     }
                 }
             }
-            suspend fun waitFor(predicate: (String) -> Boolean): String = withTimeout(5_000) {
-                var draw: String
-                do { draw = awaitSnapshot() } while (!predicate(draw))
-                draw
+            suspend fun waitFor(description: String, predicate: (String) -> Boolean): String {
+                val current = draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                if (predicate(current)) return current
+                return withTimeoutOrNull(5_000) {
+                    var snapshot: String
+                    do { snapshot = awaitSnapshot() } while (!predicate(snapshot))
+                    snapshot
+                } ?: error("$description:\n${draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)}")
             }
             suspend fun click(x: Int, y: Int) {
                 sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Press, MouseEvent.Button.Left))
-                awaitSnapshot()
                 sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Release))
             }
             val collapsed = initial.lines()
@@ -123,25 +130,39 @@ val agentHistoryEntryInteractionTest by testSuite {
             assertFalse("Spawn prompt" in initial || "prompt line" in initial || '\u00B7' in initial, initial)
 
             click(collapsed[0].indexOf("[Enter]") + 2, 0)
-            val afterEnter = waitFor { opened.isNotEmpty() }
-            val (target, enteredChild) = opened.single()
+            // Mosaic dispatches queued input on a frame. Navigation itself need not redraw the card.
+            val navigationTarget = withTimeoutOrNull(5_000) {
+                var target = opened.tryReceive().getOrNull()
+                while (target == null) {
+                    try {
+                        awaitSnapshot(100.milliseconds)
+                    } catch (_: TimeoutCancellationException) {
+                        // The frame can deliver Enter without producing a new snapshot.
+                    }
+                    target = opened.tryReceive().getOrNull()
+                }
+                target
+            }
+            val (target, enteredChild) = checkNotNull(navigationTarget) {
+                "Enter did not submit a navigation target:\n${draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)}"
+            }
             assertSame(owner, target.viewModel)
             assertEquals(4, target.index)
             assertEquals(11L, target.generation)
             assertEquals(2L, target.revision)
             assertEquals(child, enteredChild)
-            assertFalse("prompt line" in afterEnter)
+            assertFalse("prompt line" in draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false))
 
             click(1, 0)
-            val expanded = waitFor { "Second prompt line" in it }
+            val expanded = waitFor("Prompt did not open") { "Second prompt line" in it }
             assertTrue(expanded.lines().first().startsWith("v $title +2s"), expanded)
             assertTrue(expanded.indexOf("First prompt line") in 1 until expanded.indexOf("Second prompt line"), expanded)
             assertTrue(expanded.indexOf("Second prompt line") < expanded.indexOf("Subagent #37 completed"), expanded)
             assertFalse("**First prompt line**" in expanded || '\u00B7' in expanded, expanded)
             click(1, 0)
-            val closed = waitFor { it.startsWith("> $title") && "prompt line" !in it }
+            val closed = waitFor("Prompt did not close") { it.startsWith("> $title") && "prompt line" !in it }
             assertEquals(initial, closed)
-            assertEquals(1, opened.size)
+            assertTrue(opened.tryReceive().isFailure)
         }
         owner.close()
     }

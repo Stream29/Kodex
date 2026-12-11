@@ -43,6 +43,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
@@ -374,7 +375,7 @@ val cleanEventViewTest by testSuite {
                 UnifiedExecOutput(
                     chunkId = "chunk",
                     wallTimeSeconds = 0.1,
-                    sessionId = session.sessionId,
+                    terminalId = EnvironmentTerminalRef.random(),
                     originalTokenCount = 0,
                     output = "",
                 ),
@@ -419,7 +420,7 @@ val cleanEventViewTest by testSuite {
                 UnifiedExecOutput(
                     chunkId = "chunk",
                     wallTimeSeconds = 0.1,
-                    sessionId = 7,
+                    terminalId = EnvironmentTerminalRef.random(),
                     originalTokenCount = 0,
                     output = "",
                 ),
@@ -452,7 +453,7 @@ val cleanEventViewTest by testSuite {
                 UnifiedExecOutput(
                     chunkId = "chunk",
                     wallTimeSeconds = 0.1,
-                    sessionId = session.sessionId,
+                    terminalId = EnvironmentTerminalRef.random(),
                     originalTokenCount = 0,
                     output = "",
                 ),

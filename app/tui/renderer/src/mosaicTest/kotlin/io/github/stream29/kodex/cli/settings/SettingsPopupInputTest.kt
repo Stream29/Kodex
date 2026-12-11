@@ -12,6 +12,7 @@ import com.jakewharton.mosaic.terminal.Terminal
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Text
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.createSettingsViewModel
@@ -19,15 +20,15 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture as startRpcFrontendFixture
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.rpc.*
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.test.*
 
 /** Actual pointer input through the full popup, original root and real RPC-backed children. */
-val settingsPopupInputTest by testSuite {
-    test("all navigation inputs retain exact children and OpenAI refreshes once per entry") {
+val settingsPopupInputTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("navigation retains exact settings children without refreshing account usage") {
         runMosaicTest {
             state.size.value = Terminal.Size(120, 40)
             val renderingScope = CoroutineScope(currentCoroutineContext())
@@ -37,8 +38,8 @@ val settingsPopupInputTest by testSuite {
             )
             try {
                 val refreshes = MutableStateFlow(0)
-                val rpc = object : io.github.stream29.kodex.rpc.contract.GlobalRpc by fixture.services.global {
-                    override suspend fun refreshAccountUsage() { refreshes.value++ }
+                val rpc = object : GlobalBusiness by fixture.globalBusiness {
+                    override suspend fun refreshProviderAccountUsage(providerId: String) { refreshes.value++ }
                 }
                 val global = RpcGlobalSettings.open(rpc, fixture, 120)
                 val target = fixture.create("captured Settings target")
@@ -86,13 +87,14 @@ val settingsPopupInputTest by testSuite {
                     clickPopupText(snapshot, "[Providers]") // Same-page click is a real UI no-op.
                     snapshot = popupSnapshot()
                     assertFalse(editor.providersSettings.state.value.closed)
+                    assertEquals(0, refreshes.value)
                     clickPopupText(snapshot, "[Close]")
                     snapshot = popupSnapshot()
                     assertTrue("Settings owner closed" in snapshot, snapshot)
                     assertEquals(1, dismissals)
                     assertTrue(editor.providersSettings.state.value.closed)
                     assertFalse(defaults.state.value.active)
-                    assertNotNull(fixture.services.global.getSettings())
+                    assertNotNull(fixture.globalBusiness.getSettings())
                 } finally { vm.close(); global.close() }
             } finally { fixture.closeAndJoin() }
         }

@@ -1,7 +1,6 @@
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
-    id("kodex.krpc-utils-patch")
     id("kodex.kmp-view")
     id("kodex.kmp-tests")
 }
@@ -49,9 +48,7 @@ kotlin {
         }
         mosaicTest.dependencies {
             implementation(libs.mosaic.testing)
-            implementation(project(":app-rpc"))
             implementation(project(":mcp-contract"))
-            implementation(project(":rpc-in-memory"))
             implementation(project(":app-component-application-viewmodel"))
             implementation(project(":app-component-settings-viewmodel"))
             implementation(project(":utils-kotlinx-io-coroutines"))

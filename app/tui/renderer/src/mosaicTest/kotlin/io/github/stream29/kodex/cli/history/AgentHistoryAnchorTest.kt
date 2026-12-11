@@ -10,13 +10,9 @@ import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.cli.components.LazyColumn
-import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
@@ -36,18 +32,9 @@ val agentHistoryAnchorTest by testSuite {
         val direction = if (newer) "newer" else "older"
         test("keeps the anchor at offset $scrollOffset when the $direction window arrives late") {
             coroutineScope {
-                val storage = InMemoryKodexAgentStorage.empty()
-                repeat(1_000) { position ->
-                    storage.commit(
-                        listOf(
-                            StableUserMessage(
-                                listOf(ContentItem.InputText("$position")),
-                            ),
-                        ),
-                    )
-                }
+                val storage = mosaicHistoryStorage(List(1_000) { "$it" })
                 val model = createAgentHistoryViewModel(
-                    AgentHistorySource(storage, storage.latestIndexFlow, MutableStateFlow(KodexAgentStateValue.Empty)),
+                    storage.mosaicHistorySource(),
                     supervisorChildScope(), MutableStateFlow(false),
                 )
                 val viewState = AgentHistoryViewState()
