@@ -9,7 +9,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlin.reflect.KFunction
@@ -49,10 +48,6 @@ public object AgentBusinessRoutes {
         a("A35", AgentBusiness::getWorkspace, "/agents/{agentId}/workspace", PersistentAgent,
         legacy = null, errors = arrayOf(AGENT_NOT_FOUND))
         .get(agentUrl, AgentCwd.serializer(), Q)
-    public val compareAndSetWorkspace: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CompareAndSet<AgentCwd>, AgentWorkspaceUpdateResult> =
-        a("A36", AgentBusiness::compareAndSetWorkspace, "/agents/{agentId}/workspace/compare-and-set", ActiveAgent,
-        legacy = null, errors = active)
-        .post(agentUrl, BusinessRequests.CompareAndSet.serializer(AgentCwd.serializer()), AgentWorkspaceUpdateResult.serializer(), W)
     public val getAcpConfigOptions: BusinessHttpRoute<BusinessParameters.Agent, Unit, List<AcpConfigOption>> =
         a("A40", AgentBusiness::getAcpConfigOptions, "/agents/{agentId}/acp-config", ActiveAgent,
         legacy = null, errors = active)
@@ -72,7 +67,7 @@ public object AgentBusinessRoutes {
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         countCommitsIn, getFirstCommitsIn, getLastCommitsIn, summarizeWorkIntervals,
-        compareAndSetSettings, submitAskUserAnswer, cancelRunningTurn, getWorkspace, compareAndSetWorkspace,
+        compareAndSetSettings, submitAskUserAnswer, cancelRunningTurn, getWorkspace,
         getAcpConfigOptions, getAcpConfigOptionsFlow, setAcpConfigOption, renameSession,
     )
 }

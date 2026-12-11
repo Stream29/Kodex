@@ -37,7 +37,7 @@ class BusinessRoutesGoldenTest {
         val expectedIds = ((1..16) + (25..27) + (29..33) + (35..37) + listOf(39, 43, 45, 46, 47, 50) +
             (53..54) + (56..57) + (61..68) + (70..74) + (82..100) + (102..106)).map {
             "G" + it.toString().padStart(2, '0')
-        } + ((8..11) + listOf(16, 34) + (35..37) + (40..43)).map {
+        } + ((8..11) + listOf(16, 34, 35, 37) + (40..43)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
@@ -75,6 +75,7 @@ class BusinessRoutesGoldenTest {
             "/api/acp/configs", "/api/acp/sessions/{acpSessionId}/prompts",
             "/api/auth/openai", "/api/models", "/api/sessions", "/api/agents/{agentId}/environment",
             "/api/events/await", "/api/tools/web-search", "/api/tools/generate-image", "/api/acp/environments",
+            "/api/agents/{agentId}/workspace/compare-and-set",
         )) {
             assertFalse(routes.any { it.pathTemplate == unregistered })
         }
@@ -118,6 +119,10 @@ class BusinessRoutesGoldenTest {
             BusinessParameters.Ask(AgentId(4), AskId(0)),
             submitAskUserAnswer.url.decode(mapOf("agentId" to listOf("4"), "askId" to listOf("0")), emptyMap()),
         )
+        assertEquals("A35", getWorkspace.id)
+        assertEquals(BusinessHttpMethod.GET, getWorkspace.method)
+        assertEquals("/agents/{agentId}/workspace", getWorkspace.relativePath)
+        assertNull(getWorkspace.requestSerializer)
         val cwd = AgentCwd("env-remote", "/repo")
         assertEquals("""{"environmentId":"env-remote","path":"/repo"}""", getWorkspace.encodeValue(cwd))
         assertEquals("A43", renameSession.id)

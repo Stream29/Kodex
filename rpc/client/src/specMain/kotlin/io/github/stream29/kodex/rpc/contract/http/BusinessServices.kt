@@ -196,9 +196,6 @@ public interface AgentBusiness {
     public suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean
     public suspend fun getWorkspace(agentId: AgentId): AgentCwd =
         error("Workspace read is unavailable.")
-    public suspend fun compareAndSetWorkspace(
-        agentId: AgentId, expect: AgentCwd, update: AgentCwd,
-    ): AgentWorkspaceUpdateResult = error("Workspace update is unavailable.")
     public suspend fun renameSession(agentId: AgentId, name: String)
     public suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption>
     public fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>>

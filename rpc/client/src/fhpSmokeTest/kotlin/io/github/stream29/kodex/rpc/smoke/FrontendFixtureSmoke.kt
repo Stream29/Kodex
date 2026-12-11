@@ -1,24 +1,26 @@
 package io.github.stream29.kodex.rpc.smoke
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.client.http.followStreamingContent
+import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpStatelessSessionBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.TextKey
+import io.github.stream29.kodex.rpc.models.StreamingDelta
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.rpc.models.streamingCursor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
@@ -34,16 +36,20 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.uuid.Uuid
 
 internal class FrontendFixtureSmoke(
     private val http: BusinessHttpClient,
     private val command: suspend (String) -> String,
 ) {
-    private val agent = BusinessParameters.Agent(AgentId(37))
+    private val agent = AgentId(37)
+    private val kernel = httpStatelessAgentBusiness(http)
     private val nonce = 9_007_199_254_740_997L
-    private val output = BusinessParameters.Output(agent.agentId, nonce, TextKey("AAAAAAAAAAAAAAAAAAAAAA"), 0u)
     private val directory = DirectoryQuery(".", ".", "fixture")
-    private val state = http.snapshots(AgentBusinessRoutes.getStateFlow, agent, Unit)
+    private val state = kernel.observeTurnState(agent)
+
+    private suspend fun submit(content: List<ContentItem>) =
+        kernel.submit(agent, TurnControlRequests.Submit(Uuid.random().toString(), content))
 
     private suspend fun status(field: String): Int = Json.parseToJsonElement(command("status"))
         .jsonObject.getValue(field).jsonPrimitive.int
@@ -52,7 +58,7 @@ internal class FrontendFixtureSmoke(
         while (!check(status(field))) delay(40)
     }
 
-    suspend fun directoriesAndPostSse() = withTimeout(20.seconds) {
+    suspend fun directoriesAndCatalogSse() = withTimeout(20.seconds) {
         val list = assertIs<DirectoryListResult.Directories>(http.unary(GlobalBusinessRoutes.listDirectories, Unit, directory))
         assertEquals("目录", list.children.single { it.name == "目录" }.name)
         assertIs<DirectoryValidationResult.Directory>(http.unary(GlobalBusinessRoutes.validateDirectory, Unit, directory))
@@ -67,8 +73,7 @@ internal class FrontendFixtureSmoke(
         try {
             val blocked = launch { http.unary(GlobalBusinessRoutes.listDirectories, Unit, directory) }
             eventually("listWaiting") { it == 1 }
-            // Wasm sends a genuine Cookie-authenticated read-only POST subscription.
-            val group = http.snapshots(GlobalBusinessRoutes.getSessionGroupNonceFlow, Unit, BusinessRequests.SessionGroup("目录", "fixture"))
+            val group = httpStatelessSessionBusiness(http).observeSessionCatalog()
             val groupFirst = CompletableDeferred<Long>()
             val groupJob = launch { group.collect { groupFirst.complete(it) } }
             assertEquals(nonce, groupFirst.await())
@@ -86,24 +91,22 @@ internal class FrontendFixtureSmoke(
 
     suspend fun droppedCommandReceipt(expectTransparentReplay: Boolean) = withTimeout(20.seconds) {
         // Establish business traffic before the dropped ACK, including a successful no-op write.
-        http.unary(AgentBusinessRoutes.submit, agent, BusinessRequests.Submit(emptyList()))
+        submit(emptyList())
         val accepted = status("accepted")
         val completed = status("completed")
         val httpAttempts = status("submitAttempts")
         val nonces = status("submitDistinctNonces")
         val requestIds = status("submitDistinctRequestIds")
-        val handlers = status("submitHandlers")
-        val duplicates = status("submitDuplicates")
         command("hold-work")
         try {
             command("drop-submit")
             val failure = assertFailsWith<BusinessCallException> {
-                http.unary(AgentBusinessRoutes.submit, agent, BusinessRequests.Submit(listOf(ContentItem.InputText("isolated smoke"))))
+                submit(listOf(ContentItem.InputText("isolated smoke")))
             }
             assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
             assertEquals(accepted + 1, status("accepted"))
             assertEquals(completed, status("completed"))
-            assertEquals(AgentStateSnapshot.AssistantCommentary, http.unary(AgentBusinessRoutes.getState, agent, Unit))
+            assertEquals(nonce, kernel.getHead(agent).revertClock.value)
         } finally {
             command("release-work")
         }
@@ -112,8 +115,6 @@ internal class FrontendFixtureSmoke(
         assertEquals(httpAttempts + if (expectTransparentReplay) 2 else 1, status("submitAttempts"))
         assertEquals(nonces + 1, status("submitDistinctNonces"))
         assertEquals(requestIds + 1, status("submitDistinctRequestIds"))
-        assertEquals(handlers + 1, status("submitHandlers"))
-        assertEquals(duplicates + if (expectTransparentReplay) 1 else 0, status("submitDuplicates"))
         assertEquals(if (expectTransparentReplay) 1 else 0, status("submitTailSamePair"))
         assertEquals(0, status("submitMissingNonces"))
     }
@@ -124,7 +125,7 @@ internal class FrontendFixtureSmoke(
         val httpAttempts = status("submitAttempts")
         val nonces = status("submitDistinctNonces")
         repeat(2) {
-            http.unary(AgentBusinessRoutes.submit, agent, BusinessRequests.Submit(listOf(ContentItem.InputText("explicit smoke"))))
+            submit(listOf(ContentItem.InputText("explicit smoke")))
         }
         assertEquals(httpAttempts + 2, status("submitAttempts"))
         assertEquals(nonces + 2, status("submitDistinctNonces"))
@@ -135,75 +136,57 @@ internal class FrontendFixtureSmoke(
     }
 
     suspend fun stateRecoveryAndIsolation() = withTimeout(20.seconds) {
-        command("restore-text")
+        command("restore-state")
         val before = status("stateOpened")
         try {
-            val independent = CompletableDeferred<AgentStateSnapshot>()
+            val independent = CompletableDeferred<TurnState>()
             val otherState = launch { state.collect { independent.complete(it) } }
-            assertEquals(AgentStateSnapshot.AssistantCommentary, independent.await())
+            val active = assertIs<TurnState.Active>(independent.await())
             command("eof-state")
-            val samples = mutableListOf<AgentStateSnapshot>()
+            val samples = mutableListOf<TurnState>()
             state.take(2).collect {
                 samples.add(it)
                 if (samples.size == 1) {
-                    command("detach-text")
-                    assertEquals(AgentStateSnapshot.AssistantFinal, http.unary(AgentBusinessRoutes.getState, agent, Unit))
+                    command("retire-content")
                     assertIs<DirectoryValidationResult.Directory>(http.unary(GlobalBusinessRoutes.validateDirectory, Unit, directory))
                     assertTrue(otherState.isActive)
                 }
             }
-            assertEquals(AgentStateSnapshot.AssistantCommentary, samples.first())
-            assertEquals(AgentStateSnapshot.AssistantFinal, samples.last())
+            assertEquals(listOf(active, TurnState.NotActive), samples)
             assertEquals(before + 3, status("stateOpened"))
             eventually("stateReaders") { it == 1 }
             otherState.cancelAndJoin()
             eventually("stateReaders") { it == 0 }
         } finally {
-            command("restore-text")
+            command("restore-state")
         }
     }
 
-    suspend fun halfFrameAndOwnership(multiplexed: Boolean = false) = withTimeout(20.seconds) {
-        val started = status("textOpened")
-        val tearCounter = if (multiplexed) "multiplexedTextTears" else "directTextTears"
-        val tears = status(tearCounter)
-        command("tear-text")
-        val applied = mutableListOf<Pair<UInt, String>>()
-        var visible = true
-        val second = CompletableDeferred<Unit>()
-        coroutineScope {
-            val reader = launch {
-                http.followText(output, { visible }) { offset, text ->
-                    applied.add(offset to text)
-                    if (applied.size == 2) second.complete(Unit)
-                }
-            }
-            second.await()
-            assertEquals(listOf(0u to "a中🙂", 8u to "\r\n终"), applied)
-            assertEquals(started + 2, status("textOpened"))
-            assertEquals(8, status("textOffset"))
-            assertEquals(tears + 1, status(tearCounter))
-            // Second field has independent identity and cursor while the first remains at end.
-            val separate = CompletableDeferred<String>()
-            val secondaryReader = launch {
-                http.followText(output.copy(textKey = TextKey("AAAAAAAAAAAAAAAAAAAAAQ")), { visible }) { offset, text ->
-                    assertEquals(0u, offset)
-                    separate.complete(text)
-                }
-            }
-            assertEquals("第二字段", separate.await())
-            visible = false
-            reader.cancelAndJoin()
-            secondaryReader.cancelAndJoin()
-            command("detach-text")
-            assertEquals(AgentStateSnapshot.AssistantFinal, state.first())
+    suspend fun halfFrameAndOwnership() = withTimeout(20.seconds) {
+        command("restore-state")
+        val active = assertIs<TurnState.Active>(state.first())
+        val cursor = checkNotNull(assertIs<TurnPhase.RequestLlm>(active.phase).stream).streamingCursor()
+        val tears = status("contentTears")
+        command("tear-content")
+        try {
+            val frames = kernel.followStreamingContent(agent, cursor).take(4).toList()
+            assertEquals(listOf(0uL, 1uL, 2uL, 3uL), frames.map { it.cursor.offset })
+            assertEquals(
+                listOf(1uL to "a中🙂", 2uL to "\r\n终"),
+                frames.mapNotNull { frame ->
+                    (frame.delta as? StreamingDelta.MessageDelta)?.let { frame.cursor.offset to it.text }
+                },
+            )
+            assertEquals(tears + 1, status("contentTears"))
+            command("retire-content")
+            assertEquals(TurnState.NotActive, state.first())
             val rejected = assertFailsWith<BusinessCallException> {
-                http.followText(output.copy(offset = 8u), { true }) { _, _ -> error("Detached field delivered text") }
+                kernel.observeStreamingContent(agent, cursor.copy(offset = 2uL)).first()
             }
-            assertEquals(BusinessErrorCode.OUTPUT_NOT_CURRENT, assertIs<BusinessCallFailure.Reported>(rejected.failure).error.code)
-            assertEquals(started + 4, status("textOpened"))
+            assertEquals(BusinessErrorCode.STREAM_NOT_CURRENT, assertIs<BusinessCallFailure.Reported>(rejected.failure).error.code)
+        } finally {
+            command("restore-state")
         }
-        command("restore-text")
     }
 
     suspend fun structuredFailures() = withTimeout(20.seconds) {
@@ -216,7 +199,7 @@ internal class FrontendFixtureSmoke(
         requireMissingAgent { state.collect { error("Unexpected snapshot before refusal") } }
         assertEquals(start + 1, status("stateOpened"))
         command("after-state-error")
-        val seen = mutableListOf<AgentStateSnapshot>()
+        val seen = mutableListOf<TurnState>()
         requireMissingAgent { state.toList(seen) }
         assertEquals(1, seen.size)
         assertEquals(start + 2, status("stateOpened"))

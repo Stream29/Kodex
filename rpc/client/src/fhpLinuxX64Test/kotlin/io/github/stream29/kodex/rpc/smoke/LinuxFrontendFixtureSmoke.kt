@@ -45,7 +45,7 @@ class LinuxFrontendFixtureSmoke {
         }
     }
 
-    @Test fun directoriesAndPostSse() = scenario { directoriesAndPostSse() }
+    @Test fun directoriesAndCatalogSse() = scenario { directoriesAndCatalogSse() }
     @Test fun droppedCommandReceipt() = scenario { droppedCommandReceipt(expectTransparentReplay = false) }
     @Test fun explicitCommands() = scenario { explicitCommands() }
     @Test fun stateRecoveryAndIsolation() = scenario { stateRecoveryAndIsolation() }

@@ -4,7 +4,6 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
@@ -90,8 +89,6 @@ private class HttpAgentBusinessAdapter(
         client.unary(A.compareAndSetSettings, P.Agent(agentId), B.CompareAndSet(expect, update))
     override suspend fun getWorkspace(agentId: AgentId) =
         client.unary(A.getWorkspace, P.Agent(agentId), Unit)
-    override suspend fun compareAndSetWorkspace(agentId: AgentId, expect: AgentCwd, update: AgentCwd) =
-        client.unary(A.compareAndSetWorkspace, P.Agent(agentId), B.CompareAndSet(expect, update))
     override suspend fun renameSession(agentId: AgentId, name: String) =
         client.unary(A.renameSession, P.Agent(agentId), B.RenameSession(name))
     override suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> =

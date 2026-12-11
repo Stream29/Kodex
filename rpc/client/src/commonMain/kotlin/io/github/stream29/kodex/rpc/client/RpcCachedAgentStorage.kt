@@ -134,6 +134,7 @@ private data class ExactCacheKey(
 private val SingleCommitCategorySets: Set<Set<AgentCommitType>> = setOf(
     AgentCommitType.IndexTypes,
     AgentCommitType.WorkTypes,
+    AgentCommitType.MessageCommitTypes,
     AgentCommitType.SettingsTypes,
     AgentCommitType.LlmRequestMetaTypes,
     AgentCommitType.UnstableTypes,
