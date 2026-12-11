@@ -1,0 +1,708 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.app.faketest
+
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
+import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
+import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
+import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
+import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
+import io.github.stream29.kodex.rpc.models.AgentSqlError
+import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
+import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
+import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemFileSystem
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+
+internal class FakeGlobalBackend(
+    defaults: BackendSettings,
+    private val models: List<ModelInfo>,
+    private val home: Path?,
+) {
+    internal val backendSettings = MutableStateFlow(defaults)
+    internal val acpClientsFlow = MutableStateFlow<List<AcpClientConfig>>(emptyList())
+    internal val environmentsFlow = MutableStateFlow(
+        listOf(
+            EnvironmentDescriptor(
+                EnvironmentId(FakeDaemonId), "Fixture daemon", OsPlatform.Linux, "fixture",
+                EnvironmentCapabilities(), EnvironmentStatus.Online, ConnectionGeneration(1),
+            ),
+        ),
+    )
+    private val providersFlow = MutableStateFlow(
+        listOf(
+            ProviderSummary(
+                id = "fixture-provider",
+                label = "Fixture Provider",
+                protocol = ProviderProtocol.CodexApi,
+                capabilities = setOf(ProviderCapability.Llm),
+                compactionStrategy = ProviderCompactionStrategy.LocalSummary(),
+                baseUrl = "https://fixture.invalid/v1",
+                apiKeyMasked = "sk-...0000",
+                updatedAt = Clock.System.now(),
+            ),
+        ),
+    )
+
+    private val frontendSettings = MutableStateFlow(CliFrontendSettings())
+    private val mcpServers = MutableStateFlow<List<McpManagedServerState>>(emptyList())
+    private val providerUsage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
+    private val terminals = MutableStateFlow<List<EnvironmentTerminalSummary>>(emptyList())
+    private val registryMutex = Mutex()
+    private var nextProviderSeq = 1
+    private var nextAcpClientSeq = 1
+
+    fun upsertEnvironment(descriptor: EnvironmentDescriptor) {
+        environmentsFlow.update { current -> current.filterNot { it.environmentId == descriptor.environmentId } + descriptor }
+    }
+
+    fun registerGlobalRoutes(routes: FakeBusinessRoutes, kernel: FakeAgentBackend) = with(routes) {
+        kernel.defaultResponsesProviderId = {
+            providersFlow.value.firstOrNull { ProviderCapability.Llm in it.capabilities }?.id
+        }
+
+        unary(G.listDeviceTokens) { _, _ -> emptyList() }
+        unary(G.createDeviceToken) { _, _ -> rejectFakeRoute(BusinessErrorCode.UNAVAILABLE) }
+        unary(G.revokeDeviceToken) { _, _ -> false }
+        unary(G.listPasskeys) { _, _ -> emptyList() }
+        unary(G.deletePasskey) { _, _ -> false }
+        unary(G.changeAccessPassword) { _, _ -> AccessPasswordChangeResult.Uninitialized }
+        unary(G.logoutAllBrowserSessions) { _, _ -> }
+        unary(G.reportFrontendError) { _, _ -> FrontendErrorAdmission.Admitted }
+
+        unary(G.validateDirectory) { _, query -> validateDirectory(query) }
+        unary(G.listDirectories) { _, query -> listDirectories(query) }
+        unary(G.evaluateContextPaths) { _, query ->
+            ContextPathEvaluation.Evaluated(
+                candidate = contextPathComparison(query.candidate),
+                originalPaths = query.originalPaths.map(::contextPathComparison),
+            )
+        }
+
+        unary(G.getFrontendSettings) { _, _ -> frontendSettings.value }
+        stream(G.getFrontendSettingsFlow) { _, _ -> frontendSettings }
+        unary(G.compareAndSetFrontendSettings) { _, b -> frontendSettings.compareAndSet(b.expect, b.update) }
+        unary(G.getSettings) { _, _ -> backendSettings.value }
+        stream(G.getSettingsFlow) { _, _ -> backendSettings }
+        unary(G.compareAndSetSettings) { _, b -> backendSettings.compareAndSet(b.expect, b.update) }
+
+        unary(G.listProviders) { _, _ -> providersFlow.value }
+        stream(G.getProvidersFlow) { _, _ -> providersFlow }
+        unary(G.upsertCodexApiProvider) { _, b -> upsertCodexApiProvider(b) }
+        unary(G.updateProvider) { _, b -> updateProvider(b) }
+        unary(G.deleteProvider) { _, b ->
+            providersFlow.getAndUpdate { list -> list.filterNot { it.id == b.providerId } }.any { it.id == b.providerId }
+        }
+        unary(G.testProviderConnection) { _, _ ->
+            TestProviderConnectionResult(ok = true, modelCount = models.size, latencyMs = 1L)
+        }
+        unary(G.getProviderCatalogs) { _, _ -> providerCatalogs(providersFlow.value) }
+        stream(G.getProviderCatalogsFlow) { _, _ -> providersFlow.map(::providerCatalogs) }
+        unary(G.refreshProviderModelCatalog) { _, b ->
+            if (b.providerId.isBlank()) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            ModelCatalogRefreshResult(ModelCatalogRefreshOutcome.Succeeded, builtInCatalogStatus(models.size))
+        }
+        unary(G.getProviderAccountUsage) { _, _ -> providerUsage.value }
+        stream(G.getProviderAccountUsageFlow) { _, _ -> providerUsage }
+        unary(G.refreshProviderAccountUsage) { _, _ -> }
+        unary(G.consumeProviderUsageReset) { _, _ -> rejectFakeRoute(BusinessErrorCode.UNAVAILABLE) }
+
+        unary(G.listAcpEnvironments) { _, _ ->
+            environmentsFlow.value.map {
+                AcpEnvironmentSummary(
+                    environmentName = it.displayName.ifBlank { it.environmentId.value },
+                    online = it.status == EnvironmentStatus.Online,
+                )
+            }
+        }
+        unary(G.listAcpClientConfigs) { _, _ -> acpClientsFlow.value }
+        unary(G.upsertAcpClientConfig) { _, b -> upsertAcpClientConfig(b) }
+        unary(G.deleteAcpClientConfig) { _, b ->
+            acpClientsFlow.getAndUpdate { list -> list.filterNot { it.id == b.id } }.any { it.id == b.id }
+        }
+        unary(G.probeAcpClientConfigOptions) { _, b ->
+            acpClientsFlow.value.firstOrNull { it.id == b.id } ?: rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+        }
+
+        unary(G.getEnvironments) { _, _ -> environmentsFlow.value }
+        stream(G.getEnvironmentsFlow) { _, _ -> environmentsFlow }
+        unary(G.revokeEnvironment) { _, b -> revokeEnvironment(b.environmentId) }
+        unary(G.renameEnvironment) { _, b -> renameEnvironment(b.environmentId, b.displayName) }
+        unary(G.createEnvironmentConnectCommand) { _, _ -> rejectFakeRoute(BusinessErrorCode.UNAVAILABLE) }
+        // The frontend binds these alongside the session even though the fixture runs no terminals.
+        unary(G.listEnvironmentTerminals) { _, _ -> terminals.value }
+        stream(G.listEnvironmentTerminalsFlow) { _, _ -> terminals }
+
+        unary(G.getMcpServers) { _, _ -> mcpServers.value }
+        stream(G.getMcpServersFlow) { _, _ -> mcpServers }
+        unary(G.setMcpServerEnabled) { _, _ -> rejectFakeRoute(BusinessErrorCode.MCP_SERVER_NOT_FOUND) }
+        unary(G.reconnectMcpServer) { _, _ -> }
+        unary(G.logoutMcpServer) { _, _ -> }
+        unary(G.listMcpTools) { _, _ -> emptyList() }
+        unary(G.callMcpTool) { _, _ -> rejectFakeRoute(BusinessErrorCode.MCP_SERVER_NOT_FOUND) }
+
+        unary(G.queryAgentSql) { _, _ ->
+            AgentSqlQueryResult(
+                elapsedMillis = 0L,
+                error = AgentSqlDiagnostic(AgentSqlError.UNAVAILABLE, "Unavailable in fake backend"),
+            )
+        }
+        unary(G.getAgentSqlSchema) { _, _ ->
+            AgentSqlSchemaResult(
+                relations = emptyList(),
+                functions = emptyList(),
+                payloadPaths = emptyMap(),
+                examples = emptyList(),
+            )
+        }
+
+        Sessions(kernel).register(routes)
+    }
+
+    private fun contextPathComparison(path: String) = ContextPathComparison(path.trim().takeIf(String::isNotEmpty), false)
+
+    private fun directoryFailure(environmentId: String): DirectoryQueryFailure? =
+        when (environmentsFlow.value.firstOrNull { it.environmentId.value == environmentId }?.status) {
+            null -> DirectoryQueryFailure.UnknownEnvironment
+            EnvironmentStatus.Online -> null
+            EnvironmentStatus.Offline -> DirectoryQueryFailure.EnvironmentOffline
+            EnvironmentStatus.Revoked -> DirectoryQueryFailure.EnvironmentRevoked
+        }
+
+    private fun resolvePath(raw: String, launchBase: String): Path? {
+        val candidate = when {
+            raw == "~" -> home ?: return null
+            raw.startsWith("~/") -> home?.let { Path(it, raw.removePrefix("~/")) } ?: return null
+            raw.startsWith("/") -> Path(raw)
+            launchBase.isNotBlank() -> Path(Path(launchBase), raw)
+            else -> return null
+        }
+        return runCatching { SystemFileSystem.resolve(candidate) }.getOrElse { candidate }
+    }
+
+    private fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
+        val envId = query.environmentId ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
+        directoryFailure(envId)?.let { return DirectoryValidationResult.Failure(it) }
+        val raw = query.path.trim()
+        if (raw.isEmpty()) return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
+        val path = resolvePath(raw, query.launchBaseDirectory)
+            ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
+        if (SystemFileSystem.metadataOrNull(path)?.isDirectory == true) {
+            return DirectoryValidationResult.Directory(path.toString())
+        }
+        val parent = path.parent?.takeIf { SystemFileSystem.metadataOrNull(it)?.isDirectory == true }
+        return DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, parent?.toString())
+    }
+
+    private fun listDirectories(query: DirectoryQuery): DirectoryListResult {
+        val envId = query.environmentId ?: return DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
+        directoryFailure(envId)?.let { return DirectoryListResult.Failure(it) }
+        val path = resolvePath(query.path.trim(), query.launchBaseDirectory)
+            ?: return DirectoryListResult.Failure(DirectoryQueryFailure.InvalidPath)
+        if (SystemFileSystem.metadataOrNull(path)?.isDirectory != true) {
+            return DirectoryListResult.Failure(DirectoryQueryFailure.NotDirectory)
+        }
+        val children = SystemFileSystem.list(path)
+            .filter { SystemFileSystem.metadataOrNull(it)?.isDirectory == true }
+            .sortedBy { it.name }
+            .map { BackendChildDirectory(it.toString(), it.name) }
+        return DirectoryListResult.Directories(path.toString(), path.parent?.toString(), children)
+    }
+
+    private fun builtInCatalogStatus(modelCount: Int) = ModelCatalogStatus(ModelCatalogSource.BuiltIn, modelCount = modelCount)
+
+    private fun providerCatalogs(providers: List<ProviderSummary>): List<ProviderCatalogEntry> = providers.map { provider ->
+        val availableModels = if (ProviderCapability.Llm in provider.capabilities) models else emptyList()
+        ProviderCatalogEntry(provider, availableModels, builtInCatalogStatus(availableModels.size))
+    }
+
+    private suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+        registryMutex.withLock {
+            val id = request.id ?: "fixture-codex-${nextProviderSeq++}"
+            val summary = ProviderSummary(
+                id = id,
+                label = request.label,
+                protocol = ProviderProtocol.CodexApi,
+                capabilities = request.capabilities,
+                compactionStrategy = request.compactionStrategy,
+                baseUrl = request.baseUrl,
+                apiKeyMasked = request.apiKey?.let { "sk-...${it.takeLast(4)}" },
+                imageModel = request.imageModel,
+                customModels = request.customModels,
+                updatedAt = Clock.System.now(),
+            )
+            providersFlow.update { list -> list.filterNot { it.id == id } + summary }
+            summary
+        }
+
+    private fun updateProvider(request: UpdateProviderRequest): ProviderSummary = providersFlow.updateAndGet { list ->
+        list.map { existing ->
+            if (existing.id != request.id) existing
+            else existing.copy(
+                label = request.label ?: existing.label,
+                baseUrl = request.baseUrl ?: existing.baseUrl,
+                capabilities = request.capabilities ?: existing.capabilities,
+                compactionStrategy = request.compactionStrategy ?: existing.compactionStrategy,
+                imageModel = if (request.clearImageModel) null else request.imageModel ?: existing.imageModel,
+                customModels = request.customModels ?: existing.customModels,
+                updatedAt = Clock.System.now(),
+            )
+        }
+    }.firstOrNull { it.id == request.id } ?: rejectFakeRoute(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+
+    private suspend fun upsertAcpClientConfig(request: BusinessRequests.UpsertAcpClientConfig): AcpClientConfig =
+        registryMutex.withLock {
+            val id = request.id ?: "fixture-acp-${nextAcpClientSeq++}"
+            val env = environmentsFlow.value.firstOrNull { it.environmentId.value == request.environmentId }
+            val config = AcpClientConfig(
+                id = id,
+                name = request.name,
+                environmentId = request.environmentId,
+                environmentName = env?.displayName ?: request.environmentId,
+                command = request.command,
+                args = request.args,
+                defaults = request.defaults,
+                online = env?.status == EnvironmentStatus.Online,
+                updatedAt = Clock.System.now(),
+            )
+            acpClientsFlow.update { list -> list.filterNot { it.id == id } + config }
+            config
+        }
+
+    private fun revokeEnvironment(id: EnvironmentId): Boolean = environmentsFlow.getAndUpdate { current ->
+        current.map { descriptor ->
+            if (descriptor.environmentId == id && descriptor.status != EnvironmentStatus.Revoked) {
+                descriptor.copy(status = EnvironmentStatus.Revoked, connectionGeneration = null)
+            } else descriptor
+        }
+    }.any { it.environmentId == id && it.status != EnvironmentStatus.Revoked }
+
+    private fun renameEnvironment(id: EnvironmentId, displayName: String): EnvironmentDescriptor {
+        val trimmed = displayName.trim()
+        if (trimmed.isEmpty() || trimmed.length > 128) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+        return environmentsFlow.updateAndGet { current ->
+            current.map {
+                if (it.environmentId == id && it.status != EnvironmentStatus.Revoked) it.copy(displayName = trimmed)
+                else it
+            }
+        }.firstOrNull { it.environmentId == id && it.status != EnvironmentStatus.Revoked }
+            ?: rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
+    }
+
+    private inner class Sessions(private val kernel: FakeAgentBackend) {
+        // The kernel mutex protects schedules together with the session tree.
+        private val schedules = linkedMapOf<Long, ScheduleRecord>()
+        private val schedulesNonce = MutableStateFlow(0L)
+        private var nextScheduleId = 1L
+
+        fun register(routes: FakeBusinessRoutes) = with(routes) {
+            unary(G.getSessionCatalog) { p, _ -> sessionCatalog(p.includeArchived) }
+            stream(G.getSessionGroupsNonceFlow) { _, _ -> kernel.groupsNonce }
+            unary(G.listSessionGroups) { _, _ -> listSessionGroups() }
+            stream(G.getSessionGroupNonceFlow) { _, b ->
+                flow {
+                    val state = kernel.mutex.withLock {
+                        kernel.groupNonceStateLocked(FakeSessionGroupKey(b.environmentId.trim(), b.cwd))
+                    }
+                    state.collect { emit(it) }
+                }
+            }
+            unary(G.listSessionsInGroup) { _, b -> listSessionsInGroup(b) }
+            unary(G.listSessionGroupHeads) { _, _ -> listSessionGroupHeads() }
+            unary(G.listUnifiedSessionsInGroup) { _, b -> listUnifiedSessionsInGroup(b) }
+            unary(G.listTaskSessions) { _, b ->
+                UnifiedTasksSnapshot(unifiedEntries()
+                    .filter { (b.includeArchived || !it.archived) && (b.includeScheduled || !it.hasSchedule) }
+                    .sortedBy { it.taskStatus })
+            }
+            stream(G.unifiedSessionCatalogNonce) { _, _ -> observeSessionCatalog() }
+            unary(G.listSubagents) { p, _ -> listSubagents(p.agentId) }
+
+            unary(G.isRootAgent) { p, _ -> kernel.mutex.withLock { kernel.agents[p.agentId]?.rootAgentId == p.agentId } }
+            unary(G.spawnSession) { _, b -> spawnSession(b) }
+            unary(G.archiveSession) { p, _ -> setSessionArchived(p.rootAgentId, true) }
+            unary(G.unarchiveSession) { p, _ -> setSessionArchived(p.rootAgentId, false) }
+            unary(G.forkAgent) { p, _ -> forkAgent(p.agentId, null) }
+            unary(G.forkAgentHistory) { p, b -> forkAgent(p.agentId, b) }
+            unary(G.deleteSession) { p, _ -> deleteSession(p.rootAgentId) }
+
+            unary(G.createSchedule) { p, b -> createSchedule(p.agentId, b) }
+            unary(G.listSchedules) { p, _ -> listSchedules(p.agentId) }
+            unary(G.deleteSchedule) { _, b -> deleteSchedule(b.scheduleId) }
+            unary(G.listAllSchedules) { _, _ -> listAllSchedules() }
+            stream(G.getSchedulesFlow) { _, _ -> observeSessionCatalog().map { listAllSchedules() }.distinctUntilChanged() }
+            unary(G.updateSchedule) { _, b -> updateSchedule(b) }
+        }
+
+        private fun observeSessionCatalog(): Flow<Long> = flow {
+            var nonce = 0L
+            combine(kernel.groupsNonce, schedulesNonce, environmentsFlow) { _, _, _ -> Unit }
+                .collect { emit(++nonce) }
+        }
+
+        private suspend fun sessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> = kernel.mutex.withLock {
+            rootEntriesLocked().filter { includeArchived || !it.archived }
+                .sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
+        }
+
+        private suspend fun rootEntriesLocked(): List<SessionCatalogEntry> = kernel.agents.values
+            .filter { it.agentId == it.rootAgentId }.map { kernel.catalogEntry(it) }
+
+        private suspend fun listSessionGroups(): List<SessionGroupSummary> = kernel.mutex.withLock {
+            rootEntriesLocked().groupBy { it.cwd }.map { (cwd, rows) ->
+                SessionGroupSummary(
+                    cwd = cwd,
+                    latestUpdatedAt = rows.mapNotNull { it.updatedAt }.maxOrNull(),
+                    hasRunning = rows.any { it.running },
+                    hasUnarchived = rows.any { !it.archived },
+                )
+            }
+        }
+
+        private suspend fun listSessionsInGroup(query: BusinessRequests.SessionGroupQuery): SessionGroupPage {
+            val cwd = AgentCwd(query.environmentId.trim(), requireNotNull(query.cwd))
+            val entries = sessionCatalog(query.includeArchived).filter { it.cwd == cwd }
+            val shown = query.limit?.takeIf { it >= 0 }?.let(entries::take) ?: entries
+            return SessionGroupPage(cwd, shown, entries.size - shown.size)
+        }
+
+        private suspend fun unifiedEntries(): List<UnifiedSessionEntry> = kernel.mutex.withLock { unifiedEntriesLocked() }
+
+        private suspend fun unifiedEntriesLocked(): List<UnifiedSessionEntry> {
+            val scheduled = schedules.values.mapTo(hashSetOf()) { it.agentId }
+            val online = onlineEnvironmentIds()
+            return rootEntriesLocked().map { entry ->
+                val acp = entry.providerConfig as? AgentProviderConfig.Acp
+                val (ask, wait) = taskInputs(kernel.agents.getValue(entry.rootAgentId))
+                UnifiedSessionEntry(
+                    rootAgentId = entry.rootAgentId,
+                    runnerKind = if (acp != null) SessionRunnerKind.Acp else SessionRunnerKind.Responses,
+                    name = entry.name,
+                    cwd = entry.cwd.path,
+                    environmentId = entry.cwd.environmentId,
+                    archived = entry.archived,
+                    hasSchedule = entry.rootAgentId in scheduled,
+                    running = entry.running,
+                    hasPendingAsk = ask,
+                    awaitingEvent = wait,
+                    taskStatus = taskStatus(ask, entry.running, wait),
+                    environmentOnline = entry.cwd.environmentId in online,
+                    createdAt = entry.createdAt,
+                    updatedAt = entry.updatedAt,
+                    clientConfigId = acp?.clientConfigId,
+                )
+            }.sortedWith(compareByDescending<UnifiedSessionEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
+        }
+
+        private fun onlineEnvironmentIds(): Set<String> = environmentsFlow.value
+            .filter { it.status == EnvironmentStatus.Online }.mapTo(hashSetOf()) { it.environmentId.value }
+
+        private suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary> = unifiedEntries()
+            .groupBy { it.environmentId to it.cwd }.map { (key, rows) ->
+                UnifiedSessionGroupSummary(
+                    environmentId = key.first,
+                    cwd = key.second,
+                    latestUpdatedAt = rows.first().updatedAt,
+                    hasRunning = rows.any { it.running },
+                    hasDefaultVisible = rows.any { !it.archived && !it.hasSchedule },
+                    hasArchivedOnly = rows.any { it.archived && !it.hasSchedule },
+                    hasScheduledOnly = rows.any { !it.archived && it.hasSchedule },
+                    hasArchivedAndScheduled = rows.any { it.archived && it.hasSchedule },
+                )
+            }
+
+        private suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
+            val env = query.environmentId.trim()
+            val limit = query.limit
+            if (limit != null && limit < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            val matches = unifiedEntries().filter {
+                it.environmentId == env && it.cwd == query.cwd &&
+                    (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule)
+            }
+            val page = limit?.let(matches::take) ?: matches
+            return UnifiedSessionGroupPage(env, page, matches.size - page.size)
+        }
+
+        private suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot = kernel.mutex.withLock {
+            val selected = kernel.agents[agentId] ?: rejectFakeRoute(BusinessErrorCode.AGENT_NOT_FOUND)
+            val online = onlineEnvironmentIds()
+            suspend fun summary(agent: FakeAgent): SubagentSummary {
+                val entry = kernel.catalogEntry(agent)
+                val (ask, wait) = taskInputs(agent)
+                return SubagentSummary(
+                    agent.agentId, agent.parentAgentId, agent.rootAgentId, entry.name, entry.cwd,
+                    entry.providerConfig, taskStatus(ask, entry.running, wait), entry.running, agent.completed,
+                    entry.updatedAt, entry.cwd.environmentId in online,
+                )
+            }
+            SubagentsSnapshot(
+                kernel.agents.values.filter { it.parentAgentId == agentId }.map { summary(it) },
+                selected.parentAgentId?.let(kernel.agents::get)?.let { summary(it) },
+            )
+        }
+
+        private suspend fun taskInputs(agent: FakeAgent): Pair<Boolean, Boolean> {
+            val latest = agent.storage.latestIndex()
+            val ask = (agent.storage.getLastCommitsIn(0..latest, AgentCommitType.AskUserTypes, 1)
+                .lastOrNull()?.commit as? AskUserSnapshot)?.entries?.any { it.answer == null } == true
+            val wait = (agent.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.UnstableSnapshot), 1)
+                .lastOrNull()?.commit as? UnstableSnapshot)?.events?.any { it is PendingAwait } == true
+            return ask to wait
+        }
+
+        private fun taskStatus(ask: Boolean, running: Boolean, wait: Boolean): TaskSessionStatus = when {
+            ask -> TaskSessionStatus.AwaitingReply
+            running -> TaskSessionStatus.Running
+            wait -> TaskSessionStatus.AwaitingEvent
+            else -> TaskSessionStatus.Idle
+        }
+
+        private suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = kernel.mutex.withLock {
+            val owner = request.source?.let { source ->
+                kernel.agents[source.agentId]?.takeIf { it.invocationId == source.invocationId }
+                    ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
+            }
+            val defaults = backendSettings.value.newSession
+            val inherited = owner?.storage?.getSettingsAtOrNull(Int.MAX_VALUE)
+            val cwd = request.cwd ?: inherited?.cwd ?: AgentCwd(
+                defaults.defaultEnvironmentId ?: environmentsFlow.value.singleOrNull { it.status == EnvironmentStatus.Online }
+                    ?.environmentId?.value ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.EnvironmentRequired),
+                home?.toString() ?: "~",
+            )
+            val rejection = when (directoryFailure(cwd.environmentId)) {
+                DirectoryQueryFailure.UnknownEnvironment -> SessionSpawnRejection.UnknownEnvironment
+                DirectoryQueryFailure.EnvironmentOffline -> SessionSpawnRejection.EnvironmentOffline
+                DirectoryQueryFailure.EnvironmentRevoked -> SessionSpawnRejection.EnvironmentRevoked
+                else -> null
+            }
+            if (rejection != null) return@withLock SessionSpawnResult.Rejected(rejection)
+            val provider = kernel.creationProvider(request.providerConfig, inherited?.runner?.providerConfig)
+                ?: return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.ProviderUnavailable)
+            if (!kernel.providerMatchesEnvironment(provider, cwd)) {
+                return@withLock SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
+            }
+            val created = kernel.createRootLocked(
+                KodexAgentSettings(
+                    cwd = cwd,
+                    runner = AgentRunnerSettings.fresh(provider),
+                    requestUserInputMode = request.requestUserInputMode ?: inherited?.requestUserInputMode
+                        ?: defaults.requestUserInputMode,
+                ),
+                cwd.environmentId,
+            )
+            SessionSpawnResult.Created(created.rootAgentId, created.invocationId)
+        }
+
+        private suspend fun setSessionArchived(rootAgentId: AgentId, archived: Boolean) {
+            val root = kernel.requireRootAgent(rootAgentId)
+            kernel.mutex.withLock {
+                if (kernel.agents[rootAgentId] !== root) rejectFakeRoute(BusinessErrorCode.SESSION_NOT_FOUND)
+                root.archived = archived
+                bumpAgentGroupLocked(root)
+            }
+        }
+
+        private suspend fun forkAgent(agentId: AgentId, boundary: BusinessRequests.HistoryBoundary?): AgentId {
+            val source = kernel.requireAgent(agentId)
+            // Use the same lock order as turn mutations that invalidate catalog groups.
+            return source.turnMutex.withLock {
+                val head = source.storage.currentHead()
+                if (boundary != null && head.revertClock.value != boundary.expectedCacheNonce) {
+                    rejectFakeRoute(BusinessErrorCode.CACHE_NONCE_MISMATCH)
+                }
+                if (source.running.value) rejectFakeRoute(BusinessErrorCode.TURN_BUSY)
+                val upper = if (boundary == null) {
+                    if (head.headIndex < 0) rejectFakeRoute(BusinessErrorCode.FORK_NOT_ALLOWED)
+                    head.headIndex
+                } else {
+                    if (boundary.untilExclusive <= 0 || boundary.untilExclusive - 1 > head.headIndex) {
+                        rejectFakeRoute(BusinessErrorCode.INVALID_HISTORY_BOUNDARY)
+                    }
+                    boundary.untilExclusive - 1
+                }
+                val commits = source.storage.getFirstCommitsIn(0..upper, expectedRevertClock = head.revertClock)
+                val settings = commits.lastOrNull { it.commit is KodexAgentSettings }?.commit as? KodexAgentSettings
+                    ?: rejectFakeRoute(if (boundary == null) BusinessErrorCode.FORK_NOT_ALLOWED else BusinessErrorCode.INVALID_HISTORY_BOUNDARY)
+                val cwd = settings.cwd
+                kernel.mutex.withLock {
+                    if (kernel.agents[agentId] !== source) rejectFakeRoute(BusinessErrorCode.AGENT_NOT_FOUND)
+                    val id = AgentId(kernel.nextAgentId++)
+                    val storage = InMemoryKodexAgentStorage.importCommits(id, commits)
+                    kernel.agents[id] = FakeAgent(
+                        id, id, null, "inv-${id.value}", storage, Clock.System.now(), cwd.environmentId,
+                    )
+                    kernel.bumpGroupLocked(cwd.environmentId, cwd.path)
+                    id
+                }
+            }
+        }
+
+        private suspend fun deleteSession(rootAgentId: AgentId): Boolean {
+            val removed = kernel.mutex.withLock {
+                val root = kernel.agents[rootAgentId] ?: return false
+                if (root.agentId != root.rootAgentId) rejectFakeRoute(BusinessErrorCode.SESSION_NOT_FOUND)
+                val tree = kernel.agents.values.filter { it.rootAgentId == rootAgentId }
+                if (tree.any { it.agentId != rootAgentId && it.running.value }) {
+                    rejectFakeRoute(BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS)
+                }
+                val ids = tree.mapTo(hashSetOf()) { it.agentId }
+                kernel.agents.keys.removeAll(ids)
+                if (schedules.values.removeAll { it.agentId in ids }) schedulesNonce.update { it + 1 }
+                bumpAgentGroupLocked(root)
+                tree
+            }
+            withContext(NonCancellable) { removed.forEach { kernel.retire(it) } }
+            return true
+        }
+
+        private suspend fun bumpAgentGroupLocked(agent: FakeAgent) {
+            val cwd = agent.storage.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd
+            kernel.bumpGroupLocked(cwd?.environmentId ?: agent.environmentId, cwd?.path)
+        }
+
+        private suspend fun createSchedule(agentId: AgentId, request: BusinessRequests.CreateSchedule): ScheduleRecord =
+            kernel.mutex.withLock {
+                val agent = kernel.agents[agentId] ?: rejectFakeRoute(BusinessErrorCode.AGENT_NOT_FOUND)
+                if (agent.parentAgentId != null) rejectFakeRoute(BusinessErrorCode.INVALID_SCHEDULE)
+                val now = Clock.System.now()
+                val (triggerAt, cron) = resolveTrigger(request.trigger, now)
+                val record = ScheduleRecord(
+                    scheduleId = nextScheduleId++,
+                    agentId = agentId,
+                    triggerAt = triggerAt,
+                    cron = cron,
+                    description = request.description,
+                    createdAt = now,
+                )
+                schedules[record.scheduleId] = record
+                schedulesNonce.update { it + 1 }
+                record
+            }
+
+        private fun resolveTrigger(trigger: ScheduleTriggerSpec, now: Instant): Pair<Instant, String?> = try {
+            when (trigger) {
+                is ScheduleTriggerSpec.At -> trigger.triggerAt to null
+                is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
+                is ScheduleTriggerSpec.Cron -> nextCronTriggerAt(trigger.expression, now) to trigger.expression
+            }
+        } catch (_: IllegalArgumentException) {
+            rejectFakeRoute(BusinessErrorCode.INVALID_SCHEDULE)
+        }
+
+        private suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = kernel.mutex.withLock {
+            if (kernel.agents[agentId]?.parentAgentId != null) rejectFakeRoute(BusinessErrorCode.INVALID_SCHEDULE)
+            schedules.values.filter { it.agentId == agentId }.sortedBy { it.triggerAt }
+        }
+
+        private suspend fun deleteSchedule(scheduleId: Long): Boolean = kernel.mutex.withLock {
+            if (schedules.remove(scheduleId) == null) return@withLock false
+            schedulesNonce.update { it + 1 }
+            true
+        }
+
+        private suspend fun listAllSchedules(): List<ManagedScheduleEntry> = kernel.mutex.withLock {
+            val sessions = unifiedEntriesLocked().associateBy { it.rootAgentId }
+            schedules.values.sortedWith(compareBy({ it.triggerAt }, { it.scheduleId })).mapNotNull { record ->
+                val session = sessions[record.agentId] ?: return@mapNotNull null
+                ManagedScheduleEntry(record).copy(
+                    sessionName = session.name,
+                    cwd = session.cwd,
+                    environmentId = session.environmentId,
+                    sessionArchived = session.archived,
+                    sessionRunning = session.running,
+                    sessionHasPendingAsk = session.hasPendingAsk,
+                    environmentOnline = session.environmentOnline,
+                )
+            }
+        }
+
+        private suspend fun updateSchedule(request: BusinessRequests.UpdateSchedule): ScheduleRecord = kernel.mutex.withLock {
+            if (request.trigger == null && request.description == null) rejectFakeRoute(BusinessErrorCode.INVALID_SCHEDULE)
+            val existing = schedules[request.scheduleId] ?: rejectFakeRoute(BusinessErrorCode.SCHEDULE_NOT_FOUND)
+            val (at, cron) = request.trigger?.let { resolveTrigger(it, Clock.System.now()) } ?: (existing.triggerAt to existing.cron)
+            existing.copy(triggerAt = at, cron = cron, description = request.description ?: existing.description).also {
+                schedules[request.scheduleId] = it
+                schedulesNonce.update { nonce -> nonce + 1 }
+            }
+        }
+    }
+}

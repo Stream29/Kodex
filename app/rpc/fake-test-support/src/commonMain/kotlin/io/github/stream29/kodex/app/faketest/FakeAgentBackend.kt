@@ -1,0 +1,946 @@
+package io.github.stream29.kodex.app.faketest
+
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.canCompact
+import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ReasoningItemContent
+import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
+import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
+import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
+import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
+import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
+import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.StreamingDelta
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.rpc.models.streamingCursor
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlin.time.Clock
+import kotlin.time.Instant
+import kotlinx.io.files.Path
+
+internal data class FakeSessionGroupKey(val environmentId: String, val cwd: String?)
+
+internal class FakeAgent(
+    val agentId: AgentId,
+    val rootAgentId: AgentId,
+    val parentAgentId: AgentId?,
+    val invocationId: String,
+    val storage: InMemoryKodexAgentStorage,
+    val createdAt: Instant,
+    val environmentId: String,
+) {
+    val turnMutex = Mutex()
+    var archived = false
+    var completed = false
+    var updatedAt: Instant = createdAt
+    val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
+    val running = Running()
+    inner class Running { val value: Boolean get() = turnState.value is TurnState.Active }
+    val controls = MutableStateFlow(ControlsSnapshot(0, emptyList()))
+    val errors = MutableSharedFlow<TurnError>(extraBufferCapacity = 16)
+    val admissions = mutableMapOf<String, Any>()
+    var turnJob: Job? = null
+    var responseJob: Job? = null
+    var content: FakeStreamingContent? = null
+    var streamSequence = 0L
+    var deleted = false
+    val acpConfigOptions = MutableStateFlow<List<AcpConfigOption>>(emptyList())
+}
+
+internal class FakeAgentBackend(
+    scope: CoroutineScope,
+    private val response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit,
+    private val search: suspend (SearchCommands) -> SearchResponse,
+    private val backendSettings: StateFlow<BackendSettings>,
+    private val acpClientsFlow: StateFlow<List<AcpClientConfig>>,
+    private val environmentsFlow: StateFlow<List<EnvironmentDescriptor>>,
+) {
+    private val jobs = SupervisorJob(scope.coroutineContext[Job])
+    private val turnScope = CoroutineScope(scope.coroutineContext + jobs)
+    internal val mutex = Mutex()
+    internal val agents = linkedMapOf<AgentId, FakeAgent>()
+    internal var nextAgentId = 1
+    internal val groupsNonce = MutableStateFlow(1L)
+    private val perGroupNonces = linkedMapOf<FakeSessionGroupKey, MutableStateFlow<Long>>()
+    // The global fixture owns the provider catalog and supplies its current default.
+    internal var defaultResponsesProviderId: () -> String? = { "fixture-provider" }
+
+    internal fun groupNonceStateLocked(key: FakeSessionGroupKey): MutableStateFlow<Long> =
+        perGroupNonces.getOrPut(key) { MutableStateFlow(0L) }
+
+    internal fun bumpGroupLocked(environmentId: String, cwd: String?) {
+        groupNonceStateLocked(FakeSessionGroupKey(environmentId.trim(), cwd)).update { it + 1 }
+        groupsNonce.update { it + 1 }
+    }
+
+    internal suspend fun requireAgent(agentId: AgentId): FakeAgent =
+        mutex.withLock { agents[agentId] } ?: throw AgentNotFound()
+
+    internal suspend fun requireRootAgent(agentId: AgentId): FakeAgent =
+        mutex.withLock { agents[agentId]?.takeIf { it.agentId == it.rootAgentId } } ?: throw SessionNotFound()
+
+    internal suspend fun createRootLocked(settings: KodexAgentSettings, environmentId: String): FakeAgent {
+        val id = AgentId(nextAgentId++)
+        val storage = InMemoryKodexAgentStorage(settings.copy(name = settings.name.ifBlank { "Session $id" }), id)
+        return FakeAgent(id, id, null, "inv-${id.value}", storage, Clock.System.now(), environmentId.trim()).also {
+            agents[id] = it
+            bumpGroupLocked(environmentId, settings.cwd.path)
+        }
+    }
+
+    internal fun creationProvider(requested: AgentProviderSelection?, inherited: AgentProviderConfig?): AgentProviderConfig? {
+        if (requested == null && inherited != null) return inherited
+        val defaults = backendSettings.value.newSession.providerConfig
+        return when (val selected = requested ?: defaults) {
+            is AgentProviderConfig.Acp -> selected
+            is AgentProviderSelection.Responses -> {
+                val id = selected.providerId ?: (inherited as? AgentProviderConfig.Responses)?.providerId
+                    ?: (defaults as? AgentProviderSelection.Responses)?.providerId ?: defaultResponsesProviderId()
+                id?.takeIf(String::isNotBlank)?.let(selected::bind)
+            }
+        }
+    }
+
+    internal fun providerMatchesEnvironment(provider: AgentProviderConfig, cwd: AgentCwd): Boolean =
+        provider !is AgentProviderConfig.Acp || acpClientsFlow.value.any {
+            it.id == provider.clientConfigId && it.environmentId == cwd.environmentId
+        }
+
+    internal suspend fun catalogEntry(agent: FakeAgent): SessionCatalogEntry {
+        val settings = agent.storage.getSettingsAtOrNull(Int.MAX_VALUE)
+        val (cwd, provider) = agent.storage.getExecutionBinding()
+        return SessionCatalogEntry(
+            rootAgentId = agent.rootAgentId, name = settings?.name?.takeIf(String::isNotBlank),
+            createdAt = agent.createdAt, updatedAt = agent.updatedAt, archived = agent.archived,
+            running = agent.running.value, isActive = true,
+            cwd = cwd, providerConfig = provider,
+        )
+    }
+
+    internal suspend fun seedHistory(cwd: Path, name: String, events: Map<Int, IndexCommit>, environmentId: String): AgentId =
+        mutex.withLock {
+            val id = AgentId(nextAgentId++)
+            val now = Clock.System.now()
+            val path = cwd.toString()
+            val env = environmentId.trim()
+            val settings = fakeTestSettings(name, path).copy(cwd = AgentCwd(env, path))
+            val initial = InMemoryKodexAgentStorage(settings, id)
+            require(events.keys.all { it > 0 }) { "Seed history reserves index zero for initial settings." }
+            val rows = initial.getFirstCommitsIn(0..0) + events.map { (at, event) -> IndexedAgentCommit(at, event, now) }
+            val storage = InMemoryKodexAgentStorage.importCommits(id, rows)
+            agents[id] = FakeAgent(id, id, null, "inv-${id.value}", storage, now, env)
+            bumpGroupLocked(env, path)
+            id
+        }
+
+    internal suspend fun emitTurnError(agentId: AgentId, error: TurnError) {
+        requireAgent(agentId).errors.emit(error)
+    }
+
+    internal suspend fun setAcpConfigOptions(agentId: AgentId, options: List<AcpConfigOption>) {
+        requireAgent(agentId).acpConfigOptions.value = options
+    }
+
+    internal suspend fun shutdown() = jobs.cancelAndJoin()
+
+    internal suspend fun retire(agent: FakeAgent) {
+        val job = agent.turnMutex.withLock {
+            agent.deleted = true
+            agent.turnJob.also { it?.cancel() }
+        }
+        job?.join()
+    }
+
+    fun registerAgentRoutes(routes: FakeBusinessRoutes) = with(routes) {
+        unary(S.head) { p, _ -> requireAgent(p.agentId).storage.currentHead() }
+        unary(S.stateAt) { p, _ -> stateAt(p) }
+        stream(S.headChanges) { p, _ -> observeHead(p.agentId) }
+        stream(S.turnState) { p, _ -> observeAgent(p.agentId) { it.turnState } }
+        stream(S.controlsSnapshot) { p, _ -> observeAgent(p.agentId) { it.controls } }
+        stream(S.streamingContent) { p, cursor -> observeContent(p.agentId, cursor) }
+        stream(S.turnErrors) { p, _ -> observeAgent(p.agentId) { it.errors } }
+        unary(S.submit) { p, b ->
+            enqueue(
+                p.agentId,
+                TurnControl.Steer(
+                    b.commandId, b.targetEpoch, if (b.content.isEmpty()) emptyList() else listOf(StableUserMessage(b.content)),
+                ),
+                b.expectedInvocationId,
+            )
+        }
+        unary(S.submitAskUserAnswer) { p, b -> submitAnswer(p.agentId, p.askId, b) }
+        unary(S.resume) { p, b -> enqueue(p.agentId, TurnControl.Resume(b.commandId, b.targetEpoch)) }
+        unary(S.compact) { p, b -> enqueue(p.agentId, TurnControl.Compact(b.commandId, b.targetEpoch)) }
+        unary(S.switchLlm) { p, b -> enqueue(p.agentId, TurnControl.ReconfigureExecution(b.commandId, b.targetEpoch, b.intent)) }
+        unary(S.revertTo) { p, b -> enqueue(p.agentId, TurnControl.Revert(b.commandId, b.targetEpoch, b.untilExclusive)) }
+        unary(S.clearPending) { p, b -> enqueue(p.agentId, TurnControl.ClearPending(b.commandId, b.targetEpoch)) }
+        unary(S.stop) { p, b -> stop(p.agentId, b.expectedLeaseId) }
+        unary(S.completeAgent) { p, b -> completeAgent(p.agentId, b.expectedInvocationId) }
+        unary(A.spawnSubagent) { _, b -> spawnSubagent(b) }
+        unary(A.createAskUser) { p, b -> createAsk(p.agentId, b) }
+        stream(A.awaitAskUserAnswer) { p, _ -> flow { emit(awaitAnswer(p.agentId, p.askId)) } }
+        unary(A.countCommitsIn) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
+            storage.countCommitsIn(b.fromInclusive..b.toInclusive, b.types, epoch)
+        } }
+        unary(A.getFirstCommitsIn) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
+            storage.getFirstCommitsIn(b.fromInclusive..b.toInclusive, b.types, b.limit, epoch)
+        } }
+        unary(A.getLastCommitsIn) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
+            storage.getLastCommitsIn(b.fromInclusive..b.toInclusive, b.types, b.limit, epoch)
+        } }
+        unary(A.summarizeWorkIntervals) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
+            if (storage.currentHead().revertClock != epoch) rejectFakeRoute(CACHE_NONCE_MISMATCH)
+            storage.summarizeWorkIntervals(b.ranges).also {
+                if (storage.currentHead().revertClock != epoch) rejectFakeRoute(CACHE_NONCE_MISMATCH)
+            }
+        } }
+        unary(A.compareAndSetSettings) { p, b -> compareAndSetSettings(p.agentId, b.expect, b.update) }
+        unary(A.getWorkspace) { p, _ -> requireAgent(p.agentId).storage.getWorkspace() }
+        unary(A.compareAndSetWorkspace) { p, b -> compareAndSetWorkspace(p.agentId, b.expect, b.update) }
+        unary(A.renameSession) { p, b -> rename(p.agentId, b.name) }
+        unary(A.getAcpConfigOptions) { p, _ -> requireAgent(p.agentId).acpConfigOptions.value }
+        stream(A.getAcpConfigOptionsFlow) { p, _ -> observeAgent(p.agentId) { it.acpConfigOptions } }
+        unary(A.setAcpConfigOption) { p, b -> setAcpOption(p.agentId, b.configId, b.value) }
+        unary(A.runWebSearch) { p, b -> requireAgent(p.agentId); search(b.commands) }
+        unary(A.generateImage) { p, _ -> requireAgent(p.agentId); rejectFakeRoute(PROVIDER_UNAVAILABLE) }
+    }
+
+    private suspend fun stateAt(position: AgentStatePosition): AgentStateSnapshot {
+        val storage = requireAgent(position.agentId).storage
+        val head = storage.currentHead()
+        if (head.revertClock != position.revertClock) rejectFakeRoute(REVERT_CLOCK_MISMATCH)
+        if (position.commitIndex > head.headIndex) rejectFakeRoute(INVALID_HISTORY_BOUNDARY)
+        return try {
+            storage.getStateAt(position.revertClock, position.commitIndex).toSnapshot()
+        } catch (_: RevertClockMismatchException) {
+            rejectFakeRoute(REVERT_CLOCK_MISMATCH)
+        }
+    }
+
+    private fun <T> observeAgent(agentId: AgentId, source: (FakeAgent) -> Flow<T>): Flow<T> =
+        flow { emitAll(source(requireAgent(agentId))) }
+
+    private fun observeHead(agentId: AgentId): Flow<TimelineHead> = flow {
+        val storage = requireAgent(agentId).storage
+        emitAll(combine(storage.cacheNonce, storage.latestIndexFlow) { _, _ -> storage.currentHead() }.distinctUntilChanged())
+    }
+
+    private fun observeContent(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = flow {
+        val agent = requireAgent(agentId)
+        val (content, watermark) = agent.turnMutex.withLock {
+            val active = agent.content ?: rejectFakeRoute(STREAM_NOT_CURRENT)
+            if (active.stream.streamingCursor(cursor.offset) != cursor) rejectFakeRoute(STREAM_NOT_CURRENT)
+            val count = active.progress.value.count.toULong()
+            if (cursor.offset > count) rejectFakeRoute(OFFSET_OUT_OF_RANGE)
+            active to count
+        }
+        emit(StreamingContentFrame.Snapshot(cursor, watermark))
+        var next = cursor.offset.toInt()
+        while (true) {
+            val progress = content.progress.first { it.count > next || it.closed }
+            val batch = agent.turnMutex.withLock { content.deltas.subList(next, progress.count).toList() }
+            for (delta in batch) {
+                emit(StreamingContentFrame.Delta(cursor.copy(offset = next.toULong()), delta))
+                next++
+            }
+            if (progress.closed) break
+        }
+    }
+
+    private suspend fun <R> history(
+        agentId: AgentId, nonce: Long, query: suspend (InMemoryKodexAgentStorage, RevertClock) -> R,
+    ): R = try {
+        query(requireAgent(agentId).storage, RevertClock(nonce))
+    } catch (_: RevertClockMismatchException) {
+        rejectFakeRoute(CACHE_NONCE_MISMATCH)
+    }
+
+    private suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?): AgentCompletionReceipt {
+        val agent = requireAgent(agentId)
+        agent.turnMutex.withLock {
+            if (expectedInvocationId != null && expectedInvocationId != agent.invocationId) rejectFakeRoute(AGENT_NOT_FOUND)
+            if (agent.parentAgentId == null) {
+                agent.archived = true
+                invalidateGroup(agent, agent.storage.getWorkspace())
+            } else {
+                agent.completed = true
+                groupsNonce.update { it + 1 }
+            }
+        }
+        return AgentCompletionReceipt(agentId)
+    }
+
+    private suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
+        if (request.message.isBlank()) return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidMessage)
+        val child = mutex.withLock {
+            val parent = agents[request.source.agentId]?.takeIf { it.invocationId == request.source.invocationId }
+                ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
+            val base = parent.storage.getSettingsAtOrNull(Int.MAX_VALUE) ?: fakeTestSettings(request.name)
+            val cwd = request.cwd ?: base.cwd
+            val provider = creationProvider(request.providerConfig, base.runner.providerConfig)
+                ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.ProviderUnavailable)
+            val id = AgentId(nextAgentId++)
+            val settings = base.copy(
+                name = request.name, cwd = cwd, runner = AgentRunnerSettings.fresh(provider),
+                requestUserInputMode = request.requestUserInputMode ?: base.requestUserInputMode,
+            )
+            val storage = InMemoryKodexAgentStorage(settings, id)
+            storage.append(listOf(StableUserMessage(listOf(ContentItem.InputText(request.message)))))
+            FakeAgent(id, parent.rootAgentId, parent.agentId, "inv-${id.value}", storage, Clock.System.now(), cwd.environmentId)
+                .also { agents[id] = it; groupsNonce.update { nonce -> nonce + 1 } }
+        }
+        startTurnIfIdle(child)
+        return SubagentSpawnResult.Created(child.rootAgentId, checkNotNull(child.parentAgentId), child.agentId)
+    }
+
+    private suspend fun requireSettings(agent: FakeAgent): KodexAgentSettings =
+        agent.storage.getSettingsAtOrNull(Int.MAX_VALUE) ?: rejectFakeRoute(AGENT_NOT_FOUND)
+
+    private suspend fun createAsk(agentId: AgentId, request: BusinessRequests.CreateAsk) =
+        requireAgent(agentId).let { agent ->
+            agent.turnMutex.withLock {
+                if (agent.completed) rejectFakeRoute(AGENT_NOT_FOUND)
+                if (requireSettings(agent).requestUserInputMode != RequestUserInputMode.AskUser) rejectFakeRoute(ASK_DISABLED)
+                agent.storage.createAskUser(request.arguments, deliveryMode = request.deliveryMode).also {
+                    agent.updatedAt = it.createdAt
+                    invalidateGroup(agent, agent.storage.getWorkspace())
+                }
+            }
+        }
+
+    private data class AnswerPayload(val askId: AskId, val response: RequestUserInputResponse)
+
+    private suspend fun submitAnswer(agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer): TurnControlAccepted {
+        val agent = requireAgent(agentId)
+        val payload = AnswerPayload(askId, request.response)
+        return agent.turnMutex.withLock {
+            if (agent.alreadyAdmitted(request.commandId, payload)) return@withLock TurnControlAccepted(request.commandId)
+            val answer = try {
+                agent.storage.answerAskUser(askId, request.response)
+            } catch (_: AskUserEntryNotFound) {
+                rejectFakeRoute(ASK_NOT_FOUND)
+            } catch (_: AskUserAlreadyAnswered) {
+                rejectFakeRoute(ASK_ALREADY_ANSWERED)
+            }
+            agent.admissions[request.commandId] = payload
+            if (answer.deliveryMode == AskUserDeliveryMode.SteerTurn && !agent.completed) {
+                val epoch = agent.storage.currentHead().revertClock
+                val steer = TurnControl.Steer(
+                    request.commandId, epoch, listOf(StableAskUserEvent(askId, answer.questions, request.response)),
+                )
+                queueLocked(agent, steer, interrupt = false)
+            }
+            agent.updatedAt = checkNotNull(answer.answer).answeredAt
+            invalidateGroup(agent, agent.storage.getWorkspace())
+            TurnControlAccepted(request.commandId)
+        }
+    }
+
+    private suspend fun awaitAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse {
+        val storage = requireAgent(agentId).storage
+        return observeHead(agentId).mapNotNull { head ->
+            val snapshot = try {
+                storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.AskUserTypes, 1, head.revertClock)
+                    .singleOrNull()?.commit as? AskUserSnapshot
+            } catch (_: RevertClockMismatchException) {
+                return@mapNotNull null
+            }
+            val entry = snapshot?.entries?.firstOrNull { it.askId == askId } ?: rejectFakeRoute(ASK_NOT_FOUND)
+            entry.answer?.response
+        }.first()
+    }
+
+    private suspend fun rename(agentId: AgentId, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) rejectFakeRoute(INVALID_REQUEST)
+        val agent = requireAgent(agentId)
+        agent.turnMutex.withLock {
+            val current = requireSettings(agent)
+            writeSettings(agent, current, current.copy(name = trimmed))
+        }
+    }
+
+    private suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean {
+        val agent = requireAgent(agentId)
+        return agent.turnMutex.withLock {
+            val current = requireSettings(agent)
+            if (current != expect) return@withLock false
+            if (expect.cwd != update.cwd || expect.runner != update.runner) rejectFakeRoute(INVALID_SETTINGS)
+            writeSettings(agent, current, update)
+            true
+        }
+    }
+
+    private suspend fun compareAndSetWorkspace(agentId: AgentId, expect: AgentCwd, update: AgentCwd): AgentWorkspaceUpdateResult {
+        val agent = requireAgent(agentId)
+        return agent.turnMutex.withLock {
+            val current = requireSettings(agent)
+            if (current.cwd != expect) return@withLock AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.BaselineMismatch)
+            val reason = when (environmentsFlow.value.firstOrNull { it.environmentId.value == update.environmentId }?.status) {
+                null -> AgentWorkspaceRejection.UnknownEnvironment
+                EnvironmentStatus.Offline -> AgentWorkspaceRejection.EnvironmentOffline
+                EnvironmentStatus.Revoked -> AgentWorkspaceRejection.EnvironmentRevoked
+                EnvironmentStatus.Online -> null
+            }
+            if (reason != null) return@withLock AgentWorkspaceUpdateResult.Rejected(reason)
+            if (!providerMatchesEnvironment(current.runner.providerConfig, update)) {
+                return@withLock AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.Unsupported)
+            }
+            writeSettings(agent, current, current.copy(cwd = update))
+            AgentWorkspaceUpdateResult.Updated(update)
+        }
+    }
+
+    private suspend fun setAcpOption(agentId: AgentId, id: String, value: String): List<AcpConfigOption> {
+        val agent = requireAgent(agentId)
+        return agent.turnMutex.withLock {
+            val current = requireSettings(agent)
+            val runner = current.runner as? AgentRunnerSettings.Acp ?: rejectFakeRoute(UNAVAILABLE)
+            val config = runner.providerConfig
+            writeSettings(agent, current, current.copy(runner = runner.copy(
+                providerConfig = config.copy(configOverrides = config.configOverrides + (id to value)),
+            )))
+            agent.acpConfigOptions.update { options -> options.map { if (it.id == id) it.copy(currentValue = value) else it } }
+            agent.acpConfigOptions.value
+        }
+    }
+
+    private suspend fun writeSettings(agent: FakeAgent, current: KodexAgentSettings, update: KodexAgentSettings) {
+        if (current == update) return
+        // A main-track write retires a stream. Its producer may still finish a durable answer.
+        agent.storage.append(listOf(update))
+        retireContentLocked(agent)
+        agent.updatedAt = Clock.System.now()
+        invalidateGroup(agent, current.cwd, update.cwd)
+    }
+
+    private suspend fun invalidateGroup(agent: FakeAgent, previous: AgentCwd, updated: AgentCwd = previous) {
+        if (agent.parentAgentId != null) {
+            groupsNonce.update { it + 1 }
+        } else {
+            mutex.withLock {
+                bumpGroupLocked(previous.environmentId, previous.path)
+                if (previous != updated) bumpGroupLocked(updated.environmentId, updated.path)
+            }
+        }
+    }
+
+    private fun FakeAgent.alreadyAdmitted(commandId: String, payload: Any): Boolean {
+        if (commandId.isBlank()) rejectFakeRoute(INVALID_REQUEST)
+        val previous = admissions[commandId] ?: return false
+        if (previous != payload) rejectFakeRoute(CONTROL_PAYLOAD_CONFLICT)
+        return true
+    }
+
+    private suspend fun enqueue(agentId: AgentId, command: TurnControl, expectedInvocationId: String? = null): TurnControlAccepted {
+        val agent = requireAgent(agentId)
+        return agent.turnMutex.withLock {
+            if (agent.deleted) rejectFakeRoute(AGENT_NOT_FOUND)
+            if (expectedInvocationId != null && expectedInvocationId != agent.invocationId) rejectFakeRoute(AGENT_NOT_FOUND)
+            if (agent.alreadyAdmitted(command.commandId, command)) return@withLock TurnControlAccepted(command.commandId)
+            if (agent.completed) rejectFakeRoute(AGENT_COMPLETED)
+            agent.admissions[command.commandId] = command
+            val interrupt = command is TurnControl.Steer && command.events.isNotEmpty() &&
+                (command.targetEpoch == null || command.targetEpoch == agent.storage.currentHead().revertClock)
+            queueLocked(agent, command, interrupt)
+            TurnControlAccepted(command.commandId)
+        }
+    }
+
+    private fun queueLocked(agent: FakeAgent, command: TurnControl, interrupt: Boolean) {
+        val queued = agent.controls.value.commands
+        agent.replaceQueue(queued + command)
+        if (interrupt && queued.isEmpty()) agent.responseJob?.cancel()
+        startWorkerLocked(agent)
+    }
+
+    private fun FakeAgent.replaceQueue(commands: List<TurnControl>) {
+        controls.value = ControlsSnapshot(controls.value.version + 1, commands)
+    }
+
+    private suspend fun stop(agentId: AgentId, expected: TurnLeaseId?): StopResult {
+        val agent = requireAgent(agentId)
+        return agent.turnMutex.withLock {
+            val active = agent.turnState.value as? TurnState.Active ?: return@withLock StopResult.NoActiveLease
+            if (expected != active.leaseId) return@withLock StopResult.LeaseChanged
+            if (active.phase == TurnPhase.Cancelling) return@withLock StopResult.AlreadyRequested
+            retireContentLocked(agent)
+            agent.turnState.value = active.copy(phase = TurnPhase.Cancelling)
+            agent.turnJob?.cancel()
+            StopResult.Requested
+        }
+    }
+
+    internal suspend fun startTurnIfIdle(agent: FakeAgent) {
+        agent.turnMutex.withLock { startWorkerLocked(agent, respondFirst = true) }
+    }
+
+    private fun startWorkerLocked(agent: FakeAgent, respondFirst: Boolean = false) {
+        if (agent.turnJob != null || agent.deleted || !jobs.isActive) return
+        agent.turnJob = turnScope.launch { runWorker(agent, respondFirst) }
+    }
+
+    private suspend fun runWorker(agent: FakeAgent, respondFirst: Boolean) {
+        try {
+            val lease = agent.turnMutex.withLock {
+                val (_, frontier) = agent.storage.beginTurn()
+                TurnState.Active(TurnLeaseId("fake-${agent.agentId.value}-${frontier.turnClock.value}"), frontier.turnClock)
+                    .also { agent.turnState.value = it; groupsNonce.update { nonce -> nonce + 1 } }
+            }
+            if (respondFirst) {
+                try {
+                    runResponse(agent, lease)
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    agent.errors.emit(TurnError("spawn-${agent.agentId.value}", "steer", "PROVIDER_FAILED", failure.message.orEmpty()))
+                }
+            }
+            while (true) {
+                val (command, execution) = agent.turnMutex.withLock {
+                    currentCoroutineContext().ensureActive()
+                    val commands = agent.controls.value.commands
+                    val command = commands.firstOrNull() ?: return
+                    agent.replaceQueue(commands.drop(1))
+                    command to runCatching { executeLocked(agent, command) }
+                }
+                try {
+                    if (execution.getOrThrow()) runResponse(agent, lease)
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    val code = (failure as? FakeControlFailure)?.code ?: "FAILED"
+                    agent.errors.emit(TurnError(command.commandId, command.kind(), code, failure.message ?: code))
+                }
+            }
+        } finally {
+            withContext(NonCancellable) {
+                agent.turnMutex.withLock {
+                    retireContentLocked(agent)
+                    agent.turnState.value = TurnState.NotActive
+                    agent.turnJob = null
+                    groupsNonce.update { it + 1 }
+                    if (agent.controls.value.commands.isNotEmpty()) startWorkerLocked(agent)
+                }
+            }
+        }
+    }
+
+    private suspend fun executeLocked(agent: FakeAgent, command: TurnControl): Boolean {
+        val storage = agent.storage
+        val (epoch, index) = storage.currentHead()
+        if (command.targetEpoch != null && command.targetEpoch != epoch) {
+            controlFailure("STALE_EPOCH", "Expected timeline epoch ${command.targetEpoch}, found $epoch.")
+        }
+        when (command) {
+            is TurnControl.Steer -> {
+                if (command.events.isEmpty()) return false
+                storage.append(command.events)
+                agent.updatedAt = Clock.System.now()
+                invalidateGroup(agent, storage.getWorkspace())
+                return true
+            }
+            is TurnControl.Resume -> {
+                if (index < 0) controlFailure("PRECONDITION_FAILED", "Agent is not initialized.")
+                return true
+            }
+            is TurnControl.Compact -> {
+                if (!storage.getStateAt(epoch, index).canCompact) {
+                    controlFailure("PRECONDITION_FAILED", "Cannot compact with empty history or pending work.")
+                }
+                // There is no provider compactor in this fixture.
+            }
+            is TurnControl.ClearPending -> {
+                val frontier = storage.currentMainTrackFrontier()
+                val snapshot = storage.getLastCommitsIn(0..index, AgentCommitType.UnstableTypes, 1)
+                    .lastOrNull()?.commit as? UnstableSnapshot
+                if (snapshot != null && snapshot.events.isNotEmpty()) {
+                    snapshot.events.forEach { storage.settlePendingIfAt(epoch, frontier.turnClock, it, null) }
+                    agent.updatedAt = Clock.System.now()
+                    invalidateGroup(agent, storage.getWorkspace())
+                }
+            }
+            is TurnControl.Revert -> {
+                if (command.untilExclusive < 0 || command.untilExclusive.toLong() > index.toLong() + 1) {
+                    controlFailure("INVALID_HISTORY_BOUNDARY", "Invalid exclusive history boundary: ${command.untilExclusive}.")
+                }
+                val cwd = storage.getWorkspace()
+                val frontier = storage.currentMainTrackFrontier()
+                storage.revertTo(epoch, frontier.turnClock, command.untilExclusive - 1)
+                agent.updatedAt = Clock.System.now()
+                invalidateGroup(agent, cwd, storage.getWorkspace())
+            }
+            is TurnControl.ReconfigureExecution -> {
+                val current = requireSettings(agent)
+                val next = current.applyIntent(command.intent)
+                    ?: controlFailure("INVALID_SETTINGS", "The execution configuration is not supported.")
+                if (!providerMatchesEnvironment(next.runner.providerConfig, next.cwd)) {
+                    controlFailure("INVALID_SETTINGS", "The ACP client is configured for a different environment.")
+                }
+                if (environmentsFlow.value.none { it.environmentId.value == next.cwd.environmentId && it.status == EnvironmentStatus.Online }) {
+                    controlFailure("INVALID_ENVIRONMENT_OR_DIRECTORY", "The requested environment is not online.")
+                }
+                writeSettings(agent, current, next)
+            }
+        }
+        return false
+    }
+
+    private suspend fun runResponse(agent: FakeAgent, lease: TurnState.Active) = supervisorScope {
+        val child = async(start = CoroutineStart.LAZY) { produceResponse(agent, lease) }
+        try {
+            agent.turnMutex.withLock { agent.responseJob = child }
+            child.await()
+        } catch (_: CancellationException) {
+            // Steer cancels only this response; Stop cancels the owning worker.
+            currentCoroutineContext().ensureActive()
+        } finally {
+            child.cancel()
+            withContext(NonCancellable) {
+                agent.turnMutex.withLock { if (agent.responseJob === child) agent.responseJob = null }
+            }
+        }
+    }
+
+    private suspend fun produceResponse(agent: FakeAgent, lease: TurnState.Active) {
+        val content = agent.turnMutex.withLock {
+            val frontier = agent.storage.currentMainTrackFrontier()
+            FakeStreamingContent(TurnStream(
+                frontier.revertClock, frontier.turnClock, "flow-${agent.agentId.value}-${++agent.streamSequence}",
+                frontier.mainTrackIndex,
+            )).also {
+                agent.content = it
+                agent.turnState.value = lease.copy(phase = TurnPhase.RequestLlm(it.stream))
+            }
+        }
+        try {
+            val commits = mutableListOf<AgentCommit>()
+            flow(response).collect { event ->
+                agent.turnMutex.withLock {
+                    if (agent.content === content) content.record(event)
+                }
+                when (event) {
+                    is ResponsesStreamEvent.Failed -> controlFailure("PROVIDER_FAILED", "The fixture response failed.")
+                    is ResponsesStreamEvent.Incomplete -> controlFailure("PROVIDER_FAILED", "The fixture response was incomplete.")
+                    is ResponsesStreamEvent.OutputItemDone -> when (val item = event.item) {
+                        is ResponseItem.Message -> if (item.role == MessageRole.Assistant) {
+                            commits += StableAssistantMessage(item.content, item.id, item.phase ?: MessagePhase.FinalAnswer)
+                        }
+                        is ResponseItem.Reasoning -> commits += StableReasoning(item)
+                        else -> Unit
+                    }
+                    else -> Unit
+                }
+            }
+            agent.turnMutex.withLock {
+                commits.forEach { agent.storage.append(listOf(it)) }
+                if (commits.isNotEmpty()) {
+                    agent.updatedAt = Clock.System.now()
+                    invalidateGroup(agent, agent.storage.getWorkspace())
+                }
+            }
+        } finally {
+            withContext(NonCancellable) {
+                agent.turnMutex.withLock {
+                    if (agent.content === content) retireContentLocked(agent)
+                }
+            }
+        }
+    }
+
+    private fun retireContentLocked(agent: FakeAgent) {
+        val content = agent.content ?: return
+        content.close()
+        agent.content = null
+        val state = agent.turnState.value as? TurnState.Active ?: return
+        if (state.phase is TurnPhase.RequestLlm) agent.turnState.value = state.copy(phase = TurnPhase.Running)
+    }
+
+    private fun KodexAgentSettings.applyIntent(intent: ExecutionConfigurationIntent): KodexAgentSettings? {
+        val responses = runner as? AgentRunnerSettings.Responses
+        val acp = runner as? AgentRunnerSettings.Acp
+        val fallback = responses?.providerConfig?.providerId
+            ?: (backendSettings.value.newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId
+            ?: defaultResponsesProviderId()
+        val nextRunner = when (intent) {
+            is ExecutionConfigurationIntent.Target -> intent.runner.bind(fallback)
+            is Patch.Runner -> intent.value.bind(fallback)
+            is Patch.Model -> responses?.copy(providerConfig = responses.providerConfig.copy(model = intent.value))
+            is Patch.Provider -> responses?.let {
+                val id = intent.value ?: it.providerConfig.providerId
+                if (id.isBlank()) null else it.copy(providerConfig = it.providerConfig.copy(providerId = id))
+            }
+            is Patch.ReasoningOptions -> responses?.copy(
+                providerConfig = responses.providerConfig.copy(reasoningEffort = intent.value.effort),
+                reasoningSummary = intent.value.summary, reasoningContext = intent.value.context,
+            )
+            is Patch.Tier -> responses?.copy(providerConfig = responses.providerConfig.copy(serviceTier = intent.value))
+            is Patch.Tools -> responses?.copy(toolChoice = intent.value)
+            is Patch.ParallelToolCalls -> responses?.copy(parallelToolCalls = intent.value)
+            is Patch.Includes -> responses?.copy(include = intent.value)
+            is Patch.Text -> responses?.copy(text = intent.value)
+            is Patch.PromptCacheKey -> responses?.copy(promptCacheKey = intent.value)
+            is Patch.AcpOption -> acp?.let {
+                val config = it.providerConfig
+                val overrides = intent.value?.let { value -> config.configOverrides + (intent.id to value) }
+                    ?: config.configOverrides - intent.id
+                it.copy(providerConfig = config.copy(configOverrides = overrides))
+            }
+            is Patch.Environment, is Patch.WorkingDirectory -> runner
+        } ?: return null
+        val nextCwd = when (intent) {
+            is ExecutionConfigurationIntent.Target -> intent.cwd
+            is Patch.Environment -> cwd.copy(environmentId = intent.value.takeIf(String::isNotBlank) ?: return null)
+            is Patch.WorkingDirectory -> cwd.copy(path = intent.value.takeIf(String::isNotBlank) ?: return null)
+            else -> cwd
+        }
+        return copy(cwd = nextCwd, runner = nextRunner)
+    }
+}
+
+private fun ExecutionRunnerTarget.bind(fallback: String?): AgentRunnerSettings? = when (this) {
+    is ExecutionRunnerTarget.Responses -> (providerId ?: fallback)?.takeIf(String::isNotBlank)?.let {
+        AgentRunnerSettings.Responses(
+            AgentProviderConfig.Responses(it, model, reasoning.effort, serviceTier),
+            reasoningSummary = reasoning.summary, reasoningContext = reasoning.context,
+            toolChoice = toolChoice, parallelToolCalls = parallelToolCalls, include = include, text = text,
+            promptCacheKey = promptCacheKey,
+        )
+    }
+    is ExecutionRunnerTarget.Acp -> clientConfigId.takeIf(String::isNotBlank)?.let {
+        AgentRunnerSettings.Acp(AgentProviderConfig.Acp(it, configOverrides))
+    }
+}
+
+private suspend fun InMemoryKodexAgentStorage.append(commits: List<AgentCommit>): Int {
+    val frontier = currentMainTrackFrontier()
+    return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits)
+}
+
+private fun AgentState.toSnapshot(): AgentStateSnapshot = when (this) {
+    AgentState.Empty -> AgentStateSnapshot.Empty
+    AgentState.UserMessage -> AgentStateSnapshot.UserMessage
+    AgentState.AssistantCommentary -> AgentStateSnapshot.AssistantCommentary
+    AgentState.AssistantFinal -> AgentStateSnapshot.AssistantFinal
+    is AgentState.ToolPending -> AgentStateSnapshot.ToolPending(events)
+    is AgentState.AwaitPending -> AgentStateSnapshot.AwaitPending(events)
+    AgentState.ToolCompleted -> AgentStateSnapshot.ToolCompleted
+    AgentState.Compacted -> AgentStateSnapshot.Compacted
+}
+
+private fun TurnControl.kind(): String = when (this) {
+    is TurnControl.Steer -> "steer"
+    is TurnControl.Resume -> "resume"
+    is TurnControl.Compact -> "compact"
+    is TurnControl.ClearPending -> "clear_pending"
+    is TurnControl.ReconfigureExecution -> "reconfigure_execution"
+    is TurnControl.Revert -> "revert"
+}
+
+private class FakeControlFailure(val code: String, message: String) : Exception(message)
+private fun controlFailure(code: String, message: String): Nothing = throw FakeControlFailure(code, message)
+
+/** Append-only offsets; both the byte-independent watermark and retirement wake readers. */
+internal class FakeStreamingContent(val stream: TurnStream) {
+    data class Progress(val count: Int, val closed: Boolean)
+    val progress = MutableStateFlow(Progress(0, false))
+    val deltas = mutableListOf<StreamingDelta>()
+
+    private enum class Kind { Message, Reasoning, Summary, Tool }
+    private data class Key(val output: Long, val content: Long, val kind: Kind)
+    private data class Part(val index: UInt, var text: String = "", var ended: Boolean = false)
+
+    private val parts = mutableMapOf<Key, Part>()
+    private val phases = mutableMapOf<Long, MessagePhase>()
+    private data class Tool(val output: Long, val id: String, val name: String)
+    private val tools = mutableMapOf<String, Tool>()
+
+    fun close() {
+        parts.values.forEach(::end)
+        progress.value = Progress(deltas.size, true)
+    }
+
+    fun record(event: ResponsesStreamEvent) {
+        when (event) {
+            is ResponsesStreamEvent.OutputItemAdded -> item(event.outputIndex, event.item, done = false)
+            is ResponsesStreamEvent.OutputItemDone -> item(event.outputIndex, event.item, done = true)
+            is ResponsesStreamEvent.ContentPartAdded -> event.part.messageText()?.let { message(event.outputIndex, event.contentIndex, it) }
+            is ResponsesStreamEvent.ContentPartDone -> event.part.messageText()?.let { message(event.outputIndex, event.contentIndex, it, done = true) }
+            is ResponsesStreamEvent.OutputTextDelta -> message(event.outputIndex, event.contentIndex, event.delta)
+            is ResponsesStreamEvent.OutputTextDone -> message(event.outputIndex, event.contentIndex, event.text, done = true)
+            is ResponsesStreamEvent.ReasoningTextDelta -> reasoning(event.outputIndex, event.contentIndex, Kind.Reasoning, event.delta)
+            is ResponsesStreamEvent.ReasoningTextDone -> reasoning(event.outputIndex, event.contentIndex, Kind.Reasoning, event.text, done = true)
+            is ResponsesStreamEvent.ReasoningSummaryTextDelta -> reasoning(event.outputIndex, event.summaryIndex, Kind.Summary, event.delta)
+            is ResponsesStreamEvent.ReasoningSummaryTextDone -> reasoning(event.outputIndex, event.summaryIndex, Kind.Summary, event.text, done = true)
+            is ResponsesStreamEvent.ReasoningSummaryPartAdded -> {
+                val text = (event.part as? ReasoningItemReasoningSummary.SummaryText)?.text.orEmpty()
+                reasoning(event.outputIndex, event.summaryIndex, Kind.Summary, text)
+            }
+            is ResponsesStreamEvent.ToolCallInputDelta -> (event.callId?.let(tools::get) ?: event.itemId?.let(tools::get))?.let {
+                tool(it, event.delta, done = false)
+            }
+            else -> Unit
+        }
+        progress.value = Progress(deltas.size, false)
+    }
+
+    private fun item(output: Long, item: ResponseItem, done: Boolean) {
+        when (item) {
+            is ResponseItem.Message -> if (item.role == MessageRole.Assistant) {
+                phases.getOrPut(output) { item.phase ?: MessagePhase.FinalAnswer }
+                item.content.forEachIndexed { index, part -> part.messageText()?.let { message(output, index.toLong(), it, done) } }
+            }
+            is ResponseItem.Reasoning -> {
+                item.summary.forEachIndexed { index, summary ->
+                    if (summary is ReasoningItemReasoningSummary.SummaryText) reasoning(output, index.toLong(), Kind.Summary, summary.text, done)
+                }
+                item.content.orEmpty().forEachIndexed { index, content ->
+                    val text = when (content) {
+                        is ReasoningItemContent.ReasoningText -> content.text
+                        is ReasoningItemContent.Text -> content.text
+                    }
+                    reasoning(output, index.toLong(), Kind.Reasoning, text, done)
+                }
+            }
+            is ResponseItem.FunctionCall -> registerTool(output, item.id?.value, item.callId, item.name, item.arguments, done)
+            is ResponseItem.CustomToolCall -> registerTool(output, item.id?.value, item.callId, item.name, item.input, done)
+            else -> Unit
+        }
+        if (done) parts.filterKeys { it.output == output }.values.forEach(::end)
+    }
+
+    private fun registerTool(output: Long, itemId: String?, callId: String, name: String, text: String, done: Boolean) {
+        val tool = Tool(output, callId, name)
+        tools[callId] = tool
+        if (itemId != null) tools[itemId] = tool
+        tool(tool, text, done)
+    }
+
+    private fun message(output: Long, index: Long, text: String, done: Boolean = false) =
+        append(Key(output, index, Kind.Message), text, done) { part, chunk ->
+            StreamingDelta.MessageDelta(part, phases[output] ?: MessagePhase.FinalAnswer, chunk)
+        }
+
+    private fun reasoning(output: Long, index: Long, kind: Kind, text: String, done: Boolean = false) =
+        append(Key(output, index, kind), text, done) { part, chunk -> StreamingDelta.ReasoningDelta(part, chunk) }
+
+    private fun tool(tool: Tool, text: String, done: Boolean) =
+        append(Key(tool.output, 0, Kind.Tool), text, done) { part, chunk ->
+            StreamingDelta.ToolCallDelta(part, tool.id, tool.name, chunk)
+        }
+
+    private inline fun append(key: Key, text: String, done: Boolean, delta: (UInt, String) -> StreamingDelta) {
+        val part = parts.getOrPut(key) {
+            Part(parts.size.toUInt()).also { deltas += StreamingDelta.PartStarted(it.index) }
+        }
+        if (part.ended) return
+        // Done frames carry the whole payload. Replay only a suffix not already sent by deltas.
+        val chunk = if (done) text.takeIf { it.startsWith(part.text) }?.drop(part.text.length).orEmpty() else text
+        if (chunk.isNotEmpty()) {
+            deltas += delta(part.index, chunk)
+            part.text += chunk
+        }
+        if (done) end(part)
+    }
+
+    private fun end(part: Part) {
+        if (part.ended) return
+        part.ended = true
+        deltas += StreamingDelta.PartEnded(part.index)
+    }
+}
+
+private fun ContentItem.messageText(): String? = when (this) {
+    is ContentItem.InputText -> text
+    is ContentItem.OutputText -> text
+    is ContentItem.InputImage -> null
+}

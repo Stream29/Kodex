@@ -2,16 +2,17 @@
 
 package io.github.stream29.kodex.app.faketest
 
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.cli.app.KodexApplication
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
-import io.github.stream29.kodex.cli.rpc.RpcServices
 import io.github.stream29.kodex.cli.rpc.RpcSessionViews
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelInfo
@@ -19,23 +20,25 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.StatelessSessionBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
-import kotlinx.rpc.RpcServer
 import kotlin.coroutines.CoroutineContext
 
 public const val FakeDaemonId: String = "test-daemon"
 
 public expect class FakeBackendServices {
-    public val global: GlobalRpc
-    public val runtime: AgentRuntimeRpc
-    public fun register(server: RpcServer)
+    public val client: BusinessHttpClient
+    public val global: GlobalBusiness
+    public val agent: StatelessAgentBusiness
+    public val session: StatelessSessionBusiness
     public fun upsertEnvironment(descriptor: EnvironmentDescriptor)
     public suspend fun seedHistory(
         cwd: Path,
@@ -43,12 +46,18 @@ public expect class FakeBackendServices {
         events: Map<Int, IndexCommit>,
         environmentId: String = FakeDaemonId,
     ): AgentId
+    public suspend fun emitTurnError(agentId: AgentId, error: TurnError)
+    public suspend fun setAcpConfigOptions(agentId: AgentId, options: List<AcpConfigOption>)
 }
 
 public expect class FakeRpcFrontendFixture : CoroutineScope {
     override val coroutineContext: CoroutineContext
     public val root: Path
-    public val services: RpcServices
+    public val backend: FakeBackendServices
+    public val client: BusinessHttpClient
+    public val globalBusiness: GlobalBusiness
+    public val agentBusiness: StatelessAgentBusiness
+    public val sessionBusiness: StatelessSessionBusiness
     public val views: RpcSessionViews
     public val global: RpcGlobalSettings
     public val sessions: PersistedSessionViewModelRegistry
@@ -92,6 +101,7 @@ public expect suspend fun startFakeRpcFrontendFixture(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { fakeTestAnswer() },
     seed: suspend CoroutineScope.(FakeBackendServices, Path) -> Unit = { _, _ -> },
     frontendDispatcher: CoroutineDispatcher? = null,
+    decorate: (BusinessHttpClient) -> BusinessHttpClient = { it },
 ): FakeRpcFrontendFixture
 
 public expect suspend fun <R> withFakeKodexApplication(
@@ -100,5 +110,6 @@ public expect suspend fun <R> withFakeKodexApplication(
     applicationWidth: Int? = null,
     defaults: BackendSettings = fakeDefaultBackendSettings(),
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { fakeTestAnswer() },
+    decorate: (BusinessHttpClient) -> BusinessHttpClient = { it },
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R
