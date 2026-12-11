@@ -5,7 +5,6 @@ package io.github.stream29.kodex.agentstorage.inmemory
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitTrack
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -16,6 +15,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
@@ -47,7 +47,7 @@ import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 private class CommitGroup(val index: Int, val records: List<IndexedAgentCommit>) {
-    val isMainTrack = records.any { it.commit.commitType.track != AgentCommitTrack.AskUser }
+    val isMainTrack = records.any { it.commit.commitType in AgentCommitType.MainTrackTypes }
 }
 
 private fun commitGroup(index: Int, commits: List<AgentCommit>, timestamp: Instant): CommitGroup =
@@ -226,17 +226,20 @@ public actual class InMemoryKodexAgentStorage private constructor(
                 var firstIndex: Int? = null
                 var lastIndex: Int? = null
                 var lastCreatedAt: Instant? = null
-                var count = 0
+                var itemCount = 0
+                var messageCommitCount = 0
                 for (position in positionsIn(range.toIntRange())) {
                     for (record in groups[position].records) {
-                        if (record.commit.commitType !in AgentCommitType.WorkTypes) continue
+                        val type = record.commit.commitType
+                        if (type !in AgentCommitType.WorkSpanTypes) continue
+                        if (type in AgentCommitType.WorkTypes) itemCount++
+                        if (type in AgentCommitType.MessageCommitTypes) messageCommitCount++
                         if (firstIndex == null) firstIndex = record.index
                         lastIndex = record.index
                         if (lastCreatedAt == null || record.createdAt > lastCreatedAt) lastCreatedAt = record.createdAt
-                        count++
                     }
                 }
-                WorkIntervalSummary(firstIndex, lastIndex, count, lastCreatedAt)
+                WorkIntervalSummary(firstIndex, lastIndex, itemCount, lastCreatedAt, messageCommitCount)
             }
         }
 
@@ -312,6 +315,15 @@ public actual class InMemoryKodexAgentStorage private constructor(
         requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null)
         if (revertTo(commitIndex)) onUnstableChanged(latestRecord<UnstableSnapshot>())
         head()
+    }
+
+    public actual override suspend fun appendMessageCommit(
+        message: String,
+        timestamp: Instant,
+        expectedRevertClock: RevertClock?,
+    ): IndexedAgentCommit = access {
+        requireRevertClock(expectedRevertClock)
+        append(listOf(StableMessageCommit(message)), timestamp).records.single()
     }
 
     public actual override suspend fun createAskUser(

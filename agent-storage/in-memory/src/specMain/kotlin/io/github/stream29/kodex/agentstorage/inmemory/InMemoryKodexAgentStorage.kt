@@ -79,6 +79,11 @@ public expect class InMemoryKodexAgentStorage(
         expectedTurnClock: TurnClock,
         commitIndex: Int,
     ): TimelineHead
+    override suspend fun appendMessageCommit(
+        message: String,
+        timestamp: Instant,
+        expectedRevertClock: RevertClock?,
+    ): IndexedAgentCommit
     override suspend fun createAskUser(
         questions: RequestUserInputArgs,
         timestamp: Instant,

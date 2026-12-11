@@ -17,3 +17,10 @@ public data class StableRetry(
 public data class StableError(
     public val message: String,
 ) : AgentCommit
+
+/** A progress note on the timeline, not replay input. */
+@Serializable
+@SerialName("message_commit")
+public data class StableMessageCommit(
+    public val message: String,
+) : AgentCommit

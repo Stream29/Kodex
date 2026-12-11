@@ -22,6 +22,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -379,7 +380,7 @@ private class StorageReferenceOracle {
     val headIndex: Int get() = groups.lastOrNull()?.index ?: -1
     val mainTrackIndex: Int
         get() = groups.lastOrNull { group ->
-            group.records.any { it.commit.commitType.track != AgentCommitTrack.AskUser }
+            group.records.any { it.commit.commitType in AgentCommitType.MainTrackTypes }
         }?.index ?: -1
 
     fun head(): TimelineHead = TimelineHead(RevertClock(revertClock), headIndex)
@@ -519,15 +520,16 @@ private class StorageReferenceOracle {
             val matching = groups
                 .filter { it.index in range.toIntRange() }
                 .flatMap { it.records }
-                .filter { it.commit.commitType in AgentCommitType.WorkTypes }
+                .filter { it.commit.commitType in AgentCommitType.WorkSpanTypes }
             if (matching.isEmpty()) {
                 WorkIntervalSummary()
             } else {
                 WorkIntervalSummary(
                     firstIndex = matching.first().index,
                     lastIndex = matching.last().index,
-                    itemCount = matching.size,
+                    itemCount = matching.count { it.commit.commitType in AgentCommitType.WorkTypes },
                     lastCreatedAt = matching.maxOf { it.createdAt },
+                    messageCommitCount = matching.count { it.commit.commitType in AgentCommitType.MessageCommitTypes },
                 )
             }
         }
@@ -1189,7 +1191,7 @@ private val StorageInvariants: List<suspend (StorageReferenceOracle, SutRunner) 
         val head = sut.storage.currentHead()
         val frontier = sut.storage.currentMainTrackFrontier()
         assertTrue(frontier.mainTrackIndex <= head.headIndex, "MainTrackCommitIndex (${frontier.mainTrackIndex}) must never exceed headIndex (${head.headIndex})")
-        assertEquals(model.mainTrackIndex, frontier.mainTrackIndex, "MainTrackCommitIndex must exclude pure AskUser groups and include all other tracks")
+        assertEquals(model.mainTrackIndex, frontier.mainTrackIndex, "MainTrackCommitIndex must point to the latest group containing a main-track record")
         if (head.headIndex >= 0) {
             val window = sut.storage.activeMessageWindowAt(head.headIndex, head.revertClock)
             assertTrue(
@@ -1239,6 +1241,97 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         seedOverride = seedOverride,
         closeSut = { it.fixture.close() },
     )
+
+    test("message commits advance the head without fencing a concurrent turn write") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val handle = fixture.openHandle()
+            val (head, turn) = storage.beginTurn()
+            val note = handle.appendMessageCommit("first step", contractTs(1), turn.revertClock)
+            assertEquals(IndexedAgentCommit(head.headIndex + 1, StableMessageCommit("first step"), contractTs(1)), note)
+            assertEquals(contractTs(1), note.createdAt)
+            assertEquals(listOf(note), storage.getCommitExact(note.index))
+            assertEquals(head.copy(headIndex = note.index), storage.currentHead())
+            assertEquals(turn, storage.currentMainTrackFrontier())
+
+            val user = contractUser("concurrent")
+            val (concurrentNote, userIndex) = coroutineScope {
+                val append = async(Dispatchers.Default) {
+                    handle.appendMessageCommit("second step", contractTs(2), turn.revertClock)
+                }
+                val write = async(Dispatchers.Default) {
+                    storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, listOf(user), contractTs(3))
+                }
+                append.await() to write.await()
+            }
+            assertEquals(setOf(note.index + 1, note.index + 2), setOf(concurrentNote.index, userIndex))
+            assertEquals(turn.copy(mainTrackIndex = userIndex), storage.currentMainTrackFrontier())
+            assertEquals(listOf(note, concurrentNote), storage.getCommitsIn(0..Int.MAX_VALUE, AgentCommitType.MessageCommitTypes))
+            assertEquals(listOf(user), storage.activeMessageWindowAt(storage.latestIndex(), turn.revertClock))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("message commits reject a stale revert clock without writing") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val (_, turn) = storage.beginTurn()
+            val note = storage.appendMessageCommit("discard this step", contractTs(1))
+            val reverted = storage.revertTo(turn.revertClock, turn.turnClock, note.index - 1)
+            val failure = assertFailsWith<RevertClockMismatchException> {
+                storage.appendMessageCommit("stale step", contractTs(2), turn.revertClock)
+            }
+            assertEquals(turn.revertClock, failure.expected)
+            assertEquals(reverted.revertClock, failure.actual)
+            assertEquals(reverted, storage.currentHead())
+            assertEquals(emptyList(), storage.getCommitsIn(0..Int.MAX_VALUE, AgentCommitType.MessageCommitTypes))
+            val fresh = storage.appendMessageCommit("fresh step", contractTs(3), reverted.revertClock)
+            assertEquals(reverted.headIndex + 1, fresh.index)
+            assertEquals(turn.copy(revertClock = reverted.revertClock), storage.currentMainTrackFrontier())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("work interval summaries count work records and message commits separately") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val (_, turn) = storage.beginTurn()
+            val first = storage.appendMessageCommit("first step", contractTs(5)).index
+            val second = storage.appendMessageCommit("second step", contractTs(2)).index
+            val retry = storage.commitIfAt(
+                turn.revertClock, turn.turnClock, turn.mainTrackIndex, listOf(StableRetry(1, "retry")), contractTs(6),
+            )
+            val work = storage.commitIfAt(
+                turn.revertClock, turn.turnClock, retry, listOf(contractWork("a"), contractWork("b")), contractTs(3),
+            )
+            val last = storage.appendMessageCommit("last step", contractTs(4)).index
+            assertEquals(
+                listOf(
+                    WorkIntervalSummary(first, last, 2, contractTs(5), messageCommitCount = 3),
+                    WorkIntervalSummary(first, second, 0, contractTs(5), messageCommitCount = 2),
+                    WorkIntervalSummary(),
+                    WorkIntervalSummary(work, work, 2, contractTs(3)),
+                    WorkIntervalSummary(work, last, 2, contractTs(4), messageCommitCount = 1),
+                ),
+                storage.summarizeWorkIntervals(
+                    listOf(
+                        WorkIntervalRange(first, last),
+                        WorkIntervalRange(first, second),
+                        WorkIntervalRange(retry, retry),
+                        WorkIntervalRange(work, work),
+                        WorkIntervalRange(work, last),
+                    ),
+                ),
+            )
+        } finally {
+            fixture.close()
+        }
+    }
 
     test("replacePendingIfAt replaces a spawn at its original position and appends only the updated snapshot") {
         val fixture = fixtureFactory().invoke()

@@ -167,7 +167,10 @@ public enum class AgentCommitType(
     Retry("retry", AgentCommitFamily.Observation),
 
     @SerialName("error")
-    Error("error", AgentCommitFamily.Observation);
+    Error("error", AgentCommitFamily.Observation),
+
+    @SerialName("message_commit")
+    MessageCommit("message_commit", AgentCommitFamily.Observation);
 
     public val track: AgentCommitTrack
         get() = when (family) {
@@ -217,6 +220,8 @@ public enum class AgentCommitType(
         )
 
         public val WorkTypes: Set<AgentCommitType> = entries.filter { it.family == AgentCommitFamily.Work }.toSet()
+        public val MessageCommitTypes: Set<AgentCommitType> = setOf(MessageCommit)
+        public val WorkSpanTypes: Set<AgentCommitType> = WorkTypes + MessageCommitTypes
 
         public val CleanEventTypes: Set<AgentCommitType> = IndexTypes + WorkTypes
 
@@ -226,6 +231,8 @@ public enum class AgentCommitType(
         public val SettingsTypes: Set<AgentCommitType> = setOf(SettingsSnapshot)
         public val UnstableTypes: Set<AgentCommitType> = setOf(UnstableSnapshot)
         public val AskUserTypes: Set<AgentCommitType> = setOf(AskUserSnapshot)
+        public val NonMainTrackTypes: Set<AgentCommitType> = AskUserTypes + MessageCommitTypes
+        public val MainTrackTypes: Set<AgentCommitType> = All - NonMainTrackTypes
         public val ContinuationTypes: Set<AgentCommitType> = setOf(Continuation, ContinuationInvalid)
 
         /**
@@ -306,6 +313,7 @@ public sealed interface AgentCommit {
             is StableContinuationInvalid -> AgentCommitType.ContinuationInvalid
             is StableRetry -> AgentCommitType.Retry
             is StableError -> AgentCommitType.Error
+            is StableMessageCommit -> AgentCommitType.MessageCommit
         }
 }
 
@@ -369,6 +377,7 @@ public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
         is ContinuationCommit -> json.encodeToString(ContinuationCommit.serializer(), this)
         is StableRetry -> json.encodeToString(StableRetry.serializer(), this)
         is StableError -> json.encodeToString(StableError.serializer(), this)
+        is StableMessageCommit -> json.encodeToString(StableMessageCommit.serializer(), this)
     }
 
 /**
@@ -396,6 +405,7 @@ public fun AgentCommitType.decodePayloadJson(
         AgentCommitType.ContinuationInvalid -> json.decodeFromString(StableContinuationInvalid.serializer(), payloadJson)
         AgentCommitType.Retry -> json.decodeFromString(StableRetry.serializer(), payloadJson)
         AgentCommitType.Error -> json.decodeFromString(StableError.serializer(), payloadJson)
+        AgentCommitType.MessageCommit -> json.decodeFromString(StableMessageCommit.serializer(), payloadJson)
         else -> error("Unhandled AgentCommitType: $this")
     }
     require(decoded.commitType == this) {

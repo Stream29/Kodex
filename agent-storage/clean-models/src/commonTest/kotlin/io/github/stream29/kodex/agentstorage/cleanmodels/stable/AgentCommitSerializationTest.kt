@@ -38,6 +38,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
@@ -83,6 +84,7 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.ContinuationInvalid to ("continuation_invalid" to AgentCommitFamily.Continuation),
             AgentCommitType.Retry to ("retry" to AgentCommitFamily.Observation),
             AgentCommitType.Error to ("error" to AgentCommitFamily.Observation),
+            AgentCommitType.MessageCommit to ("message_commit" to AgentCommitFamily.Observation),
         )
         assertEquals(AgentCommitType.entries.toSet(), expected.keys)
         for ((type, spec) in expected) {
@@ -97,6 +99,30 @@ val agentCommitSerializationTest by testSuite {
         val unphasedAssistant = StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = null)
         assertEquals(AgentCommitType.AssistantMessageFinal, unphasedAssistant.commitType)
         assertEquals(null, (AgentCommitType.AssistantMessageFinal.decodePayloadJson(unphasedAssistant.encodePayloadJson()) as StableAssistantMessage).phase)
+    }
+
+    test("message commits are observational work span boundaries, not replay or main-track records") {
+        val note = StableMessageCommit("Check storage\nRun the tests")
+        val type = note.commitType
+        assertEquals(AgentCommitType.MessageCommit, type)
+        assertEquals(AgentCommitTrack.Observation, type.track)
+        assertFalse(type.track.invalidatesDisplayStream)
+        assertEquals(setOf(type), AgentCommitType.MessageCommitTypes)
+        assertEquals(AgentCommitType.WorkTypes + type, AgentCommitType.WorkSpanTypes)
+        assertEquals(AgentCommitType.AskUserTypes + type, AgentCommitType.NonMainTrackTypes)
+        assertEquals(AgentCommitType.All - AgentCommitType.NonMainTrackTypes, AgentCommitType.MainTrackTypes)
+        assertFalse(type in AgentCommitType.WorkTypes)
+        assertFalse(type in AgentCommitType.CleanEventTypes)
+        assertFalse(type in AgentCommitType.ContinuationInvalidatingTypes)
+        assertFailsWith<IllegalArgumentException> { note.toResponseHistoryItems() }
+        assertEquals(
+            buildJsonObject { put("message", note.message) },
+            OpenAiJsonCodec.parseToJsonElement(note.encodePayloadJson()),
+        )
+        assertEquals(
+            JsonPrimitive("message_commit"),
+            OpenAiJsonCodec.encodeToJsonElement(AgentCommit.serializer(), note).jsonObject["type"],
+        )
     }
 
     test("terminal work and steerable payloads require a nonblank single-line name") {
@@ -403,6 +429,7 @@ val agentCommitSerializationTest by testSuite {
             StableContinuationInvalid(reason = "switch_llm"),
             StableRetry(attempt = 2, message = "provider temporarily unavailable"),
             StableError(message = "retry budget exhausted"),
+            StableMessageCommit(message = "Check storage\nRun the tests"),
         )
         for ((idx, commit) in commits.withIndex()) {
             val payload = commit.encodePayloadJson()

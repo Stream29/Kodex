@@ -19,6 +19,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -193,15 +194,42 @@ val inMemoryKodexAgentStorageTest by testSuite {
         source.append(frontier, workEvent("work"), userMessage("user"), timestamp = timestamp(2))
         source.append(workEvent("not forked"))
         source.createAskUser(questions, timestamp(4))
-        val retained = source.getCommitsIn(0..3).filter { it.commit.commitType !in AgentCommitType.WorkTypes }
+        val note = source.appendMessageCommit("retained note", timestamp(5))
+        val retained = source.getCommitsIn(0..note.index).filter { it.commit.commitType !in AgentCommitType.WorkTypes }
         val fork = InMemoryKodexAgentStorage.importCommits(AgentId(55), retained.asReversed())
-        assertEquals(retained, fork.getCommitsIn(0..3))
+        assertEquals(retained, fork.getCommitsIn(0..note.index))
         assertEquals(1, fork.getCommitExact(1).single().ordinal)
         assertEquals(emptyList(), fork.getCommitExact(2))
-        assertEquals(TimelineHead(RevertClock(1), 3), fork.currentHead())
+        assertEquals(listOf(note), fork.getCommitExact(note.index))
+        assertEquals(TimelineHead(RevertClock(1), note.index), fork.currentHead())
         assertEquals(MainTrackFrontier(RevertClock(1), TurnClock(0), 1), fork.currentMainTrackFrontier())
-        fork.revertTo(RevertClock(1), TurnClock(0), 0)
-        assertEquals(3, source.latestIndex())
+        val laterWork = fork.append(workEvent("fork only"))
+        assertEquals(note.index + 1, laterWork)
+        fork.revertTo(RevertClock(1), TurnClock(0), note.index)
+        assertEquals(MainTrackFrontier(RevertClock(2), TurnClock(0), 1), fork.currentMainTrackFrontier())
+        assertEquals(note.index, source.latestIndex())
+    }
+
+    test("message commits publish the shared tail without notifying pending-state observers") {
+        val root = storage()
+        val notifications = mutableListOf<IndexedAgentCommit?>()
+        var active = true
+        val handle = root.withAccess(requireAccess = { check(active) }, onUnstableChanged = { notifications.add(it) })
+        val pending = UnstableSnapshot(listOf(pendingTool("running")))
+        val index = handle.append(pending)
+        val frontier = root.currentMainTrackFrontier()
+
+        val note = handle.appendMessageCommit("Tool is running", timestamp(2))
+        assertEquals(IndexedAgentCommit(index + 1, StableMessageCommit("Tool is running"), timestamp(2)), note)
+        assertEquals(note.index, root.latestIndexFlow.value)
+        assertEquals(note.index, handle.latestIndexFlow.value)
+        assertEquals(frontier, root.currentMainTrackFrontier())
+        assertEquals(pending.events, root.getUnstableAtOrNull(note.index))
+        assertEquals(listOf(index), notifications.map { it?.index })
+
+        active = false
+        assertFailsWith<IllegalStateException> { handle.appendMessageCommit("guarded") }
+        assertEquals(note.index, root.latestIndexFlow.value)
     }
 
     test("parallel pending completions merge the latest snapshot and reject replaced records") {
@@ -352,7 +380,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(7, writes.count { it.exceptionOrNull() is MainTrackFrontierMismatchException })
     }
 
-    test("continuation metadata stays out of model history and survives parallel asks, not a revert generation") {
+    test("continuation stays out of model history and survives asks and notes, not a revert generation") {
         val storage = storage()
         val (_, frontier) = storage.beginTurn()
         val user = userMessage("question")
@@ -363,6 +391,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
         val index = storage.append(frontier, user, continuation)
         val ask = storage.createAskUser(questions)
         storage.answerAskUser(ask.askId, answer)
+        storage.appendMessageCommit("Working on it")
         assertEquals(index, storage.currentMainTrackFrontier().mainTrackIndex)
         assertEquals(listOf(user), storage.activeMessageWindowAt(storage.latestIndex()))
         assertEquals(continuation, storage.latestActiveContinuation(frontier.revertClock.value, storage.latestIndex()))

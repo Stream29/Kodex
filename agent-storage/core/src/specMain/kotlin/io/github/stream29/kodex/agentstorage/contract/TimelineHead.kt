@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmInline
 
@@ -13,7 +14,7 @@ public value class RevertClock(public val value: Long)
 @JvmInline
 public value class TurnClock(public val value: Long)
 
-/** Logical index of the latest group containing a non-AskUser record, or `-1` if none. */
+/** Logical index of the latest group containing a [AgentCommitType.MainTrackTypes] record, or `-1` if none. */
 public typealias MainTrackCommitIndex = Int
 
 /** One atomic read of the current generation and greatest index across all tracks (`-1` when empty). */
@@ -23,7 +24,7 @@ public data class TimelineHead(
     public val headIndex: Int,
 )
 
-/** The durable compare-and-set boundary for a turn, independent of parallel AskUser updates. */
+/** The durable compare-and-set boundary for a turn, independent of parallel non-main-track writes. */
 public data class MainTrackFrontier(
     public val revertClock: RevertClock,
     public val turnClock: TurnClock,

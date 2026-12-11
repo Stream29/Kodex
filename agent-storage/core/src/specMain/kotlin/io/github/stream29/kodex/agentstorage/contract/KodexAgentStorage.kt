@@ -36,7 +36,7 @@ public data class WorkIntervalRange(
     public fun toIntRange(): IntRange = startIndex..endIndex
 }
 
-/** Aggregated work-commit metadata for one [WorkIntervalRange] without decoding payloads. */
+/** Counts and bounds for the work and message commits in one [WorkIntervalRange]. */
 @Serializable
 public data class WorkIntervalSummary(
     @SerialName("first_index")
@@ -47,6 +47,8 @@ public data class WorkIntervalSummary(
     public val itemCount: Int = 0,
     @SerialName("last_created_at")
     public val lastCreatedAt: Instant? = null,
+    @SerialName("message_commit_count")
+    public val messageCommitCount: Int = 0,
 )
 
 /**
@@ -116,36 +118,23 @@ public interface KodexAgentStorage {
     ): List<IndexedAgentCommit>
 
     /**
-     * Summarizes [AgentCommitType.WorkTypes] commits across multiple [ranges] in one batch
-     * without decoding work payloads, returning one [WorkIntervalSummary] per input range.
-     * [WorkIntervalSummary.itemCount] counts records, not index groups.
+     * Returns one summary per input range, in input order. The bounds and latest timestamp
+     * cover all [AgentCommitType.WorkSpanTypes] records. [WorkIntervalSummary.itemCount] and
+     * [WorkIntervalSummary.messageCommitCount] count records, not index groups.
+     * Storage backends can override the default payload reads with a metadata-only batch query.
      */
     public suspend fun summarizeWorkIntervals(
         ranges: List<WorkIntervalRange>,
     ): List<WorkIntervalSummary> =
         ranges.map { range ->
-            val intRange = range.toIntRange()
-            val count = countCommitsIn(intRange, AgentCommitType.WorkTypes)
-            if (count <= 0) {
-                WorkIntervalSummary()
-            } else {
-                val firstWork = getFirstCommitsIn(intRange, AgentCommitType.WorkTypes, limit = 1).firstOrNull()
-                val lastWork = if (count == 1) {
-                    firstWork
-                } else {
-                    getLastCommitsIn(intRange, AgentCommitType.WorkTypes, limit = 1).lastOrNull()
-                }
-                if (firstWork == null || lastWork == null) {
-                    WorkIntervalSummary()
-                } else {
-                    WorkIntervalSummary(
-                        firstIndex = firstWork.index,
-                        lastIndex = lastWork.index,
-                        itemCount = count,
-                        lastCreatedAt = lastWork.createdAt,
-                    )
-                }
-            }
+            val span = getFirstCommitsIn(range.toIntRange(), AgentCommitType.WorkSpanTypes)
+            WorkIntervalSummary(
+                firstIndex = span.firstOrNull()?.index,
+                lastIndex = span.lastOrNull()?.index,
+                itemCount = span.count { it.commit.commitType in AgentCommitType.WorkTypes },
+                lastCreatedAt = span.maxOfOrNull { it.createdAt },
+                messageCommitCount = span.count { it.commit.commitType in AgentCommitType.MessageCommitTypes },
+            )
         }
 }
 
@@ -170,7 +159,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
     /**
      * Atomically checks the revert and turn clocks and, when supplied, [mainTrackIndex], then
      * appends [commits] at `actual.headIndex + 1`. Assign zero-based ordinals in the supplied order.
-     * A batch containing any non-AskUser record advances the main-track index. A write with
+     * A batch containing a [AgentCommitType.MainTrackTypes] record advances the main-track index. A write with
      * `null` for [mainTrackIndex] still checks both clocks; use [settlePendingIfAt] for parallel
      * completions that must merge into the current pending snapshot.
      *
@@ -233,6 +222,18 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         expectedTurnClock: TurnClock,
         commitIndex: Int,
     ): TimelineHead
+
+    /**
+     * Atomically appends a message commit at `actual.headIndex + 1`, with ordinal `0`.
+     * Does not advance the turn clock or main-track index.
+     *
+     * @throws RevertClockMismatchException if [expectedRevertClock] is supplied and no longer current.
+     */
+    public suspend fun appendMessageCommit(
+        message: String,
+        timestamp: Instant = Clock.System.now(),
+        expectedRevertClock: RevertClock? = null,
+    ): IndexedAgentCommit
 
     /** Atomically allocates an AskId and writes an AskUser snapshot without moving the main track. */
     public suspend fun createAskUser(
