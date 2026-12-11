@@ -4,31 +4,58 @@ import io.github.stream29.kodex.tool.intentname.isValidIntentName
 import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
-/** Any listed event can finish the wait. New calls may list each event target once and at most one timeout. */
+/** Wait for the next mailbox event or a timeout. [events] is retained for historical records only. */
 @Serializable
+@OptIn(ExperimentalSerializationApi::class)
 public data class AwaitEventArguments(
-    public val events: List<AwaitEventInput>,
-    public val name: String,
+    @JsonNames("name") public val message: String,
+    @SerialName("timeout")
+    @Serializable(with = AwaitEventTimeoutSecondsSerializer::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val timeoutSeconds: Long? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val events: List<AwaitEventInput> = emptyList(),
 ) {
+    /** Source compatibility for callers representing a historical event-list wait. */
+    public constructor(events: List<AwaitEventInput>, name: String) : this(message = name, events = events)
+
     init {
-        // Stored calls can contain duplicates. Enforce uniqueness only in the new-call decoder.
-        require(events.isNotEmpty()) { "await_event requires at least one event." }
-        require(name.isValidIntentName()) { "`name` must be nonblank, single-line text." }
+        require(message.isValidIntentName()) { "`message` must be nonblank, single-line text." }
+        if (timeoutSeconds == null) {
+            require(events.isNotEmpty()) { "await_event requires a timeout." }
+        } else {
+            require(events.isEmpty()) { "Only historical await_event arguments may contain `events`." }
+            require(timeoutSeconds > 0 && timeoutSeconds.seconds.isFinite()) {
+                "`timeout` must be a representable positive integer in seconds."
+            }
+        }
     }
+
+    public val displayMessage: String get() = message
+
+    /** Source-compatible name for historical renderers; new callers use [message]. */
+    public val name: String get() = message
 
     public val terminalIds: Set<EnvironmentTerminalRef>
         get() = events.filterIsInstance<AwaitEventInput.TerminalExited>().mapNotNullTo(linkedSetOf()) { it.terminalId }
 
     public val timeoutDelay: Duration?
-        get() = events.filterIsInstance<AwaitEventInput.Timeout>()
+        get() = timeoutSeconds?.seconds ?: events.filterIsInstance<AwaitEventInput.Timeout>()
             .minOfOrNull { it.durationMillis }
             ?.let(::checkedAwaitDuration)
 
@@ -85,24 +112,43 @@ public sealed interface AwaitEventInput {
     }
 }
 
-/** Parses a new model call; duplicate targets, unknown fields, and quoted integers are invalid. */
+/** Parses new model calls only; historical arguments are read via [AwaitEventArguments.serializer]. */
 public fun decodeAwaitEventArguments(input: String): AwaitEventArguments {
-    val json = Json.parseToJsonElement(input)
-    val fields = json as? JsonObject
+    val fields = Json.parseToJsonElement(input) as? JsonObject
         ?: throw IllegalArgumentException("await_event requires an arguments object.")
-    val name = fields["name"] as? JsonPrimitive
-    require(name?.isString == true && name.content.isValidIntentName()) {
-        "`name` must be nonblank, single-line text."
+    require(fields.keys.all { it == "message" || it == "timeout" }) {
+        "await_event accepts only `message` and `timeout`."
     }
-    validateAwaitEvents(fields, cli = false)
-    return Json.decodeFromJsonElement(AwaitEventArguments.serializer(), json)
+    val message = fields["message"] as? JsonPrimitive
+    require(message?.isString == true) { "`message` must be nonblank, single-line text." }
+    return AwaitEventArguments(message.content, parseTimeoutSeconds(fields["timeout"]))
+}
+
+private val positiveTimeoutInteger = Regex("[1-9][0-9]*")
+
+private fun parseTimeoutSeconds(element: JsonElement?): Long {
+    val token = element as? JsonPrimitive
+    val seconds = token?.takeIf { !it.isString && positiveTimeoutInteger.matches(it.content) }
+        ?.content?.toLongOrNull()
+    require(seconds != null) { "`timeout` must be a positive JSON integer in seconds." }
+    return seconds
+}
+
+internal object AwaitEventTimeoutSecondsSerializer : KSerializer<Long> {
+    // The model wire shape is an unquoted number, even in the business codec.
+    override val descriptor: SerialDescriptor = JsonPrimitive.serializer().descriptor
+
+    override fun deserialize(decoder: Decoder): Long =
+        parseTimeoutSeconds(decoder.decodeSerializableValue(JsonPrimitive.serializer()))
+
+    override fun serialize(encoder: Encoder, value: Long) {
+        encoder.encodeSerializableValue(JsonPrimitive.serializer(), JsonPrimitive(value))
+    }
 }
 
 /**
- * Output returned by `await_event` when the Agent is woken.
- *
- * Lifecycle conditions checked by the runtime are reported in [triggered]. Direct user messages,
- * ask answers, schedules, and legacy wake events retain their steer payloads.
+ * Records when the mailbox wait ended and whether the timeout elapsed.
+ * [triggered] is retained for historical results only.
  */
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
