@@ -2,7 +2,14 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+
+internal fun KodexAgentSettings.acpBridgeKey(agentId: AgentId): AcpBridgeKey? =
+    (runner.providerConfig as? AgentProviderConfig.Acp)?.let { AcpBridgeKey(agentId, cwd, it.clientConfigId) }
 
 internal sealed interface AcpClientBinding {
     data class Valid(val config: AcpClientConfig) : AcpClientBinding

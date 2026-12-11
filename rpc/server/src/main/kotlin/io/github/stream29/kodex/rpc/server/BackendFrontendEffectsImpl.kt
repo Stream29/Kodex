@@ -41,11 +41,7 @@ internal class BackendFrontendEffectsImpl(
         oauth.logoutMcpServer(serverName)
     }
 
-    override fun reportFrontendError(message: String?): FrontendErrorAdmission = when (errors.admit(message)) {
-        FrontendErrorQueue.Admission.ADMITTED -> FrontendErrorAdmission.Admitted
-        FrontendErrorQueue.Admission.OVERLOADED -> FrontendErrorAdmission.RejectedOverload
-        FrontendErrorQueue.Admission.CLOSED -> error("Frontend error owner is closed.")
-    }
+    override fun reportFrontendError(message: String?): FrontendErrorAdmission = errors.report(message)
 
     suspend fun closeAndJoin() {
         closeBackendResources(null, { owned.closeAndJoin() }, { errors.closeAndJoin() })

@@ -1,0 +1,400 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
+package io.github.stream29.kodex.rpc.server
+
+import de.infix.testBalloon.framework.core.TestConfig
+import de.infix.testBalloon.framework.core.testScope
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
+import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
+import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
+import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
+import io.github.stream29.kodex.agentsession.contract.StoredAgent
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SessionSpawnSource
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
+import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
+import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
+    test("all six Turn mutations preserve caller identity, deduplicate, and detect payload conflicts") { runTest {
+        withAgentServices { f ->
+            val id = f.root
+            val epoch = f.agent.getHead(id).revertClock
+            val submit = TurnControlRequests.Submit("submit", listOf(ContentItem.InputText("hello")), epoch)
+            val operations = listOf<Pair<String, suspend () -> TurnControlAccepted>>(
+                "submit" to { f.agent.submit(id, submit) },
+                "resume" to { f.agent.resume(id, TurnControlRequests.AtEpoch("resume", epoch)) },
+                "compact" to { f.agent.compact(id, TurnControlRequests.AtEpoch("compact", epoch)) },
+                "switch" to { f.agent.switchLlm(id, TurnControlRequests.SwitchLlm("switch", epoch,
+                    ExecutionConfigurationIntent.Patch.AcpOption("mode", "next"))) },
+                "revert" to { f.agent.revertTo(id, TurnControlRequests.RevertTo("revert", epoch, 1)) },
+                "clear" to { f.agent.clearPending(id, TurnControlRequests.AtEpoch("clear", epoch)) },
+            )
+            for ((commandId, send) in operations) repeat(2) { assertEquals(TurnControlAccepted(commandId), send()) }
+            assertTrue(StatelessAgentRoutes.controls.all { it.status == 202 })
+            val queue = f.agent.observeControlsSnapshot(id).first()
+            assertEquals(operations.map { it.first }, queue.commands.map { it.commandId })
+            assertTrue(queue.commands.all { it.targetEpoch == epoch })
+            assertEquals(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, assertFailsWith<AgentOperationRejected> {
+                f.agent.submit(id, submit.copy(content = listOf(ContentItem.InputText("different"))))
+            }.code)
+            val lease = TurnLeaseId("lease")
+            f.store.startTurn(id, lease)
+            val claimed = checkNotNull(f.store.claimHead(id, lease))
+            assertTrue(f.store.dequeueHead(id, lease, claimed))
+            assertEquals(TurnControlAccepted("submit"), f.agent.submit(id, submit))
+            val remainder = f.store.listControlsWithVersion(id)
+            assertEquals(queue.commands.drop(1), remainder.commands)
+            assertEquals(StopResult.LeaseChanged, f.agent.stop(id, AgentControlStopRequest(TurnLeaseId("stale"))))
+            assertEquals(StopResult.Requested, f.agent.stop(id, AgentControlStopRequest(lease)))
+            assertEquals(remainder, f.store.listControlsWithVersion(id))
+        }
+    } }
+
+    test("submit validates invocation claims and stamps only a verified caller") { runTest {
+        withAgentServices { f ->
+            val submit = TurnControlRequests.Submit("id", listOf(ContentItem.InputText("hello")))
+            assertFailsWith<AgentNotActive> { f.agent.submit(f.root, submit.copy(expectedInvocationId = "stale")) }
+            withAuthenticatedAgentCaller(f.root, "stale") {
+                assertFailsWith<AgentNotActive> { f.agent.submit(f.root, submit) }
+            }
+            withAuthenticatedAgentCaller(f.root, "live") { f.agent.submit(f.root, submit) }
+            f.agent.renameSession(f.root, "Renamed")
+            withAuthenticatedAgentCaller(f.root, "live") {
+                assertEquals(TurnControlAccepted("id"), f.agent.submit(f.root, submit))
+            }
+            val queued = f.store.listControlsWithVersion(f.root).commands.single()
+            val message = assertIs<StableUserMessage>(assertIs<TurnControl.Steer>(queued).events.single())
+            assertEquals(f.root, message.authorAgentId)
+            assertNull(message.authorName)
+        }
+    } }
+
+    test("session spawn and forks return initialized independent roots without admitting Turn work") { runTest {
+        withAgentServices { f ->
+            val inherited = SessionSpawnRequest(source = SessionSpawnSource(f.root, "live"))
+            assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource),
+                f.sessions.spawnSession(inherited.copy(source = SessionSpawnSource(f.root, "stale"))))
+            val created = assertIs<SessionSpawnResult.Created>(f.sessions.spawnSession(inherited))
+            assertTrue(created.invocationId.isEmpty())
+            val settings = f.repository.storage(created.rootAgentId).getSettingsAt(0)
+            assertEquals("Session ${created.rootAgentId}", settings.name)
+            assertEquals(f.repository.initial.cwd, settings.cwd)
+            assertTrue(settings.threadId.isNotBlank())
+            val epoch = f.agent.getHead(f.root).revertClock
+            val fork = f.sessions.forkAgentHistory(f.root, BusinessRequests.HistoryBoundary(1, epoch.value))
+            val forked = f.repository.storage(fork).getSettingsAt(Int.MAX_VALUE)
+            assertEquals("[fork] Root", forked.name)
+            assertNotEquals(f.repository.initial.threadId, forked.threadId)
+            assertNotEquals(fork, f.sessions.forkAgent(f.root))
+            assertEquals(BusinessErrorCode.CACHE_NONCE_MISMATCH, assertFailsWith<AgentOperationRejected> {
+                f.sessions.forkAgentHistory(f.root, BusinessRequests.HistoryBoundary(1, epoch.value + 1))
+            }.code)
+            assertEquals(BusinessErrorCode.INVALID_HISTORY_BOUNDARY, assertFailsWith<AgentOperationRejected> {
+                f.sessions.forkAgentHistory(f.root, BusinessRequests.HistoryBoundary(2, epoch.value))
+            }.code)
+            assertTrue(f.store.listControlsWithVersion(f.root).commands.isEmpty())
+        }
+    } }
+
+    test("child creation and completion produce synchronous receipts through the lifecycle transaction") { runTest {
+        withAgentServices { f ->
+            val request = SubagentSpawnRequest(SessionSpawnSource(f.root, "live"), " worker ", "do work")
+            assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource),
+                f.agent.spawnSubagent(request.copy(source = request.source.copy(invocationId = "stale"))))
+            val receipt = assertIs<SubagentSpawnResult.Created>(f.agent.spawnSubagent(request))
+            assertEquals(f.root, receipt.parentAgentId)
+            assertEquals(f.root, receipt.rootAgentId)
+            assertEquals("worker", f.repository.storage(receipt.agentId).getSettingsAt(0).name)
+            assertEquals(listOf(ContentItem.InputText("do work")), f.repository.childInputs.getValue(receipt.agentId).content)
+            assertEquals(AgentCompletionReceipt(receipt.agentId), f.agent.completeAgent(receipt.agentId, BusinessRequests.CompleteAgent()))
+            assertEquals(AgentCompletionReceipt(receipt.agentId), f.agent.completeAgent(receipt.agentId, BusinessRequests.CompleteAgent()))
+            assertTrue(f.repository.records.getValue(receipt.agentId).completed)
+            assertEquals(listOf(receipt.agentId), f.repository.completedChildren)
+            assertFailsWith<AgentCompleted> {
+                f.agent.resume(receipt.agentId, TurnControlRequests.AtEpoch("resume-finished", null))
+            }
+        }
+    } }
+
+    test("AskUser writes the parallel track; only SteerTurn asks carry a continuation obligation") { runTest {
+        withAgentServices { f ->
+            val arguments = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
+            val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("answer"))))
+            val before = f.repository.storage(f.root).currentMainTrackFrontier()
+            for (mode in AskUserDeliveryMode.entries) {
+                val entry = f.agent.createAskUser(f.root, BusinessRequests.CreateAsk(arguments, mode))
+                assertEquals(Notification.AskUserCreated(f.root, entry, f.root), f.notifications.last())
+                val waiter = async { f.agent.awaitAskUserAnswer(f.root, entry.askId) }
+                runCurrent()
+                val answer = TurnControlRequests.SubmitAskUserAnswer("answer-${mode.name}", response)
+                assertEquals(TurnControlAccepted(answer.commandId), f.agent.submitAskUserAnswer(f.root, entry.askId, answer))
+                assertEquals(response, waiter.await())
+                assertTrue(assertFailsWith<AskAnswerRejected> {
+                    f.agent.submitAskUserAnswer(f.root, entry.askId, answer)
+                }.alreadyAnswered)
+                assertEquals(before, f.repository.storage(f.root).currentMainTrackFrontier())
+            }
+            assertEquals(listOf(AskUserDeliveryMode.SynchronousCli, AskUserDeliveryMode.SteerTurn).toSet(), f.answers.toSet())
+            assertEquals(1, f.continuations)
+            assertTrue(f.store.listControlsWithVersion(f.root).commands.isEmpty())
+        }
+    } }
+
+    test("durable Head and history reconcile independently from the live streaming reader") { runTest {
+        withAgentServices { f ->
+            val id = f.root
+            val initial = f.agent.getHead(id)
+            val cursor = StreamingCursor(initial.revertClock, TurnClock(3), "flow", 0uL)
+            assertEquals(StreamingContentFrame.Snapshot(cursor, 0uL), f.agent.observeStreamingContent(id, cursor).first())
+            assertEquals(TurnState.NotActive, f.agent.observeTurnState(id).first())
+            assertEquals(AgentStateSnapshot.Empty, f.agent.getStateAt(AgentStatePosition(id, initial.revertClock, 0)))
+            val observed = async { f.agent.observeHead(id).first { it != initial } }
+            val error = async { f.agent.observeTurnErrors(id).first() }
+            runCurrent()
+            val frontier = f.repository.storage(id).currentMainTrackFrontier()
+            val newIndex = f.repository.storage(id).commitIfAt(
+                frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(StableUserMessage(emptyList())),
+            )
+            val rejection = TurnError("control", "resume", "TURN_BUSY", "Busy")
+            f.store.publishTurnError(id, rejection)
+            assertEquals(rejection, error.await())
+            assertEquals(newIndex, observed.await().headIndex)
+            assertEquals(AgentStateSnapshot.UserMessage, f.agent.getStateAt(AgentStatePosition(id, initial.revertClock, newIndex)))
+            val history = BusinessRequests.HistoryPage(initial.revertClock.value, 0, newIndex, limit = 1)
+            assertEquals(0, f.agent.getFirstCommitsIn(id, history).first().index)
+            assertEquals(newIndex, f.agent.getLastCommitsIn(id, history).single().index)
+            assertEquals(BusinessErrorCode.CACHE_NONCE_MISMATCH, assertFailsWith<AgentOperationRejected> {
+                f.agent.getFirstCommitsIn(id, history.copy(cacheNonce = history.cacheNonce + 1))
+            }.code)
+        }
+    } }
+
+    test("ACP reads and writes use the persisted binding key and completion retires that Agent") { runTest {
+        val runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("profile"))
+        withAgentServices(runner = runner) { f ->
+            val key = AcpBridgeKey(f.root, f.repository.initial.cwd, "profile")
+            assertEquals(listOf(AcpConfigOption("mode", "Mode", currentValue = "old")),
+                f.agent.observeAcpConfigOptions(f.root).first())
+            assertEquals(listOf(key), f.acp.observed)
+            assertEquals("new", f.agent.setAcpConfigOption(f.root, "mode", "new").single().currentValue)
+            assertEquals(listOf(Triple(key, "mode", "new")), f.acp.set)
+            assertTrue(f.store.listControlsWithVersion(f.root).commands.isEmpty())
+            assertEquals(AgentCompletionReceipt(f.root), f.agent.completeAgent(f.root, BusinessRequests.CompleteAgent("live")))
+            assertTrue(f.repository.getEntry(f.root).archived)
+            assertTrue(f.acp.retired.isEmpty())
+            val child = assertIs<SubagentSpawnResult.Created>(f.agent.spawnSubagent(SubagentSpawnRequest(
+                SessionSpawnSource(f.root, "live"), "worker", "task", providerConfig = TestResponses.providerConfig.let {
+                    (it as AgentProviderConfig.Responses).toSelection()
+                },
+            )))
+            f.agent.completeAgent(child.agentId, BusinessRequests.CompleteAgent())
+            assertEquals(listOf(child.agentId), f.acp.retired)
+        }
+    } }
+
+    test("NoQuestion and subagent rejection do not write history or allocate an entity") { runTest {
+        withAgentServices(mode = RequestUserInputMode.NoQuestion, childMode = SubagentCreationMode.Reject) { f ->
+            val head = f.agent.getHead(f.root)
+            assertFailsWith<AgentAskDisabled> {
+                f.agent.createAskUser(f.root, BusinessRequests.CreateAsk(
+                    RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?"))),
+                ))
+            }
+            assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.CreationRejected), f.agent.spawnSubagent(
+                SubagentSpawnRequest(SessionSpawnSource(f.root, "live"), "worker", "do work"),
+            ))
+            assertEquals(head, f.agent.getHead(f.root))
+            assertEquals(1, f.repository.records.size)
+        }
+    } }
+}
+
+private val TestResponses = AgentRunnerSettings.fresh(AgentProviderConfig.Responses("provider", OpenAiModelId("model")))
+
+private suspend fun withAgentServices(
+    runner: AgentRunnerSettings = TestResponses,
+    mode: RequestUserInputMode = RequestUserInputMode.AskUser,
+    childMode: SubagentCreationMode = SubagentCreationMode.AutoApprove,
+    test: suspend (AgentServicesFixture) -> Unit,
+) {
+    val fixture = AgentServicesFixture(runner, mode, childMode)
+    fixture.store.use { test(fixture) }
+}
+
+private class AgentServicesFixture(runner: AgentRunnerSettings, mode: RequestUserInputMode, childMode: SubagentCreationMode) {
+    val root = AgentId(1)
+    val repository = LifecycleFixture(root, KodexAgentSettings(
+        AgentCwd("env", "/root"), name = "Root", runner = runner,
+        threadId = "source-thread", requestUserInputMode = mode, subagentCreationMode = childMode,
+    ))
+    val store = InMemoryTurnStore()
+    val acp = RecordingAcp()
+    val notifications = mutableListOf<Notification>()
+    val answers = mutableListOf<AskUserDeliveryMode>()
+    var continuations = 0
+    private val transaction = AskUserAnswerTransaction { storage, askId, response ->
+        (storage as MutableKodexAgentStorage).answerAskUser(askId, response).also {
+            answers += it.deliveryMode
+            if (it.deliveryMode == AskUserDeliveryMode.SteerTurn) continuations++
+        }
+    }
+    private val bus = AgentEventBus(repository, store, transaction)
+    private val invocations = AgentInvocationVerifier { id, value -> id == root && value == "live" }
+    private val creation = AgentCreationResolver()
+    val sessions = BackendSessionManagement(repository, invocations, creation, { emptyList() }, flowOf(0L), {})
+    val agent = BackendAgentService(
+        repository, store, bus.controlSubmission, transaction,
+        StreamingContentReader { _, cursor -> flowOf(StreamingContentFrame.Snapshot(cursor, cursor.offset)) },
+        invocations, acp, BackendSubagentSpawner(repository, invocations, creation, { emptyList() }, {}),
+        {}, { notifications += it }, {},
+    )
+}
+
+private class LifecycleFixture(root: AgentId, val initial: KodexAgentSettings) : SessionApplicationService {
+    private val storages = mutableMapOf(root to InMemoryKodexAgentStorage(initial, root))
+    val records = mutableMapOf(root to StoredAgent(root, root, null, false))
+    private val archived = mutableSetOf<AgentId>()
+    val childInputs = mutableMapOf<AgentId, StableUserMessage>()
+    val completedChildren = mutableListOf<AgentId>()
+    private var next = root.value + 1
+
+    fun storage(agentId: AgentId) = storages.getValue(agentId)
+    override suspend fun getAgentRecord(agentId: AgentId) = records[agentId]
+    override suspend fun getAgentCwd(agentId: AgentId) = storages[agentId]?.getSettingsAt(Int.MAX_VALUE)?.cwd
+    override suspend fun getAgentStorage(agentId: AgentId) = storages[agentId]
+    override suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId {
+        val id = AgentId(next++)
+        storages[id] = InMemoryKodexAgentStorage.empty(id, cwd, providerConfig)
+        records[id] = StoredAgent(id, id, null, false)
+        return id
+    }
+    override suspend fun delete(rootAgentId: AgentId) {
+        records.remove(rootAgentId)
+        storages.remove(rootAgentId)
+    }
+    override suspend fun spawnSubagent(parentAgentId: AgentId, settings: KodexAgentSettings, initialMessage: StableUserMessage): StoredAgent {
+        val id = AgentId(next++)
+        storages[id] = InMemoryKodexAgentStorage(settings, id)
+        childInputs[id] = initialMessage
+        return StoredAgent(id, records.getValue(parentAgentId).rootAgentId, parentAgentId, false).also { records[id] = it }
+    }
+    override suspend fun completeAgent(agentId: AgentId): StoredAgent {
+        val record = records.getValue(agentId)
+        if (record.parentAgentId == null) {
+            archived += agentId
+            return record
+        }
+        if (!record.completed) completedChildren += agentId
+        return record.copy(completed = true).also { records[agentId] = it }
+    }
+    override suspend fun createAgentFork(sourceAgentId: AgentId, untilExclusive: Int?, expectedRevertClock: RevertClock?): AgentForkCopy? {
+        val source = storages[sourceAgentId] ?: return null
+        val head = source.currentHead()
+        if (expectedRevertClock != null && expectedRevertClock != head.revertClock) {
+            throw RevertClockMismatchException(expectedRevertClock, head.revertClock)
+        }
+        if (untilExclusive != null && (untilExclusive < 1 || untilExclusive - 1 > head.headIndex)) throw AgentForkRejected.Boundary()
+        val settings = source.getSettingsAt(untilExclusive?.minus(1) ?: head.headIndex)
+        val id = create(settings.cwd, settings.runner.providerConfig)
+        storage(id).initialize(settings)
+        return AgentForkCopy(id, settings)
+    }
+    override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> =
+        records.values.filter { it.parentAgentId == null && (includeArchived || it.agentId !in archived) }.map { getEntry(it.agentId) }
+
+    override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry {
+        val settings = storage(rootAgentId).getSettingsAt(Int.MAX_VALUE)
+        return object : KodexSessionEntry {
+            override val rootAgentId = rootAgentId
+            override val name = settings.name
+            override val createdAt = null
+            override val lastActivityAt = null
+            override val archived = rootAgentId in this@LifecycleFixture.archived
+            override val running = false
+            override val cwd = settings.cwd
+            override val providerConfig = settings.runner.providerConfig
+            override suspend fun archive() { this@LifecycleFixture.archived += rootAgentId }
+            override suspend fun unarchive() { this@LifecycleFixture.archived -= rootAgentId }
+        }
+    }
+}
+
+private class RecordingAcp : AcpBridgeRegistry {
+    val observed = mutableListOf<AcpBridgeKey>()
+    val set = mutableListOf<Triple<AcpBridgeKey, String, String>>()
+    val retired = mutableListOf<AgentId>()
+    override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long) = false
+    override fun observeConfigOptions(key: AcpBridgeKey) =
+        flowOf(listOf(AcpConfigOption("mode", "Mode", currentValue = "old"))).also { observed += key }
+    override suspend fun setConfigOption(key: AcpBridgeKey, configId: String, value: String): List<AcpConfigOption> {
+        set += Triple(key, configId, value)
+        return listOf(AcpConfigOption(configId, "Mode", currentValue = value))
+    }
+    override suspend fun onEnvironmentDisconnected(envId: String, generation: Long) = Unit
+    override suspend fun closeAgent(agentId: AgentId) { retired += agentId }
+    override suspend fun close() = Unit
+}

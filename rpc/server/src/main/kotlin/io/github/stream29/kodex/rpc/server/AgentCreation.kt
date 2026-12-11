@@ -2,11 +2,14 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.agentsession.contract.AgentReadService
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -17,6 +20,8 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection as Rejection
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 internal sealed interface AgentCreation {
     data class Ready(val settings: KodexAgentSettings, val directory: DirectoryQuery) : AgentCreation
@@ -158,4 +163,29 @@ private fun DirectoryQueryFailure.toSpawnRejection(): Rejection = when (this) {
     DirectoryQueryFailure.EnvironmentOffline -> Rejection.EnvironmentOffline
     DirectoryQueryFailure.EnvironmentRevoked -> Rejection.EnvironmentRevoked
     else -> Rejection.InvalidDirectory
+}
+
+internal suspend fun readCreationSource(agents: AgentReadService, agentId: AgentId): KodexAgentSettings? {
+    val record = agents.getAgentRecord(agentId) ?: return null
+    if (record.completed) return null
+    return agents.getAgentStorage(agentId)?.getSettingsAtOrNull(Int.MAX_VALUE)
+}
+
+internal data class CreationFacts(
+    val cwd: AgentCwd,
+    val provider: AgentProviderConfig,
+    val inputMode: RequestUserInputMode,
+)
+
+internal fun KodexAgentSettings.creationFacts(): CreationFacts =
+    CreationFacts(cwd, runner.providerConfig, requestUserInputMode)
+
+/** The atomic child allocation writes snapshot zero directly. */
+@OptIn(ExperimentalUuidApi::class)
+internal fun KodexAgentSettings.withFreshHistoryIdentity(): KodexAgentSettings {
+    val window = Uuid.generateV7().toString()
+    return copy(
+        threadId = Uuid.generateV7().toString(), turnId = Uuid.generateV7().toString(),
+        windowNumber = 0, firstWindowId = window, previousWindowId = null, windowId = window,
+    )
 }

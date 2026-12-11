@@ -1,280 +1,53 @@
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
-import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
-import io.github.stream29.kodex.utils.rpcexception.NoMatchException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.job
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import kotlin.random.Random
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingCursor
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlin.time.Duration.Companion.seconds
 
-/** Direct in-memory projection of a resident [KodexAgentSession] (state and captured Output flow). */
+/** Read side of the cloud streaming store. It owns flow identity, retention, and cursor validation. */
+public fun interface StreamingContentReader {
+    public fun follow(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame>
+}
+
 internal class RuntimeStreams(
-    private val session: KodexAgentSession,
-    private val scope: CoroutineScope,
-    private val agentId: AgentId = session.storage.agentId ?: AgentId(0),
-    private val activeTextSinkProvider: () -> ActiveTextSink? = { null },
+    private val access: AgentAccess,
+    private val turns: TurnStore,
+    private val streaming: StreamingContentReader,
 ) {
-    private val stateLock = Mutex()
-    private val snapshotLock = Any()
-    private val stateValue = MutableStateFlow<AgentStateValue?>(null)
-    private val snapshotValue = MutableStateFlow<AgentStateSnapshot?>(null)
-    private var activeOutput: Output? = null
-    private var activeProjector: ActiveTextOutputProjector? = null
-    private var retainedOutput: Output? = null
-    private var lastNonce: Long? = null
-    private var snapshotGeneration = 0L
-    private val ownerEpoch: Long = Random.nextLong()
-    private val usedNonces = HashSet<Long>()
-    private val sessionJob get() = session.coroutineContext.job
-
-    suspend fun observeRuntime(): Unit = coroutineScope {
-        session.runtime.state.collect {
-            stateLock.withLock { if (sessionJob.isActive) publishState() }
-        }
-    }
-
-    suspend fun getState(): AgentStateValue = whileActive(stateLock) {
-        publishState()
-        checkNotNull(stateValue.value)
-    }
-
-    fun stateFlow(): Flow<AgentStateValue> = flow {
-        whileActive(stateLock) { publishState() }
-        emitAll(stateValue.filterNotNull())
-    }.distinctUntilChanged()
-
-    suspend fun getStateSnapshot(): AgentStateSnapshot = whileActive(stateLock) {
-        publishState()
-        checkNotNull(snapshotValue.value)
-    }
-
-    fun stateSnapshotFlow(): Flow<AgentStateSnapshot> = flow {
-        whileActive(stateLock) { publishState() }
-        emitAll(snapshotValue.filterNotNull())
-    }.distinctUntilChanged()
-
-    suspend fun currentOutput(): Long? = whileActive(stateLock) {
-        publishState()
-        activeOutput?.nonce
-    }
-
-    fun outputFlow(nonce: Long): Flow<AgentStreamEvent> = flow {
-        val output = whileActive(stateLock) {
-            publishState()
-            activeOutput?.takeIf { it.nonce == nonce }
-                ?: retainedOutput?.takeIf { it.nonce == nonce }
-                ?: throw NoMatchException()
-        }
-        emitAll(output.read())
-    }
-
-    private suspend inline fun <T> whileActive(lock: Mutex, block: () -> T): T =
-        lock.withLock {
-            currentCoroutineContext().ensureActive()
-            if (!sessionJob.isActive) throw AgentNotActive()
-            val value = block()
-            currentCoroutineContext().ensureActive()
-            if (!sessionJob.isActive) throw AgentNotActive()
-            value
-        }
-
-    private suspend fun publishState() {
-        val value = session.runtime.state.value
-        val source = value.outputEvents()
-        withContext(NonCancellable) {
-            if (source == null) {
-                activeProjector?.close()
-                activeProjector = null
-                activeOutput?.let { current ->
-                    current.finish()
-                    // Keep the completed buffer for readers already draining it.
-                    retainedOutput = current
-                }
-                activeOutput = null
-                synchronized(snapshotLock) {
-                    snapshotGeneration++
-                    val nonOutput = value.toNonOutputSnapshot()
-                    if (snapshotValue.value != nonOutput) {
-                        snapshotValue.value = nonOutput
-                    }
-                }
-            } else if (activeOutput?.source !== source) {
-                activeProjector?.close()
-                activeProjector = null
-                activeOutput?.finish()
-                retainedOutput?.closeSubscribers()
-                retainedOutput = null
-                val nonce = generateSequence { Random.nextLong() }.first { it != lastNonce && it !in usedNonces }
-                lastNonce = nonce
-                if (usedNonces.size >= 4096) usedNonces.clear()
-                usedNonces.add(nonce)
-                activeOutput = Output(nonce, source, scope)
-                val gen: Long
-                synchronized(snapshotLock) {
-                    snapshotGeneration++
-                    gen = snapshotGeneration
-                    snapshotValue.value = value.initialActiveSnapshot(nonce)
-                }
-                activeProjector = ActiveTextOutputProjector(
-                    agentId = agentId,
-                    nonce = nonce,
-                    ownerEpoch = ownerEpoch,
-                    kindState = value,
-                    source = source,
-                    sinkProvider = activeTextSinkProvider,
-                    scope = scope,
-                ) { updated ->
-                    synchronized(snapshotLock) {
-                        if (snapshotGeneration == gen && snapshotValue.value != updated) {
-                            snapshotValue.value = updated
-                        }
-                    }
-                }
-            }
-            val next = activeOutput?.let { value.toOutputRpcState(it.nonce) } ?: value.toNonOutputRpcState()
-            if (stateValue.value != next) {
-                stateValue.value = next
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun head(agentId: AgentId): Flow<TimelineHead> = flow {
+        val storage = access.storage(agentId)
+        val refresh = flow {
+            while (true) {
+                emit(Unit)
+                // Also reconcile out-of-band PG writes (AskUser, lifecycle) and missed Redis signals.
+                delay(2.seconds)
             }
         }
+        emitAll(merge(turns.subscribeHead(agentId).map { Unit }, refresh).conflate()
+            .map { storage.currentHead() }
+            .distinctUntilChanged())
     }
 
-    suspend fun close() {
-        stateLock.withLock {
-            activeProjector?.close()
-            activeProjector = null
-            synchronized(snapshotLock) { snapshotGeneration++ }
-            activeOutput?.stopWriterAndClose()
-            activeOutput = null
-            retainedOutput?.closeSubscribers()
-            retainedOutput = null
-        }
+    fun turnState(agentId: AgentId) = observe(agentId) { turns.subscribeTurnState(agentId) }
+    fun controls(agentId: AgentId) = observe(agentId) { turns.subscribeControls(agentId) }
+    fun errors(agentId: AgentId) = observe(agentId) { turns.subscribeTurnErrors(agentId) }
+    fun content(agentId: AgentId, cursor: StreamingCursor) = observe(agentId) { streaming.follow(agentId, cursor) }
+
+    private fun <T> observe(agentId: AgentId, source: () -> Flow<T>): Flow<T> = flow {
+        access.record(agentId)
+        emitAll(source())
     }
-
-    private class Output(
-        val nonce: Long,
-        val source: SharedFlow<AgentStreamEvent>,
-        scope: CoroutineScope,
-    ) {
-        private val lock = Mutex()
-        private val buffer = ArrayList<AgentStreamEvent>()
-        private val subscribers = mutableListOf<Channel<AgentStreamEvent>>()
-        private var written = 0
-        private var completed = false
-        private val writer: Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            source.takeWhile { event ->
-                write(event)
-                !completed
-            }.collect()
-        }
-
-        private suspend fun write(event: AgentStreamEvent) = withContext(NonCancellable) {
-            lock.withLock {
-                if (completed) return@withLock
-                buffer.add(event)
-                written++
-                val iterator = subscribers.iterator()
-                while (iterator.hasNext()) {
-                    val ch = iterator.next()
-                    if (ch.trySend(event).isClosed) iterator.remove()
-                }
-            }
-        }
-
-        private fun completeLocked() {
-            if (!completed) {
-                completed = true
-                for (ch in subscribers) ch.close()
-                subscribers.clear()
-            }
-        }
-
-        fun read(): Flow<AgentStreamEvent> = flow {
-            val channel = Channel<AgentStreamEvent>(capacity = Channel.UNLIMITED)
-            val (snapshot, isDone) = lock.withLock {
-                val copy = buffer.toList()
-                if (!completed) {
-                    subscribers.add(channel)
-                }
-                copy to completed
-            }
-            try {
-                for (event in snapshot) emit(event)
-                if (!isDone) {
-                    for (event in channel) emit(event)
-                }
-            } finally {
-                lock.withLock { subscribers.remove(channel) }
-                channel.close()
-            }
-        }
-
-        suspend fun finish() {
-            writer.cancelAndJoin()
-            if (completed) return
-            // State may advance before the writer sees the final frame. The source replays the
-            // whole item, so drain only the suffix the writer did not capture.
-            for (event in source.replayCache.drop(written)) {
-                if (completed) break
-                write(event)
-            }
-            lock.withLock { completeLocked() }
-        }
-
-        suspend fun stopWriterAndClose() {
-            writer.cancelAndJoin()
-            closeSubscribers()
-        }
-
-        suspend fun closeSubscribers() {
-            lock.withLock { completeLocked() }
-        }
-    }
-}
-
-private fun KodexAgentStateValue.outputEvents(): SharedFlow<AgentStreamEvent>? = when (this) {
-    is KodexAgentStateValue.RequestResponse.Message -> events
-    is KodexAgentStateValue.RequestResponse.AgentMessage -> events
-    is KodexAgentStateValue.RequestResponse.Reasoning -> events
-    is KodexAgentStateValue.RequestResponse.ToolCall -> events
-    is KodexAgentStateValue.RequestResponse.Unknown -> events
-    else -> null
-}
-
-private fun KodexAgentStateValue.toOutputRpcState(nonce: Long): AgentStateValue = when (this) {
-    is KodexAgentStateValue.RequestResponse.Message -> AgentStateValue.RequestResponse.Message(nonce)
-    is KodexAgentStateValue.RequestResponse.AgentMessage -> AgentStateValue.RequestResponse.AgentMessage(nonce)
-    is KodexAgentStateValue.RequestResponse.Reasoning -> AgentStateValue.RequestResponse.Reasoning(nonce)
-    is KodexAgentStateValue.RequestResponse.ToolCall -> AgentStateValue.RequestResponse.ToolCall(nonce)
-    is KodexAgentStateValue.RequestResponse.Unknown -> AgentStateValue.RequestResponse.Unknown(nonce)
-    else -> error("Expected an output stream state, got $this")
-}
-
-private fun KodexAgentStateValue.toNonOutputRpcState(): AgentStateValue = when (this) {
-    KodexAgentStateValue.Empty -> AgentStateValue.Empty
-    KodexAgentStateValue.UserMessage -> AgentStateValue.UserMessage
-    KodexAgentStateValue.AssistantMessage -> AgentStateValue.AssistantMessage
-    KodexAgentStateValue.ToolCompleted -> AgentStateValue.ToolCompleted
-    KodexAgentStateValue.ExternalWrite -> AgentStateValue.ExternalWrite
-    KodexAgentStateValue.Compacting -> AgentStateValue.Compacting
-    is KodexAgentStateValue.ToolPending -> AgentStateValue.ToolPending(events)
-    KodexAgentStateValue.RequestResponse.Started -> AgentStateValue.RequestResponse.Started
-    else -> error("Expected a non-output state, got $this")
 }

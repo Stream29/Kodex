@@ -1,0 +1,81 @@
+package io.github.stream29.kodex.rpc.server
+
+import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
+import io.github.stream29.kodex.agentsession.contract.AskUserApplicationService
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
+
+internal class BackendAskUserService(
+    private val access: AgentAccess,
+    private val transaction: AskUserAnswerTransaction,
+    private val streams: RuntimeStreams,
+    private val onNotification: (Notification) -> Unit,
+) : AskUserApplicationService {
+    override suspend fun create(
+        agentId: AgentId,
+        questions: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+    ): AskUserEntry = mapRevertMismatch {
+        val record = access.incomplete(agentId)
+        val storage = access.mutableStorage(agentId)
+        val head = storage.currentHead()
+        val settings = storage.getLastCommitsIn(
+            0..head.headIndex, AgentCommitType.SettingsTypes, limit = 1, expectedRevertClock = head.revertClock,
+        ).lastOrNull()?.commit as? KodexAgentSettings
+        if (settings?.requestUserInputMode != RequestUserInputMode.AskUser) {
+            throw AgentAskDisabled("Asking the user is disabled for this Agent.")
+        }
+        val entry = storage.createAskUser(questions, deliveryMode = deliveryMode, expectedRevertClock = head.revertClock)
+        try {
+            onNotification(Notification.AskUserCreated(record.rootAgentId, entry, agentId))
+        } catch (failure: Exception) {
+            AgentEffectsLogger.warn(failure) { "Could not publish the AskUser notification for Agent $agentId." }
+        }
+        entry
+    }
+
+    override suspend fun answer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse): AskUserEntry =
+        try {
+            transaction.answer(access.storage(agentId), askId, response)
+        } catch (_: AskUserEntryNotFound) {
+            throw AskAnswerRejected(alreadyAnswered = false)
+        } catch (_: AskUserAlreadyAnswered) {
+            throw AskAnswerRejected(alreadyAnswered = true)
+        }
+
+    suspend fun submitAnswer(agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer): TurnControlAccepted {
+        require(request.commandId.isNotBlank()) { "Command ID must not be blank." }
+        answer(agentId, askId, request.response)
+        return TurnControlAccepted(request.commandId)
+    }
+
+    suspend fun awaitAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse {
+        val storage = access.storage(agentId)
+        return streams.head(agentId).mapNotNull { head ->
+            val snapshot = mapRevertMismatch {
+                storage.getLastCommitsIn(
+                    0..head.headIndex, AgentCommitType.AskUserTypes, limit = 1, expectedRevertClock = head.revertClock,
+                ).lastOrNull()?.commit as? AskUserSnapshot
+            }
+            val entry = snapshot?.entries?.firstOrNull { it.askId == askId }
+                ?: throw AskAnswerRejected(alreadyAnswered = false)
+            entry.answer?.response
+        }.first()
+    }
+}

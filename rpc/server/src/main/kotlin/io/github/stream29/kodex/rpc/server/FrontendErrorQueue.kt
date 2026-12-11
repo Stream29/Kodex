@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.rpc.models.NotificationHook
+import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -53,6 +55,12 @@ internal class FrontendErrorQueue(
             result.isClosed -> Admission.CLOSED
             else -> Admission.OVERLOADED
         }
+    }
+
+    fun report(message: String?): FrontendErrorAdmission = when (admit(message)) {
+        Admission.ADMITTED -> FrontendErrorAdmission.Admitted
+        Admission.OVERLOADED -> FrontendErrorAdmission.RejectedOverload
+        Admission.CLOSED -> throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Frontend error admission is closed.")
     }
 
     suspend fun closeAndJoin() {

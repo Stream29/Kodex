@@ -1,5 +1,26 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+
+internal val AgentEffectsLogger = KotlinLogging.logger("AgentEffects")
+
+/** Domain rejection to translate at the business HTTP boundary; no write was admitted. */
+public class AgentOperationRejected(
+    public val code: BusinessErrorCode,
+    message: String,
+) : IllegalArgumentException(message)
+
+internal suspend inline fun <T> mapRevertMismatch(
+    code: BusinessErrorCode = BusinessErrorCode.REVERT_CLOCK_MISMATCH,
+    block: () -> T,
+): T = try {
+    block()
+} catch (failure: RevertClockMismatchException) {
+    throw AgentOperationRejected(code, checkNotNull(failure.message))
+}
+
 /** A rejection from the actual runtime admission boundary, not from an HTTP preflight. */
 public class AgentTurnBusy(message: String) : IllegalStateException(message)
 public class AgentHistoryBoundaryInvalid(message: String) : IllegalArgumentException(message)
