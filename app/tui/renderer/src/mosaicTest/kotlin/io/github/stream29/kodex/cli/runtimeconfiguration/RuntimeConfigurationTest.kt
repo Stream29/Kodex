@@ -91,8 +91,7 @@ val runtimeConfigurationRendererTest by testSuite {
             chooseFast()
             awaitSnapshotContaining("[test-model max fast]")
             assertEquals(3, vm.tuples.size)
-            awaitRuntimeCondition { failures.size == 3 }
-            assertEquals("Configuration applied.", failures.last().message)
+            assertEquals(listOf("Backend busy", unexpected.message), failures.map { it.message })
         }
     }
 

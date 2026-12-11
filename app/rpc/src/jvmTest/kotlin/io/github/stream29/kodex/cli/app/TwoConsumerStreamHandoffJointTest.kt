@@ -459,7 +459,7 @@ private class HandoffBackend {
                     BusinessJson.encode(Stateless.revertTo.responseSerializer, TurnControlAccepted(req.commandId)).encodeToByteArray(),
                 ))
             }
-            Stateless.stop.path(), Agent.stopTurn.path() -> {
+            Stateless.stop.path() -> {
                 val failure = AssertionError("$side tried to cancel the backend Turn")
                 serverFailure.compareAndSet(null, failure)
                 turn.value = TurnState.NotActive

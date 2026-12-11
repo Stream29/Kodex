@@ -11,8 +11,6 @@ import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadResult
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerValidationResult
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -21,6 +19,9 @@ import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.app.test.withRpcFrontend
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
@@ -106,9 +107,9 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
         withRpcFrontend(additionalDaemons = listOf("remote-linux", "remote-mac")) {
             val pickedEnvs = mutableListOf<Pair<String, String>>()
             val noopBrowser = object : io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerBrowser {
-                override suspend fun validate(directory: String) = DirectoryPickerValidationResult.Success(directory)
-                override suspend fun load(directory: String) = DirectoryPickerLoadResult.Failure(
-                    io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerFailure.HomeDirectoryUnavailable,
+                override suspend fun validate(directory: String) = DirectoryValidationResult.Directory(directory)
+                override suspend fun load(directory: String) = DirectoryListResult.Failure(
+                    DirectoryQueryFailure.HomeDirectoryUnavailable,
                 )
             }
             val vm = createApplicationViewModel(

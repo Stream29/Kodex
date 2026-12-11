@@ -140,7 +140,7 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             fail = true
             agent.submit(listOf(ContentItem.InputText("second")))
             val both = lines(2)
-            assertEquals(2, both.size)
+            assertEquals(2, both.size, both.joinToString("\n"))
             assertTrue(both.last().contains("unhandled"))
             assertTrue(both.last().contains("test provider failure"))
             agent.turnState.first { it == TurnState.NotActive }

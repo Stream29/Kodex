@@ -15,6 +15,7 @@ import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.app.test.RpcFrontendFixture
+import io.github.stream29.kodex.app.test.readFixtureSessions
 import io.github.stream29.kodex.app.test.withRpcFrontend
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.openai.ContentItem
@@ -36,7 +37,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             repeat(3) { application.openNewSession() }
             assertSame(first, application.newSession)
             assertEquals(1, drafts.size)
-            assertTrue(backend.services.global.getSessionCatalog(true).isEmpty())
+            assertTrue(backend.services.global.readFixtureSessions().isEmpty())
             assertNull(application.submitNewSession(first.composer.state.value.revision))
             assertEquals(0, first.submissions)
         }
@@ -81,7 +82,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertNotSame(persisted, second)
             assertEquals(listOf(persisted, second), application.navigation.value.builtInTabs)
             assertSame(second, application.navigation.value.selectedSession)
-            assertEquals(2, backend.services.global.getSessionCatalog(true).size)
+            assertEquals(2, backend.services.global.readFixtureSessions().size)
             assertSame(first, application.newSession)
             assertEquals(1, drafts.size)
         }
@@ -146,7 +147,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertSame(navigation.builtInTabs.single(), navigation.selectedTab)
             assertEquals("", first.composer.state.value.text)
             first.settings.first { it.cwd?.path == backend.root.toString() }
-            assertEquals(1, backend.services.global.getSessionCatalog(true).size)
+            assertEquals(1, backend.services.global.readFixtureSessions().size)
             assertEquals(0, first.closes)
             assertTrue(reports.value.isEmpty())
         }
@@ -171,7 +172,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val caller = launch(start = CoroutineStart.LAZY) { application.submitNewSession(revision) }
             caller.cancelAndJoin()
             assertEquals(0, first.submissions)
-            assertTrue(backend.services.global.getSessionCatalog(true).isEmpty())
+            assertTrue(backend.services.global.readFixtureSessions().isEmpty())
             assertEquals("untouched", first.composer.state.value.text)
         }
     }
@@ -191,7 +192,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertSame(popup, application.popup.value)
             assertEquals("do not replay", first.composer.state.value.text)
             first.settings.first { it.cwd?.path == chosen }
-            assertEquals(1, backend.services.global.getSessionCatalog(true).size)
+            assertEquals(1, backend.services.global.readFixtureSessions().size)
             assertEquals(1, first.submissions)
             assertEquals(0, first.closes)
             assertTrue(reports.value.isEmpty(), "A live waiter owns propagation, not a second owner notification.")
@@ -200,7 +201,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             yield()
             assertEquals(listOf(failure), reports.value)
             assertEquals(1, first.submissions)
-            assertEquals(1, backend.services.global.getSessionCatalog(true).size)
+            assertEquals(1, backend.services.global.readFixtureSessions().size)
         }
     }
     test("orphan async opening failure uses the unique owner error outlet exactly once") {
@@ -221,7 +222,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertSame(failure, reports.value.single())
             assertTrue(application.navigation.value.tabs.isEmpty())
             assertEquals("failure after caller leaves", first.composer.state.value.text)
-            assertEquals(1, backend.services.global.getSessionCatalog(true).size)
+            assertEquals(1, backend.services.global.readFixtureSessions().size)
             assertEquals(1, first.submissions)
             // A failed command must not cancel the frontend command owner.
             application.openNewSession()
@@ -318,7 +319,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(ApplicationPopupState.Closed, application.popup.value)
             assertEquals(PersistedSessionLifecycleState.Closed, tab.lifecycle.value)
             assertNull(tab.rootAgent.value)
-            assertTrue(backend.services.global.getSessionCatalog(true).single().isActive)
+            assertEquals(tab.rootAgentId, backend.services.global.readFixtureSessions().single().rootAgentId)
             assertTrue(reports.value.isEmpty())
             assertFailsWith<IllegalStateException> { application.submitNewSession(revision) }
             assertFailsWith<IllegalStateException> { application.openNewSession() }
@@ -347,7 +348,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(ComposerLifecycle.Closed, first.composer.state.value.lifecycle)
             assertEquals(1, first.closes)
             assertTrue(application.navigation.value.tabs.isEmpty())
-            assertEquals(1, backend.services.global.getSessionCatalog(true).size)
+            assertEquals(1, backend.services.global.readFixtureSessions().size)
             assertTrue(reports.value.isEmpty())
             assertFalse(gate.proceed.isCompleted, "Cleanup cannot require the renderer's business gate.")
         }
@@ -384,10 +385,13 @@ private class ObservedDraft(private val delegate: NewSessionViewModel) : NewSess
     var submissions = 0
     var closes = 0
     var beforeSubmit: suspend () -> Unit = {}
-    override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? {
+    override suspend fun submit(
+        expectedRevision: Long,
+        open: suspend (AgentId) -> PersistedSessionViewModel,
+    ): PersistedSessionViewModel? {
         submissions++
         beforeSubmit()
-        return delegate.submit(expectedRevision)
+        return delegate.submit(expectedRevision, open)
     }
     override fun close() { closes++; delegate.close() }
 }

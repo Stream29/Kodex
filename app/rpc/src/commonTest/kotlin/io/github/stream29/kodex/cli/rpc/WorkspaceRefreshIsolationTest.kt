@@ -38,7 +38,7 @@ import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
@@ -289,7 +289,9 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 assertEquals(0, http.g39Opens)
                 val root = app.viewModel.openSession(WorkspaceTestSessionId)
                 assertEquals(initial, root.settings.value.cwd)
-                assertEquals(initial, http.unary(G.listSessionGroups, Unit, Unit) { true }.single().cwd)
+                val group = http.unary(G.listSessionGroupHeads, Unit, Unit) { true }.single()
+                assertEquals(initial.environmentId, group.environmentId)
+                assertEquals(initial.path, group.cwd)
             } finally {
                 settingsSource.close()
             }
@@ -852,7 +854,8 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 assertIs<PersistedSessionLifecycleState.Failed>(failed)
                 assertTrue("HTTP 401 UNAUTHENTICATED" in failed.detail)
                 assertTrue("requestId=req-a35-unauth" in failed.detail)
-                assertEquals(failed.detail, app.authenticationExpired.value)
+                val authenticationFailure = assertNotNull(app.authenticationExpired.value)
+                assertEquals("Agent view failed. $authenticationFailure", failed.detail)
                 assertNull(tab.rootAgent.value)
                 withTimeout(5.seconds) {
                     while (http.activeG39Streams > 0 || http.activeAgentStreams > 0) delay(10)
@@ -1215,7 +1218,18 @@ private class WorkspaceFaultHttpClient(
             G.getEnvironments.id -> listOf(localEnv, remoteEnv)
             G.unarchiveSession.id -> Unit
             G.isRootAgent.id -> !isChild
-            G.listSessionGroups.id -> listOf(SessionGroupSummary(initialWorkspace, ts, false, true))
+            G.listSessionGroupHeads.id -> listOf(
+                UnifiedSessionGroupSummary(
+                    environmentId = initialWorkspace.environmentId,
+                    cwd = initialWorkspace.path,
+                    latestUpdatedAt = ts,
+                    hasRunning = false,
+                    hasDefaultVisible = true,
+                    hasArchivedOnly = false,
+                    hasScheduledOnly = false,
+                    hasArchivedAndScheduled = false,
+                ),
+            )
             G.spawnSession.id -> {
                 spawnRequest = body as SessionSpawnRequest
                 SessionSpawnResult.Created(WorkspaceTestSessionId, "fixture-invocation")

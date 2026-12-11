@@ -738,6 +738,8 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
             assertTrue(listState.canScrollForward)
 
             sendKeyEvent(KeyboardEvent(KeyboardEvent.PageDown))
+            awaitSnapshotContaining("Thinking")
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.PageDown))
             awaitSnapshotContaining("Answer")
             viewModel.append(
                 HistoryIndexEntry(4, HistoryIndexEntryKind.AgentMessage, "Agent body"),

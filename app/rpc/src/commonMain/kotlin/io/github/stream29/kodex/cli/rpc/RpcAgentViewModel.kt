@@ -263,7 +263,14 @@ internal class RpcAgentViewModel(
             storage = binding.storage,
             latestIndex = binding.latestIndex,
             head = head,
-            streaming = HistoryStreamingSource(turnState, reportFailure = ::report, observe = binding::observeStreamingContent),
+            streaming = HistoryStreamingSource(
+                turnState,
+                reportFailure = ::report,
+                isRetiredStreamFailure = {
+                    it.businessErrorCode == io.github.stream29.kodex.backend.http.BusinessErrorCode.STREAM_NOT_CURRENT
+                },
+                observe = binding::observeStreamingContent,
+            ),
         ),
         CoroutineScope(local.coroutineContext + Job(owner)),
         binding.running,

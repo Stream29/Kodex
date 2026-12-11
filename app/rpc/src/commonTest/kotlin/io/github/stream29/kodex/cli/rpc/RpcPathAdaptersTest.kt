@@ -169,14 +169,22 @@ val rpcPathAdaptersTest by testSuite {
             val rpc = pathTestGlobal { _, _ -> throw failure }
             val browser = RpcDirectoryPickerBrowser(rpc, "/captured")
             val policy = RpcContextSourcePathPolicy(rpc, "/captured")
-            for (operation in listOf<suspend () -> Any>(
-                { browser.validate("/requested") },
-                { browser.load("/requested") },
-                { policy.evaluate("~", emptyList()) },
+            for ((context, operation) in listOf<Pair<String?, suspend () -> Any>>(
+                "Could not validate directory '/requested'" to { browser.validate("/requested") },
+                "Could not list directory '/requested'" to { browser.load("/requested") },
+                null to { policy.evaluate("~", emptyList()) },
             )) {
                 val actual = when (failure) {
                     is CancellationException -> assertFailsWith<CancellationException> { operation() }
-                    is IOException -> assertFailsWith<IOException> { operation() }
+                    is IOException -> if (context == null) {
+                        assertFailsWith<IOException> { operation() }
+                    } else {
+                        val wrapped = assertFailsWith<IllegalStateException> { operation() }
+                        assertTrue(wrapped.message.orEmpty().startsWith(context))
+                        assertTrue("launch directory: '/captured'" in wrapped.message.orEmpty())
+                        assertTrue("IOException: transport" in wrapped.message.orEmpty())
+                        wrapped.cause
+                    }
                     else -> assertFailsWith<AssertionError> { operation() }
                 }
                 assertSame(failure, actual)

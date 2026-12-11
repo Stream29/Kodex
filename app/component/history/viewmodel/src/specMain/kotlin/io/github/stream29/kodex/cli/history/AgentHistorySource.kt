@@ -38,5 +38,7 @@ public data class AgentHistorySource(
 public data class HistoryStreamingSource(
     public val turnState: StateFlow<TurnState>,
     public val reportFailure: (Throwable) -> Unit = {},
+    /** The observed stream has retired; only a new identity from [turnState] can be followed. */
+    public val isRetiredStreamFailure: (Throwable) -> Boolean = { false },
     public val observe: (StreamingCursor) -> Flow<StreamingContentFrame>,
 )

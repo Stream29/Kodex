@@ -53,7 +53,7 @@ val newSessionViewModelTest by testSuite {
             assertFailsWith<IllegalStateException> { model.composer.update("late") }
             assertFailsWith<IllegalStateException> { model.updateModel(OpenAiModelId("late")) }
             global.ensureActive()
-            assertTrue(services.global.getSessionCatalog(true).isEmpty())
+            assertTrue(services.global.readFixtureSessions().isEmpty())
             val sibling = draft()
             try {
                 sibling.composer.update("still usable")
@@ -70,7 +70,7 @@ val newSessionViewModelTest by testSuite {
                 draft.composer.submit(draft.composer.state.value.revision)
                 assertIs<ComposerSubmissionState.Failed>(draft.composer.state.value.submission)
                 assertEquals("keep draft", draft.composer.state.value.text)
-                assertTrue(services.global.getSessionCatalog(true).isEmpty())
+                assertTrue(services.global.readFixtureSessions().isEmpty())
             } finally { draft.close() }
         }
     }
@@ -115,7 +115,7 @@ val newSessionViewModelTest by testSuite {
                 }
                 assertEquals(cwd, draft.settings.value.cwd?.path)
                 assertEquals(original, persisted.settings.value)
-                assertEquals(1, services.global.getSessionCatalog(true).size)
+                assertEquals(1, services.global.readFixtureSessions().size)
                 draft.close()
                 assertTrue(child.state.value.closed)
                 child.updateRequestUserInputMode(RequestUserInputMode.NoQuestion)
@@ -151,7 +151,7 @@ val newSessionViewModelTest by testSuite {
                 val second = assertNotNull(draft.submit(next))
                 assertNotEquals(first.rootAgentId, second.rootAgentId)
                 assertEquals(root.toString(), second.settings.value.cwd.path)
-                assertEquals(2, services.global.getSessionCatalog(true).size)
+                assertEquals(2, services.global.readFixtureSessions().size)
             } finally { draft.close() }
         }
     }

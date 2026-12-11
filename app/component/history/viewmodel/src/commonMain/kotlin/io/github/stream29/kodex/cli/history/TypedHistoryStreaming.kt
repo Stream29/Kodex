@@ -103,6 +103,7 @@ internal suspend fun HistoryStreamingSource.collectOutput(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
+                    if (isRetiredStreamFailure(failure)) return@collectLatest
                     // A gap, or a disconnected subscription, leaves the next unapplied cursor intact.
                     reportFailure(failure)
                 }

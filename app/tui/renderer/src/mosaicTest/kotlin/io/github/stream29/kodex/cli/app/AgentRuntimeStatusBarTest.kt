@@ -210,7 +210,10 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                         while ("Metrics history" !in snapshot) snapshot = awaitSnapshot(5.seconds)
                     }
                     val measured = agentRuntimeStatusBarRows(
-                        columns, agent.state.value, agent.turnState.value, settings, metrics, agent.environmentId.value, agent.environment.value,
+                        columns, agent.state.value, agent.turnState.value, settings, metrics, agent.environmentId.value,
+                        agent.environment.value, runtimeState = agent.runtimeConfiguration.state.value,
+                        workspaceSyncState = agent.workspaceSyncState.value,
+                        executionUnavailable = agent.executionUnavailable.value,
                     )
                     val lines = snapshot.lines()
                     val statusIndex = lines.indexOfFirst { "[Settings]" in it }
