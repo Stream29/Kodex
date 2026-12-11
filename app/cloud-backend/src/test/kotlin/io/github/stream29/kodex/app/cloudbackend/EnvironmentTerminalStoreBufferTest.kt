@@ -8,11 +8,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecDefaultMaxOutputTokens
+import io.github.stream29.kodex.tool.unifiedexec.truncateUnifiedExecOutputToTokenBudget
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.github.stream29.kodex.utils.shellclient.renderedBytes
+import io.github.stream29.kodex.utils.shellclient.retainedByteCount
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
@@ -37,6 +43,54 @@ val environmentTerminalStoreBufferTest by testSuite(
     compartment = { TestCompartment.RealTime },
     testConfig = if (bufferTestRedis == null) TestConfig.disable() else TestConfig,
 ) {
+    for ((maxOutputTokens, retainedBytesPerEnd, omittedBytes) in listOf(
+        Triple(100_000L, 104_857, 1_290_304uL),
+        Triple(UnifiedExecDefaultMaxOutputTokens, 20_000, 1_460_018uL),
+    )) {
+        test("running terminal registration preserves pre-yield head and tail with a $maxOutputTokens-token budget") {
+            val source = ("T21C_HEAD" + "x".repeat(1_500_000) + "T21C_TAIL").encodeToByteArray()
+            val totalBytes = source.size.toULong()
+            val out = initialYieldReply(source, maxOutputTokens)
+
+            SharedRedisClient.open(RedisConnectionConfig(uri = checkNotNull(bufferTestRedis))).use { redis ->
+                EnvironmentTerminalStore(redis, keyPrefix = "terminal-buffer:${UUID.randomUUID()}").use { store ->
+                    val summary = store.registerInitialYield(out)
+                    assertEquals(EnvironmentTerminalStatus.Running, summary.status)
+                    assertEquals(totalBytes, summary.totalByteCount)
+                    val slice = store.slice(summary.ref)
+                    assertEquals(retainedBytesPerEnd, slice.head.size)
+                    assertEquals(retainedBytesPerEnd, slice.tail.size)
+                    assertContentEquals(source.copyOfRange(0, retainedBytesPerEnd), slice.head)
+                    assertContentEquals(source.copyOfRange(source.size - retainedBytesPerEnd, source.size), slice.tail)
+                    assertEquals(omittedBytes, slice.omittedByteCount)
+                    assertEquals(0uL, slice.offset)
+                    assertEquals(totalBytes, slice.totalByteCount)
+                    assertEquals(totalBytes, slice.nextOffset)
+                    assertEquals(slice.nextOffset - slice.offset, slice.retainedByteCount + slice.omittedByteCount)
+                }
+            }
+        }
+    }
+
+    test("pre-yield retention counts split UTF-8 bytes as omitted, not replacement characters") {
+        val source = ("T21C_HEAD" + "x".repeat(1_500_000) + "T21C_TAIL").encodeToByteArray()
+        val rune = "界".encodeToByteArray()
+        rune.copyInto(source, 104_856)
+        rune.copyInto(source, source.size - 104_858)
+        val out = initialYieldReply(source, maxOutputTokens = 100_000L)
+
+        SharedRedisClient.open(RedisConnectionConfig(uri = checkNotNull(bufferTestRedis))).use { redis ->
+            EnvironmentTerminalStore(redis, keyPrefix = "terminal-buffer:${UUID.randomUUID()}").use { store ->
+                val slice = store.slice(store.registerInitialYield(out).ref)
+                assertContentEquals(source.copyOfRange(0, 104_856), slice.head)
+                assertContentEquals(source.copyOfRange(source.size - 104_855, source.size), slice.tail)
+                assertEquals(1_290_307uL, slice.omittedByteCount)
+                assertEquals(out.totalBytes, slice.nextOffset)
+                assertEquals(slice.nextOffset - slice.offset, slice.retainedByteCount + slice.omittedByteCount)
+            }
+        }
+    }
+
     test("Redis retains a UTF-8-aligned head and tail and paginates the exact omission") {
         SharedRedisClient.open(RedisConnectionConfig(uri = checkNotNull(bufferTestRedis))).use { redis ->
             EnvironmentTerminalStore(redis, keyPrefix = "terminal-buffer:${UUID.randomUUID()}").use { store ->
@@ -149,6 +203,38 @@ val environmentTerminalStoreBufferTest by testSuite(
         }
     }
 }
+
+private fun initialYieldReply(source: ByteArray, maxOutputTokens: Long): EnvironmentOperationResult.ShellOutput {
+    val total = source.size.toULong()
+    val daemonBytesPerEnd = EnvironmentTerminalMaxRetainedBytes / 10
+    val daemonSlice = StdoutSlice(
+        head = source.copyOfRange(0, daemonBytesPerEnd),
+        tail = source.copyOfRange(source.size - daemonBytesPerEnd, source.size),
+        omittedByteCount = total - (2 * daemonBytesPerEnd).toULong(),
+        offset = 0uL,
+        nextOffset = total,
+        totalByteCount = total,
+    )
+    val truncated = daemonSlice.renderedBytes().decodeToString().truncateUnifiedExecOutputToTokenBudget(maxOutputTokens)
+    return EnvironmentOperationResult.ShellOutput(
+        sessionId = 1,
+        registrationNonce = "nonce-1",
+        output = truncated.text,
+        exitCode = null,
+        running = true,
+        totalBytes = total,
+        originalTokenCount = truncated.originalTokenCount,
+    )
+}
+
+private suspend fun EnvironmentTerminalStore.registerInitialYield(out: EnvironmentOperationResult.ShellOutput) =
+    register(
+        registration(EnvironmentId("pre-yield-device"), ConnectionGeneration(1), checkNotNull(out.sessionId)).copy(
+            registrationNonce = checkNotNull(out.registrationNonce),
+            initialBytes = out.initialTerminalSourceBytes(),
+            initialTotalByteCount = out.totalBytes,
+        ),
+    )
 
 private fun registration(env: EnvironmentId, generation: ConnectionGeneration, id: Int, agent: AgentId? = null) =
     EnvironmentTerminalRegistration(env, "Device", generation, agent, id, "nonce-$id", command = "build", cwd = "/work")

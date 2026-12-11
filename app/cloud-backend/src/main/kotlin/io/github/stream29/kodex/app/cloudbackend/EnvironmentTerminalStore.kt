@@ -16,13 +16,15 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRetention
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMaximumOutputByteCount
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.github.stream29.kodex.utils.shellclient.StdoutBufferDefaultQuotaByteCount
 import io.github.stream29.kodex.utils.shellclient.StdoutBufferHeadTailRetentionPercent
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.lettuce.core.ScanArgs
 import io.lettuce.core.ScanCursor
@@ -48,6 +50,13 @@ import kotlin.time.Instant
 private val terminalStoreLogger = KotlinLogging.logger {}
 private val TerminalKeepalive: Duration = 20.seconds
 
+internal data class InitialTerminalOutput(
+    val head: ByteArray = byteArrayOf(),
+    val tail: ByteArray = byteArrayOf(),
+) {
+    val retainedByteCount: ULong get() = head.size.toULong() + tail.size.toULong()
+}
+
 internal data class EnvironmentTerminalRegistration(
     val environmentId: EnvironmentId,
     val environmentName: String,
@@ -59,10 +68,29 @@ internal data class EnvironmentTerminalRegistration(
     val command: String,
     val cwd: String,
     val shell: String? = null,
-    val initialBytes: ByteArray = byteArrayOf(),
-    val initialTotalByteCount: ULong = initialBytes.size.toULong(),
+    val initialBytes: InitialTerminalOutput = InitialTerminalOutput(),
+    val initialTotalByteCount: ULong = initialBytes.retainedByteCount,
     val ttlSeconds: Long? = null,
-)
+) {
+    constructor(
+        environmentId: EnvironmentId,
+        environmentName: String,
+        generation: ConnectionGeneration,
+        agentId: AgentId? = null,
+        sessionId: Int,
+        registrationNonce: String,
+        name: String = "",
+        command: String,
+        cwd: String,
+        shell: String? = null,
+        initialBytes: ByteArray,
+        initialTotalByteCount: ULong = initialBytes.size.toULong(),
+        ttlSeconds: Long? = null,
+    ) : this(
+        environmentId, environmentName, generation, agentId, sessionId, registrationNonce, name, command, cwd, shell,
+        InitialTerminalOutput(tail = initialBytes), initialTotalByteCount, ttlSeconds,
+    )
+}
 
 internal sealed interface ReadTerminalResult {
     data object NotFound : ReadTerminalResult
@@ -83,13 +111,95 @@ private class EarlyTerminalFrames {
     var exitCode: Int? = null
 }
 
-/** The daemon's rendered/truncated reply is not a source-byte suffix. */
-internal fun EnvironmentOperationResult.ShellOutput.initialTerminalSourceBytes(): ByteArray {
+// Use a lookahead so marker-like source text cannot consume the start of the actual marker.
+private val InitialTokenOmission = Regex("""(?=(\.\.\.([1-9][0-9]*) tokens truncated\.\.\.))""")
+private const val DaemonSegmentBudget = StdoutBufferDefaultQuotaByteCount * StdoutBufferHeadTailRetentionPercent / 100
+private const val Replacement = "\uFFFD"
+private const val ReplacementByteCount = 3
+
+private fun ByteArray.matchesOverlap(offset: Int, expected: ByteArray): Boolean =
+    (maxOf(0, offset) until minOf(size, offset + expected.size)).all { this[it] == expected[it - offset] }
+
+/** Recovers the UTF-8 prefix and suffix still present in the daemon's rendered initial reply. */
+internal fun EnvironmentOperationResult.ShellOutput.initialTerminalSourceBytes(): InitialTerminalOutput {
     val bytes = output.encodeToByteArray()
-    return if (bytes.size.toULong() == totalBytes || (totalBytes == 0uL && originalTokenCount == null)) {
-        bytes
-    } else {
-        byteArrayOf()
+    val tokens = originalTokenCount
+    if (totalBytes == 0uL && tokens == null) {
+        return InitialTerminalOutput(tail = bytes)
+    }
+    val daemonRetained = (2 * DaemonSegmentBudget).toULong()
+    val byteMarker = if (totalBytes > daemonRetained) "\n... ${totalBytes - daemonRetained} bytes omitted ...\n" else ""
+    // A running snapshot may also end mid-code-point. The store's suffix must end
+    // at totalBytes, so retain no suffix when that anchor cannot be established.
+    val endLosses = if (output.endsWith(Replacement)) 0..3 else 0..0
+
+    fun recover(prefix: ByteArray, suffix: ByteArray, minRenderedSize: Int?): InitialTerminalOutput? {
+        fun fits(renderedSize: Int) =
+            (tokens == null || (renderedSize + 3L) / 4L == tokens) &&
+                (if (minRenderedSize == null) renderedSize == bytes.size else renderedSize >= minRenderedSize)
+
+        if (byteMarker.isEmpty()) {
+            val rawSize = totalBytes.toInt()
+            val losses = endLosses.filter { loss ->
+                loss <= rawSize && fits(rawSize + if (loss == 0) 0 else ReplacementByteCount - loss)
+            }
+            if (losses.isEmpty()) return null
+            if (losses.any { it > 0 }) {
+                val headSize = minOf(prefix.size, rawSize - losses.max(), bytes.size - ReplacementByteCount)
+                return InitialTerminalOutput(head = prefix.copyOf(headSize))
+            }
+            return if (minRenderedSize == null) InitialTerminalOutput(tail = bytes)
+            else InitialTerminalOutput(prefix, suffix)
+        }
+
+        var headSize = Int.MAX_VALUE
+        var tailSize = Int.MAX_VALUE
+        for (headLoss in 0..3) for (tailLoss in 0..3) {
+            // The raw inner cuts can leave one unfinished code point on the head
+            // and up to three leading continuation bytes on the tail.
+            val middle = ((if (headLoss == 0) "" else Replacement) + byteMarker + Replacement.repeat(tailLoss))
+                .encodeToByteArray()
+            val headSourceSize = DaemonSegmentBudget - headLoss
+            val tailSourceSize = DaemonSegmentBudget - tailLoss
+            if (!prefix.matchesOverlap(headSourceSize, middle)) continue
+            for (endLoss in endLosses) {
+                val endingSize = if (endLoss == 0) 0 else ReplacementByteCount
+                val renderedTailSize = tailSourceSize - endLoss + endingSize
+                if (!fits(headSourceSize + middle.size + renderedTailSize) ||
+                    !suffix.matchesOverlap(suffix.size - renderedTailSize - middle.size, middle)
+                ) continue
+                // If multiple layouts fit, keep only the source common to all of them.
+                headSize = minOf(headSize, prefix.size, headSourceSize)
+                tailSize = if (endLoss == 0) minOf(tailSize, suffix.size, tailSourceSize) else 0
+            }
+        }
+        if (headSize == Int.MAX_VALUE) return null
+        return InitialTerminalOutput(prefix.copyOf(headSize), suffix.copyOfRange(suffix.size - tailSize, suffix.size))
+    }
+
+    if (byteMarker.isNotEmpty()) recover(bytes, bytes, minRenderedSize = null)?.let { return it }
+    val tokenRanges = if (tokens == null) emptyList() else {
+        // Match the ASCII marker in a one-char-per-byte view so offsets stay in UTF-8 bytes.
+        InitialTokenOmission.findAll(bytes.toString(Charsets.ISO_8859_1)).mapNotNull { marker ->
+            val omitted = marker.groupValues[2].toLongOrNull() ?: return@mapNotNull null
+            if (omitted > tokens) return@mapNotNull null
+            val kept = tokens - omitted
+            if (kept > UnifiedExecMaximumOutputByteCount / 4L) return@mapNotNull null
+            val sideBudget = 2 * kept.toInt()
+            val headEnd = marker.range.first
+            val tailStart = headEnd + marker.groupValues[1].length
+            if (headEnd !in sideBudget - 3..sideBudget || bytes.size - tailStart !in sideBudget - 3..sideBudget) {
+                return@mapNotNull null
+            }
+            recover(bytes.copyOf(headEnd), bytes.copyOfRange(tailStart, bytes.size), minRenderedSize = 2 * sideBudget + 1)
+        }.take(2).toList()
+    }
+    return when {
+        tokenRanges.size == 1 -> tokenRanges.single()
+        tokenRanges.isEmpty() && bytes.size.toULong() == totalBytes -> InitialTerminalOutput(tail = bytes)
+        tokenRanges.isEmpty() && byteMarker.isEmpty() -> recover(bytes, bytes, minRenderedSize = null)
+            ?: InitialTerminalOutput()
+        else -> InitialTerminalOutput()
     }
 }
 
@@ -156,8 +266,8 @@ internal class EnvironmentTerminalStore(
     private suspend fun registerOnIngress(reg: EnvironmentTerminalRegistration): EnvironmentTerminalSummary {
         val now = clock.now()
         val ref = EnvironmentTerminalRef.random()
-        val total = maxOf(reg.initialTotalByteCount, reg.initialBytes.size.toULong())
-        val rawStart = total - reg.initialBytes.size.toULong()
+        val total = maxOf(reg.initialTotalByteCount, reg.initialBytes.retainedByteCount)
+        val tailStart = total - reg.initialBytes.tail.size.toULong()
         val leaseDeadline = reg.ttlSeconds?.let { now + it.seconds }
         val resolvedName = reg.name.ifBlank { reg.command }
         val key = SessionLookupKey(reg.environmentId, reg.generation, reg.sessionId, reg.registrationNonce)
@@ -182,10 +292,11 @@ internal class EnvironmentTerminalStore(
                 resolvedName.encodeToByteArray(),
                 (reg.shell ?: "").encodeToByteArray(),
                 changesChannel().encodeToByteArray(),
-                rawStart.toString().encodeToByteArray(),
-                reg.initialBytes,
                 maxRetainedBytes.toString().encodeToByteArray(),
                 segmentBudget.toString().encodeToByteArray(),
+                reg.initialBytes.head,
+                tailStart.toString().encodeToByteArray(),
+                reg.initialBytes.tail,
             ),
         )
         val early = staged.remove(key)
@@ -677,7 +788,9 @@ internal class EnvironmentTerminalStore(
                 'createdAtMs', ARGV[10], 'updatedAtMs', ARGV[10],
                 'expiresAtMs', leaseMs, 'leaseDeadlineMs', leaseMs,
                 'name', ARGV[12], 'shell', ARGV[13])
-            storeOutput(KEYS[1], KEYS[2], tonumber(ARGV[15]), ARGV[16], tonumber(ARGV[17]), tonumber(ARGV[18]), ARGV[10])
+            local quota, budget = tonumber(ARGV[15]), tonumber(ARGV[16])
+            storeOutput(KEYS[1], KEYS[2], 0, ARGV[17], quota, budget, ARGV[10])
+            storeOutput(KEYS[1], KEYS[2], tonumber(ARGV[18]), ARGV[19], quota, budget, ARGV[10])
             if KEYS[3] ~= '' then redis.call('SET', KEYS[3], ARGV[1]) end
             redis.call('SADD', KEYS[4], ARGV[1])
             redis.call('SADD', KEYS[5], ARGV[1])
