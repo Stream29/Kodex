@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -17,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -40,6 +40,7 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.*
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
@@ -97,7 +98,7 @@ val globalBusinessLiveTest by testSuite(
                 business(multiplexSubscriptions = true) { g ->
                     daemon(A, "subagents") {
                         val root = g.spawnTestSession(shared, A.value)
-                        val rootSettings = sessions.open(root).storage.getSettingsAt(0)
+                        val rootSettings = checkNotNull(sessions.getAgentStorage(root)).getSettingsAt(0)
                         val cwd = rootSettings.cwd
                         val provider = rootSettings.runner.providerConfig
                         val nonces = g.unifiedSessionCatalogNonce().produceIn(this)
@@ -122,10 +123,10 @@ val globalBusinessLiveTest by testSuite(
                             assertTrue(idle.online)
                             assertEquals(root, g.listSubagents(child).parent?.agentId)
                             assertFalse(child in sessions.openSessions.value)
-                            val owner = checkNotNull(sessions.openAgent(child))
-                            owner.runtime.modify { it.initialize(rootSettings.copy(name = "original")) }
+                            val storage = checkNotNull(sessions.openAgentStorage(child) {})
+                            storage.initialize(rootSettings.copy(name = "original"))
                             refreshed { it.children.single().name == "original" }
-                            owner.runtime.updateSettings(rootSettings.copy(name = "renamed"))
+                            storage.seedCommits(rootSettings.copy(name = "renamed"))
                             assertNotNull(refreshed { it.children.single().name == "renamed" }.children.single().updatedAt)
                             val acp = AgentProviderConfig.Acp("registered-profile")
                             val grandchild = sessions.createChild(child, AgentCwd(B.value, "/acp"), acp).agentId
@@ -137,27 +138,28 @@ val globalBusinessLiveTest by testSuite(
                             assertFalse(childView.children.single().online)
                             assertEquals("renamed", g.listSubagents(grandchild).parent?.name)
 
-                            owner.storage.commit(UnstableSnapshot(listOf(PendingAwait(
+                            storage.seedCommits(UnstableSnapshot(listOf(PendingAwait(
                                 "wait", arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(9)), name = "permanent"),
                             ))))
                             refreshed { it.children.single().status == TaskSessionStatus.AwaitingEvent }
-                            sessions.turnStore.startTurn(child, "subagent-catalog")
-                            assertTrue(refreshed { it.children.single().status == TaskSessionStatus.Running }.children.single().running)
+                            val lease = TurnLeaseId("subagent-catalog")
+                            sessions.turnStore.startTurn(child, lease)
+                            assertEquals(TaskSessionStatus.Running, g.listSubagents(root).children.single().status)
                             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Decision", "Proceed?")))
-                            owner.storage.commit(AskUserSnapshot(listOf(AskUserEntry(AskId(1), questions, createdAt = Clock.System.now()))))
+                            storage.seedCommits(AskUserSnapshot(listOf(AskUserEntry(AskId(1), questions, createdAt = Clock.System.now()))))
                             assertTrue(refreshed { it.children.single().status == TaskSessionStatus.AwaitingReply }.children.single().running)
-                            owner.storage.commit(AskUserSnapshot(emptyList()))
-                            owner.storage.commit(UnstableSnapshot(emptyList()))
+                            storage.seedCommits(AskUserSnapshot(emptyList()), UnstableSnapshot(emptyList()))
                             refreshed { it.children.single().status == TaskSessionStatus.Running }
-                            services.runtime.completeAgent(child, owner.runtime.invocationId)
+                            assertEquals(child, services.agent.completeAgent(child, CompleteAgent(null)).agentId)
                             with(refreshed { it.children.single().completed }.children.single()) {
                                 assertTrue(running)
                                 assertEquals(TaskSessionStatus.Running, status)
                             }
-                            sessions.turnStore.finishTurn(child, "subagent-catalog", force = true)
-                            with(refreshed { it.children.single().status == TaskSessionStatus.Idle }.children.single()) {
+                            sessions.turnStore.releaseAndWake(child, lease)
+                            with(g.listSubagents(root).children.single()) {
                                 assertTrue(completed)
                                 assertFalse(running)
+                                assertEquals(TaskSessionStatus.Idle, status)
                             }
                             sessions.closeAllSessions()
                             val openBefore = sessions.openSessions.value
@@ -192,17 +194,17 @@ val globalBusinessLiveTest by testSuite(
                             val archived = g.spawnTestSession(shared, A.value)
                             val scheduled = g.spawnTestSession(shared, A.value)
                             val both = g.spawnTestSession(shared, A.value)
-                            val idleSettings = sessions.open(idle).storage.getSettingsAt(0)
+                            val idleSettings = checkNotNull(sessions.getAgentStorage(idle)).getSettingsAt(0)
                             val child = sessions.createChild(idle, idleSettings.cwd, idleSettings.runner.providerConfig).agentId
                             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Decision", "Proceed?")))
                             val pending = AskUserSnapshot(listOf(AskUserEntry(AskId(1), questions, createdAt = Clock.System.now())))
-                            sessions.open(asking).storage.commit(pending)
-                            checkNotNull(sessions.openAgent(child)).storage.commit(pending)
-                            sessions.open(waiting).storage.commit(UnstableSnapshot(listOf(PendingAwait(
+                            checkNotNull(sessions.openAgentStorage(asking) {}).seedCommits(pending)
+                            checkNotNull(sessions.openAgentStorage(child) {}).seedCommits(pending)
+                            checkNotNull(sessions.openAgentStorage(waiting) {}).seedCommits(UnstableSnapshot(listOf(PendingAwait(
                                 "wait", arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(9)), name = "permanent"),
                             ))))
-                            sessions.turnStore.startTurn(asking, "catalog-root")
-                            sessions.turnStore.startTurn(child, "catalog-child")
+                            sessions.turnStore.startTurn(asking, TurnLeaseId("catalog-root"))
+                            sessions.turnStore.startTurn(child, TurnLeaseId("catalog-child"))
                             val trigger = ScheduleTriggerSpec.DelaySeconds(3_600)
                             val schedule = g.createSchedule(scheduled, trigger, "future")
                             g.createSchedule(both, trigger, "archived future")
@@ -335,12 +337,13 @@ val globalBusinessLiveTest by testSuite(
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listSessionsInGroup("", true, environmentId = A.value) }
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listSessionsInGroup(null, true, environmentId = A.value) }
                             assertEquals(setOf(rootA, rootB), g.getSessionCatalog(false).map { it.rootAgentId }.toSet())
-                            val before = services.sessionRepository.openSessions.value.getValue(rootA)
+                            val before = checkNotNull(services.sessionRepository.getAgentStorage(rootA)).currentHead()
+                            assertFalse(rootA in services.sessionRepository.openSessions.value)
                             g.archiveSession(rootA)
                             assertEquals(listOf(rootB), g.getSessionCatalog(false).map { it.rootAgentId })
                             assertEquals(2, g.getSessionCatalog(true).size)
                             g.unarchiveSession(rootA)
-                            assertSame(before, services.sessionRepository.openSessions.value[rootA])
+                            assertFalse(rootA in services.sessionRepository.openSessions.value)
                             reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.archiveSession(missing) }
                             reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.unarchiveSession(missing) }
 
@@ -438,12 +441,12 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(1, observations.count { it.operation == "G45" && it.stage == BusinessStage.End && it.outcome == BusinessOutcome.Cancelled })
 
                             val forked = g.forkAgent(rootA)
-                            val forkedHistory = g.forkAgentHistory(rootA, 1, before.storage.cacheNonce.value)
+                            val forkedHistory = g.forkAgentHistory(rootA, 1, before.revertClock.value)
                             assertTrue(g.isRootAgent(forked))
                             assertTrue(g.isRootAgent(forkedHistory))
                             reported(BusinessErrorCode.AGENT_NOT_FOUND) { g.forkAgent(missing) }
-                            reported(BusinessErrorCode.CACHE_NONCE_MISMATCH) { g.forkAgentHistory(rootA, 1, before.storage.cacheNonce.value + 1) }
-                            reported(BusinessErrorCode.INVALID_HISTORY_BOUNDARY) { g.forkAgentHistory(rootA, Int.MAX_VALUE, before.storage.cacheNonce.value) }
+                            reported(BusinessErrorCode.CACHE_NONCE_MISMATCH) { g.forkAgentHistory(rootA, 1, before.revertClock.value + 1) }
+                            reported(BusinessErrorCode.INVALID_HISTORY_BOUNDARY) { g.forkAgentHistory(rootA, Int.MAX_VALUE, before.revertClock.value) }
                             assertTrue(g.deleteSession(forked))
                             assertFalse(g.deleteSession(forked))
                             assertNotNull(b.credential)
@@ -669,6 +672,8 @@ val globalBusinessLiveTest by testSuite(
         withTimeout(90.seconds) {
             withGlobalBusinessLiveFixture {
                 val homeDir = Files.createTempDirectory("kodex-cli-live-home-").toFile()
+                val parentLease = TurnLeaseId("native-cli-parent")
+                var leasedParent: AgentId? = null
                 try {
                     suspend fun execCli(
                         args: List<String>,
@@ -777,6 +782,8 @@ val globalBusinessLiveTest by testSuite(
                             // 3. AgentCli can list environments and issue connect commands, while destructive environment remove remains forbidden and `agent spawn` honors parent binding.
                             val cli = restricted(rootAgentId, A)
                             val callerInvocation = services.sessionRepository.openSessions.value.getValue(rootAgentId).runtime.invocationId
+                            services.sessionRepository.turnStore.startTurn(rootAgentId, parentLease)
+                            leasedParent = rootAgentId
                             val cliEnv = mapOf(
                                 "KODEX_AGENT_ID" to rootAgentId.value.toString(),
                                 "KODEX_INVOCATION_ID" to callerInvocation,
@@ -844,7 +851,11 @@ val globalBusinessLiveTest by testSuite(
                         }
                     }
                 } finally {
-                    homeDir.deleteRecursively()
+                    try {
+                        leasedParent?.let { services.sessionRepository.turnStore.releaseAndWake(it, parentLease) }
+                    } finally {
+                        homeDir.deleteRecursively()
+                    }
                 }
             }
         }

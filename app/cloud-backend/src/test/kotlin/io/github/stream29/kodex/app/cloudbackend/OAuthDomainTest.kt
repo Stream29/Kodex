@@ -710,12 +710,7 @@ private suspend fun withOAuthServerOnFixture(
                         authentication = authentication,
                         subscriptions = subscriptions,
                         commandAdmission = admission,
-                        legacy = { _, _ ->
-                            BusinessLegacyServices(
-                                global = services.globalWithAccess(access),
-                                agent = services.runtime,
-                            )
-                        },
+                        access = { access },
                     ) {
                         registerGlobalDomains(services)
                         registerOAuthDomains(services, store)

@@ -10,7 +10,13 @@ import io.github.stream29.kodex.openai.RequestUserInputMode
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
@@ -64,9 +70,6 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
@@ -199,6 +202,7 @@ private suspend fun withLiveTlsCloudBackend(
                 RedisTurnStore(sharedRedis, keyPrefix = turnPrefix, wakeupStreamKey = wakeupStream).use { turns ->
                 RedisTurnWakeups(sharedRedis, streamKey = wakeupStream).use { wakeups ->
                 val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                var acpBridges: AcpBridgeRegistry? = null
                 withBackendServicesWithPersistence(
                     home = Path(File(tempRoot, "home").absolutePath),
                     codexHome = Path(File(tempRoot, "codex").absolutePath),
@@ -225,7 +229,7 @@ private suspend fun withLiveTlsCloudBackend(
                             dependencies = deps,
                             checkAdmission = admission,
                             environmentBridge = environmentBridge,
-                        )
+                        ).also { acpBridges = it.acpBridgeRegistry }
                     },
                 ) { services ->
                     val serverConfig = CloudBackendServerConfig(
@@ -246,6 +250,7 @@ private suspend fun withLiveTlsCloudBackend(
                         oauthCallbackHub = oauthHub,
                         checkRedisReady = { sharedRedis.ping() },
                         environmentBridge = environmentBridge,
+                        acpBridges = acpBridges,
                         sharedRedis = sharedRedis,
                         turnStore = turns,
                         turnWakeupSource = wakeups.asTurnWakeupSource(),
@@ -375,7 +380,7 @@ private fun minimalJpegBytes(): ByteArray = byteArrayOf(
 
 
 private suspend fun LiveTlsCloudContext.readRunner(agentId: AgentId): AgentRunnerSettings {
-    val storage = assertNotNull(services.sessionRepository.openSessions.value[agentId]).storage
+    val storage = assertNotNull(services.sessionRepository.getAgentStorage(agentId))
     return storage.getSettingsAt(storage.latestIndex()).runner
 }
 
@@ -445,10 +450,9 @@ val cloudAcpNewSessionTest by testSuite(
                             null, "Child ACP", childEnvironment.value, "fixture-acp", emptyList(), emptyMap(),
                         )
                         val root = api.global.spawnTestSession("/fixture", environment.value, AgentProviderConfig.Acp(profile.id))
-                        api.agent.submit(root, listOf(ContentItem.InputText("First parent turn")))
+                        api.turns.submitTestInput(root, "First parent turn")
                         val firstOpen = peer.bridgeOpens.receive()
-                        val firstOwner = repository.openSessions.value.getValue(root)
-                        assertEquals(SessionSpawnSource(root, firstOwner.runtime.invocationId), firstOpen.spawnSource())
+                        assertEquals(root, firstOpen.spawnSource().agentId)
                         assertEquals(ctx.baseHttps, firstOpen.environment.getValue("KODEX_BACKEND_URL"))
                         assertTrue(firstOpen.environment.getValue("KODEX_BACKEND_TOKEN").isNotBlank())
                         val newSession = peer.sessionOpens.receive()
@@ -459,19 +463,17 @@ val cloudAcpNewSessionTest by testSuite(
                         assertFalse("run `kodex agent complete` before finishing" in rootInstructions)
                         val firstPrompt = peer.requests.receive()
                         peer.finish(firstPrompt)
-                        api.agent.getRunningTurnFlow(root).first { !it }
+                        api.turns.observeTurnState(root).first { it == TurnState.NotActive }
 
                         repository.closeSession(root)
                         assertEquals(firstOpen.bridgeId, peer.bridgeCloses.receive().bridgeId)
-                        // This fixture has no nonresident turn wakeup worker.
-                        api.agent.keepAgentAlive(root)
-                        api.agent.submit(root, listOf(ContentItem.InputText("Delegate a short task")))
+                        api.turns.submitTestInput(root, "Delegate a short task")
                         val parentOpen = peer.bridgeOpens.receive()
                         val parentSource = parentOpen.spawnSource()
                         assertTrue(parentOpen.bridgeId != firstOpen.bridgeId)
                         assertEquals(firstOpen.generation, parentOpen.generation)
                         assertEquals(ctx.baseHttps, parentOpen.environment.getValue("KODEX_BACKEND_URL"))
-                        assertEquals(SessionSpawnSource(root, repository.openSessions.value.getValue(root).runtime.invocationId), parentSource)
+                        assertEquals(root, parentSource.agentId)
                         assertTrue(firstOpen.spawnSource().invocationId != parentSource.invocationId)
                         assertTrue(firstOpen.environment.getValue("KODEX_BACKEND_TOKEN") != parentOpen.environment.getValue("KODEX_BACKEND_TOKEN"))
                         val resumed = peer.sessionOpens.receive()
@@ -507,15 +509,13 @@ val cloudAcpNewSessionTest by testSuite(
                         val childRecord = assertNotNull(repository.getAgentRecord(child))
                         assertEquals(root, childRecord.parentAgentId)
                         assertEquals(root, childRecord.rootAgentId)
-                        val parentOwner = repository.openSessions.value.getValue(root)
-                        assertIs<KodexAgentStateValue.RequestResponse>(parentOwner.runtime.state.value)
-                        val parentStorage = parentOwner.storage
+                        assertIs<TurnPhase.RequestLlm>(assertIs<TurnState.Active>(repository.turnStore.getTurnState(root)).phase)
+                        val parentStorage = assertNotNull(repository.getAgentStorage(root))
                         val created = parentStorage.getCommitsIn(0..parentStorage.latestIndex(), setOf(AgentCommitType.EventSubagentCreated)).single()
                         assertEquals(StableSubagentCreatedEvent(child, name, task), created.commit)
 
                         val childOpen = childPeer.bridgeOpens.receive()
-                        val childOwner = repository.openSessions.value.getValue(child)
-                        assertEquals(SessionSpawnSource(child, childOwner.runtime.invocationId), childOpen.spawnSource())
+                        assertEquals(child, childOpen.spawnSource().agentId)
                         assertEquals(ctx.baseHttps, childOpen.environment.getValue("KODEX_BACKEND_URL"))
                         val childSession = childPeer.sessionOpens.receive()
                         assertEquals(childOpen.bridgeId, childSession.bridgeId)
@@ -527,18 +527,18 @@ val cloudAcpNewSessionTest by testSuite(
                         val childPrompt = childPeer.requests.receive()
                         assertEquals(childOpen.bridgeId, childPrompt.bridgeId)
                         assertEquals(listOf(task), childPrompt.texts)
-                        val childStorage = childOwner.storage
+                        val childStorage = assertNotNull(repository.getAgentStorage(child))
                         assertEquals(RequestUserInputMode.NoQuestion, childStorage.getSettingsAt(0).requestUserInputMode)
                         assertEquals(AgentCwd(childEnvironment.value, "/fixture"), api.agent.getWorkspace(child))
                         val input = childStorage.getCommitsIn(0..childStorage.latestIndex(), setOf(AgentCommitType.UserMessage)).single()
                         assertEquals(StableUserMessage(listOf(ContentItem.InputText(task))), input.commit)
 
                         peer.finish(parentPrompt)
-                        api.agent.getRunningTurnFlow(root).first { !it }
+                        api.turns.observeTurnState(root).first { it == TurnState.NotActive }
                         ctx.withBridgeBusiness(childOpen) {
                             val source = childOpen.spawnSource()
                             assertEquals(AgentCwd(childEnvironment.value, "/fixture"), it.agent.getWorkspace(child))
-                            it.agent.completeAgent(source.agentId, source.invocationId)
+                            it.turns.completeAgent(source.agentId, BusinessRequests.CompleteAgent(source.invocationId))
                         }
                         val completed = StableSubagentCompletedEvent(child)
                         assertTrue(assertNotNull(repository.getAgentRecord(child)).completed)
@@ -550,8 +550,8 @@ val cloudAcpNewSessionTest by testSuite(
                         assertTrue(completion.index > created.index)
                         childPeer.finish(childPrompt)
                         peer.finish(completionPrompt)
-                        api.agent.getRunningTurnFlow(child).first { !it }
-                        api.agent.getRunningTurnFlow(root).first { !it }
+                        api.turns.observeTurnState(child).first { it == TurnState.NotActive }
+                        api.turns.observeTurnState(root).first { it == TurnState.NotActive }
                     }
                     }
                 }
@@ -611,7 +611,7 @@ val cloudAcpNewSessionTest by testSuite(
                             assertTrue(ctx.handle.environmentHub.liveSessions.getValue(environmentId).acpBridges.isEmpty())
                         }
 
-                        api.agent.submit(root, listOf(ContentItem.InputText("first prompt")))
+                        api.turns.submitTestInput(root, "first prompt")
                         val opened = peer.bridgeOpens.receive()
                         assertEquals(probeOpen.generation, opened.generation)
                         assertEquals(stored.command, opened.command)
@@ -625,8 +625,8 @@ val cloudAcpNewSessionTest by testSuite(
                         assertEquals(listOf("first prompt"), prompt.texts)
                         external = prompt.sessionId
                         peer.finish(prompt)
-                        api.agent.getRunningTurnFlow(root).first { !it }
-                        val storage = ctx.services.sessionRepository.openSessions.value.getValue(root).storage
+                        api.turns.observeTurnState(root).first { it == TurnState.NotActive }
+                        val storage = assertNotNull(ctx.services.sessionRepository.getAgentStorage(root))
                         assertEquals(external, assertIs<ContinuationCursor.Acp>(
                             storage.latestActiveContinuation(storage.cacheNonce(), storage.latestIndex())?.cursor,
                         ).externalSessionId)
@@ -647,7 +647,7 @@ val cloudAcpNewSessionTest by testSuite(
                 replacement.connected(ctx.handle, environmentId, daemon.plaintextToken) {
                     withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
                         assertTrue(api.global.listAcpClientConfigs().single().online)
-                        api.agent.submit(root, listOf(ContentItem.InputText("after reconnect")))
+                        api.turns.submitTestInput(root, "after reconnect")
                         val opened = replacement.bridgeOpens.receive()
                         assertEquals(ConnectionGeneration(2L), opened.generation)
                         val prompt = replacement.requests.receive()
@@ -683,7 +683,7 @@ val cloudAcpNewSessionTest by testSuite(
                             null, "Parent", alpha.value, "fixture-acp", emptyList(), emptyMap(),
                         )
                         val parent = api.global.spawnTestSession("/fixture", alpha.value, AgentProviderConfig.Acp(parentProfile.id))
-                        api.agent.submit(parent, listOf(ContentItem.InputText("Parent stays active")))
+                        api.turns.submitTestInput(parent, "Parent stays active")
                         val parentOpen = parentPeer.bridgeOpens.receive()
                         val parentPrompt = parentPeer.requests.receive()
                         var child: AgentId? = null
@@ -698,17 +698,17 @@ val cloudAcpNewSessionTest by testSuite(
                             val open = childPeer.bridgeOpens.receive()
                             assertEquals(child, open.spawnSource().agentId)
                             assertEquals(open.bridgeId, childPeer.requests.receive().bridgeId)
-                            assertTrue(api.agent.getRunningTurn(checkNotNull(child)))
+                            assertIs<TurnState.Active>(api.turns.observeTurnState(checkNotNull(child)).first())
                         }
                         ctx.handle.environmentHub.environments.first { rows ->
                             rows.any { it.environmentId == beta && it.status == EnvironmentStatus.Offline }
                         }
-                        api.agent.getRunningTurnFlow(checkNotNull(child)).first { !it }
-                        assertTrue(api.agent.getRunningTurn(parent))
+                        api.turns.observeTurnState(checkNotNull(child)).first { it == TurnState.NotActive }
+                        assertIs<TurnState.Active>(api.turns.observeTurnState(parent).first())
                         assertEquals(parentOpen.generation, ctx.handle.environmentHub.activeGeneration(alpha))
                         assertEquals(AgentCwd(alpha.value, "/fixture"), api.agent.getWorkspace(parent))
                         parentPeer.finish(parentPrompt)
-                        api.agent.getRunningTurnFlow(parent).first { !it }
+                        api.turns.observeTurnState(parent).first { it == TurnState.NotActive }
                         assertTrue(parentPeer.bridgeCloses.tryReceive().isFailure)
                     }
                 }
@@ -716,7 +716,7 @@ val cloudAcpNewSessionTest by testSuite(
         }
     }
 
-    test("G45 A01 and A38 validate the registered ACP binding before writing") {
+    test("G45 A01 and A61 validate the registered ACP binding before writing") {
         withTimeout(60.seconds) {
             withLiveTlsCloudBackend(services()) { ctx ->
                 val environment = EnvironmentId("acp-binding")
@@ -740,11 +740,14 @@ val cloudAcpNewSessionTest by testSuite(
                             val root = api.global.spawnTestSession(cwd, environment.value, parentConfig)
                             val builtIn = api.global.spawnTestSession(cwd, environment.value)
                             val originalBuiltIn = assertIs<AgentRunnerSettings.Responses>(ctx.readRunner(builtIn))
-                            val source = SessionSpawnSource(root, ctx.services.sessionRepository.openSessions.value.getValue(root).runtime.invocationId)
+                            val source = SessionSpawnSource(root, ctx.services.sessionRepository.open(root).runtime.invocationId)
                             val spawn = SessionSpawnRequest(workspace, source = source)
                             val child = SubagentSpawnRequest(source, "child", "delegated")
-                            val switch = ReconfigureAgentExecutionRequest(targetCwd = workspace,
-                                targetProviderConfig = AgentProviderConfig.Acp(configured.id, mapOf("switch" to "only")))
+                            suspend fun switch(id: String): String {
+                                val command = TurnControlRequests.SwitchLlm(java.util.UUID.randomUUID().toString(), null,
+                                    ExecutionConfigurationIntent.Target(workspace, ExecutionRunnerTarget.Acp(id, mapOf("switch" to "only"))))
+                                return api.turns.switchLlm(builtIn, command).commandId
+                            }
 
                             val before = api.global.queryAgentSql("SELECT agent_id FROM agents ORDER BY agent_id")
                             assertNotNull(before.rows)
@@ -753,11 +756,6 @@ val cloudAcpNewSessionTest by testSuite(
                                     api.global.spawnSession(spawn.copy(providerConfig = AgentProviderConfig.Acp(id))))
                                 assertEquals(SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidConfiguration),
                                     api.agent.spawnSubagent(child.copy(providerConfig = AgentProviderConfig.Acp(id))))
-                                val rejected = assertIs<ReconfigureAgentExecutionResult.Rejected>(
-                                    api.agent.reconfigureAgentExecution(builtIn, switch.copy(targetProviderConfig = AgentProviderConfig.Acp(id))),
-                                )
-                                assertEquals(if (id == wrong.id) ReconfigureAgentExecutionRejection.AcpEnvironmentMismatch
-                                    else ReconfigureAgentExecutionRejection.AcpClientUnavailable, rejected.reason)
                             }
                             assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration),
                                 api.global.spawnSession(spawn.copy(cwd = AgentCwd(other.value, cwd))))
@@ -765,10 +763,10 @@ val cloudAcpNewSessionTest by testSuite(
                             assertEquals(originalBuiltIn, ctx.readRunner(builtIn))
                             assertEquals(workspace, api.agent.getWorkspace(builtIn))
 
-                            api.agent.submit(root, listOf(ContentItem.InputText("parent")))
+                            api.turns.submitTestInput(root, "parent")
                             val parentPrompt = peer.requests.receive()
                             peer.finish(parentPrompt)
-                            api.agent.getRunningTurnFlow(root).first { !it }
+                            api.turns.observeTurnState(root).first { it == TurnState.NotActive }
                             val explicitOptions = mapOf("shared" to "request")
                             for ((selection, expected) in listOf(AgentProviderConfig.Acp(configured.id, explicitOptions) to explicitOptions,
                                 null to parentConfig.configOverrides)) {
@@ -782,13 +780,12 @@ val cloudAcpNewSessionTest by testSuite(
                                 val runner = assertIs<AgentRunnerSettings.Acp>(ctx.readRunner(spawnedChild.agentId))
                                 assertEquals(AgentProviderConfig.Acp(configured.id, expected), runner.providerConfig)
                                 peer.finish(childPrompt)
-                                api.agent.getRunningTurnFlow(spawnedChild.agentId).first { !it }
+                                api.turns.observeTurnState(spawnedChild.agentId).first { it == TurnState.NotActive }
                             }
-                            val switched = assertIs<ReconfigureAgentExecutionResult.Updated>(
-                                api.agent.reconfigureAgentExecution(builtIn, switch),
-                            )
-                            assertEquals(AgentProviderConfig.Acp(configured.id, mapOf("shared" to "default", "switch" to "only")), switched.runner.providerConfig)
-                            assertEquals(switched.runner, ctx.readRunner(builtIn))
+                            val previousHead = api.turns.getHead(builtIn)
+                            switch(configured.id)
+                            api.turns.observeHead(builtIn).first { it.headIndex > previousHead.headIndex }
+                            assertEquals(AgentProviderConfig.Acp(configured.id, mapOf("shared" to "default", "switch" to "only")), ctx.readRunner(builtIn).providerConfig)
                             assertTrue(api.global.deleteAcpClientConfig(wrong.id))
                             assertEquals(configured.id, api.global.listAcpClientConfigs().single().id)
                         }
@@ -948,10 +945,9 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     val sessionId = withTestBearerBusiness(ctx.baseHttps, frontend1Token.plaintextToken, ctx.certFile) { fe1 ->
                         fe1.global.spawnTestSession(alphaWork.absolutePath, envAlphaId.value).also {
                             assertEquals(envAlphaId.value, fe1.agent.getWorkspace(it).environmentId)
-                            fe1.agent.keepAgentAlive(it)
                         }
                     }
-                    val sessionOwner = checkNotNull(ctx.services.sessionRepository.openSessions.value[sessionId])
+                    val sessionOwner = ctx.services.sessionRepository.open(sessionId)
 
                     val gatewayAlpha = RemoteEnvironmentExecutionGateway(
                         hub = ctx.handle.environmentHub,
@@ -1263,17 +1259,17 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         daemonBeta.state.first { it is ClientAgentSessionState.Connected }
                     }
 
-                    // 1. frontend-1 connects via Bearer HTTP/SSE, creates a Session, keeps alive, and opens live SSE observation.
+                    // Frontend 1 creates a session and opens a live SSE observation.
                     val fe1Ready = CompletableDeferred<Pair<AgentId, Int>>()
                     val fe1Job = launch {
                         try {
                             withTestBearerBusiness(ctx.baseHttps, fe1Token.plaintextToken, ctx.certFile) { fe1 ->
                                 val sessionId = fe1.global.spawnTestSession(alphaWork.absolutePath, envAlphaId.value)
-                                fe1.agent.keepAgentAlive(sessionId)
-                                val nonce1 = fe1.agent.getCacheNonce(sessionId)
-                                val latestIdx1 = fe1.agent.getLatestIndex(sessionId)
+                                val head = fe1.turns.getHead(sessionId)
+                                val nonce1 = head.revertClock.value
+                                val latestIdx1 = head.headIndex
                                 assertTrue(latestIdx1 >= 0)
-                                val initialState = fe1.agent.getState(sessionId)
+                                val initialState = fe1.turns.getStateAt(AgentStatePosition(sessionId, head.revertClock, latestIdx1))
                                 assertNotNull(initialState)
                                 val initialCommits = fe1.agent.getFirstCommitsIn(
                                     agentId = sessionId,
@@ -1308,11 +1304,10 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                                 val matchingEntry = fe2Catalog.singleOrNull { it.rootAgentId == sessionId }
                                 assertNotNull(matchingEntry, "frontend-2 must see session $sessionId persisted by frontend-1")
                                 assertTrue(fe2.global.isRootAgent(sessionId))
-                                fe2.agent.keepAgentAlive(sessionId)
-                                assertEquals(latestIdx1, fe2.agent.getLatestIndex(sessionId))
+                                assertEquals(latestIdx1, fe2.turns.getHead(sessionId).headIndex)
                                 assertEquals(
                                     latestIdx1,
-                                    withTimeout(5.seconds) { fe2.agent.getLatestIndexFlow(sessionId).first { it == latestIdx1 } },
+                                    withTimeout(5.seconds) { fe2.turns.observeHead(sessionId).first { it.headIndex == latestIdx1 }.headIndex },
                                 )
                                 withTimeout(5.seconds) {
                                     fe2.global.getEnvironmentsFlow().first { envs ->

@@ -67,7 +67,7 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
                                 },
                                 subscriptions = subscriptions,
                                 commandAdmission = { header -> check(nonces.add(checkNotNull(header?.singleOrNull()))) },
-                                legacy = { _, _ -> error("Global provider tools must not open an Agent RPC") },
+                                access = { error("Global provider tools do not use access operations") },
                                 observe = {},
                             ) { registerGlobalProviderTools(provider) }
                         }

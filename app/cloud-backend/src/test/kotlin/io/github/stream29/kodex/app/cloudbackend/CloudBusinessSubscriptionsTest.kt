@@ -66,7 +66,6 @@ val cloudBusinessSubscriptionsTest by testSuite(compartment = { TestCompartment.
         )
         assertFalse(StatelessAgentRoutes.turnErrors.awaitsFirstSnapshot())
         assertFalse(AgentBusinessRoutes.awaitAskUserAnswer.awaitsFirstSnapshot())
-        assertFalse(AgentBusinessRoutes.followText.awaitsFirstSnapshot())
     }
 
     test("A53 requires a snapshot and validates within one cold collection") {

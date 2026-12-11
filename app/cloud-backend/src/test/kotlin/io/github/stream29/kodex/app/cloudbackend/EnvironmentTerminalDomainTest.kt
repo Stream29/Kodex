@@ -79,9 +79,11 @@ val environmentTerminalStoreUnitTest by testSuite(
 
                 val overflow = store.register(EnvironmentTerminalRegistration(envId, "MacBook", gen, sessionId = 43, registrationNonce = "n43", command = "big", cwd = "/work"))
                 store.recordOutputPush(envId, gen, 43, "n43", offset = 0uL, bytes = "0123456789abcdef0123456789abcdefTAIL".encodeToByteArray())
-                assertIs<ReadTerminalResult.NotRetained>(store.readOutput(overflow.ref, 0uL, 10u))
-                val tail = assertIs<ReadTerminalResult.Chunk>(store.readOutput(overflow.ref, 4uL, 100u))
-                assertEquals("456789abcdef0123456789abcdefTAIL", tail.slice.head.decodeToString())
+                val retained = assertIs<ReadTerminalResult.Chunk>(store.readOutput(overflow.ref, 0uL, 100u)).slice
+                assertEquals(36uL, retained.totalByteCount)
+                assertEquals(30uL, retained.omittedByteCount)
+                assertEquals("012", retained.head.decodeToString())
+                assertEquals("AIL", retained.tail.decodeToString())
 
                 store.onConnectionDisconnected(envId, gen, DisconnectReason.SocketClosed)
                 val afterDisconnect = assertNotNull(store.get(overflow.ref))

@@ -18,7 +18,6 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
-import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiResult
@@ -29,7 +28,13 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.decodeValue
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingDelta
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.rpc.models.ChangeAccessPassword
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -46,6 +51,7 @@ import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
+import io.ktor.client.request.preparePost
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
@@ -55,6 +61,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
 import io.ktor.http.content.OutgoingContent
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
@@ -70,6 +77,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -102,15 +111,19 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.time.TimeSource
 
-private val statePath = "/api/agents/${FixtureAgent.value}/state"
+private val statePath = "/api/agents/${FixtureAgent.value}/history/head"
+private val turnStatePath = "/api/agents/${FixtureAgent.value}/turn/state/changes"
+private val contentPath = "/api/agents/${FixtureAgent.value}/streaming-content"
 private val submitPath = "/api/agents/${FixtureAgent.value}/messages"
 private val validatePath = "/api/directories/validate"
 private val listPath = "/api/directories/list"
 private val sqlPath = "/api/agent-sql/query"
 private val modelsPath = GlobalBusinessRoutes.getProviderCatalogsFlow.pathTemplate
-private val stateSerializer = AgentBusinessRoutes.getStateFlow.responseSerializer
-private fun textPath(offset: UInt = 0u, nonce: Long = FixtureNonce): String =
-    "/api/agents/${FixtureAgent.value}/outputs/$nonce/parts/${FixtureTextKey.value}?offset=$offset"
+private val stateSerializer = StatelessAgentRoutes.turnState.responseSerializer
+private val contentSerializer = StatelessAgentRoutes.streamingContent.responseSerializer
+private val spawnPath = AgentBusinessRoutes.spawnSubagent.pathTemplate
+private fun contentRequest(offset: ULong = 0uL, flowId: String = FixtureStream.flowId): String =
+    body(io.github.stream29.kodex.rpc.models.StreamingCursor.serializer(), FixtureStream.streamingCursor(offset).copy(flowId = flowId))
 
 val frontendHttpFoundationTest by testSuite(
     compartment = { TestCompartment.RealTime },
@@ -172,9 +185,9 @@ val frontendHttpFoundationTest by testSuite(
                 val cli = f.cli.plaintextToken
                 val complete = "/api/agents/${FixtureAgent.value}/complete"
                 assertEquals(200, f.http(client, statePath, bearer = cli).status.value)
-                assertError(BusinessErrorCode.AGENT_NOT_FOUND, f.http(client, "/api/agents/38/state", bearer = cli))
-                assertEquals(204, f.http(client, submitPath, HttpMethod.Post, bearer = cli, json = """{"content":[]}""", commandNonce = newNonce()).status.value)
-                assertEquals(204, f.http(client, complete, HttpMethod.Post, bearer = cli, json = """{"expectedInvocationId":"explicit"}""",
+                assertError(BusinessErrorCode.AGENT_NOT_FOUND, f.http(client, "/api/agents/38/history/head", bearer = cli))
+                assertEquals(202, f.http(client, submitPath, HttpMethod.Post, bearer = cli, json = """{"commandId":"fixture-submit","content":[]}""").status.value)
+                assertEquals(200, f.http(client, complete, HttpMethod.Post, bearer = cli, json = """{"expectedInvocationId":"explicit"}""",
                     commandNonce = newNonce()).status.value)
                 assertEquals("explicit", f.boundInvocation.get())
                 val source = SessionSpawnSource(AgentId(38), "cross-agent")
@@ -204,7 +217,8 @@ val frontendHttpFoundationTest by testSuite(
                 val response = withContext(Dispatchers.IO) { client.send(req, JdkHttpResponse.BodyHandlers.ofString()) }
                 assertEquals(JdkHttpClient.Version.HTTP_2, response.version())
                 assertEquals(200, response.statusCode())
-                assertEquals(f.activeState(), AgentBusinessRoutes.getState.decodeValue(response.body().encodeToByteArray()))
+                assertEquals(io.github.stream29.kodex.agentstorage.contract.TimelineHead(FixtureStream.revertClock, 0),
+                    StatelessAgentRoutes.head.decodeValue(response.body().encodeToByteArray()))
                 val bodyWithNoLength = JdkHttpRequest.newBuilder(URI(f.baseUrl + statePath))
                     .header("Origin", f.baseUrl)
                     .header("Cookie", cookie)
@@ -271,13 +285,14 @@ val frontendHttpFoundationTest by testSuite(
         }
     }
 
-    test("G08 G09 and A15 isolated wait cancellation and accepted command with lost receipt") {
+    test("G08 G09 and A57 isolated wait cancellation and accepted command with lost receipt") {
         withFrontendHttpFixture { f ->
             HttpClient(CIO).use { client ->
                 coroutineScope {
                     val bearer = f.operator.plaintextToken
                     val directory = body(DirectoryQuery.serializer(), DirectoryQuery(".", ".", "fixture"))
-                    val submit = body(BusinessRequests.Submit.serializer(), BusinessRequests.Submit(listOf(ContentItem.InputText("x".repeat(20 * 1024)))))
+                    fun submit() = body(TurnControlRequests.Submit.serializer(),
+                        TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText("x".repeat(20 * 1024)))))
                     f.control("block-list")
                     val blocked = launch { f.http(client, listPath, HttpMethod.Post, bearer = bearer, json = directory) }
                     withTimeout(4.seconds) { f.listEntered.await() }
@@ -292,7 +307,7 @@ val frontendHttpFoundationTest by testSuite(
 
                     f.control("hold-work")
                     f.control("pause-submit")
-                    val waiter = launch { f.http(client, submitPath, HttpMethod.Post, bearer = bearer, json = submit, commandNonce = newNonce()) }
+                    val waiter = launch { f.http(client, submitPath, HttpMethod.Post, bearer = bearer, json = submit()) }
                     withTimeout(4.seconds) { f.receiptEntered.await() }
                     waiter.cancelAndJoin()
                     withTimeout(4.seconds) { f.receiptCancelled.await() }
@@ -302,7 +317,7 @@ val frontendHttpFoundationTest by testSuite(
                     eventually { f.completed.get() == 1 }
                     f.control("release-submit")
                     assertEquals(204, f.http(client, "/__fixture/control/drop-submit", HttpMethod.Post, bearer = bearer).status.value)
-                    val dropped = runCatching { f.http(client, submitPath, HttpMethod.Post, bearer = bearer, json = submit, commandNonce = newNonce()) }
+                    val dropped = runCatching { f.http(client, submitPath, HttpMethod.Post, bearer = bearer, json = submit()) }
                     assertIs<IOException>(dropped.exceptionOrNull())
                     eventually { f.completed.get() == 2 }
                     assertEquals(2, f.accepted.get())
@@ -321,31 +336,28 @@ val frontendHttpFoundationTest by testSuite(
                     List(8) {
                         async {
                             start.await()
-                            f.http(client, submitPath, HttpMethod.Post, bearer = bearer, json = nonEmptySubmit, commandNonce = nonce) {
+                            f.http(client, spawnPath, HttpMethod.Post, bearer = bearer, json = spawnBody, commandNonce = nonce) {
                                 header(HttpHeaders.XRequestId, UUID.randomUUID().toString())
                             }
                         }
                     }.also { start.complete(Unit) }.awaitAll()
                 }
                 assertEquals(8, requests.map { it.headers[HttpHeaders.XRequestId] }.toSet().size)
-                assertEquals(1, requests.count { it.status.value == 204 })
-                requests.filter { it.status.value != 204 }.forEach { assertUnconfirmed(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, it) }
-                for (path in listOf("/api/agents/38/messages", "/api/agents/${FixtureAgent.value}/complete")) {
+                assertEquals(1, requests.count { it.status.value == 200 })
+                requests.filter { it.status.value != 200 }.forEach { assertUnconfirmed(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, it) }
+                for (id in listOf(38, FixtureAgent.value)) {
                     assertUnconfirmed(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED,
-                        f.http(client, path, HttpMethod.Post, bearer = bearer, commandNonce = nonce,
-                            json = if (path.endsWith("messages")) nonEmptySubmit else "{}"))
+                        f.http(client, "/api/agents/$id/complete", HttpMethod.Post, bearer = bearer, commandNonce = nonce, json = "{}"))
                 }
                 assertEquals(1, f.accepted.get())
-                eventually { f.completed.get() == 1 }
                 assertEquals(1, f.observations.count { it.stage == BusinessStage.Handler })
                 // Reusing a correlation ID with distinct command nonces is legal.
                 val sameId = UUID.randomUUID().toString()
                 repeat(2) {
-                    assertEquals(204, f.http(client, submitPath, HttpMethod.Post, bearer = bearer,
-                        json = nonEmptySubmit, commandNonce = newNonce()) { header(HttpHeaders.XRequestId, sameId) }.status.value)
+                    assertEquals(200, f.http(client, spawnPath, HttpMethod.Post, bearer = bearer,
+                        json = spawnBody, commandNonce = newNonce()) { header(HttpHeaders.XRequestId, sameId) }.status.value)
                 }
                 assertEquals(3, f.accepted.get())
-                eventually { f.completed.get() == 3 }
             }
         }
     }
@@ -359,9 +371,9 @@ val frontendHttpFoundationTest by testSuite(
                     val now = time[0].toLong() * 1000 + time[1].toLong() / 1000
                     val nonce = newNonce(now - 115_000)
                     val key = commandAdmissionKey(f.admissionNamespace, nonce)
-                    suspend fun send(n: String) = f.http(client, submitPath, HttpMethod.Post, bearer = f.operator.plaintextToken,
-                        json = nonEmptySubmit, commandNonce = n)
-                    assertEquals(204, send(nonce).status.value)
+                    suspend fun send(n: String) = f.http(client, spawnPath, HttpMethod.Post, bearer = f.operator.plaintextToken,
+                        json = spawnBody, commandNonce = n)
+                    assertEquals(200, send(nonce).status.value)
                     assertEquals(now + 5_001, commands.pexpiretime(key).awaitRedisCancellable())
                     assertUnconfirmed(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, send(nonce))
                     assertEquals(now + 5_001, commands.pexpiretime(key).awaitRedisCancellable())
@@ -375,7 +387,7 @@ val frontendHttpFoundationTest by testSuite(
                     assertEquals(0L, commands.exists(commandAdmissionKey(f.admissionNamespace, future)).awaitRedisCancellable())
                     val withinSkew = newNonce(now + 14_000)
                     val futureKey = commandAdmissionKey(f.admissionNamespace, withinSkew)
-                    assertEquals(204, send(withinSkew).status.value)
+                    assertEquals(200, send(withinSkew).status.value)
                     assertEquals(now + 134_001, commands.pexpiretime(futureKey).awaitRedisCancellable())
                     assertEquals(2, f.accepted.get())
                 }
@@ -390,8 +402,8 @@ val frontendHttpFoundationTest by testSuite(
                 val bearer = f.operator.plaintextToken
                 val cli = f.cli.plaintextToken
                 val path = "/api/schedules/delete"
-                suspend fun submit(token: String? = bearer, n: String? = nonce, payload: String = nonEmptySubmit) =
-                    f.http(client, submitPath, HttpMethod.Post, bearer = token, json = payload, commandNonce = n)
+                suspend fun submit(token: String? = bearer, n: String? = nonce, payload: String = spawnBody) =
+                    f.http(client, spawnPath, HttpMethod.Post, bearer = token, json = payload, commandNonce = n)
                 assertUnconfirmed(BusinessErrorCode.UNAUTHENTICATED, submit(null, null))
                 assertUnconfirmed(BusinessErrorCode.FORBIDDEN, submit(f.environment.plaintextToken))
                 assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, submit(payload = "{}"))
@@ -401,7 +413,7 @@ val frontendHttpFoundationTest by testSuite(
                     assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST, submit(n = bad))
                 }
                 assertUnconfirmed(BusinessErrorCode.INVALID_REQUEST,
-                    f.http(client, submitPath, HttpMethod.Post, bearer = bearer, json = nonEmptySubmit, commandNonce = nonce) {
+                    f.http(client, spawnPath, HttpMethod.Post, bearer = bearer, json = spawnBody, commandNonce = nonce) {
                         header(BusinessCommandNonceHeader, nonce)
                     })
                 // G50 uses the real schedule repository and its Session foreign key.
@@ -533,7 +545,7 @@ val frontendHttpFoundationTest by testSuite(
                                         entry,
                                     )
                                     assertEquals(listOf(entry), global.listAllSchedules())
-                                    assertTrue(turns.listPendingSteers(rootId).isEmpty())
+                                    assertTrue(turns.listControlsWithVersion(rootId).commands.isEmpty())
 
                                     val renamed = global.updateSchedule(future.scheduleId, description = "updated description")
                                     assertEquals(future.copy(description = "updated description"), renamed)
@@ -550,24 +562,21 @@ val frontendHttpFoundationTest by testSuite(
                                     assertTrue(afterFire.isEmpty())
                                     assertEquals(
                                         listOf(StableScheduleEvent(future.scheduleId, "updated description")),
-                                        turns.listPendingSteers(rootId),
+                                        turns.listControlsWithVersion(rootId).commands.filterIsInstance<TurnControl.Steer>().flatMap { it.events },
                                     )
 
-                                    // Observe a due recurring record, then its runner advancement after Redis handoff.
-                                    val recurring = scheduleRepository.withHandoffLock {
-                                        val saved = scheduleRepository.create(recurringRootId, now, "* * * * *", "recurring", now)
-                                        val due = snapshots.receive().single()
-                                        assertEquals(recurringRootId, due.rootAgentId)
-                                        assertEquals(saved, due.record)
-                                        saved
-                                    }
-                                    val advanced = snapshots.receive().single()
+                                    // Observe advancement without requiring an intermediate snapshot of the due record.
+                                    val recurring = scheduleRepository.create(recurringRootId, now, "* * * * *", "recurring", now)
+                                    var advanced = snapshots.receive().single()
+                                    while (advanced.record.triggerAt <= now) advanced = snapshots.receive().single()
+                                    assertEquals(recurringRootId, advanced.rootAgentId)
                                     assertEquals(recurring.scheduleId, advanced.record.scheduleId)
                                     assertTrue(advanced.record.triggerAt > now)
                                     assertTrue(global.deleteSchedule(recurring.scheduleId))
                                     assertTrue(snapshots.receive().isEmpty())
-                                    assertEquals(listOf(StableScheduleEvent(recurring.scheduleId, "recurring")), turns.listPendingSteers(recurringRootId))
-                                    assertEquals(1, turns.listPendingSteers(rootId).size)
+                                    assertEquals(listOf(StableScheduleEvent(recurring.scheduleId, "recurring")),
+                                        turns.listControlsWithVersion(recurringRootId).commands.filterIsInstance<TurnControl.Steer>().flatMap { it.events })
+                                    assertEquals(1, turns.listControlsWithVersion(rootId).commands.size)
                                 } finally {
                                     observer.cancelAndJoin()
                                 }
@@ -584,7 +593,7 @@ val frontendHttpFoundationTest by testSuite(
             HttpClient(CIO).use { client ->
                 val nonce = newNonce()
                 val bearer = f.operator.plaintextToken
-                suspend fun send(n: String) = f.http(client, submitPath, HttpMethod.Post, bearer = bearer, json = nonEmptySubmit, commandNonce = n)
+                suspend fun send(n: String) = f.http(client, spawnPath, HttpMethod.Post, bearer = bearer, json = spawnBody, commandNonce = n)
                 f.dropAdmissionReceipt.set(true)
                 assertUnconfirmed(BusinessErrorCode.UNAVAILABLE, send(nonce))
                 assertEquals(1, f.droppedAdmissionReceipts.get())
@@ -597,12 +606,12 @@ val frontendHttpFoundationTest by testSuite(
                 assertEquals(200, f.http(client, statePath, bearer = bearer).status.value)
                 val directory = body(DirectoryQuery.serializer(), DirectoryQuery(".", ".", "fixture"))
                 assertEquals(200, f.http(client, validatePath, HttpMethod.Post, bearer = bearer, json = directory).status.value)
-                client.prepareGet(f.baseUrl + "$statePath/changes") { bearerAuth(bearer) }.execute { stream ->
-                    assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(
+                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(bearer) }.execute { stream ->
+                    assertIs<BusinessSseFrame.Value<TurnState>>(
                         stream.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, stateSerializer),
                     )
                 }
-                assertTrue(f.observations.none { it.stage == BusinessStage.Handler && it.operation == "A15" })
+                assertTrue(f.observations.none { it.stage == BusinessStage.Handler && it.operation == AgentBusinessRoutes.spawnSubagent.id })
                 assertEquals(0, f.accepted.get())
             }
         }
@@ -646,46 +655,59 @@ val frontendHttpFoundationTest by testSuite(
         }
     }
 
-    test("A12 A13 A14 structured pre/post headers and resume after real partial SSE frame") {
+    test("A51 A53 structured pre/post headers and resume after real partial SSE frame") {
         withFrontendHttpFixture { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
                 f.control("before-state-error")
-                assertError(BusinessErrorCode.AGENT_NOT_ACTIVE, f.http(client, "$statePath/changes", bearer = bearer))
+                assertError(BusinessErrorCode.AGENT_NOT_FOUND, f.http(client, turnStatePath, bearer = bearer))
                 f.control("after-state-error")
-                client.prepareGet(f.baseUrl + "$statePath/changes") { bearerAuth(bearer) }.execute { stream ->
+                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(bearer) }.execute { stream ->
                     assertEquals(200, stream.status.value)
                     assertEquals("no-store", stream.headers[HttpHeaders.CacheControl])
                     val source = stream.bodyAsChannel()
-                    assertEquals(f.activeState(), assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer)).value)
-                    assertEquals(BusinessErrorCode.AGENT_NOT_ACTIVE, assertIs<BusinessSseFrame.Error>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer)).error.code)
+                    assertEquals(f.activeState(), assertIs<BusinessSseFrame.Value<TurnState>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer)).value)
+                    assertEquals(BusinessErrorCode.AGENT_NOT_FOUND, assertIs<BusinessSseFrame.Error>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer)).error.code)
                     assertNull(source.readLineStrict())
                 }
-                assertError(BusinessErrorCode.OFFSET_NOT_UTF8_BOUNDARY, f.http(client, textPath(2u), bearer = bearer))
-                assertError(BusinessErrorCode.OFFSET_OUT_OF_RANGE, f.http(client, textPath(65535u), bearer = bearer))
-                assertError(BusinessErrorCode.OUTPUT_NOT_CURRENT, f.http(client, textPath(nonce = FixtureNonce + 1), bearer = bearer))
-                f.control("tear-text")
-                val lastApplied = client.prepareGet(f.baseUrl + textPath()) { bearerAuth(bearer) }.execute { stream ->
+                assertError(BusinessErrorCode.OFFSET_OUT_OF_RANGE,
+                    f.http(client, contentPath, HttpMethod.Post, bearer = bearer, json = contentRequest(65535uL)))
+                assertError(BusinessErrorCode.STREAM_NOT_CURRENT,
+                    f.http(client, contentPath, HttpMethod.Post, bearer = bearer, json = contentRequest(flowId = "other")))
+                f.control("tear-content")
+                suspend fun requestContent(offset: ULong, read: suspend (HttpResponse) -> ULong): ULong =
+                    client.preparePost(f.baseUrl + contentPath) {
+                        bearerAuth(bearer)
+                        contentType(ContentType.Application.Json)
+                        setBody(contentRequest(offset))
+                    }.execute(read)
+                val nextOffset = requestContent(0uL) { stream ->
                     val source = stream.bodyAsChannel()
-                    val value = assertIs<BusinessSseFrame.Value<String>>(source.nextFrame(BusinessSseEvent.Text, String.serializer())).value
-                    assertEquals(FixtureFirstText, value)
-                    assertEquals("event: text", source.readLineStrict())
+                    assertEquals(StreamingContentFrame.Snapshot(FixtureStream.streamingCursor(), 4uL), source.nextContent())
+                    assertEquals(StreamingDelta.PartStarted(0u), assertIs<StreamingContentFrame.Delta>(source.nextContent()).delta)
+                    val value = assertIs<StreamingContentFrame.Delta>(source.nextContent())
+                    assertEquals(FixtureFirstText, assertIs<StreamingDelta.MessageDelta>(value.delta).text)
+                    assertEquals("event: snapshot", source.readLineStrict())
                     assertNull(source.readLineStrict()) // no data line or terminating blank line
-                    BusinessUtf8.advance(0u, value)
+                    value.cursor.offset + 1uL
                 }
-                assertEquals(1, f.directTextTears.get())
-                assertEquals(0, f.multiplexedTextTears.get())
-                assertEquals(8u, lastApplied)
-                client.prepareGet(f.baseUrl + textPath(lastApplied)) { bearerAuth(bearer) }.execute { response ->
-                    assertEquals(FixtureSecondText, assertIs<BusinessSseFrame.Value<String>>(
-                        response.bodyAsChannel().nextFrame(BusinessSseEvent.Text, String.serializer()),
-                    ).value)
-                    f.control("detach-text")
-                    val current = f.http(client, statePath, bearer = bearer).bodyAsText()
-                    assertEquals(AgentStateSnapshot.AssistantMessage, AgentBusinessRoutes.getState.decodeValue(current.encodeToByteArray()))
+                assertEquals(1, f.contentTears.get())
+                assertEquals(2uL, nextOffset)
+                requestContent(nextOffset) { response ->
+                    val source = response.bodyAsChannel()
+                    assertEquals(StreamingContentFrame.Snapshot(FixtureStream.streamingCursor(nextOffset), 4uL), source.nextContent())
+                    val frame = assertIs<StreamingContentFrame.Delta>(source.nextContent())
+                    assertEquals(nextOffset, frame.cursor.offset)
+                    assertEquals(FixtureSecondText, assertIs<StreamingDelta.MessageDelta>(frame.delta).text)
+                    assertEquals(StreamingDelta.PartEnded(0u), assertIs<StreamingContentFrame.Delta>(source.nextContent()).delta)
+                    f.control("retire-content")
+                    assertEquals(BusinessErrorCode.STREAM_NOT_CURRENT,
+                        assertIs<BusinessSseFrame.Error>(source.nextFrame(BusinessSseEvent.Snapshot, contentSerializer)).error.code)
+                    nextOffset
                 }
-                assertError(BusinessErrorCode.OUTPUT_NOT_CURRENT, f.http(client, textPath(lastApplied), bearer = bearer))
-                assertTrue(f.observations.any { it.operation == "A13" && it.stage == BusinessStage.FirstSse })
+                assertError(BusinessErrorCode.STREAM_NOT_CURRENT,
+                    f.http(client, contentPath, HttpMethod.Post, bearer = bearer, json = contentRequest(nextOffset)))
+                assertTrue(f.observations.any { it.operation == "A51" && it.stage == BusinessStage.FirstSse })
             }
         }
     }
@@ -718,12 +740,12 @@ val frontendHttpFoundationTest by testSuite(
         withFrontendHttpFixture(listen = false) { f ->
             HttpClient(CIO).use { client ->
                 val key = f.cli.plaintextToken
-                client.prepareGet(f.baseUrl + "$statePath/changes") { bearerAuth(key) }.execute { a ->
+                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(key) }.execute { a ->
                     val sourceA = a.bodyAsChannel()
-                    assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(sourceA.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
-                    client.prepareGet(f.baseUrl + "$statePath/changes") { bearerAuth(key) }.execute { b ->
+                    assertIs<BusinessSseFrame.Value<TurnState>>(sourceA.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
+                    client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(key) }.execute { b ->
                         val sourceB = b.bodyAsChannel()
-                        assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(sourceB.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
+                        assertIs<BusinessSseFrame.Value<TurnState>>(sourceB.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
                         val before = f.revocationChecks.get()
                         f.recheckNow()
                         assertEquals(before + 1, f.revocationChecks.get())
@@ -747,11 +769,11 @@ val frontendHttpFoundationTest by testSuite(
                     val browser = f.login(client, device.plaintextToken)
                     // Notifications must close the selected Cookie stream while the device not involved
                     // in revocation stays authorized. Deadline is less than the periodic recheck.
-                    client.prepareGet(f.baseUrl + "$statePath/changes") {
+                    client.prepareGet(f.baseUrl + turnStatePath) {
                         header(HttpHeaders.Cookie, browser); header(HttpHeaders.Origin, f.baseUrl)
                     }.execute { stream ->
                         val source = stream.bodyAsChannel()
-                        assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
+                        assertIs<BusinessSseFrame.Value<TurnState>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
                         when (action) {
                             "logout" -> assertEquals(204, f.http(client, "/api/v1/auth/logout", HttpMethod.Post, cookie = browser, origin = f.baseUrl).status.value)
                             "password" -> {
@@ -773,9 +795,9 @@ val frontendHttpFoundationTest by testSuite(
                     }
                 }
                 val expires = f.tokens.createToken("fixture-expiry", expiresAt = Clock.System.now() + 1.3.seconds)
-                client.prepareGet(f.baseUrl + "$statePath/changes") { bearerAuth(expires.plaintextToken) }.execute { stream ->
+                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(expires.plaintextToken) }.execute { stream ->
                     val source = stream.bodyAsChannel()
-                    assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
+                    assertIs<BusinessSseFrame.Value<TurnState>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
                     val end = withTimeout(3.seconds) { source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer) }
                     assertEquals(BusinessErrorCode.UNAUTHENTICATED, assertIs<BusinessSseFrame.Error>(end).error.code)
                     assertTrue(f.observations.any { it.outcome == BusinessOutcome.Expired })
@@ -785,9 +807,9 @@ val frontendHttpFoundationTest by testSuite(
         withFrontendHttpFixture(recheckInterval = 350.milliseconds, listen = false) { f ->
             HttpClient(CIO).use { client ->
                 val bearer = f.operator.plaintextToken
-                client.prepareGet(f.baseUrl + "$statePath/changes") { bearerAuth(bearer) }.execute { stream ->
+                client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(bearer) }.execute { stream ->
                     val source = stream.bodyAsChannel()
-                    assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
+                    assertIs<BusinessSseFrame.Value<TurnState>>(source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
                     // Direct store update intentionally bypasses the in-process on-revoked callback.
                     assertTrue(withContext(f.database.ioDispatcher) { f.tokens.revokeToken(f.operator.record.tokenId) })
                     val end = withTimeout(3.seconds) { source.nextFrame(BusinessSseEvent.Snapshot, stateSerializer) }
@@ -877,20 +899,20 @@ val frontendHttpFoundationTest by testSuite(
                         Socket().use { socket ->
                             socket.receiveBufferSize = 1024
                             socket.connect(InetSocketAddress("127.0.0.1", port), 2_000)
-                            socket.getOutputStream().write(("GET $statePath/changes HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+                            socket.getOutputStream().write(("GET $turnStatePath HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
                                 "Authorization: Bearer $bearer\r\n\r\n").encodeToByteArray())
                             socket.getOutputStream().flush()
                             // Do not consume the 12 MiB response on this connection.
                             eventually { f.subscriptions.snapshot().inFlightBytes > 0 }
                             assertEquals(200, f.http(client, "/api/providers/catalogs", bearer = bearer).status.value)
                             eventually(10.seconds) {
-                                f.observations.any { it.operation == "A13" && it.sseLimit == BusinessSseLimitReason.SlowWriter }
+                                f.observations.any { it.operation == "A51" && it.sseLimit == BusinessSseLimitReason.SlowWriter }
                             }
                             eventually { f.subscriptions.snapshot().let { it.open == 1 && it.pending == 0 && it.inFlightBytes == 0 } }
                             withTimeout(3.seconds) { assertEquals(": keepalive", source.readLineStrict()) }
-                            assertTrue(f.control("restore-text"))
-                            client.prepareGet(f.baseUrl + "$statePath/changes") { bearerAuth(bearer) }.execute { result ->
-                                assertIs<BusinessSseFrame.Value<AgentStateSnapshot>>(result.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
+                            assertTrue(f.control("restore-state"))
+                            client.prepareGet(f.baseUrl + turnStatePath) { bearerAuth(bearer) }.execute { result ->
+                                assertIs<BusinessSseFrame.Value<TurnState>>(result.bodyAsChannel().nextFrame(BusinessSseEvent.Snapshot, stateSerializer))
                             }
                         }
                     }
@@ -921,7 +943,7 @@ val frontendHttpFoundationTest by testSuite(
             ) { http ->
                 // Open 10 concurrent long-lived subscriptions while capped at 3 total HTTP/1.1 connections and 1 SSE lease.
                 val ready = List(8) { CompletableDeferred<Long>() }
-                val stateReady = CompletableDeferred<AgentStateSnapshot>()
+                val stateReady = CompletableDeferred<TurnState>()
                 val modelsReady = CompletableDeferred<Int>()
                 val subJobs = buildList {
                     for (idx in 0 until 8) {
@@ -937,7 +959,7 @@ val frontendHttpFoundationTest by testSuite(
                     }
                     add(launch {
                         http.snapshots(
-                            AgentBusinessRoutes.getStateFlow,
+                            StatelessAgentRoutes.turnState,
                             BusinessParameters.Agent(FixtureAgent),
                             Unit,
                         ).collect { snap ->
@@ -968,9 +990,9 @@ val frontendHttpFoundationTest by testSuite(
 
                         // SubError on a missing agent is isolated and does not tear down the multiplexed stream.
                         val notFound = runCatching {
-                            var received: AgentStateSnapshot? = null
+                            var received: TurnState? = null
                             http.snapshots(
-                                AgentBusinessRoutes.getStateFlow,
+                                StatelessAgentRoutes.turnState,
                                 BusinessParameters.Agent(AgentId(999)),
                                 Unit,
                             ).collect { received = it }
@@ -978,18 +1000,15 @@ val frontendHttpFoundationTest by testSuite(
                         }.exceptionOrNull()
                         assertIs<io.github.stream29.kodex.backend.http.BusinessCallException>(notFound)
 
-                        // Follow active text over the same single multiplexed SSE stream while all 10 snapshots remain open.
-                        val collected = StringBuilder()
-                        val textJob = launch {
-                            http.followText(
-                                BusinessParameters.Output(FixtureAgent, FixtureNonce, FixtureTextKey, 0u),
-                                isCurrent = { collected.length < (FixtureFirstText + FixtureSecondText).length },
-                            ) { _, chunk ->
-                                collected.append(chunk)
-                            }
-                        }
-                        eventually(3.seconds) { collected.toString() == FixtureFirstText + FixtureSecondText }
-                        textJob.cancel()
+                        // Ordered content frames share the same mux connection as the ten live snapshots.
+                        val content = http.snapshots(
+                            StatelessAgentRoutes.streamingContent, BusinessParameters.Agent(FixtureAgent), FixtureStream.streamingCursor(),
+                        ).take(5).toList()
+                        assertEquals(listOf(0uL, 1uL, 2uL, 3uL),
+                            content.filterIsInstance<StreamingContentFrame.Delta>().map { it.cursor.offset })
+                        assertEquals(FixtureFirstText + FixtureSecondText,
+                            content.filterIsInstance<StreamingContentFrame.Delta>().map { it.delta }
+                                .filterIsInstance<StreamingDelta.MessageDelta>().joinToString("") { it.text })
                     }
                 } finally {
                     subJobs.forEach { it.cancel() }
@@ -1010,7 +1029,11 @@ private fun FrontendHttpFixture.seedScheduleSessions() {
         exec("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (37, 'fixture', '/work'), (38, 'fixture', '/work')")
     }
 }
-private const val nonEmptySubmit = """{"content":[{"type":"input_text","text":"isolated"}]}"""
+private val spawnBody = body(SubagentSpawnRequest.serializer(),
+    SubagentSpawnRequest(SessionSpawnSource(FixtureAgent, "fixture-invocation"), "child", "fixture task"))
+
+private suspend fun ByteReadChannel.nextContent(): StreamingContentFrame =
+    assertIs<BusinessSseFrame.Value<StreamingContentFrame>>(nextFrame(BusinessSseEvent.Snapshot, contentSerializer)).value
 
 private suspend fun FrontendHttpFixture.http(
     client: HttpClient, path: String, method: HttpMethod = HttpMethod.Get, bearer: String? = null,

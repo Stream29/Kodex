@@ -57,7 +57,7 @@ private suspend fun ramp(
     version: HttpClient.Version, oneCredential: Boolean, levels: List<Int>,
 ) {
     val held = ConcurrentLinkedQueue<ProbeLease>()
-    val paths = listOf(localModels, localState, localSchedules, localSidebar, localGroup, localUnifiedCatalog, localAgentText)
+    val paths = listOf(localModels, localState, localSchedules, localSidebar, localGroup, localUnifiedCatalog)
     val scope = if (oneCredential) "credential" else "instance"
     try {
         var previous = 0
@@ -69,7 +69,7 @@ private suspend fun ramp(
             val wall = TimeSource.Monotonic.markNow()
             val observationsBefore = fixture.observations.size
             val attempted = (previous until target).map { i ->
-                val path = if (i % 23 == 22) "/api/agents/41/state/changes" else paths[i % paths.size]
+                val path = if (i % 23 == 22) "/api/agents/41/turn/state/changes" else paths[i % paths.size]
                 ProbeRequest(if (oneCredential) 0 else i % 6, path)
             }
             val first = openBatch(client, fixture, version, attempted, held)
@@ -101,7 +101,7 @@ private suspend fun ramp(
             }
             val updateTargets = held.groupBy { it.request.path }.filterKeys { it in paths.drop(1) }.values.map { it.first() }
             fixture.tick.value++
-            for (lease in updateTargets) check(lease.reply.nextEvent().startsWith(eventPrefix(lease.request.path)))
+            for (lease in updateTargets) check(lease.reply.nextEvent().startsWith("event: snapshot\n"))
             val usage = fixture.subscriptions.snapshot()
             val cpuPct = (os.processCpuTime - cpuBefore) * 100.0 / wall.elapsedNow().inWholeNanoseconds
             val memory = resources()
@@ -162,7 +162,7 @@ private suspend fun openBatch(
                         null
                     } else {
                         check(reply.status == 200) { "${request.path}: ${reply.status} ${reply.body()}" }
-                        check(reply.nextEvent().startsWith(eventPrefix(request.path)))
+                        check(reply.nextEvent().startsWith("event: snapshot\n"))
                         val elapsed = begin.elapsedNow().inWholeNanoseconds / 1e6
                         held.add(ProbeLease(request, reply))
                         keep = true
@@ -176,7 +176,6 @@ private suspend fun openBatch(
     }
 }
 
-private fun eventPrefix(path: String): String = if (path == localAgentText) "event: text\n" else "event: snapshot\n"
 
 private fun quartiles(values: List<Double>): String {
     if (values.isEmpty()) return "-"

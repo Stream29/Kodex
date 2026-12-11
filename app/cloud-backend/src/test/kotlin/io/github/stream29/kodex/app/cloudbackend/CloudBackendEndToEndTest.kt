@@ -364,7 +364,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                                 val catalog = global.getSessionCatalog(includeArchived = false)
                                                 assertTrue(catalog.any { it.rootAgentId == sessionId })
 
-                                                agent.keepAgentAlive(sessionId)
+                                                assertTrue(ports.turns.getHead(sessionId).headIndex >= 0)
 
                                                 // Real PG kodex_sql_ro query over Business HTTP!
                                                 val sqlRes = global.queryAgentSql(

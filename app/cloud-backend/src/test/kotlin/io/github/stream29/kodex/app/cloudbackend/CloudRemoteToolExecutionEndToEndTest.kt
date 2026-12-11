@@ -8,8 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.contract.AgentStopEvent
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
@@ -21,6 +19,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
@@ -28,6 +27,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -45,6 +45,7 @@ import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
@@ -63,6 +64,8 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -71,9 +74,13 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
+import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
@@ -103,6 +110,7 @@ import java.io.File
 import java.nio.file.Files
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import javax.imageio.ImageIO
@@ -249,6 +257,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             id = ResponseItemId("msg-child"),
                                             role = MessageRole.Assistant,
                                             content = listOf(ContentItem.OutputText("child complete")),
+                                            phase = MessagePhase.FinalAnswer,
                                         ),
                                     ),
                                     ResponsesStreamEvent.Completed(Response(id = "resp-child", endTurn = true)),
@@ -484,6 +493,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                                 id = ResponseItemId("msg-final"),
                                                 role = MessageRole.Assistant,
                                                 content = listOf(ContentItem.OutputText("all remote tool checks verified")),
+                                                phase = MessagePhase.FinalAnswer,
                                             ),
                                         ),
                                         ResponsesStreamEvent.Completed(Response(id = "resp-8", endTurn = true)),
@@ -497,7 +507,10 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                     val sharedRedis = SharedRedisClient.open(RedisConnectionConfig(uri = services.redisUri))
                     val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher, sharedRedis = sharedRedis)
-                    val localTurns = InMemoryTurnStore()
+                    val turnPrefix = "remote-tools:${UUID.randomUUID()}"
+                    val wakeupKey = "$turnPrefix:wakeups"
+                    val turnStore = RedisTurnStore(client = sharedRedis, keyPrefix = turnPrefix, wakeupStreamKey = wakeupKey)
+                    val wakeups = RedisTurnWakeups(sharedClient = sharedRedis, streamKey = wakeupKey)
                     try {
                     withBackendServicesWithPersistence(
                         home = Path(File(tempRoot, "home").absolutePath),
@@ -510,7 +523,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         providerRepository = cloudTestProviderRepository(),
                         createLoginClient = { RemoteToolStubLoginClient },
                         createClient = { openAiClient },
-                        turnStore = null,
+                        turnStore = turnStore,
                         openOAuthListener = { scope, target, candidates ->
                             oauthHub.openListener(scope, target, candidates)
                         },
@@ -518,16 +531,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             createPostgresBackendPersistence(
                                 owner = owner,
                                 database = database,
-                                dependencies = io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies(
-                                    client = deps.client,
-                                    modelCatalog = deps.modelCatalog,
-                                    contextSettings = deps.contextSettings,
-                                    shellSettings = deps.shellSettings,
-                                    clock = deps.clock,
-                                    turnStore = localTurns,
-                                    providerResolver = deps.providerResolver,
-                                    modelResolver = deps.modelResolver,
-                                ),
+                                dependencies = deps,
                                 checkAdmission = admission,
                                 environmentBridge = environmentBridge,
                             )
@@ -536,6 +540,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         val serverConfig = CloudBackendServerConfig(
                             host = "127.0.0.1",
                             port = 0,
+                            turnKeyPrefix = turnPrefix,
                             tls = CloudTlsConfig(
                                 certificatePath = certFile.absolutePath,
                                 privateKeyPath = keyFile.absolutePath,
@@ -550,6 +555,8 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             checkRedisReady = { true },
                             checkTurnWakeupWorkerReady = { true },
                             environmentBridge = environmentBridge,
+                            turnStore = turnStore,
+                            turnWakeupSource = wakeups.asTurnWakeupSource(),
                             sharedRedis = sharedRedis,
                         ) { handle ->
                             val baseHttps = "https://127.0.0.1:${handle.boundPort}"
@@ -612,7 +619,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                                 withTestBearerBusiness(baseHttps, frontendToken.plaintextToken, certFile) { ports ->
                                     val globalRpc = ports.global
-                                    val runtimeRpc = ports.agent
+                                    val turns = ports.turns
 
                                     withTimeout(15.seconds) {
                                         globalRpc.getEnvironmentsFlow().first { list ->
@@ -668,35 +675,56 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     assertEquals(remoteEnvId.value, catalogEntry.cwd.environmentId)
 
                                     // 3. Spawn child subagent with remote subdirectory override; inherits environmentId
-                                    val subSpawn = assertIs<SubagentSpawnResult.Created>(
-                                        runtimeRpc.spawnSubagent(
-                                            SubagentSpawnRequest(
-                                                source = SessionSpawnSource(rootAgentId, spawned.invocationId),
-                                                message = "SUBAGENT_BOOTSTRAP_PROMPT",
-                                                name = "remote-worker",
-                                                cwd = AgentCwd(remoteEnvId.value, remoteSubdir.absolutePath),
+                                    val parentLease = TurnLeaseId(UUID.randomUUID().toString())
+                                    val registry = checkNotNull(handle.agentCliRegistry)
+                                    val invocation = UUID.randomUUID().toString()
+                                    turnStore.startTurn(rootAgentId, parentLease)
+                                    val subSpawn = try {
+                                        registry.issue(
+                                            AgentCliHostKey(rootAgentId, invocation, remoteEnvId,
+                                                checkNotNull(handle.environmentHub.activeGeneration(remoteEnvId))),
+                                        )
+                                        assertIs<SubagentSpawnResult.Created>(
+                                            turns.spawnSubagent(
+                                                SubagentSpawnRequest(
+                                                    source = SessionSpawnSource(rootAgentId, invocation),
+                                                    message = "SUBAGENT_BOOTSTRAP_PROMPT",
+                                                    name = "remote-worker",
+                                                    cwd = AgentCwd(remoteEnvId.value, remoteSubdir.absolutePath),
+                                                ),
                                             ),
-                                        ),
-                                    )
+                                        )
+                                    } finally {
+                                        registry.revokeByAgent(rootAgentId, invocation)
+                                        turnStore.releaseAndWake(rootAgentId, parentLease)
+                                    }
                                     assertEquals(
                                         remoteEnvId.value,
                                         services.sessionRepository.getAgentCwd(subSpawn.agentId)?.environmentId,
                                     )
                                     withTimeout(15.seconds) {
                                         childTurnFinished.await()
-                                        runtimeRpc.getRunningTurnFlow(subSpawn.agentId).first { !it }
+                                        turns.observeHead(subSpawn.agentId).first { head ->
+                                            turns.getStateAt(AgentStatePosition(subSpawn.agentId, head.revertClock, head.headIndex)) ==
+                                                AgentStateSnapshot.AssistantFinal
+                                        }
+                                        turns.observeTurnState(subSpawn.agentId).first { it == TurnState.NotActive }
                                     }
 
                                     // Orchestrate interactive stdin + offline + reconnect/mid-flight-drop phases in background while root turn runs
                                     val orchestratorJob = launch {
                                         val activeShellId = interactiveSessionReady.await()
                                         val term = withTimeout(10.seconds) {
-                                            val runtime = services.sessionRepository.openSessions.value.getValue(rootAgentId).runtime
-                                            runtime.state.first { state ->
-                                                state is KodexAgentStateValue.ToolPending &&
-                                                    state.events.any { it.callId == "call-await-terminal" }
+                                            turns.observeHead(rootAgentId).first { head ->
+                                                val state = turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex))
+                                                val pending = when (state) {
+                                                    is AgentStateSnapshot.AwaitPending -> state.events
+                                                    is AgentStateSnapshot.ToolPending -> state.events.filterIsInstance<PendingAwait>()
+                                                    else -> emptyList()
+                                                }
+                                                pending.any { it.callId == "call-await-terminal" }
                                             }
-                                            runtime.runningTurn.first { it == null }
+                                            turns.observeTurnState(rootAgentId).first { it == TurnState.NotActive }
                                             globalRpc.listEnvironmentTerminalsFlow(agentId = rootAgentId)
                                                 .first { list -> list.any { it.ref == activeShellId } }
                                                 .first { it.ref == activeShellId }
@@ -740,8 +768,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                                     // After the interactive wake, one admitted Turn sees the offline notice,
                                     // changes daemon as authorized, runs a command and survives a second disconnect.
-                                    val rootRuntime = services.sessionRepository.openSessions.value.getValue(rootAgentId).runtime
-                                    val stopped = async(start = CoroutineStart.UNDISPATCHED) { rootRuntime.stopEvents.first() }
                                     val newPage = globalRpc.getSessionGroupNonceFlow(
                                         recoveryWorkspace.canonicalPath, recoveryEnvId.value,
                                     )
@@ -764,13 +790,14 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             }
                                         }
                                     }
-                                    runtimeRpc.submit(
-                                        rootAgentId,
-                                        listOf(ContentItem.InputText(authorizedRequest)),
-                                    )
+                                    val command = TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(authorizedRequest)))
+                                    assertEquals(command.commandId, turns.submit(rootAgentId, command).commandId)
                                     withTimeout(45.seconds) {
-                                        assertIs<AgentStopEvent.AssistantMessage>(stopped.await())
-                                        rootRuntime.runningTurn.first { it == null }
+                                        turns.observeHead(rootAgentId).first { head ->
+                                            turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex)) ==
+                                                AgentStateSnapshot.AssistantFinal
+                                        }
+                                        turns.observeTurnState(rootAgentId).first { it == TurnState.NotActive }
                                         newPageChanged.await()
                                     }
                                     orchestratorJob.join()
@@ -797,18 +824,17 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     assertFalse(File(remoteWorkspace, "offline-never.txt").exists())
 
                                     // Verify committed tool events in PostgreSQL storage
-                                    val rootSession = services.sessionRepository.open(rootAgentId)
-                                    val latestIdx = rootSession.storage.latestIndex()
-                                    assertEquals(rootRuntime.invocationId, rootSession.runtime.invocationId)
+                                    val rootStorage = checkNotNull(services.sessionRepository.getAgentStorage(rootAgentId))
+                                    val latestIdx = rootStorage.latestIndex()
                                     assertEquals(recoveryEnvId.value, services.sessionRepository.getAgentCwd(rootAgentId)?.environmentId)
                                     assertEquals(remoteEnvId.value, services.sessionRepository.getAgentCwd(subSpawn.agentId)?.environmentId)
                                     assertEquals(rootAgentId, services.sessionRepository.getAgentRecord(subSpawn.agentId)?.parentAgentId)
-                                    assertEquals(AgentCwd(recoveryEnvId.value, recoveryWorkspace.canonicalPath), rootSession.storage.getSettingsAt(latestIdx).cwd)
+                                    assertEquals(AgentCwd(recoveryEnvId.value, recoveryWorkspace.canonicalPath), rootStorage.getSettingsAt(latestIdx).cwd)
                                     assertTrue(globalRpc.listSessionsInGroup(remoteWorkspace.canonicalPath, false, 20, remoteEnvId.value).entries.isEmpty())
                                     assertEquals(listOf(rootAgentId), globalRpc.listSessionsInGroup(
                                         recoveryWorkspace.canonicalPath, false, 20, recoveryEnvId.value,
                                     ).entries.map { it.rootAgentId })
-                                    val commits = rootSession.storage
+                                    val commits = rootStorage
                                         .getFirstCommitsIn(0..latestIdx, AgentCommitType.WorkTypes, 200)
                                         .map { it.commit }
 
@@ -883,8 +909,9 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         }
                     }
                     } finally {
+                        wakeups.close()
+                        turnStore.close()
                         sharedRedis.close()
-                        localTurns.close()
                     }
                 }
             } finally {

@@ -127,7 +127,7 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                             },
                             subscriptions = subscriptions,
                             commandAdmission = { header -> check(nonces.add(checkNotNull(header?.singleOrNull()))) },
-                            legacy = { _, _ -> error("Direct catalog routes do not use legacy services") },
+                            access = { error("Catalog routes do not use access operations") },
                             observe = {},
                         ) {
                             unary(G.getProviderCatalogs) { _, _ -> currentEntries() }

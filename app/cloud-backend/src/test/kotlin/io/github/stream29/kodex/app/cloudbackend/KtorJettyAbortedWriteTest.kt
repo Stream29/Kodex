@@ -253,7 +253,7 @@ private suspend fun withHistoryWriteServer(
                     },
                     subscriptions = subscriptions,
                     commandAdmission = CloudCommandAdmission(null, "local-history-write"),
-                    legacy = { _, _ -> error("The history fixture uses synthetic commits") },
+                    access = { error("The history fixture does not use access operations") },
                     observe = { event ->
                         if (event.operation == "A10" && event.stage == BusinessStage.End) probe.end.complete(event)
                     },

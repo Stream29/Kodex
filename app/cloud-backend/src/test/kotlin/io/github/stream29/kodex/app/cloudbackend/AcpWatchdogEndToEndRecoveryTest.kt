@@ -9,12 +9,16 @@ import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
 import io.github.stream29.kodex.acp.backend.AcpRecoveryContinuationPrompt
+import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.acp.backend.InMemoryAcpClientConfigStore
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
+import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -24,15 +28,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCurs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
@@ -44,6 +45,7 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
@@ -52,13 +54,12 @@ import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.job
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.files.Path
@@ -74,7 +75,11 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Instant
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 
+@OptIn(ExperimentalCoroutinesApi::class)
 val acpWatchdogEndToEndRecoveryTest by testSuite {
     test("end-to-end: mid-turn disconnect and offline retry recover via TurnWatchdog continuation prompt, and explicit Stop retires") {
         runTest {
@@ -140,17 +145,23 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("agy-cfg")),
             )
             val storage = InMemoryKodexAgentStorage(initialSettings, agentId = agentId)
-            storage.commit(listOf(StableContinuation(
+            storage.seedCommits(StableContinuation(
                 ContinuationCursor.Acp("agy-cfg", initialSettings.cwd, "ext-e2e"), storage.cacheNonce(),
-            )))
-            val turnStore = InMemoryTurnStore()
+            ))
+            val leaseTtlMs = 500L
+            val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
             val client = mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }
             val modelCatalog = ownedOpenAiModelCatalog(client = client)
             val state = KodexAgentState(
-                client = client,
                 storage = storage,
-                contextSettings = TestAgentContextSettings,
-                turnStore = turnStore,
+                answerAskUser = { _, _ -> error("Unused in ACP recovery") },
+            )
+            val bridges = DefaultAcpBridgeRegistry(
+                scope = backgroundScope,
+                configService = configService,
+                envProvider = envProvider,
+                storageForAgent = { id -> storage.also { check(id == agentId) } },
+                injectKodexSystemPrompt = false,
             )
             val dependencies = KodexAgentDependencies(
                 client = client,
@@ -160,51 +171,41 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     override val shell: Shell = Shell(ShellType.Sh, Path("/bin/sh"))
                 }).asStateFlow(),
                 turnStore = turnStore,
-                toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedUnifiedExecClient() },
-                acpProviderFactory = { _, _, _, _, _ ->
-                    AcpLlmProvider(
-                        scope = backgroundScope,
-                        agentId = agentId,
-                        configService = configService,
-                        envProvider = envProvider,
-                        injectKodexSystemPrompt = false,
-                    )
+                clock = object : Clock {
+                    override fun now(): Instant = Instant.fromEpochMilliseconds(testScheduler.currentTime)
                 },
+                toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedUnifiedExecClient() },
+                acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
             )
+            val events = backgroundScope.InMemoryKodexSessionRepository(dependencies).eventRouter
             val runtime = state.buildMasterAgentRuntime(
                 dependencies = dependencies,
+                eventRouter = events,
                 turnStore = turnStore,
                 recoverInterruptedTurns = true,
+                acpBridgeRegistry = bridges,
             )
 
             suspend fun inspectInMemorySnapshot(id: AgentId): TurnAgentSnapshot? {
                 if (id != agentId) return null
-                val frontier = storage.currentFrontier()
-                val pending = storage.getUnstableAtOrNull(frontier.latestIndex).orEmpty()
-                val hasNonAwait = pending.any { it !is PendingAwait }
-                val hasOnlyAwait = pending.isNotEmpty() && !hasNonAwait
-                val isLegallyParked = when {
-                    hasNonAwait -> false
-                    hasOnlyAwait -> true
-                    else -> {
-                        val lastType = storage.getLastCommitsIn(0..frontier.latestIndex, AgentCommitType.StatePhaseCommitTypes, limit = 1)
-                            .lastOrNull()?.commit?.commitType
-                        lastType == null || lastType in AgentCommitType.TurnTerminalTypes
-                    }
+                val frontier = storage.currentMainTrackFrontier()
+                val isLegallyParked = when (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)) {
+                    AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted -> true
+                    AgentState.UserMessage, AgentState.AssistantCommentary, is AgentState.ToolPending, AgentState.ToolCompleted -> false
                 }
-                return TurnAgentSnapshot(
-                    frontier = frontier,
-                    hasNonAwaitPending = hasNonAwait,
-                    hasOnlyAwaitPending = hasOnlyAwait,
-                    isLegallyParked = isLegallyParked,
-                    pendingCalls = pending.filterIsInstance<PendingToolCall>(),
-                )
+                return TurnAgentSnapshot(frontier, isLegallyParked)
+            }
+
+            suspend fun steer(command: String, text: String) {
+                turnStore.enqueueControl(agentId, TurnControl.Steer(
+                    command, storage.currentHead().revertClock, listOf(StableUserMessage(listOf(ContentItem.InputText(text)))),
+                ))
             }
 
             val watchdog = TurnWatchdog(turnStore = turnStore, inspectAgent = ::inspectInMemorySnapshot)
             try {
                 // 1. Start ACP turn and disconnect the bridge mid-turn while marking the environment offline.
-                state.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("Deploy v0.12.1")))))
+                steer("initial", "Deploy v0.12.1")
                 val initialTurn = launch {
                     assertFailsWith<RecoverableTurnInterruptionException> {
                         runtime.drainControls()
@@ -219,9 +220,10 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 assertFalse(checkNotNull(inspectInMemorySnapshot(agentId)).isLegallyParked)
 
                 // 2. Watchdog sweep #1 while environment is STILL offline -> enqueues Resume, attempt fails recoverably and re-arms Watchdog.
+                advanceTimeBy(leaseTtlMs + 1)
                 assertEquals(1, watchdog.reconcileExpired())
-                val obligation = assertIs<TurnControl.Resume>(turnStore.listControls(agentId).single().control)
-                assertEquals(storage.latestIndex(), obligation.interruptedAtIndex)
+                val obligation = assertIs<TurnControl.Resume>(turnStore.listControlsWithVersion(agentId).commands.single())
+                assertEquals(storage.currentMainTrackFrontier().mainTrackIndex, obligation.interruptedAtIndex)
                 assertFailsWith<RecoverableTurnInterruptionException> {
                     runtime.drainControls()
                 }
@@ -229,6 +231,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
 
                 // 3. Environment comes back online -> Watchdog sweep #2 enqueues Resume -> continuation prompt completes the turn.
                 envOnline.set(true)
+                advanceTimeBy(leaseTtlMs + 1)
                 assertEquals(1, watchdog.reconcileExpired())
                 runtime.drainControls()
 
@@ -242,8 +245,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     .last { it.phase == MessagePhase.FinalAnswer }
                 assertEquals("Recovered cleanly.", (finalAnswer.content.single() as ContentItem.OutputText).text)
 
-                // 4. Start another turn and issue explicit Stop -> commits TurnAborted(Cancelled) and retires Watchdog.
-                state.steer(listOf(StableUserMessage(listOf(ContentItem.InputText("Long turn to cancel")))))
+                // 4. Explicit Stop retires the lease without recovering the unfinished prompt.
+                steer("stop", "Long turn to cancel")
                 val stoppedTurn = launch {
                     try {
                         runtime.drainControls()
@@ -252,19 +255,17 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                     }
                 }
                 stopPromptStreaming.await()
-                val turnId = checkNotNull(turnStore.getTurnState(agentId)?.turnId)
-                assertTrue(turnStore.signalCancel(agentId, expectedTurnId = turnId))
-                stoppedTurn.cancelAndJoin()
+                val leaseId = assertIs<TurnState.Active>(turnStore.getTurnState(agentId)).leaseId
+                assertEquals(StopResult.Requested, turnStore.signalCancel(agentId, expectedLeaseId = leaseId))
+                stoppedTurn.join()
 
-                assertTrue(checkNotNull(inspectInMemorySnapshot(agentId)).isLegallyParked)
+                assertEquals(TurnState.NotActive, turnStore.getTurnState(agentId))
+                advanceTimeBy(leaseTtlMs + 1)
                 assertEquals(0, watchdog.reconcileExpired())
-                val aborted = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All)
-                    .map { it.commit }
-                    .filterIsInstance<StableTurnAborted>()
-                    .single()
-                assertEquals(TurnAbortReason.Cancelled, aborted.reason)
+                assertTrue(turnStore.listControlsWithVersion(agentId).commands.isEmpty())
+                assertEquals(3, promptsSeen.size)
             } finally {
-                state.coroutineContext.job.cancelAndJoin()
+                bridges.close()
                 dependencies.close()
                 turnStore.close()
             }
@@ -353,7 +354,7 @@ private class EndToEndAcpTransport(
 }
 
 private class UnusedUnifiedExecClient : UnifiedExecClient {
-    override val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>> = MutableStateFlow(emptyMap())
+    override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>> = MutableStateFlow(emptyMap())
     override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput =
         error("Unused in ACP E2E recovery test")
     override fun close() = Unit

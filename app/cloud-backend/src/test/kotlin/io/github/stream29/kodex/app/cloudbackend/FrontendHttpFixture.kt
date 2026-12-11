@@ -4,34 +4,37 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.BusinessSse
-import io.github.stream29.kodex.backend.http.BusinessSseEvent
-import io.github.stream29.kodex.backend.http.BusinessSseFrame
-import io.github.stream29.kodex.backend.http.BusinessUtf8
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.OutputPart
-import io.github.stream29.kodex.rpc.models.OutputPresentation
-import io.github.stream29.kodex.rpc.models.OutputSlot
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRejection
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
-import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
-import io.github.stream29.kodex.rpc.models.TextKey
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.http.ContentType
@@ -72,7 +75,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonPrimitive
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
@@ -94,8 +96,7 @@ import kotlin.time.Duration.Companion.milliseconds
 
 internal val FixtureAgent = AgentId(37)
 internal const val FixtureNonce = 9_007_199_254_740_997L
-internal val FixtureTextKey = TextKey("AAAAAAAAAAAAAAAAAAAAAA")
-internal val FixtureExtraTextKey = TextKey("AAAAAAAAAAAAAAAAAAAAAQ")
+internal val FixtureStream = TurnStream(RevertClock(FixtureNonce), TurnClock(1), "fixture-flow", 0)
 internal const val FixtureFirstText = "a中🙂"
 internal const val FixtureSecondText = "\r\n终"
 internal const val FixturePassword = "isolated fixture original password"
@@ -164,10 +165,7 @@ internal class FrontendHttpFixture(
     val stateOpened = AtomicInteger()
     val stateReaders = AtomicInteger()
     val groupReaders = AtomicInteger()
-    val textOpened = AtomicInteger()
-    val textOffset = AtomicReference<UInt?>(null)
-    val directTextTears = AtomicInteger()
-    val multiplexedTextTears = AtomicInteger()
+    val contentTears = AtomicInteger()
     val accepted = AtomicInteger()
     val completed = AtomicInteger()
     val receiptEntered = CompletableDeferred<Unit>()
@@ -175,7 +173,7 @@ internal class FrontendHttpFixture(
     val boundInvocation = AtomicReference<String?>()
     val stopped = CompletableDeferred<Unit>()
     val dropReceipt = AtomicBoolean()
-    val tearText = AtomicBoolean()
+    val tearContent = AtomicBoolean()
     val beforeStateError = AtomicBoolean()
     val afterStateError = AtomicBoolean()
     val eofState = AtomicBoolean()
@@ -184,15 +182,10 @@ internal class FrontendHttpFixture(
     @Volatile var listRelease: CompletableDeferred<Unit>? = null
     @Volatile var receiptRelease: CompletableDeferred<Unit>? = null
     @Volatile var workRelease: CompletableDeferred<Unit>? = null
-    @Volatile var state = MutableStateFlow<AgentStateSnapshot>(activeState())
+    val state = MutableStateFlow<TurnState>(activeState())
 
-    fun activeState(): AgentStateSnapshot = AgentStateSnapshot.ActiveOutput.Message(
-        FixtureNonce,
-        OutputPresentation.Message(role = null),
-        listOf(
-            OutputPart.Text(OutputSlot.MessageContent(0), FixtureTextKey),
-            OutputPart.Text(OutputSlot.MessageContent(1), FixtureExtraTextKey),
-        ),
+    fun activeState(): TurnState = TurnState.Active(
+        TurnLeaseId("fixture-lease"), FixtureStream.turnClock, TurnPhase.RequestLlm(FixtureStream),
     )
 
     fun control(action: String): Boolean {
@@ -203,19 +196,16 @@ internal class FrontendHttpFixture(
             "release-submit" -> receiptRelease?.complete(Unit)
             "hold-work" -> workRelease = CompletableDeferred()
             "release-work" -> workRelease?.complete(Unit)
-            "tear-text" -> tearText.set(true)
-            "detach-text" -> state.value = AgentStateSnapshot.AssistantMessage
-            "restore-text" -> state.value = activeState()
+            "tear-content" -> tearContent.set(true)
+            "retire-content" -> state.value = TurnState.NotActive
+            "restore-state" -> state.value = activeState()
             "block-list" -> listRelease = CompletableDeferred()
             "release-list" -> listRelease?.complete(Unit)
             "before-state-error" -> beforeStateError.set(true)
             "after-state-error" -> afterStateError.set(true)
             "eof-state" -> eofState.set(true)
             "shutdown" -> owner.launch { delay(100.milliseconds); stopped.complete(Unit) }
-            "slow-state" -> state.value = AgentStateSnapshot.ActiveOutput.Unknown(
-                FixtureNonce, OutputPresentation.Unknown(OutputPresentation.UnknownDiagnostic(JsonPrimitive("s".repeat(12 * 1024 * 1024)))),
-                emptyList(),
-            )
+            "slow-state" -> state.value = TurnState.Active(TurnLeaseId("s".repeat(12 * 1024 * 1024)))
             else -> return false
         }
         return true
@@ -259,11 +249,11 @@ internal class FrontendHttpFixture(
                 }
             }
         }
-        unary(AgentBusinessRoutes.getState) { p, _ -> requireAgent(p.agentId); state.value }
-        stream(AgentBusinessRoutes.getStateFlow) { p, _ ->
+        unary(StatelessAgentRoutes.head) { p, _ -> requireAgent(p.agentId); TimelineHead(FixtureStream.revertClock, 0) }
+        stream(StatelessAgentRoutes.turnState) { p, _ ->
             requireAgent(p.agentId)
             stateOpened.incrementAndGet()
-            if (beforeStateError.getAndSet(false)) throw BusinessRejected(BusinessErrorCode.AGENT_NOT_ACTIVE)
+            if (beforeStateError.getAndSet(false)) throw BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)
             val fail = afterStateError.getAndSet(false)
             val eof = eofState.getAndSet(false)
             flow {
@@ -272,7 +262,7 @@ internal class FrontendHttpFixture(
                     when {
                         fail -> {
                             emit(state.value)
-                            throw BusinessRejected(BusinessErrorCode.AGENT_NOT_ACTIVE)
+                            throw BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)
                         }
                         eof -> emit(state.value)
                         else -> state.collect { emit(it) }
@@ -294,14 +284,31 @@ internal class FrontendHttpFixture(
                 }
             }
         }
-        stream(AgentBusinessRoutes.followText) { p, _ ->
-            textOpened.incrementAndGet()
-            textOffset.set(p.offset)
-            text(p)
-        }
-        unary(AgentBusinessRoutes.submit) { p, body ->
+        stream(StatelessAgentRoutes.streamingContent) { p, cursor ->
             requireAgent(p.agentId)
-            if (body.expectedInvocationId?.let { it != host.invocationId } == true) throw BusinessRejected(BusinessErrorCode.AGENT_NOT_ACTIVE)
+            if (cursor != FixtureStream.streamingCursor(cursor.offset) || state.value != activeState()) {
+                rejectBusiness(BusinessErrorCode.STREAM_NOT_CURRENT)
+            }
+            val deltas = listOf(
+                StreamingDelta.PartStarted(0u),
+                StreamingDelta.MessageDelta(0u, MessagePhase.Commentary, FixtureFirstText),
+                StreamingDelta.MessageDelta(0u, MessagePhase.Commentary, FixtureSecondText),
+                StreamingDelta.PartEnded(0u),
+            )
+            val watermark = deltas.size.toULong()
+            if (cursor.offset > watermark) rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
+            flow {
+                emit(StreamingContentFrame.Snapshot(cursor, watermark))
+                for (index in cursor.offset.toInt() until deltas.size) {
+                    emit(StreamingContentFrame.Delta(cursor.copy(offset = index.toULong()), deltas[index]))
+                }
+                state.first { it != activeState() }
+                rejectBusiness(BusinessErrorCode.STREAM_NOT_CURRENT)
+            }
+        }
+        control(StatelessAgentRoutes.submit) { p, body ->
+            requireAgent(p.agentId)
+            if (body.expectedInvocationId?.let { it != host.invocationId } == true) throw BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)
             if (body.content.isNotEmpty()) {
                 val workGate = workRelease
                 accepted.incrementAndGet()
@@ -314,13 +321,16 @@ internal class FrontendHttpFixture(
                     throw failure
                 }
             }
+            TurnControlAccepted(body.commandId)
         }
-        unary(AgentBusinessRoutes.completeAgent) { p, body ->
+        unary(StatelessAgentRoutes.completeAgent) { p, body ->
             requireAgent(p.agentId)
             boundInvocation.set(body.expectedInvocationId)
+            AgentCompletionReceipt(p.agentId)
         }
         unary(AgentBusinessRoutes.spawnSubagent) { _, body ->
             boundInvocation.set(body.source.invocationId)
+            accepted.incrementAndGet()
             SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
         }
         unary(GlobalBusinessRoutes.getProviderCatalogs) { _, _ -> emptyList() }
@@ -377,28 +387,6 @@ internal class FrontendHttpFixture(
         return candidate.takeIf { it.startsWith(root) && Files.isDirectory(it) }
     }
 
-    private fun text(p: BusinessParameters.Output) = run {
-        requireAgent(p.agentId)
-        fun matches(value: AgentStateSnapshot): Boolean = value is AgentStateSnapshot.ActiveOutput && value.nonce == p.nonce &&
-            value.parts.any { it is OutputPart.Text && it.textKey == p.textKey }
-        if (!matches(state.value)) throw BusinessRejected(BusinessErrorCode.OUTPUT_NOT_CURRENT)
-        val chunks = if (p.textKey == FixtureTextKey) listOf(FixtureFirstText, FixtureSecondText) else listOf("第二字段")
-        val data = chunks.joinToString("").encodeToByteArray()
-        if (p.offset > data.size.toUInt()) throw BusinessRejected(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
-        if (!BusinessUtf8.isBoundary(data, p.offset)) throw BusinessRejected(BusinessErrorCode.OFFSET_NOT_UTF8_BOUNDARY)
-        flow {
-            var cursor = 0u
-            for (chunk in chunks) {
-                val encoded = chunk.encodeToByteArray()
-                val end = cursor + encoded.size.toUInt()
-                if (end > p.offset) emit(encoded.decodeToString((p.offset.coerceAtLeast(cursor) - cursor).toInt()))
-                cursor = end
-            }
-            // Healthy active output at the current end, not a turn terminal.
-            state.first { !matches(it) }
-            throw BusinessRejected(BusinessErrorCode.OUTPUT_NOT_CURRENT)
-        }
-    }
 }
 
 private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
@@ -410,7 +398,7 @@ private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
         val path = context.request.path()
         val content = subject as? OutgoingContent ?: return@intercept
         if (path == "/api/agents/${FixtureAgent.value}/messages" &&
-            (content.status ?: context.response.status()) == HttpStatusCode.NoContent &&
+            (content.status ?: context.response.status()) == HttpStatusCode.Accepted &&
             fixture.dropReceipt.compareAndSet(true, false)
         ) {
             context.abortBusinessTransport()
@@ -425,14 +413,12 @@ private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
             finish()
             throw CancellationException("Fixture discarded the browser revocation receipt")
         }
-        val multiplexed = path == GlobalBusinessRoutes.openSubscriptionStream.pathTemplate
-        if ((multiplexed || path.startsWith("/api/agents/${FixtureAgent.value}/outputs/")) &&
+        if (path == "/api/agents/${FixtureAgent.value}/streaming-content" &&
             content is OutgoingContent.WriteChannelContent &&
             content.contentType?.withoutParameters() == ContentType.Text.EventStream &&
-            fixture.tearText.get()
+            fixture.tearContent.get()
         ) {
-            // Forward all complete frames until the second text frame of the same subscription.
-            // G82 sends Opened and may interleave other subscriptions before that point.
+            // Forward the watermark, part start and first delta, then split the next frame.
             proceedWith(object : OutgoingContent.WriteChannelContent() {
                 override val status = content.status
                 override val contentType = content.contentType
@@ -445,7 +431,7 @@ private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
                             conduit.flushAndClose()
                         }
                     }
-                    val seenText = mutableSetOf<Long>()
+                    var snapshots = 0
                     try {
                         while (true) {
                             val first = conduit.readLineStrict() ?: break
@@ -458,17 +444,8 @@ private fun Application.installFixtureFaults(fixture: FrontendHttpFixture) {
                                     } while (line.isNotEmpty())
                                 }
                             }.encodeToByteArray()
-                            val textSubId = if (multiplexed) {
-                                val decoded = BusinessSse.decodeFrame(
-                                    frame, BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer(),
-                                )
-                                ((decoded as? BusinessSseFrame.Value)?.value as? SubscriptionStreamFrame.Text)?.subId
-                            } else {
-                                0L.takeIf { first == "event: text" }
-                            }
-                            if (textSubId != null && !seenText.add(textSubId) && fixture.tearText.compareAndSet(true, false)) {
-                                val count = if (multiplexed) fixture.multiplexedTextTears else fixture.directTextTears
-                                count.incrementAndGet()
+                            if (first == "event: snapshot" && ++snapshots == 4 && fixture.tearContent.compareAndSet(true, false)) {
+                                fixture.contentTears.incrementAndGet()
                                 channel.writeFully("$first\n".encodeToByteArray())
                                 channel.flush()
                                 break
@@ -571,7 +548,7 @@ internal suspend fun <R> withFrontendHttpFixture(
                     routing {
                         installCloudHttpRoutes(server, proxies, db, tokenStore, registry, adminStore, password, passkey,
                             CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
-                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, legacy = { _, _ -> error("Fixture uses explicit handlers") },
+                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, access = { access },
                             timing, { observation ->
                                 logBusinessObservation(observation)
                                 fixture.observations.add(observation)
@@ -589,9 +566,7 @@ internal suspend fun <R> withFrontendHttpFixture(
                                 """{"accepted":${fixture.accepted.get()},"completed":${fixture.completed.get()},""" +
                                     """"listWaiting":${fixture.listWaiting.get()},"listCancelled":${fixture.listCancelCount.get()},""" +
                                     """"stateOpened":${fixture.stateOpened.get()},"stateReaders":${fixture.stateReaders.get()},""" +
-                                    """"groupReaders":${fixture.groupReaders.get()},"textOpened":${fixture.textOpened.get()},""" +
-                                    """"textOffset":${fixture.textOffset.get() ?: "null"},"directTextTears":${fixture.directTextTears.get()},""" +
-                                    """"multiplexedTextTears":${fixture.multiplexedTextTears.get()},${fixture.admissionCounters()}}""",
+                                    """"groupReaders":${fixture.groupReaders.get()},"contentTears":${fixture.contentTears.get()},${fixture.admissionCounters()}}""",
                                 ContentType.Application.Json,
                             )
                         }
@@ -665,8 +640,8 @@ internal object FrontendHttpFixtureMain {
                 agent=${FixtureAgent.value}
                 invocation=${fixture.host.invocationId}
                 nonce=$FixtureNonce
-                text_key=${FixtureTextKey.value}
-                second_text_key=${FixtureExtraTextKey.value}
+                flow_id=${FixtureStream.flowId}
+                turn_clock=${FixtureStream.turnClock.value}
                 environment=${fixture.host.environmentId.value}
             """.trimIndent() + "\n"
             val temporaryManifest = Files.createTempFile(manifest.toAbsolutePath().parent, ".fhp-manifest-", ".tmp",

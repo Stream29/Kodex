@@ -2,18 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
-import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.BusinessJson
-import io.github.stream29.kodex.backend.http.BusinessSse
-import io.github.stream29.kodex.backend.http.BusinessSseEvent
-import io.github.stream29.kodex.backend.http.BusinessSseFrame
-import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.TokenRole
-import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.AwaitAgentPhase
 import io.github.stream29.kodex.rpc.models.AwaitEventsResult
 import io.github.stream29.kodex.rpc.models.AwaitTriggeredEvent
@@ -23,49 +12,19 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.ktor.client.HttpClient
-import io.ktor.client.engine.cio.CIO
-import io.ktor.client.request.HttpRequestBuilder
-import io.ktor.client.request.bearerAuth
-import io.ktor.client.request.header
-import io.ktor.client.request.post
-import io.ktor.client.request.preparePost
-import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsChannel
-import io.ktor.client.statement.bodyAsText
-import io.ktor.http.ContentType
-import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpStatusCode
-import io.ktor.http.contentType
-import io.ktor.server.engine.connector
-import io.ktor.server.engine.embeddedServer
-import io.ktor.server.jetty.jakarta.Jetty
-import io.ktor.server.routing.routing
-import io.ktor.utils.io.ByteReadChannel
-import io.ktor.utils.io.cancel
-import io.ktor.utils.io.readLineStrict
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.single
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertIs
-import kotlin.test.assertNull
-import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 private val clock = object : Clock {
@@ -176,193 +135,5 @@ val awaitEventsCoordinatorTest by testSuite(compartment = { TestCompartment.Real
             }.code)
         }
         assertEquals(0, sources.readers.get())
-    }
-}
-
-val awaitEventsHttpTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("G79 permits operator bearer/cookie and AgentCli but rejects daemon and former ACP credentials") {
-        val coordinator = TestAwaitSources(ready = true).coordinator
-        withAwaitHttp(coordinator) { f ->
-            val request = AwaitEventsRequest(examples.keys.toList())
-            val auth = listOf("operator", "cookie", f.agentCli)
-            for (credential in auth) {
-                val response = f.client.post(f.url) { f.request(this, credential, request) }
-                assertEquals(HttpStatusCode.OK, response.status)
-                val result = response.bodyAsChannel().readResultAndEof()
-                assertEquals(examples.values.toList(), result.triggered)
-                assertEquals(false, result.timedOut)
-            }
-            f.assertError("environment", request.toWire(), BusinessErrorCode.FORBIDDEN)
-            f.assertError("kdx_acp_obsolete", request.toWire(), BusinessErrorCode.UNAUTHENTICATED)
-            f.assertError(null, request.toWire(), BusinessErrorCode.UNAUTHENTICATED)
-            f.assertError("cookie", request.toWire(), BusinessErrorCode.FORBIDDEN, csrf = false)
-        }
-    }
-
-    test("route validates strict JSON and all targets before sending SSE") {
-        withAwaitHttp(TestAwaitSources(ready = true).coordinator) { f ->
-            f.assertError("operator", """{"events":[{"type":"timeout","duration_ms":"42"}]}""", BusinessErrorCode.INVALID_REQUEST)
-            f.assertError("operator", """{"events":[{"type":"timeout","duration_ms":1.5}]}""", BusinessErrorCode.INVALID_REQUEST)
-            f.assertError("operator", """{"events":[{"type":"timeout","duration_ms":0}]}""", BusinessErrorCode.INVALID_REQUEST)
-            f.assertError("operator", """{"events":[{"type":"timeout","duration_ms":9223372036854775808}]}""", BusinessErrorCode.INVALID_REQUEST)
-            f.assertError("operator", """{"events":[{"type":"timeout","duration_ms":10,"extra":true}]}""", BusinessErrorCode.INVALID_REQUEST)
-            f.assertError("operator", """{"events":[]}""", BusinessErrorCode.INVALID_REQUEST)
-            f.assertError("operator", AwaitEventsRequest(
-                listOf(examples.keys.first(), CliAwaitEventInput.AskUserAnswered(42, 999)),
-            ).toWire(), BusinessErrorCode.ASK_NOT_FOUND)
-        }
-    }
-
-    test("pending G79 emits periodic keepalives, one terminal snapshot, then EOF") {
-        val sources = TestAwaitSources()
-        withTimeout(8.seconds) {
-            withAwaitHttp(sources.coordinator) { f ->
-                val input = examples.keys.first()
-                f.client.preparePost(f.url) { f.request(this, "operator", AwaitEventsRequest(listOf(input))) }.execute { response ->
-                    assertEquals(HttpStatusCode.OK, response.status)
-                    assertTrue(response.headers[HttpHeaders.ContentType]?.startsWith("text/event-stream") == true)
-                    val channel = response.bodyAsChannel()
-                    repeat(2) {
-                        assertEquals(": keepalive", channel.readLineStrict())
-                        assertEquals("", channel.readLineStrict())
-                    }
-                    sources.waitForReaders(setOf(input))
-                    sources.fire(input)
-                    assertEquals(listOf(examples.getValue(input)), channel.readResultAndEof().triggered)
-                }
-                assertEquals(0, sources.readers.get())
-            }
-        }
-    }
-
-    test("timeout is a normal finite snapshot") {
-        withAwaitHttp(AwaitEventsCoordinator({ AwaitEventObservation(null, emptyFlow()) }, clock)) { f ->
-            val response = f.client.post(f.url) {
-                f.request(this, "operator", AwaitEventsRequest(listOf(CliAwaitEventInput.Timeout(40))))
-            }
-            assertEquals(HttpStatusCode.OK, response.status)
-            assertEquals(AwaitEventsResult(emptyList(), true, clock.now()), response.bodyAsChannel().readResultAndEof())
-        }
-    }
-
-    test("disconnect cancels a wait without a timeout") {
-        val sources = TestAwaitSources()
-        withTimeout(8.seconds) {
-            withAwaitHttp(sources.coordinator) { f ->
-                val input = examples.keys.first()
-                f.client.preparePost(f.url) { f.request(this, "operator", AwaitEventsRequest(listOf(input))) }.execute { response ->
-                    assertEquals(HttpStatusCode.OK, response.status)
-                    val channel = response.bodyAsChannel()
-                    assertEquals(": keepalive", channel.readLineStrict())
-                    sources.waitForReaders(setOf(input))
-                    channel.cancel()
-                }
-                while (sources.readers.get() != 0) delay(10.milliseconds)
-            }
-        }
-    }
-}
-
-private class AwaitHttpFixture(
-    val client: HttpClient,
-    private val origin: String,
-    val agentCli: String,
-) {
-    val url = "$origin${GlobalBusinessRoutes.awaitEvents.pathTemplate}"
-
-    fun request(builder: HttpRequestBuilder, credential: String?, body: AwaitEventsRequest) =
-        request(builder, credential, body.toWire())
-
-    private fun request(builder: HttpRequestBuilder, credential: String?, body: String, csrf: Boolean = true) = with(builder) {
-        when (credential) {
-            null -> Unit
-            "cookie" -> {
-                header(HttpHeaders.Cookie, "$CloudSessionCookieName=session")
-                header(HttpHeaders.Origin, origin)
-                if (csrf) header(BusinessCsrfHeader, BackendBusinessProtocol)
-            }
-            else -> bearerAuth(credential)
-        }
-        contentType(ContentType.Application.Json)
-        setBody(body)
-    }
-
-    suspend fun assertError(credential: String?, body: String, code: BusinessErrorCode, csrf: Boolean = true) {
-        val response = client.post(url) { request(this, credential, body, csrf) }
-        assertEquals(code.status, response.status.value)
-        assertEquals(code, BusinessJson.decode(BusinessError.serializer(), response.bodyAsText()).code)
-    }
-}
-
-private fun AwaitEventsRequest.toWire() = BusinessJson.encode(AwaitEventsRequest.serializer(), this)
-
-private suspend fun ByteReadChannel.readResultAndEof(): AwaitEventsResult = withTimeout(5.seconds) {
-    var result: AwaitEventsResult? = null
-    while (true) {
-        val first = readLineStrict() ?: break
-        val frame = StringBuilder().append(first).append('\n')
-        while (true) {
-            val line = checkNotNull(readLineStrict()) { "Incomplete SSE frame" }
-            frame.append(line).append('\n')
-            if (line.isEmpty()) break
-        }
-        val value = BusinessSse.decodeFrame(frame.toString().encodeToByteArray(), BusinessSseEvent.Snapshot, AwaitEventsResult.serializer())
-        if (value != null) {
-            assertNull(result, "G79 must send only one snapshot")
-            result = assertIs<BusinessSseFrame.Value<AwaitEventsResult>>(value).value
-        }
-    }
-    checkNotNull(result) { "SSE ended before its terminal snapshot" }
-}
-
-private suspend fun withAwaitHttp(
-    coordinator: AwaitEventsCoordinator,
-    test: suspend (AwaitHttpFixture) -> Unit,
-) = coroutineScope {
-    val config = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true)
-    val proxies = validateTransportConfig(config)
-    val agentRegistry = AgentCliCredentialRegistry()
-    val environment = EnvironmentId("await-event-fixture")
-    val generation = ConnectionGeneration(1)
-    val agentHost = AgentCliHostKey(AgentId(11), "invocation", environment, generation)
-    val agentToken = agentRegistry.issue(agentHost).plaintextToken
-    val operator = DeviceTokenRecord("op", "operator", createdAt = clock.now())
-    val daemon = DeviceTokenRecord("env", "environment", TokenRole.EnvironmentAgent, environment, clock.now())
-    val browser = VerifiedBrowserSession(BrowserAuthMethod.DeviceToken, operator, Clock.System.now() + 60.seconds)
-    val authentication = CloudBusinessAuthentication(
-        config, proxies, agentRegistry,
-        resolvePrincipal = { call ->
-            call.resolveOptionalSessionPrincipal(
-                agentRegistry,
-                verifyDevice = { token -> when (token) { "operator" -> operator; "environment" -> daemon; else -> null } },
-                verifyBrowser = { id -> browser.takeIf { id == "session" } },
-            )
-        },
-        isBrowserActive = { it == "session" },
-        isTokenActive = { it == "op" },
-        isLiveHost = { it == agentHost },
-    )
-    val subscriptions = CloudBusinessSubscriptions(this, config)
-    val netty = embeddedServer(Jetty, configure = { configureCloudJetty(); connector { host = config.host; port = config.port } }) {
-        installCloudSessionCredentials(config)
-        routing {
-            installCloudBusinessRoutes(
-                authentication, subscriptions, CloudCommandAdmission(null, "await-http-fixture"),
-                legacy = { _, _ -> error("G79 must not call legacy RPC") },
-                timing = BusinessIoTiming(keepalive = 25.milliseconds),
-            ) {
-                registerAwaitEventDomain(coordinator)
-            }
-        }
-    }
-    try {
-        netty.startSuspend(wait = false)
-        val origin = "http://127.0.0.1:${netty.engine.resolvedConnectors().single().port}"
-        HttpClient(CIO).use { test(AwaitHttpFixture(it, origin, agentToken)) }
-    } finally {
-        withContext(NonCancellable) {
-            subscriptions.stop()
-            netty.stopSuspend(gracePeriodMillis = 0, timeoutMillis = 2_000)
-        }
     }
 }

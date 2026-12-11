@@ -1,5 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -201,15 +208,18 @@ private suspend fun runTurnShutdownScenario(
                             SessionSpawnRequest(AgentCwd(daemonId.value, "/shutdown-test")),
                         )
                         return assertIs<SessionSpawnResult.Created>(result, "$result").rootAgentId.also {
-                            frontend.agent.submit(it, listOf(ContentItem.InputText(prompt)))
+                            frontend.turns.submit(it, TurnControlRequests.Submit(
+                                UUID.randomUUID().toString(), listOf(ContentItem.InputText(prompt)),
+                            ))
                         }
                     }
                     val completed = submit(CompletedPrompt)
-                    awaitCondition { database.hasFinalAnswer(completed) && turns.getTurnState(completed) == null }
+                    awaitCondition { database.hasFinalAnswer(completed) && turns.getTurnState(completed) == TurnState.NotActive }
                     val stopped = submit(StoppedPrompt)
                     model.stoppedRequest.await()
-                    frontend.agent.cancelRunningTurn(stopped)
-                    awaitCondition { turns.getTurnState(stopped) == null }
+                    val stoppedLease = assertIs<TurnState.Active>(turns.getTurnState(stopped)).leaseId
+                    assertEquals(StopResult.Requested, frontend.turns.stop(stopped, AgentControlStopRequest(stoppedLease)))
+                    awaitCondition { turns.getTurnState(stopped) == TurnState.NotActive }
 
                     val waiting = submit(ModelPrompt)
                     model.waitingRequest.await()
@@ -228,20 +238,15 @@ private suspend fun runTurnShutdownScenario(
                         val index = storage.latestIndex()
                         assertEquals(1, storage.getCommitsIn(0..index, setOf(AgentCommitType.UserMessage)).size)
                         activeTurnIds[id] = storage.getSettingsAt(index).turnId
-                        assertTrue(turns.listControls(id).isEmpty(), "No queued control may act as a recovery entry")
+                        assertTrue(turns.listControlsWithVersion(id).commands.isEmpty(), "No queued control may act as a recovery entry")
                     }
-                    assertTrue(assertNotNull(inspectPostgresAgentSnapshot(database, inFlight)).hasNonAwaitPending)
-                    val oldLease = assertNotNull(turns.getTurnState(waiting))
-                    val cancelsBeforeSignal = old.cancelledTurns()
+                    assertIs<AgentState.ToolPending>(database.stateAtHead(inFlight))
+                    val leases = listOf(waiting, inFlight).associateWith { assertIs<TurnState.Active>(turns.getTurnState(it)) }
                     old.signal(signal)
-                    if (signal == "TERM") {
-                        assertEquals(cancelsBeforeSignal + 2, old.cancelledTurns(), old.log())
-                        assertNull(turns.getTurnState(waiting), "SIGTERM must release the lease rather than wait for expiry")
-                        assertNull(turns.getTurnState(inFlight))
-                    } else {
-                        assertEquals(oldLease, turns.getTurnState(waiting), "SIGKILL must leave the old lease for the watchdog")
+                    for ((id, lease) in leases) {
+                        assertEquals(lease, turns.getTurnState(id), "SIG$signal must leave the old lease for the watchdog")
                     }
-                    assertTrue(assertNotNull(inspectPostgresAgentSnapshot(database, inFlight)).hasNonAwaitPending, old.log())
+                    assertIs<AgentState.ToolPending>(database.stateAtHead(inFlight), old.log())
                     listOf(waiting, inFlight, completed, stopped)
                 }
             }
@@ -255,7 +260,7 @@ private suspend fun runTurnShutdownScenario(
                 try {
                     withTimeout(20.seconds) {
                         awaitCondition {
-                            listOf(waiting, inFlight).all { database.hasFinalAnswer(it) && turns.getTurnState(it) == null }
+                            listOf(waiting, inFlight).all { database.hasFinalAnswer(it) && turns.getTurnState(it) == TurnState.NotActive }
                         }
                     }
                 } catch (failure: CancellationException) {
@@ -293,6 +298,12 @@ private suspend fun runTurnShutdownScenario(
 private suspend fun PostgresDatabase.hasFinalAnswer(id: AgentId): Boolean {
     val storage = PostgresAgentStorage.open(this, id)
     return storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.AssistantMessageFinal)).isNotEmpty()
+}
+
+private suspend fun PostgresDatabase.stateAtHead(id: AgentId): AgentState {
+    val storage = PostgresAgentStorage.open(this, id)
+    val frontier = storage.currentMainTrackFrontier()
+    return storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
 }
 
 private suspend fun awaitCondition(condition: suspend () -> Boolean) {
@@ -399,8 +410,6 @@ private class RecoveryBackendProcess(
     }.start()
 
     fun log(): String = output.readText()
-
-    fun cancelledTurns(): Int = log().lineSequence().count { "Agent turn cancelled." in it }
 
     suspend fun awaitReady(): String = withTimeout(20.seconds) {
         val listening = Regex("""kodex-cloud-backend listening on (http://127\.0\.0\.1:\d+)""")

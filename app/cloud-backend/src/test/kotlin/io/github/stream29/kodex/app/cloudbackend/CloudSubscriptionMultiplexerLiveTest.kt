@@ -20,7 +20,8 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionTarget
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
@@ -31,7 +32,6 @@ import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
-import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.rpc.models.UpdateSubscriptionStreamRequest
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -92,7 +92,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 private fun testStreams(
-    stateFlow: MutableStateFlow<AgentStateSnapshot>,
+    stateFlow: MutableStateFlow<TurnState>,
     fastCounterOpened: AtomicInteger? = null,
 ): Map<String, RegisteredBusinessStream<*, *, *>> = listOf<RegisteredBusinessStream<*, *, *>>(
     RegisteredBusinessStream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ ->
@@ -148,21 +148,9 @@ private fun testStreams(
             )
         }
     },
-    RegisteredBusinessStream(AgentBusinessRoutes.getStateFlow) { p, _ ->
+    RegisteredBusinessStream(StatelessAgentRoutes.turnState) { p, _ ->
         if (p.agentId != AgentId(37)) rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
         stateFlow
-    },
-    RegisteredBusinessStream(AgentBusinessRoutes.followText) { p, _ ->
-        if (p.agentId != AgentId(37)) rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
-        flow {
-            if (p.offset == 0u) {
-                emit("多路复用")
-                return@flow // Unexpected SubEof; the client must resume at the last applied byte.
-            }
-            assertEquals(12u, p.offset)
-            emit("文本流验证")
-            awaitCancellation()
-        }
     },
 ).associateBy { it.spec.id }
 
@@ -265,7 +253,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
             )
             val multiplexer = CloudSubscriptionMultiplexer()
             val tokenActive = AtomicBoolean(true)
-            val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
+            val stateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
             val streamOpenCalls = AtomicInteger(0)
             val streams = testStreams(stateFlow)
 
@@ -356,7 +344,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                     val groupReady = List(9) { CompletableDeferred<Long>() }
                     val modelsReady = CompletableDeferred<Int>()
                     val envsReady = CompletableDeferred<Int>()
-                    val stateHistory = CompletableDeferred<List<AgentStateSnapshot>>()
+                    val stateHistory = CompletableDeferred<List<TurnState>>()
                     val openStreamTerminations = List(11) { CompletableDeferred<Throwable?>() }
 
                     val jobs = buildList {
@@ -385,7 +373,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                         })
                         add(launch {
                             stateHistory.complete(
-                                http.snapshots(AgentBusinessRoutes.getStateFlow, BusinessParameters.Agent(AgentId(37)), Unit)
+                                http.snapshots(StatelessAgentRoutes.turnState, BusinessParameters.Agent(AgentId(37)), Unit)
                                     .take(2)
                                     .toList(),
                             )
@@ -438,22 +426,12 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                                 assertIs<BusinessCallFailure.Reported>(assertIs<BusinessCallException>(limited).failure).error.code,
                             )
 
-                            // Invalid Opaque128 token in Output is rejected before dispatch by url.encode.
-                            val badToken = runCatching {
-                                http.snapshots(
-                                    AgentBusinessRoutes.followText,
-                                    BusinessParameters.Output(AgentId(37), 1L, TextKey("not-opaque-128"), 0u),
-                                    Unit,
-                                ).toList()
-                            }.exceptionOrNull()
-                            assertIs<IllegalArgumentException>(badToken)
-
                             // Unary HTTP call runs cleanly without deadlocking on the 3-connection pool.
                             assertEquals(emptyList(), http.unary(GlobalBusinessRoutes.getProviderCatalogs, Unit, Unit))
 
                             // Isolated SubError for missing agent does not disturb active streams.
                             val subErr = runCatching {
-                                http.snapshots(AgentBusinessRoutes.getStateFlow, BusinessParameters.Agent(AgentId(404)), Unit)
+                                http.snapshots(StatelessAgentRoutes.turnState, BusinessParameters.Agent(AgentId(404)), Unit)
                                     .take(1).toList()
                             }.exceptionOrNull()
                             val callEx = assertIs<BusinessCallException>(subErr)
@@ -462,25 +440,11 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                                 assertIs<BusinessCallFailure.Reported>(callEx.failure).error.code,
                             )
 
-                            // Unexpected SubEof resumes only this subscription at its UTF-8 cursor.
-                            val textOut = StringBuilder()
-                            val textReceived = CompletableDeferred<String>()
-                            val textReader = launch {
-                                http.followText(
-                                    BusinessParameters.Output(AgentId(37), 1L, TextKey("AAAAAAAAAAAAAAAAAAAAAA"), 0u),
-                                    isCurrent = { true },
-                                ) { offset, chunk ->
-                                    textOut.append(chunk)
-                                    if (offset != 0u) textReceived.complete(textOut.toString())
-                                }
-                            }
-                            assertEquals("多路复用文本流验证", textReceived.await())
-                            textReader.cancelAndJoin()
-
                             // Live state update reaches stateHistory over the open stream.
-                            stateFlow.value = AgentStateSnapshot.AssistantFinal
+                            val nextState = TurnState.Active(TurnLeaseId("mux-fixture"))
+                            stateFlow.value = nextState
                             assertEquals(
-                                listOf(AgentStateSnapshot.Empty, AgentStateSnapshot.AssistantFinal),
+                                listOf(TurnState.NotActive, nextState),
                                 stateHistory.await(),
                             )
                             // The client can observe the frame before the server's write finally releases quota.
@@ -635,7 +599,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                 CloudBackendServerConfig(insecureHttp = true, sseMaxPerCredential = 4),
             )
             val multiplexer = CloudSubscriptionMultiplexer()
-            val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
+            val stateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
             val streams = testStreams(stateFlow)
 
             fun identity(): CloudBusinessIdentity = CloudBusinessIdentity(
@@ -760,7 +724,7 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                     streamTtlMs = 1_200L,
                     ttlRefreshInterval = 300.milliseconds,
                 )
-                val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
+                val stateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
                 val streams = testStreams(stateFlow)
                 val capturedStreamRef = AtomicReference<SubscriptionStreamRef?>(null)
                 val nodeAOpens = AtomicInteger(0)

@@ -4,6 +4,8 @@ import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
@@ -26,11 +28,14 @@ import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.openai.ContentItem
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import io.ktor.client.engine.cio.CIO
@@ -66,6 +71,7 @@ import java.io.File
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.cert.CertificateFactory
+import java.util.UUID
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
@@ -76,7 +82,16 @@ internal class TestBusinessPorts(val http: BusinessHttpClient) {
     val oauth: OAuthAttemptBusiness = httpOAuthAttemptBusiness(http)
     val global: GlobalBusiness = httpGlobalBusiness(http, oauth)
     val agent: AgentBusiness = httpAgentBusiness(http, httpAgentPreview(http))
+    val turns = httpStatelessAgentBusiness(http)
 }
+
+internal suspend fun MutableKodexAgentStorage.seedCommits(vararg commits: AgentCommit): Int {
+    val frontier = currentMainTrackFrontier()
+    return commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, commits.toList())
+}
+
+internal suspend fun StatelessAgentBusiness.submitTestInput(agentId: AgentId, text: String) =
+    submit(agentId, TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(text))))
 
 internal suspend fun GlobalBusiness.spawnTestSession(
     cwd: String,
@@ -86,12 +101,6 @@ internal suspend fun GlobalBusiness.spawnTestSession(
     is SessionSpawnResult.Created -> result.rootAgentId
     is SessionSpawnResult.Rejected -> error("Test session creation failed: ${result.reason}")
 }
-
-internal suspend fun GlobalRpc.spawnTestSession(cwd: String, environmentId: String): AgentId =
-    when (val result = spawnSession(SessionSpawnRequest(AgentCwd(environmentId, cwd)))) {
-        is SessionSpawnResult.Created -> result.rootAgentId
-        is SessionSpawnResult.Rejected -> error("Test session creation failed: ${result.reason}")
-    }
 
 internal fun cloudResponsesSettings(
     environmentId: String,

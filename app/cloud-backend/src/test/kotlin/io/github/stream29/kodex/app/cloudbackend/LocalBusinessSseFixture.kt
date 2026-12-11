@@ -7,8 +7,9 @@ import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.OutputPresentation
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.ktor.server.engine.embeddedServer
@@ -30,7 +31,6 @@ import kotlinx.coroutines.future.await
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.json.JsonPrimitive
 import java.io.InputStream
 import java.net.ProxySelector
 import java.net.URI
@@ -51,8 +51,7 @@ import kotlin.time.Duration.Companion.seconds
 
 internal const val localModels = "/api/providers/catalogs/changes"
 internal const val localUnary = "/api/providers/catalogs"
-internal const val localState = "/api/agents/37/state/changes"
-internal val localAgentText = "/api/agents/37/outputs/$FixtureNonce/parts/${FixtureTextKey.value}?offset=0"
+internal const val localState = "/api/agents/37/turn/state/changes"
 internal const val localSchedules = "/api/schedules/changes"
 internal const val localFiniteAsk = "/api/agents/37/asks/1/await"
 internal const val localSidebar = "/api/session-groups/changes"
@@ -102,35 +101,32 @@ internal class LocalBusinessSseFixture(
                 emit(RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("\r\n终")))))
             }
         }
-        stream(AgentBusinessRoutes.followText) { _, _ ->
-            flow { tick.collect { emit("输出 $it 🙂") } }
-        }
-        stream(AgentBusinessRoutes.getStateFlow) { p, _ ->
+        stream(StatelessAgentRoutes.turnState) { p, _ ->
             flow {
                 when (p.agentId.value) {
-                    38 -> throw BusinessRejected(BusinessErrorCode.AGENT_NOT_ACTIVE)
+                    38 -> throw BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)
                     39 -> {
-                        emit(AgentStateSnapshot.AssistantMessage)
-                        throw BusinessRejected(BusinessErrorCode.AGENT_NOT_ACTIVE)
+                        emit(TurnState.NotActive)
+                        throw BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)
                     }
                     40 -> {
                         waitingForFirst.complete(Unit)
                         trigger.await()
-                        emit(AgentStateSnapshot.AssistantMessage)
+                        emit(TurnState.NotActive)
                     }
                     41 -> emit(largeState)
                     42 -> {
-                        emit(AgentStateSnapshot.AssistantMessage)
+                        emit(TurnState.NotActive)
                         trigger.await()
                         // Exceed the transport's window/buffering, not the per-frame size limit.
                         repeat(24) { emit(floodState) }
                     }
                     43 -> {
-                        emit(AgentStateSnapshot.AssistantMessage)
+                        emit(TurnState.NotActive)
                         trigger.await()
                         emit(largeState)
                     }
-                    else -> tick.collect { emit(if (it % 2 == 0L) AgentStateSnapshot.AssistantMessage else AgentStateSnapshot.UserMessage) }
+                    else -> tick.collect { emit(if (it % 2 == 0L) TurnState.NotActive else TurnState.Active(TurnLeaseId("fixture-$it"))) }
                 }
                 awaitCancellation()
             }
@@ -138,9 +134,7 @@ internal class LocalBusinessSseFixture(
     }
 }
 
-private fun localSnapshot(size: Int) = AgentStateSnapshot.ActiveOutput.Unknown(
-    FixtureNonce, OutputPresentation.Unknown(OutputPresentation.UnknownDiagnostic(JsonPrimitive("s".repeat(size)))), emptyList(),
-)
+private fun localSnapshot(size: Int) = TurnState.Active(TurnLeaseId("s".repeat(size)))
 
 internal suspend fun <T> withLocalBusinessSse(
     version: HttpClient.Version,
@@ -180,7 +174,7 @@ internal suspend fun <T> withLocalBusinessSse(
             routing {
                 installCloudBusinessRoutes(
                     fixture::authenticate, subscriptions, CloudCommandAdmission(null, "local-sse"),
-                    legacy = { _, _ -> error("Local SSE fixture uses only in-memory handlers") },
+                    access = { error("Local SSE fixture does not use access operations") },
                     timing = timing, observe = { fixture.observations.add(it) }, register = fixture::register,
                 )
             }

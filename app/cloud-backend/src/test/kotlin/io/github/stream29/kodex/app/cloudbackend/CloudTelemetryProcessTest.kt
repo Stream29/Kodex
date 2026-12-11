@@ -24,6 +24,9 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
@@ -40,7 +43,8 @@ import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.lettuce.core.ScanArgs
@@ -212,20 +216,14 @@ private class TelemetryFixture(
             val ingress = ready(a)
             assertEquals(HttpStatusCode.BadRequest, submit(ingress, first, """{"content":42,"decoy":"$bodyDecoy"}""").status)
             val firstParent = message(ingress, first, "rich-$promptDecoy")
-            val richControl = assertIs<TurnControl.Steer>(turns.peekHead(first)?.control)
+            val richControl = assertIs<TurnControl.Steer>(turns.listControlsWithVersion(first).commands.single())
             assertNotEquals(forged, richControl.traceparent)
-            val encodedDuplicate = BusinessJson.encode(BusinessRequests.ControlSubmission.serializer(), BusinessRequests.ControlSubmission(richControl.copy(
-                traceparent = forged, enqueuedAtEpochMs = 1,
-            )))
-            assertEquals(HttpStatusCode.OK, submit(ingress, first, encodedDuplicate, "controls").status)
-            assertEquals(richControl, turns.peekHead(first)?.control)
+            message(ingress, first, "rich-$promptDecoy", commandId = richControl.commandId)
+            assertEquals(richControl, turns.listControlsWithVersion(first).commands.single())
             val batchParents = listOf(
                 message(ingress, batch, "batch-first"), message(ingress, batch, "batch-second"),
             )
-            val genericControl = control("generic", forged)
-            assertEquals(HttpStatusCode.OK, submit(ingress, generic,
-                BusinessJson.encode(BusinessRequests.ControlSubmission.serializer(), BusinessRequests.ControlSubmission(genericControl)), "controls").status)
-            val genericParent = assertNotNull(turns.peekHead(generic)?.control?.traceparent)
+            val genericParent = message(ingress, generic, "generic")
             assertNotEquals(forged, genericParent)
             turns.enqueueControl(invalid, control("invalid", "00-invalid"))
             turns.enqueueControl(legacy, control("legacy"))
@@ -234,26 +232,31 @@ private class TelemetryFixture(
             val cancelParent = message(ingress, cancel, "cancel")
             val malformedParent = message(ingress, malformed, "malformed")
             val compactHistory = PostgresAgentStorage.open(database, compact)
-            compactHistory.commit(listOf(StableUserMessage(listOf(ContentItem.InputText("compact-fixture")))), Clock.System.now())
-            compactHistory.commit(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("before compaction")))), Clock.System.now())
-            val compactCommand = TurnControl.Compact(UUID.randomUUID().toString(), null)
-            assertEquals(HttpStatusCode.OK, submit(ingress, compact, BusinessJson.encode(
-                BusinessRequests.ControlSubmission.serializer(), BusinessRequests.ControlSubmission(compactCommand),
-            ), "controls").status)
-            val compactParent = assertNotNull(turns.peekHead(compact)?.control?.traceparent)
+            compactHistory.seedCommits(StableUserMessage(listOf(ContentItem.InputText("compact-fixture"))))
+            compactHistory.seedCommits(StableAssistantMessage(listOf(ContentItem.OutputText("before compaction"))))
+            val compactCommand = TurnControlRequests.AtEpoch(UUID.randomUUID().toString(), null)
+            assertEquals(HttpStatusCode.Accepted, submit(ingress, compact, BusinessJson.encode(
+                TurnControlRequests.AtEpoch.serializer(), compactCommand,
+            ), "turn/compact").status)
+            val compactParent = assertNotNull(turns.listControlsWithVersion(compact).commands.single().traceparent)
             assertEquals(0, wire.providerCalls.values.sumOf { it.get() }, "A must only enqueue")
 
             start("worker").use { b ->
                 assertNotEquals(a.pid, b.pid)
                 val worker = ready(b)
                 // Simulate the previous process dying after its committed input and before the model terminal.
-                PostgresAgentStorage.open(database, recovery).commit(
-                    listOf(StableUserMessage(listOf(ContentItem.InputText("historical interrupted input")))), Clock.System.now(),
+                PostgresAgentStorage.open(database, recovery).seedCommits(
+                    StableUserMessage(listOf(ContentItem.InputText("historical interrupted input"))),
                 )
-                turns.startTurn(recovery, UUID.randomUUID().toString())
+                turns.startTurn(recovery, TurnLeaseId(UUID.randomUUID().toString()))
                 val recoveryParent = message(ingress, recovery, "recovered")
-                waitFor { wire.count("cancel") == 1 && turns.getTurnState(cancel) != null }
-                assertEquals(HttpStatusCode.NoContent, submit(ingress, cancel, null, "turn/stop").status)
+                waitFor { wire.count("cancel") == 1 && turns.getTurnState(cancel) is TurnState.Active }
+                val cancelLease = assertIs<TurnState.Active>(turns.getTurnState(cancel)).leaseId
+                val stopped = submit(ingress, cancel, BusinessJson.encode(
+                    AgentControlStopRequest.serializer(), AgentControlStopRequest(cancelLease),
+                ), "controls/stop")
+                assertEquals(HttpStatusCode.OK, stopped.status)
+                assertEquals(StopResult.Requested, BusinessJson.decode(StopResult.serializer(), stopped.bodyAsText()))
                 listOf(first, generic, batch, invalid, legacy, midstream, retry, cancel, recovery, compact, malformed)
                     .forEach { waitIdle(it) }
                 try {
@@ -466,14 +469,19 @@ private class TelemetryFixture(
     }
 
     private suspend fun waitIdle(agent: AgentId) {
-        waitFor { turns.getTurnState(agent) == null && !turns.hasPendingControls(agent) }
+        waitFor { turns.listControlsWithVersion(agent).commands.isEmpty() && turns.getTurnState(agent) == TurnState.NotActive }
     }
 
-    private suspend fun message(url: String, agent: AgentId, prompt: String, requireTrace: Boolean = true): String {
-        val body = BusinessJson.encode(BusinessRequests.Submit.serializer(), BusinessRequests.Submit(listOf(ContentItem.InputText(prompt))))
+    private suspend fun message(
+        url: String, agent: AgentId, prompt: String, requireTrace: Boolean = true,
+        commandId: String = UUID.randomUUID().toString(),
+    ): String {
+        val body = BusinessJson.encode(TurnControlRequests.Submit.serializer(), TurnControlRequests.Submit(
+            commandId, listOf(ContentItem.InputText(prompt)),
+        ))
         val response = submit(url, agent, body)
-        assertEquals(HttpStatusCode.NoContent, response.status, response.bodyAsText())
-        return if (requireTrace) assertNotNull(turns.listControls(agent).lastOrNull()?.control?.traceparent) else ""
+        assertEquals(HttpStatusCode.Accepted, response.status, response.bodyAsText())
+        return if (requireTrace) assertNotNull(turns.listControlsWithVersion(agent).commands.single { it.commandId == commandId }.traceparent) else ""
     }
 
     private suspend fun submit(url: String, agent: AgentId, body: String?, path: String = "messages") =

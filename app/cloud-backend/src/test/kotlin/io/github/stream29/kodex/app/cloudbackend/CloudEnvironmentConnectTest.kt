@@ -448,7 +448,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
 
                                             // AgentCli is permitted to list environments and issue connect onboarding commands, while revoke/rename remain forbidden
                                             val rootId = global.spawnTestSession(tempRoot.absolutePath, redeemed.environmentId.value)
-                                            val rootInv = services.sessionRepository.openSessions.value.getValue(rootId).runtime.invocationId
+                                            val rootInv = services.sessionRepository.open(rootId).runtime.invocationId
                                             val cliCred = registry.issue(
                                                 AgentCliHostKey(
                                                     rootId,

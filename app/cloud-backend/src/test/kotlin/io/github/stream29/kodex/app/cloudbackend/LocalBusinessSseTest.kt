@@ -8,6 +8,7 @@ import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.async
@@ -23,11 +24,11 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-private fun state(id: Int) = "/api/agents/$id/state/changes"
+private fun state(id: Int) = "/api/agents/$id/turn/state/changes"
 
 private suspend fun LocalSseReply.checkStateTerminal(code: BusinessErrorCode) {
     val frame = BusinessSse.decodeFrame(
-        nextEvent().encodeToByteArray(), BusinessSseEvent.Snapshot, AgentBusinessRoutes.getStateFlow.responseSerializer,
+        nextEvent().encodeToByteArray(), BusinessSseEvent.Snapshot, StatelessAgentRoutes.turnState.responseSerializer,
     )
     assertEquals(code, assertIs<BusinessSseFrame.Error>(frame).error.code)
     assertNull(nextFrame())
@@ -61,12 +62,12 @@ val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }
 
     test("first-frame failure, late error and A39 finite EOF all release SSE capacity") {
         withLocalBusinessSse(HttpClient.Version.HTTP_1_1) { fixture, client ->
-            client.openLocal(fixture, state(38)).use { it.checkHeadError(BusinessErrorCode.AGENT_NOT_ACTIVE) }
+            client.openLocal(fixture, state(38)).use { it.checkHeadError(BusinessErrorCode.AGENT_NOT_FOUND) }
             awaitSseState { fixture.subscriptions.isIdle() }
             client.openLocal(fixture, state(39)).use {
                 assertEquals(200, it.status)
                 assertTrue(it.nextEvent().startsWith("event: snapshot\n"))
-                it.checkStateTerminal(BusinessErrorCode.AGENT_NOT_ACTIVE)
+                it.checkStateTerminal(BusinessErrorCode.AGENT_NOT_FOUND)
             }
             client.openLocal(fixture, localFiniteAsk).use {
                 assertEquals(200, it.status)

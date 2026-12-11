@@ -149,16 +149,12 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                     routing {
                         installCloudHttpRoutes(config, proxies, database, tokens, registry, admin, password, passkey,
                             CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
-                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, legacy = { _, _ ->
-                            BusinessLegacyServices(
-                                services.globalWithAccess(access), services.runtime,
-                            )
-                        }, observe = { event ->
+                        installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, access = { access }, observe = { event ->
                             observations.add(event)
                             logBusinessObservation(event)
                         }) {
                             registerGlobalDomains(services)
-                            registerEnvironmentTerminalDomains(hub, envTerminalStore)
+                            registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, envTerminalStore))
                             registerSubscriptionMultiplexer(subscriptionMultiplexer)
                         }
                     }
@@ -241,11 +237,11 @@ internal class GlobalLiveFixture(
         return assertNotNull(response.headers[HttpHeaders.SetCookie]).substringBefore(';')
     }
 
-    fun restricted(agent: AgentId, environment: EnvironmentId): IssuedAgentCliCredential =
+    suspend fun restricted(agent: AgentId, environment: EnvironmentId): IssuedAgentCliCredential =
         checkNotNull(cloud.agentCliRegistry).issue(
             AgentCliHostKey(
                 agent,
-                services.sessionRepository.openSessions.value.getValue(agent).runtime.invocationId,
+                services.sessionRepository.open(agent).runtime.invocationId,
                 environment,
                 checkNotNull(cloud.environmentHub.activeGeneration(environment)),
             ),

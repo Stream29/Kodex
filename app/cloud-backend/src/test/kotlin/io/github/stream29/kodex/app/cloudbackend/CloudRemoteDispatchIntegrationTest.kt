@@ -552,7 +552,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         }
                     },
                 ) {
-                    val id = services.global.spawnTestSession("/start", a.value)
+                    val id = assertIs<SessionSpawnResult.Created>(
+                        services.global.spawnSession(SessionSpawnRequest(AgentCwd(a.value, "/start"))),
+                    ).rootAgentId
                     val owner = services.sessionRepository.open(id)
                     val storage = assertIs<PostgresAgentStorage>(owner.storage)
                     val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
@@ -656,7 +658,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             }
                         },
                     ) {
-                        val id = services.global.spawnTestSession("/start", a.value)
+                        val id = assertIs<SessionSpawnResult.Created>(
+                            services.global.spawnSession(SessionSpawnRequest(AgentCwd(a.value, "/start"))),
+                        ).rootAgentId
                         val owner = services.sessionRepository.open(id)
                         val state = owner.runtime
                         val storage = assertIs<PostgresAgentStorage>(owner.storage)
@@ -694,16 +698,16 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val target = EnvironmentId("workspace-known-daemon")
                 val token = tokens.createToken("workspace-known-daemon", TokenRole.EnvironmentAgent, target)
                 withTrackOneCloudTestDaemon(baseHttp, handle, target, token.plaintextToken, httpClient = http) {
-                    val id = services.global.spawnTestSession("/start", target.value)
+                    val id = assertIs<SessionSpawnResult.Created>(
+                        services.global.spawnSession(SessionSpawnRequest(AgentCwd(target.value, "/start"))),
+                    ).rootAgentId
                     val owner = services.sessionRepository.open(id)
                     val state = owner.runtime
                     val storage = assertIs<PostgresAgentStorage>(owner.storage)
                     val known = state.captureWorkspace()
                     // Seed a legacy binding with no registered descriptor so recovery must not invent a name.
                     val unmapped = known.copy(environmentId = "unmapped-daemon")
-                    state.modify {
-                        assertTrue(storage.compareAndSetWorkspace(known, unmapped, Clock.System.now()))
-                    }
+                    assertTrue(storage.compareAndSetWorkspace(known, unmapped, Clock.System.now()))
                     val bridge = CloudEnvironmentRuntimeBridge(initialHub = handle.environmentHub)
                     val tool = bridge.createSetCwdTool(state, Clock.System, assertIs(state.unifiedExecToolClient))
                     val result = assertIs<StableSetCwd>(tool.handle(PendingSetCwd(
@@ -755,12 +759,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     ) {
                         withTestBearerBusiness(baseHttp, feToken.plaintextToken) { ports ->
                             val created = ports.global.spawnTestSession(sharedDir, a.value)
-                            ports.agent.keepAgentAlive(created)
                             val initial = ports.agent.getWorkspace(created)
                             assertEquals(AgentCwd(a.value, sharedDir), initial)
 
                             // Start a live terminal on environment A; cross-env switch must retire it.
-                            val owner = checkNotNull(services.sessionRepository.openSessions.value[created])
+                            val owner = services.sessionRepository.open(created)
                             val execClient = assertIs<RemoteUnifiedExecClient>(owner.runtime.unifiedExecToolClient)
                             val termA = execClient.execCommand(ExecCommandArguments("cat", "ws-term-a", yieldTimeMillis = 5))
                             val termAId = assertNotNull(termA.terminalId)
@@ -827,7 +830,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                         assertFailsWith<BusinessCallException> { it.agent.getWorkspace(childId) }.failure,
                                     ).error.code)
                             }
-                            ports.agent.getRunningTurnFlow(childId).first { !it }
+                            ports.turns.observeTurnState(childId).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
                             val forgedChild = assertIs<AgentWorkspaceUpdateResult.Rejected>(
                                 ports.agent.compareAndSetWorkspace(
                                     childId,
@@ -850,16 +853,21 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             val profile = ports.global.upsertAcpClientConfig(
                                 null, "Workspace ACP", a.value, "fixture-acp", emptyList(), emptyMap(),
                             )
-                            val provider = AgentProviderConfig.Acp(profile.id)
-                            val rootMoved = assertIs<ReconfigureAgentExecutionResult.Updated>(ports.agent.reconfigureAgentExecution(
-                                created, ReconfigureAgentExecutionRequest(targetCwd = AgentCwd(a.value, sharedDir), targetProviderConfig = provider),
-                            ))
-                            assertEquals(AgentCwd(a.value, sharedDir), rootMoved.workspace)
+                            suspend fun switch(id: AgentId, workspace: AgentCwd) {
+                                val before = ports.turns.getHead(id)
+                                val command = io.github.stream29.kodex.rpc.models.TurnControlRequests.SwitchLlm(
+                                    UUID.randomUUID().toString(), before.revertClock,
+                                    io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Target(
+                                        workspace, io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget.Acp(profile.id),
+                                    ),
+                                )
+                                assertEquals(command.commandId, ports.turns.switchLlm(id, command).commandId)
+                                ports.turns.observeHead(id).first { it.headIndex > before.headIndex }
+                                assertEquals(workspace, ports.agent.getWorkspace(id))
+                            }
+                            switch(created, AgentCwd(a.value, sharedDir))
                             assertEquals(AgentCwd(b.value, childDir), ports.agent.getWorkspace(childId))
-                            val childMoved = assertIs<ReconfigureAgentExecutionResult.Updated>(ports.agent.reconfigureAgentExecution(
-                                childId, ReconfigureAgentExecutionRequest(targetCwd = AgentCwd(a.value, childDir), targetProviderConfig = provider),
-                            ))
-                            assertEquals(AgentCwd(a.value, childDir), childMoved.workspace)
+                            switch(childId, AgentCwd(a.value, childDir))
                             assertEquals(listOf(AgentCwd(a.value, sharedDir)), ports.global.listSessionGroups().map { it.cwd })
                         }
                     }
