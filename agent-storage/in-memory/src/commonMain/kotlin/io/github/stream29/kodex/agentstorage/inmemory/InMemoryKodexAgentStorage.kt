@@ -9,6 +9,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -19,6 +21,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -352,10 +355,40 @@ public actual class InMemoryKodexAgentStorage private constructor(
         val position = entries.indexOfFirst { it.askId == askId }
         if (position < 0) throw AskUserEntryNotFound(askId)
         val entry = entries[position]
+        if (entry.cancelled != null) throw AskUserAlreadyCancelled(askId)
         if (entry.answer != null) throw AskUserAlreadyAnswered(askId)
         val answered = entry.copy(answer = AskUserAnswer(response, timestamp))
         append(listOf(AskUserSnapshot(entries.toMutableList().apply { set(position, answered) })), timestamp)
         answered
+    }
+
+    public actual override suspend fun cancelAskUser(
+        askId: AskId,
+        reason: AskUserCancellationReason,
+        timestamp: Instant,
+        expectedRevertClock: RevertClock?,
+    ): AskUserEntry? = access {
+        requireRevertClock(expectedRevertClock)
+        val entries = askUsers()
+        val position = entries.indexOfFirst { it.askId == askId && it.isPending }
+        if (position < 0) return@access null
+        val cancelled = entries[position].copy(cancelled = AskUserCancellation(reason, timestamp))
+        append(listOf(AskUserSnapshot(entries.toMutableList().apply { set(position, cancelled) })), timestamp)
+        cancelled
+    }
+
+    public actual override suspend fun cancelPendingAskUsers(
+        reason: AskUserCancellationReason,
+        timestamp: Instant,
+    ): List<AskUserEntry> = access {
+        val cancellation = AskUserCancellation(reason, timestamp)
+        val cancelled = mutableListOf<AskUserEntry>()
+        val updated = askUsers().map { entry ->
+            if (entry.isPending) entry.copy(cancelled = cancellation).also { cancelled.add(it) } else entry
+        }
+        if (cancelled.isEmpty()) return@access emptyList()
+        append(listOf(AskUserSnapshot(updated)), timestamp)
+        cancelled
     }
 
     private fun InMemoryTimeline.askUsers(): List<AskUserEntry> =

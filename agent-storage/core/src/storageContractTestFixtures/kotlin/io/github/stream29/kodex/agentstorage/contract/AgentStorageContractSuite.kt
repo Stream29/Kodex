@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -55,6 +57,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
@@ -122,7 +126,7 @@ private fun contractContinuation(tag: String, revertClock: Long): StableContinua
 private enum class ClockTarget { Current, StaleMinusOne, FuturePlusOne }
 private enum class OptionalClockTarget { None, Current, StaleMinusOne }
 private enum class MainIndexTarget { Current, StaleMinusOne, NullAny }
-private enum class AskTarget { FirstUnanswered, FirstAnswered, Unknown }
+private enum class AskTarget { FirstPending, FirstAnswered, FirstCancelled, Unknown }
 private enum class PendingTarget { FirstPresent, SecondPresent, Absent }
 private enum class RevertBoundary { Empty, ZeroOrEmpty, MidPoint, HeadNoOp, NegativeInvalid }
 
@@ -289,6 +293,18 @@ private sealed interface StorageAction {
         val stepTs: Long,
     ) : StorageAction
 
+    data class CancelAskUser(
+        val target: AskTarget,
+        val revertTarget: OptionalClockTarget,
+        val reason: AskUserCancellationReason,
+        val stepTs: Long,
+    ) : StorageAction
+
+    data class CancelPendingAskUsers(
+        val reason: AskUserCancellationReason,
+        val stepTs: Long,
+    ) : StorageAction
+
     data class SettlePending(
         val revertTarget: ClockTarget,
         val turnTarget: ClockTarget,
@@ -326,7 +342,8 @@ private sealed interface ActionOutcome {
     data class IndexAllocated(val index: Int) : ActionOutcome
     data class TurnStarted(val head: TimelineHead, val frontier: MainTrackFrontier) : ActionOutcome
     data class Reverted(val head: TimelineHead) : ActionOutcome
-    data class AskResult(val entry: AskUserEntry) : ActionOutcome
+    data class AskResult(val entry: AskUserEntry?) : ActionOutcome
+    data class AskBatchResult(val entries: List<AskUserEntry>) : ActionOutcome
     data class PaginationResult(
         val count: Int,
         val first: List<IndexedAgentCommit>,
@@ -342,6 +359,7 @@ private enum class FailureKind {
     PendingRecordMismatch,
     AskUserEntryNotFound,
     AskUserAlreadyAnswered,
+    AskUserAlreadyCancelled,
     IllegalArgument,
     IllegalState,
 }
@@ -424,8 +442,9 @@ private class StorageReferenceOracle {
     fun resolveAskId(target: AskTarget): AskId {
         val entries = latestAskUsers()
         return when (target) {
-            AskTarget.FirstUnanswered -> entries.firstOrNull { it.answer == null }?.askId ?: AskId(777)
+            AskTarget.FirstPending -> entries.firstOrNull { it.isPending }?.askId ?: AskId(777)
             AskTarget.FirstAnswered -> entries.firstOrNull { it.answer != null }?.askId ?: AskId(778)
+            AskTarget.FirstCancelled -> entries.firstOrNull { it.cancelled != null }?.askId ?: AskId(779)
             AskTarget.Unknown -> AskId(9999)
         }
     }
@@ -623,6 +642,7 @@ private class StorageReferenceOracle {
                     expected != null && expected.value != revertClock -> ActionOutcome.Failure(FailureKind.RevertClockMismatch)
                     pos < 0 -> ActionOutcome.Failure(FailureKind.AskUserEntryNotFound)
                     entries[pos].answer != null -> ActionOutcome.Failure(FailureKind.AskUserAlreadyAnswered)
+                    entries[pos].cancelled != null -> ActionOutcome.Failure(FailureKind.AskUserAlreadyCancelled)
                     else -> {
                         val ts = contractTs(action.stepTs)
                         val answered = entries[pos].copy(answer = AskUserAnswer(contractAnswer(action.answerText), ts))
@@ -631,6 +651,35 @@ private class StorageReferenceOracle {
                         ActionOutcome.AskResult(answered)
                     }
                 }
+            }
+
+            is StorageAction.CancelAskUser -> {
+                val expected = resolveOptionalRevertClock(action.revertTarget)
+                val askId = resolveAskId(action.target)
+                val entries = latestAskUsers()
+                val target = entries.singleOrNull { it.askId == askId }
+                when {
+                    expected != null && expected.value != revertClock -> ActionOutcome.Failure(FailureKind.RevertClockMismatch)
+                    target == null || !target.isPending -> ActionOutcome.AskResult(null)
+                    else -> {
+                        val ts = contractTs(action.stepTs)
+                        val cancelled = target.copy(cancelled = AskUserCancellation(action.reason, ts))
+                        appendGroup(listOf(AskUserSnapshot(entries.map { if (it.askId == askId) cancelled else it })), ts)
+                        ActionOutcome.AskResult(cancelled)
+                    }
+                }
+            }
+
+            is StorageAction.CancelPendingAskUsers -> {
+                val ts = contractTs(action.stepTs)
+                val entries = latestAskUsers()
+                val cancelledById = entries.filter { it.isPending }.associate { entry ->
+                    entry.askId to entry.copy(cancelled = AskUserCancellation(action.reason, ts))
+                }
+                if (cancelledById.isNotEmpty()) {
+                    appendGroup(listOf(AskUserSnapshot(entries.map { cancelledById[it.askId] ?: it })), ts)
+                }
+                ActionOutcome.AskBatchResult(cancelledById.values.toList())
             }
 
             is StorageAction.SettlePending -> {
@@ -748,6 +797,7 @@ private class SutRunner(val fixture: StorageContractFixture) {
                 is PendingRecordMismatchException -> ActionOutcome.Failure(FailureKind.PendingRecordMismatch)
                 is AskUserEntryNotFound -> ActionOutcome.Failure(FailureKind.AskUserEntryNotFound)
                 is AskUserAlreadyAnswered -> ActionOutcome.Failure(FailureKind.AskUserAlreadyAnswered)
+                is AskUserAlreadyCancelled -> ActionOutcome.Failure(FailureKind.AskUserAlreadyCancelled)
                 is IllegalArgumentException -> ActionOutcome.Failure(FailureKind.IllegalArgument)
                 is IllegalStateException -> ActionOutcome.Failure(FailureKind.IllegalState)
                 else -> throw ex
@@ -784,6 +834,16 @@ private class SutRunner(val fixture: StorageContractFixture) {
             MainIndexTarget.Current -> mainIndex
             MainIndexTarget.StaleMinusOne -> mainIndex - 1
             MainIndexTarget.NullAny -> null
+        }
+
+        suspend fun resolveAskId(target: AskTarget): AskId {
+            val entries = if (head.headIndex >= 0) storage.getAskUsersAt(head.headIndex) else emptyList()
+            return when (target) {
+                AskTarget.FirstPending -> entries.firstOrNull { it.isPending }?.askId ?: AskId(777)
+                AskTarget.FirstAnswered -> entries.firstOrNull { it.answer != null }?.askId ?: AskId(778)
+                AskTarget.FirstCancelled -> entries.firstOrNull { it.cancelled != null }?.askId ?: AskId(779)
+                AskTarget.Unknown -> AskId(9999)
+            }
         }
 
         when (action) {
@@ -827,19 +887,28 @@ private class SutRunner(val fixture: StorageContractFixture) {
             }
 
             is StorageAction.AnswerAskUser -> executeCapturing {
-                val entries = if (head.headIndex >= 0) storage.getAskUsersAt(head.headIndex) else emptyList()
-                val askId = when (action.target) {
-                    AskTarget.FirstUnanswered -> entries.firstOrNull { it.answer == null }?.askId ?: AskId(777)
-                    AskTarget.FirstAnswered -> entries.firstOrNull { it.answer != null }?.askId ?: AskId(778)
-                    AskTarget.Unknown -> AskId(9999)
-                }
                 val answered = storage.answerAskUser(
-                    askId = askId,
+                    askId = resolveAskId(action.target),
                     response = contractAnswer(action.answerText),
                     timestamp = contractTs(action.stepTs),
                     expectedRevertClock = resolveOptRevert(action.revertTarget),
                 )
                 ActionOutcome.AskResult(answered)
+            }
+
+            is StorageAction.CancelAskUser -> executeCapturing {
+                ActionOutcome.AskResult(
+                    storage.cancelAskUser(
+                        askId = resolveAskId(action.target),
+                        reason = action.reason,
+                        timestamp = contractTs(action.stepTs),
+                        expectedRevertClock = resolveOptRevert(action.revertTarget),
+                    ),
+                )
+            }
+
+            is StorageAction.CancelPendingAskUsers -> executeCapturing {
+                ActionOutcome.AskBatchResult(storage.cancelPendingAskUsers(action.reason, contractTs(action.stepTs)))
             }
 
             is StorageAction.SettlePending -> executeCapturing {
@@ -961,7 +1030,7 @@ private fun generateStorageTrace(random: Random): List<StorageAction> {
         add(StorageAction.BeginTurn)
         for (step in 2L..(length.toLong() + 2L)) {
             val tag = "s$step"
-            val roll = random.nextInt(100)
+            val roll = random.nextInt(112)
             val action: StorageAction = when {
                 roll < 5 -> StorageAction.CommitInitial(
                     revertTarget = if (random.nextInt(4) == 0) ClockTarget.StaleMinusOne else ClockTarget.Current,
@@ -1020,10 +1089,11 @@ private fun generateStorageTrace(random: Random): List<StorageAction> {
                 )
 
                 roll < 70 -> StorageAction.AnswerAskUser(
-                    target = when (random.nextInt(4)) {
+                    target = when (random.nextInt(5)) {
                         0 -> AskTarget.FirstAnswered
-                        1 -> AskTarget.Unknown
-                        else -> AskTarget.FirstUnanswered
+                        1 -> AskTarget.FirstCancelled
+                        2 -> AskTarget.Unknown
+                        else -> AskTarget.FirstPending
                     },
                     revertTarget = if (random.nextInt(5) == 0) OptionalClockTarget.StaleMinusOne else OptionalClockTarget.Current,
                     answerText = "ans-$step",
@@ -1064,7 +1134,7 @@ private fun generateStorageTrace(random: Random): List<StorageAction> {
                     },
                 )
 
-                else -> StorageAction.CheckPagination(
+                roll < 100 -> StorageAction.CheckPagination(
                     rangeSpec = RangeSpec.entries[random.nextInt(RangeSpec.entries.size)],
                     typeFilter = TypeFilterSpec.entries[random.nextInt(TypeFilterSpec.entries.size)],
                     limit = listOf(0, 1, 2, Int.MAX_VALUE)[random.nextInt(4)],
@@ -1074,6 +1144,15 @@ private fun generateStorageTrace(random: Random): List<StorageAction> {
                         else -> OptionalClockTarget.Current
                     },
                 )
+
+                roll < 108 -> StorageAction.CancelAskUser(
+                    target = AskTarget.entries[random.nextInt(AskTarget.entries.size)],
+                    revertTarget = OptionalClockTarget.entries[random.nextInt(OptionalClockTarget.entries.size)],
+                    reason = AskUserCancellationReason.WaiterDisconnected,
+                    stepTs = step,
+                )
+
+                else -> StorageAction.CancelPendingAskUsers(AskUserCancellationReason.AgentCompleted, step)
             }
             add(action)
         }
@@ -1114,7 +1193,7 @@ private fun namedStorageEdgeCases(): Map<String, List<StorageAction>> = mapOf(
         StorageAction.CommitIfAt(ClockTarget.Current, ClockTarget.Current, MainIndexTarget.Current, CommitBatchSpec.ContinuationOnly("c1"), 2L),
         // Pure A-track writes advance headIndex (2, 3, 4) while keeping mainTrackIndex at 1.
         StorageAction.CreateAskUser(OptionalClockTarget.Current, AskUserDeliveryMode.SynchronousCli, 3L),
-        StorageAction.AnswerAskUser(AskTarget.FirstUnanswered, OptionalClockTarget.Current, "yes", 4L),
+        StorageAction.AnswerAskUser(AskTarget.FirstPending, OptionalClockTarget.Current, "yes", 4L),
         StorageAction.CommitIfAt(ClockTarget.Current, ClockTarget.Current, MainIndexTarget.Current, CommitBatchSpec.AskTrackOnly("a4", 5L), 5L),
         // Active turn's main-track write succeeds using mainTrackIndex=1 and allocates headIndex+1 = 5.
         StorageAction.CommitIfAt(ClockTarget.Current, ClockTarget.Current, MainIndexTarget.Current, CommitBatchSpec.ObservationTrackBatch("o5"), 6L),
@@ -1123,6 +1202,17 @@ private fun namedStorageEdgeCases(): Map<String, List<StorageAction>> = mapOf(
         // Mixed A + O at same index advances mainTrackIndex to 6.
         StorageAction.CommitIfAt(ClockTarget.Current, ClockTarget.Current, MainIndexTarget.Current, CommitBatchSpec.MixedAskAndObservation("ao6"), 8L),
         StorageAction.CommitIfAt(ClockTarget.Current, ClockTarget.Current, MainIndexTarget.Current, CommitBatchSpec.UserOnly("u7"), 9L),
+    ),
+    "AskUser cancellation, idempotency and rewind" to listOf(
+        StorageAction.CancelPendingAskUsers(AskUserCancellationReason.AgentCompleted, 1L),
+        StorageAction.CreateAskUser(OptionalClockTarget.Current, AskUserDeliveryMode.SynchronousCli, 2L),
+        StorageAction.CancelAskUser(AskTarget.FirstPending, OptionalClockTarget.Current, AskUserCancellationReason.WaiterDisconnected, 3L),
+        StorageAction.CancelAskUser(AskTarget.FirstCancelled, OptionalClockTarget.Current, AskUserCancellationReason.AgentCompleted, 4L),
+        StorageAction.AnswerAskUser(AskTarget.FirstCancelled, OptionalClockTarget.Current, "too-late", 5L),
+        StorageAction.RevertTo(ClockTarget.Current, ClockTarget.Current, RevertBoundary.ZeroOrEmpty),
+        StorageAction.CancelAskUser(AskTarget.FirstPending, OptionalClockTarget.StaleMinusOne, AskUserCancellationReason.WaiterDisconnected, 6L),
+        StorageAction.CancelPendingAskUsers(AskUserCancellationReason.AgentCompleted, 7L),
+        StorageAction.CancelPendingAskUsers(AskUserCancellationReason.AgentCompleted, 8L),
     ),
     "Continuation and Continuation.Invalid lifecycle across compaction and revert" to listOf(
         StorageAction.CommitInitial(ClockTarget.Current, CommitBatchSpec.InitSettings("cont"), 1L),
@@ -1641,6 +1731,123 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             assertEquals(5, answerResults.count { it.exceptionOrNull() is AskUserAlreadyAnswered })
             assertEquals(10, fixture.primary.currentHead().headIndex)
             assertEquals(9, fixture.primary.currentMainTrackFrontier().mainTrackIndex)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("cancelAskUser fences stale requests and only transitions pending entries") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val pending = storage.createAskUser(ContractQuestions, contractTs(1L))
+            assertTrue(pending.isPending)
+            val toAnswer = storage.createAskUser(ContractQuestions, contractTs(2L))
+            val answered = storage.answerAskUser(toAnswer.askId, contractAnswer("yes"), contractTs(3L))
+            assertFalse(answered.isPending)
+
+            val frontier = storage.currentMainTrackFrontier()
+            val before = storage.currentHead()
+            val reason = AskUserCancellationReason.WaiterDisconnected
+            val stale = RevertClock(before.revertClock.value - 1)
+            for (askId in listOf(pending.askId, answered.askId, AskId(9999))) {
+                val mismatch = assertFailsWith<RevertClockMismatchException> {
+                    storage.cancelAskUser(askId, reason, contractTs(4L), stale)
+                }
+                assertEquals(before.revertClock, mismatch.actual)
+            }
+            assertEquals(before, storage.currentHead())
+            assertEquals(listOf(pending, answered), storage.getAskUsersAt(before.headIndex))
+
+            val cancelled = assertNotNull(storage.cancelAskUser(pending.askId, reason, contractTs(5L), before.revertClock))
+            assertEquals(pending.copy(cancelled = AskUserCancellation(reason, contractTs(5L))), cancelled)
+            assertFalse(cancelled.isPending)
+            val after = storage.currentHead()
+            assertEquals(before.copy(headIndex = before.headIndex + 1), after)
+            assertEquals(listOf(AskUserSnapshot(listOf(cancelled, answered))), storage.getCommitExact(after.headIndex).map { it.commit })
+            assertEquals(frontier, storage.currentMainTrackFrontier())
+
+            val otherReason = AskUserCancellationReason.AgentCompleted
+            for (askId in listOf(cancelled.askId, answered.askId, AskId(9999))) {
+                assertNull(storage.cancelAskUser(askId, otherReason, contractTs(6L)))
+            }
+            assertFailsWith<AskUserAlreadyCancelled> { storage.answerAskUser(cancelled.askId, contractAnswer("too late")) }
+            assertFailsWith<AskUserAlreadyAnswered> { storage.answerAskUser(answered.askId, contractAnswer("duplicate")) }
+            assertEquals(after, storage.currentHead())
+            assertEquals(after.headIndex, storage.latestIndexFlow.value)
+            assertEquals(listOf(cancelled, answered), storage.getAskUsersAt(after.headIndex))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("cancelPendingAskUsers appends one snapshot for all pending entries and none when already closed") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val reason = AskUserCancellationReason.AgentCompleted
+            val emptyHead = storage.currentHead()
+            assertTrue(storage.cancelPendingAskUsers(reason, contractTs(1L)).isEmpty())
+            assertEquals(emptyHead, storage.currentHead())
+
+            val first = storage.createAskUser(ContractQuestions, contractTs(2L))
+            val toAnswer = storage.createAskUser(ContractQuestions, contractTs(3L))
+            val answered = storage.answerAskUser(toAnswer.askId, contractAnswer("yes"), contractTs(4L))
+            val toCancel = storage.createAskUser(ContractQuestions, contractTs(5L))
+            val previouslyCancelled = assertNotNull(
+                storage.cancelAskUser(toCancel.askId, AskUserCancellationReason.WaiterDisconnected, contractTs(6L)),
+            )
+            val last = storage.createAskUser(ContractQuestions, contractTs(7L), AskUserDeliveryMode.SynchronousCli)
+
+            val frontier = storage.currentMainTrackFrontier()
+            val before = storage.currentHead()
+            val cancellation = AskUserCancellation(reason, contractTs(8L))
+            val expected = listOf(first.copy(cancelled = cancellation), last.copy(cancelled = cancellation))
+            assertEquals(expected, storage.cancelPendingAskUsers(reason, cancellation.cancelledAt))
+            val after = storage.currentHead()
+            assertEquals(before.copy(headIndex = before.headIndex + 1), after)
+            val expectedSnapshot = AskUserSnapshot(listOf(expected.first(), answered, previouslyCancelled, expected.last()))
+            val commit = storage.getCommitExact(after.headIndex).single()
+            assertEquals(expectedSnapshot, commit.commit)
+            assertEquals(cancellation.cancelledAt, commit.createdAt)
+            assertEquals(listOf(first, answered, previouslyCancelled, last), storage.getAskUsersAt(before.headIndex))
+            assertEquals(frontier, storage.currentMainTrackFrontier())
+
+            val allCommits = storage.getCommitsIn(0..Int.MAX_VALUE)
+            assertTrue(storage.cancelPendingAskUsers(reason, contractTs(9L)).isEmpty())
+            assertEquals(allCommits, storage.getCommitsIn(0..Int.MAX_VALUE))
+            assertEquals(after, storage.currentHead())
+            assertEquals(after.headIndex, storage.latestIndexFlow.value)
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("concurrent answer and cancellation allow only one terminal transition") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val other = fixture.openHandle()
+            val pending = storage.createAskUser(ContractQuestions, contractTs(1L))
+            val before = storage.currentHead()
+            val (answer, cancellation) = coroutineScope {
+                val answering = async(Dispatchers.Default) {
+                    runCatching { storage.answerAskUser(pending.askId, contractAnswer("yes"), contractTs(2L)) }
+                }
+                val cancelling = async(Dispatchers.Default) {
+                    other.cancelAskUser(pending.askId, AskUserCancellationReason.WaiterDisconnected, contractTs(3L))
+                }
+                answering.await() to cancelling.await()
+            }
+            val winner = if (cancellation == null) {
+                answer.getOrThrow().also { assertNotNull(it.answer) }
+            } else {
+                assertTrue(answer.exceptionOrNull() is AskUserAlreadyCancelled)
+                cancellation
+            }
+            assertFalse(winner.isPending)
+            assertEquals(before.copy(headIndex = before.headIndex + 1), storage.currentHead())
+            assertEquals(listOf(winner), storage.getAskUsersAt(before.headIndex + 1))
         } finally {
             fixture.close()
         }

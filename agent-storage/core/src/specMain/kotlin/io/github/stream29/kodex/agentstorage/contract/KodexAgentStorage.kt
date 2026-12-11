@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -249,6 +250,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
      *
      * @throws AskUserEntryNotFound if [askId] does not exist.
      * @throws AskUserAlreadyAnswered if [askId] already has an answer.
+     * @throws AskUserAlreadyCancelled if [askId] has been cancelled.
      */
     public suspend fun answerAskUser(
         askId: AskId,
@@ -256,6 +258,28 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         timestamp: Instant = Clock.System.now(),
         expectedRevertClock: RevertClock? = null,
     ): AskUserEntry
+
+    /**
+     * Cancels one pending entry without moving the main track.
+     * Returns `null` without appending if [askId] is absent or already closed.
+     *
+     * @throws RevertClockMismatchException if [expectedRevertClock] is supplied and no longer current.
+     */
+    public suspend fun cancelAskUser(
+        askId: AskId,
+        reason: AskUserCancellationReason,
+        timestamp: Instant = Clock.System.now(),
+        expectedRevertClock: RevertClock? = null,
+    ): AskUserEntry?
+
+    /**
+     * Cancels all pending entries in one AskUser snapshot without moving the main track.
+     * Returns the newly cancelled entries in snapshot order, or an empty list without appending.
+     */
+    public suspend fun cancelPendingAskUsers(
+        reason: AskUserCancellationReason,
+        timestamp: Instant = Clock.System.now(),
+    ): List<AskUserEntry>
 }
 
 /** Thrown when answering a question absent from the current AskUser snapshot. */
@@ -263,6 +287,9 @@ public class AskUserEntryNotFound(askId: AskId) : IllegalArgumentException("Unkn
 
 /** Thrown when answering a question that already has an answer. */
 public class AskUserAlreadyAnswered(askId: AskId) : IllegalStateException("ask_user #$askId has already been answered.")
+
+/** Thrown when answering a question that has been cancelled. */
+public class AskUserAlreadyCancelled(askId: AskId) : IllegalStateException("ask_user #$askId has been cancelled.")
 
 /** An attempted replacement or settlement did not match a record in the latest pending snapshot. */
 public class PendingRecordMismatchException : IllegalStateException("The pending record is no longer current.")

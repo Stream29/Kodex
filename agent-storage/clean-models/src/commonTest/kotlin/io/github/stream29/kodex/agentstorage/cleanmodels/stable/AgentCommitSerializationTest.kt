@@ -45,6 +45,60 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val agentCommitSerializationTest by testSuite {
+    test("legacy AskUser snapshots round-trip without a cancelled field") {
+        val payload = """
+            [
+              {"ask_id":1,"questions":{"questions":[]},"created_at":"2026-11-15T10:00:00Z","delivery_mode":"steer_turn"},
+              {"ask_id":2,"questions":{"questions":[]},"created_at":"2026-11-15T10:00:00Z","delivery_mode":"synchronous_cli",
+               "answer":{"response":{"answers":{}},"answered_at":"2026-11-15T10:01:00Z"}}
+            ]
+        """.trimIndent()
+        val snapshot = assertIs<AskUserSnapshot>(AgentCommitType.AskUserSnapshot.decodePayloadJson(payload))
+        assertTrue(snapshot.entries.first().isPending)
+        assertFalse(snapshot.entries.last().isPending)
+        assertEquals(Json.parseToJsonElement(payload), Json.parseToJsonElement(snapshot.encodePayloadJson()))
+
+        val encodeDefaultsWithNulls = Json { encodeDefaults = true }
+        for (entry in snapshot.entries) {
+            val encoded = encodeDefaultsWithNulls.encodeToJsonElement(AskUserEntry.serializer(), entry).jsonObject
+            assertFalse("cancelled" in encoded)
+            assertFalse("isPending" in encoded)
+        }
+    }
+
+    test("AskUser cancellation uses stable wire names and excludes an answer") {
+        val createdAt = Instant.parse("2026-11-15T10:00:00Z")
+        val cancelledAt = Instant.parse("2026-11-15T10:01:00Z")
+        val pending = AskUserEntry(AskId(1), RequestUserInputArgs(emptyList()), createdAt = createdAt)
+        for ((reason, wireName) in listOf(
+            AskUserCancellationReason.AgentCompleted to "agent_completed",
+            AskUserCancellationReason.WaiterDisconnected to "waiter_disconnected",
+        )) {
+            val cancelled = pending.copy(cancelled = AskUserCancellation(reason, cancelledAt))
+            val snapshot = AskUserSnapshot(listOf(cancelled))
+            val encoded = snapshot.encodePayloadJson()
+            val entry = assertIs<AskUserSnapshot>(AgentCommitType.AskUserSnapshot.decodePayloadJson(encoded)).entries.single()
+            assertEquals(cancelled, entry)
+            assertFalse(entry.isPending)
+            val wireEntry = OpenAiJsonCodec.encodeToJsonElement(AskUserEntry.serializer(), entry).jsonObject
+            assertEquals(
+                buildJsonObject {
+                    put("reason", wireName)
+                    put("cancelled_at", cancelledAt.toString())
+                },
+                wireEntry["cancelled"],
+            )
+            assertFalse("answer" in wireEntry)
+            val answer = AskUserAnswer(RequestUserInputResponse(emptyMap()), cancelledAt)
+            assertFailsWith<IllegalArgumentException> { cancelled.copy(answer = answer) }
+            val invalid = buildJsonObject {
+                wireEntry.forEach { (key, value) -> put(key, value) }
+                put("answer", OpenAiJsonCodec.encodeToJsonElement(AskUserAnswer.serializer(), answer))
+            }
+            assertFailsWith<IllegalArgumentException> { OpenAiJsonCodec.decodeFromJsonElement(AskUserEntry.serializer(), invalid) }
+        }
+    }
+
     test("all commit types round-trip wireName, SerialName, and AgentCommitFamily") {
         val expected = mapOf(
             AgentCommitType.UserMessage to ("user_message" to AgentCommitFamily.Index),

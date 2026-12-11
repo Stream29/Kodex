@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -96,6 +97,18 @@ public expect class InMemoryKodexAgentStorage(
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
     ): AskUserEntry
+
+    override suspend fun cancelAskUser(
+        askId: AskId,
+        reason: AskUserCancellationReason,
+        timestamp: Instant,
+        expectedRevertClock: RevertClock?,
+    ): AskUserEntry?
+
+    override suspend fun cancelPendingAskUsers(
+        reason: AskUserCancellationReason,
+        timestamp: Instant,
+    ): List<AskUserEntry>
 
     public suspend fun getWorkspace(): AgentCwd
     public suspend fun getExecutionBinding(): Pair<AgentCwd, AgentProviderConfig>

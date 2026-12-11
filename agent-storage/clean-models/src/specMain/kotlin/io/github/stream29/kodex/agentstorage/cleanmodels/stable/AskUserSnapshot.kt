@@ -5,6 +5,8 @@ package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -32,6 +34,22 @@ public data class AskUserAnswer(
     public val answeredAt: Instant,
 )
 
+@Serializable
+public enum class AskUserCancellationReason {
+    @SerialName("agent_completed")
+    AgentCompleted,
+
+    @SerialName("waiter_disconnected")
+    WaiterDisconnected,
+}
+
+@Serializable
+public data class AskUserCancellation(
+    public val reason: AskUserCancellationReason,
+    @SerialName("cancelled_at")
+    public val cancelledAt: Instant,
+)
+
 /**
  * One agent-local `ask_user` interaction stored on the `ask_user` snapshot timeline in `agent_commits`.
  *
@@ -49,7 +67,16 @@ public data class AskUserEntry(
     public val createdAt: Instant,
     @SerialName("delivery_mode")
     public val deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
-)
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val cancelled: AskUserCancellation? = null,
+) {
+    init {
+        require(answer == null || cancelled == null) { "ask_user #$askId cannot be both answered and cancelled." }
+    }
+
+    public val isPending: Boolean get() = answer == null && cancelled == null
+}
 
 /**
  * Persisted snapshot of `ask_user` interactions at a logical storage index (`ask_user` commit type).

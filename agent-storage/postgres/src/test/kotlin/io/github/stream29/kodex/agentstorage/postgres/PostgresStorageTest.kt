@@ -8,6 +8,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -23,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchException
@@ -59,6 +62,7 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -214,7 +218,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
             assertEquals("injected durable event failure", rejectedAnswer.message)
-            assertTrue(newStorage.getAskUsersAt(3).all { it.answer == null })
+            assertTrue(newStorage.getAskUsersAt(3).all { it.isPending })
             assertEquals(3, oldStorage.currentHead().headIndex)
             val answered = newStorage.answerAskUser(asks.first().askId, answer, expectedRevertClock = revert)
             assertEquals(answer, answered.answer?.response)
@@ -230,6 +234,64 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(takeover, stale.actual)
             assertFailsWith<MainTrackFrontierMismatchException> { oldStorage.revertTo(revert, turn, 0) }
             assertEquals(takeoverHead, oldStorage.currentHead())
+        }
+    }
+
+    test("in-transaction AskUser cancellation rolls back or commits with the caller's child update") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val childId = AgentId(1)
+            db.transaction { insertTestAgent(1, root = 0, parent = 0) }
+            val notifications = mutableListOf<Set<AgentCommitType>?>()
+            val storage = PostgresAgentStorage.open(db, childId, onHistoryChanged = { notifications += it })
+            val pending = storage.createAskUser(questions)
+            val before = storage.currentHead()
+            notifications.clear()
+            val reason = AskUserCancellationReason.AgentCompleted
+            val timestamp = Instant.parse("2026-11-15T10:01:00Z")
+            val cancelled = pending.copy(cancelled = AskUserCancellation(reason, timestamp))
+
+            val failure = assertFailsWith<IllegalStateException> {
+                db.transaction {
+                    AgentsTable.update({ AgentsTable.agentId eq childId.value }) { it[completed] = true }
+                    assertEquals(listOf(cancelled), cancelPendingAskUsersInTransaction(childId, reason, timestamp))
+                    error("injected child completion failure")
+                }
+            }
+            assertEquals("injected child completion failure", failure.message)
+            assertEquals(before, storage.currentHead())
+            assertEquals(listOf(pending), storage.getAskUsersAt(before.headIndex))
+            assertFalse(db.transaction {
+                AgentsTable.select(AgentsTable.completed).where { AgentsTable.agentId eq childId.value }
+                    .single()[AgentsTable.completed]
+            })
+
+            db.transaction {
+                AgentsTable.update({ AgentsTable.agentId eq childId.value }) { it[completed] = true }
+                assertEquals(listOf(cancelled), cancelPendingAskUsersInTransaction(childId, reason, timestamp))
+                assertTrue(cancelPendingAskUsersInTransaction(childId, reason).isEmpty())
+            }
+            val after = before.copy(headIndex = before.headIndex + 1)
+            assertEquals(after, storage.currentHead())
+            assertEquals(listOf(cancelled), storage.getAskUsersAt(after.headIndex))
+            assertTrue(db.transaction {
+                AgentsTable.select(AgentsTable.completed).where { AgentsTable.agentId eq childId.value }
+                    .single()[AgentsTable.completed]
+            })
+            assertEquals(before.headIndex, storage.latestIndexFlow.value)
+            assertTrue(storage.cancelPendingAskUsers(reason).isEmpty())
+            assertEquals(before.headIndex, storage.latestIndexFlow.value)
+            assertTrue(notifications.isEmpty())
+            storage.refreshObservableState()
+            assertEquals(after.headIndex, storage.latestIndexFlow.value)
+
+            assertFailsWith<AskUserAlreadyCancelled> {
+                storage.answerAskUser(pending.askId, answer, timestamp, before.revertClock) { _, _ ->
+                    error("a rejected answer must not persist effects")
+                }
+            }
+            assertEquals(after, storage.currentHead())
+            assertTrue(notifications.isEmpty())
         }
     }
 
