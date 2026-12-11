@@ -9,35 +9,6 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
-public sealed interface AgentWorkspaceUpdateResult {
-    @Serializable
-    public data class Updated(public val workspace: AgentCwd) : AgentWorkspaceUpdateResult
-
-    @Serializable
-    public data class Rejected(
-        public val reason: AgentWorkspaceRejection,
-        @OptIn(ExperimentalSerializationApi::class)
-        @EncodeDefault(EncodeDefault.Mode.NEVER)
-        public val details: String? = null,
-    ) : AgentWorkspaceUpdateResult
-}
-
-@Serializable
-public enum class AgentWorkspaceRejection {
-    BaselineMismatch,
-    InvalidCrossEnvironmentPath,
-    InvalidRelativeBase,
-    InvalidPath,
-    NotDirectory,
-    DirectoryUnavailable,
-    UnknownEnvironment,
-    EnvironmentOffline,
-    EnvironmentRevoked,
-    ConnectionChanged,
-    Unsupported,
-}
-
-@Serializable
 public data class ReconfigureAgentExecutionRequest(
     public val expectNonce: String? = null,
     public val targetCwd: AgentCwd,

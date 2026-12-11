@@ -3,12 +3,14 @@ package io.github.stream29.kodex.rpc.models
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
+import kotlin.time.Instant
 
 val agentStateModelsTest by testSuite {
     val serializer = AgentStateValue.serializer()
@@ -25,7 +27,13 @@ val agentStateModelsTest by testSuite {
                         invocation = PendingInvalidToolInvocation.Function("fixture", arguments = """{"query":"你好"}"""),
                         message = "Invalid argument",
                     ),
-                    PendingSetCwd(callId = "call-2", rawCwd = "remote:/work"),
+                    PendingSpawnTerminalAwait(
+                        callId = "call-2",
+                        arguments = SpawnTerminalArguments(cmd = "echo done", name = "fixture", timeout = 5),
+                        terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                        startedAt = Instant.parse("2026-12-11T00:00:00Z"),
+                        timeoutAt = Instant.parse("2026-12-11T00:00:05Z"),
+                    ),
                 ),
             ),
             AgentStateValue.ToolCompleted,

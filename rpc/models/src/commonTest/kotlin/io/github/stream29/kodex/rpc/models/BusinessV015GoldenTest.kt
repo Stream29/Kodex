@@ -1,12 +1,16 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -21,10 +25,12 @@ import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import kotlinx.serialization.KSerializer
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.time.Instant
 
 class BusinessV015GoldenTest {
     @Test
@@ -51,6 +57,24 @@ class BusinessV015GoldenTest {
         golden(
             TurnControlRequests.RevertTo.serializer(), TurnControlRequests.RevertTo("cmd-3", clock, 2),
             """{"commandId":"cmd-3","targetEpoch":"9007199254740993","untilExclusive":2}""",
+        )
+    }
+
+    @Test
+    fun queueSnapshotCarriesAwaitTimeoutAndExecutionReconfiguredResume() {
+        val clock = RevertClock(7)
+        golden(
+            ControlsSnapshot.serializer(),
+            ControlsSnapshot(
+                4,
+                listOf(
+                    TurnControl.AwaitTimeout("timeout-1", clock, callId = "await-1", enqueuedAtEpochMs = 123),
+                    TurnControl.Resume("resume-1", clock, reason = ResumeReason.ExecutionReconfigured),
+                ),
+            ),
+            """{"version":"4","commands":[""" +
+                """{"type":"await_timeout","commandId":"timeout-1","targetEpoch":"7","call_id":"await-1","traceparent":null,"enqueuedAtEpochMs":"123"},""" +
+                """{"type":"resume","commandId":"resume-1","targetEpoch":"7","interruptedAtIndex":null,"reason":"execution_reconfigured","traceparent":null,"enqueuedAtEpochMs":null}]}""",
         )
     }
 
@@ -87,13 +111,49 @@ class BusinessV015GoldenTest {
     @Test
     fun mixedPendingIsToolPendingAndAwaitOnlyIsAwaitPending() {
         val ser = AgentStateSnapshot.serializer()
-        val await = PendingAwait("await", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "fixture"))
-        val awaits = AgentStateSnapshot.AwaitPending(listOf(await))
-        val tools = AgentStateSnapshot.ToolPending(listOf(await, PendingSetCwd(callId = "cwd", rawCwd = "/work")))
-        assertEquals(awaits, BusinessJson.decode(ser, BusinessJson.encode(ser, awaits)))
+        val startedAt = Instant.parse("2026-12-11T00:00:00Z")
+        val timeoutAt = Instant.parse("2026-12-11T00:00:05Z")
+        val awaits: List<PendingAwaitRecord> = listOf(
+            PendingAwait("await", arguments = AwaitEventArguments("Wait for input", 5), timeoutAt = timeoutAt),
+            PendingSpawnTerminalAwait(
+                callId = "spawn",
+                arguments = SpawnTerminalArguments(cmd = "echo done", name = "fixture", timeout = 5),
+                terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                startedAt = startedAt,
+                timeoutAt = timeoutAt,
+            ),
+        )
+        golden(
+            ser,
+            AgentStateSnapshot.AwaitPending(awaits),
+            """{"type":"await_pending","events":[""" +
+                """{"type":"await_event","call_id":"await","item_id":null,"arguments":{"message":"Wait for input","timeout":5},"timeout_at":"$timeoutAt","armed_for_agent_id":null,"toolName":"await_event","toolNamespace":null},""" +
+                """{"type":"spawn_terminal_await","call_id":"spawn","item_id":null,"arguments":{"cmd":"echo done","name":"fixture","timeout":"5","notify_on_exit":true,"workdir":null,"shell":null,"max_output_tokens":"10000"},"terminal_id":"AAAAAAAAAAAAAAAAAAAAAA","started_at":"$startedAt","timeout_at":"$timeoutAt"}]}""",
+        )
+        val invalid = PendingInvalidToolCall(
+            callId = "invalid",
+            invocation = PendingInvalidToolInvocation.Function("fixture", arguments = "{}"),
+            message = "Invalid argument",
+        )
+        val tools = AgentStateSnapshot.ToolPending(awaits + invalid)
         assertEquals(tools, BusinessJson.decode(ser, BusinessJson.encode(ser, tools)))
-        assertFailsWith<IllegalArgumentException> { AgentStateSnapshot.ToolPending(listOf(await)) }
+        for (records in listOf(emptyList(), awaits, listOf(awaits[0]), listOf(awaits[1]))) {
+            assertFailsWith<IllegalArgumentException> { AgentStateSnapshot.ToolPending(records) }
+        }
         assertFailsWith<IllegalArgumentException> { AgentStateSnapshot.AwaitPending(emptyList()) }
+    }
+
+    @Test
+    fun awaitPendingAcceptsHistoricalArgumentsWithoutADeadline() {
+        val legacy = """{"type":"await_pending","events":[{"type":"await_event","call_id":"legacy","arguments":{"name":"Wait for input","events":[{"type":"user_message"}]}}]}"""
+        val await = PendingAwait(
+            callId = "legacy",
+            arguments = AwaitEventArguments(message = "Wait for input", events = listOf(AwaitEventInput.UserMessage)),
+        )
+        assertEquals(
+            AgentStateSnapshot.AwaitPending(listOf(await)),
+            BusinessJson.decode(AgentStateSnapshot.serializer(), legacy),
+        )
     }
 
     private fun <T> golden(serializer: KSerializer<T>, value: T, wire: String) {

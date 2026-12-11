@@ -56,6 +56,7 @@ public data class EnvironmentTerminalSpawnRequest(
     public val tty: Boolean = true,
     public val login: Boolean = true,
     public val ttlSeconds: Long? = null,
+    @SerialName("notify_on_exit") public val notifyOnExit: Boolean = true,
 )
 
 @Serializable

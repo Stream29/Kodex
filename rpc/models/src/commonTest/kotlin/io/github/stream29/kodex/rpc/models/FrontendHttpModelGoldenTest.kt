@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.backend.http.BusinessJson
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
@@ -7,6 +10,47 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
 class FrontendHttpModelGoldenTest {
+    @Test
+    fun terminalSpawnNotifiesByDefaultAndAllowsOptOut() {
+        val serializer = EnvironmentTerminalSpawnRequest.serializer()
+        val default = EnvironmentTerminalSpawnRequest(command = "echo done")
+        assertEquals(true, default.notifyOnExit)
+        assertEquals(default, BusinessJson.decode(serializer, """{"command":"echo done"}"""))
+        val prefix = """{"environmentName":null,"command":"echo done","name":null,"cwd":"~","shell":null,"yieldTimeMs":"10000","maxOutputTokens":null,"tty":true,"login":true,"ttlSeconds":null,"notify_on_exit":"""
+        for (notifyOnExit in listOf(true, false)) {
+            val request = default.copy(notifyOnExit = notifyOnExit)
+            val wire = "$prefix$notifyOnExit}"
+            assertEquals(wire, BusinessJson.encode(serializer, request))
+            assertEquals(request, BusinessJson.decode(serializer, wire))
+        }
+    }
+
+    @Test
+    fun readOnlyWorkspaceRemainsAnAgentCwd() {
+        val serializer = AgentCwd.serializer()
+        val cwd = AgentCwd("env-remote", "/repo")
+        val wire = """{"environmentId":"env-remote","path":"/repo"}"""
+        assertEquals(wire, BusinessJson.encode(serializer, cwd))
+        assertEquals(cwd, BusinessJson.decode(serializer, wire))
+    }
+
+    @Test
+    fun executionReconfigurationAcceptsWorkspaceAndBatchAcpPatches() {
+        val serializer = TurnControlRequests.SwitchLlm.serializer()
+        val epoch = RevertClock(7)
+        for ((intent, intentWire) in listOf(
+            ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("env-remote", "/repo")) to
+                """{"type":"workspace","cwd":{"environmentId":"env-remote","path":"/repo"}}""",
+            ExecutionConfigurationIntent.Patch.AcpOptions(mapOf("mode" to "plan", "model" to null)) to
+                """{"type":"acp_options","overrides":{"mode":"plan","model":null}}""",
+        )) {
+            val request = TurnControlRequests.SwitchLlm("configure", epoch, intent)
+            val wire = """{"commandId":"configure","targetEpoch":"7","intent":$intentWire}"""
+            assertEquals(wire, BusinessJson.encode(serializer, request))
+            assertEquals(request, BusinessJson.decode(serializer, wire))
+        }
+    }
+
     @Test
     fun agentStopRoundTripsThroughAwaitEvents() {
         val serializer = AwaitTriggeredEvent.serializer()

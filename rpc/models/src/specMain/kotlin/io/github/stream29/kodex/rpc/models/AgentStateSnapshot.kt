@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
 import io.github.stream29.kodex.openai.MessageRole
@@ -120,12 +120,12 @@ public sealed interface AgentStateSnapshot {
     @Serializable @SerialName("tool_pending")
     public data class ToolPending(public val events: List<PendingRecord>) : AgentStateSnapshot {
         init {
-            require(events.any { it !is PendingAwait }) { "ToolPending requires an ordinary pending record." }
+            require(events.any { it !is PendingAwaitRecord }) { "ToolPending requires an ordinary pending record." }
         }
     }
 
     @Serializable @SerialName("await_pending")
-    public data class AwaitPending(public val events: List<PendingAwait>) : AgentStateSnapshot {
+    public data class AwaitPending(public val events: List<PendingAwaitRecord>) : AgentStateSnapshot {
         init {
             require(events.isNotEmpty()) { "AwaitPending requires at least one pending await." }
         }
