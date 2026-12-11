@@ -48,7 +48,9 @@ private class TestToolHistoryItemViewModel(
     override val index: Int,
 ) : ToolHistoryItemViewModel {
     override val state: StateFlow<ToolHistoryItemState> =
-        MutableStateFlow(ToolHistoryItemState.Failed)
+        MutableStateFlow(ToolHistoryItemState.Failed(
+            io.github.stream29.kodex.app.history.contract.HistoryReadFailure(IllegalStateException("Tool unavailable")),
+        ))
 
     override fun expand() = Unit
 
@@ -59,7 +61,9 @@ private class TestPatchHistoryItemViewModel(
     override val index: Int,
 ) : PatchHistoryItemViewModel {
     override val state: StateFlow<PatchHistoryItemState> =
-        MutableStateFlow(PatchHistoryItemState.Failed)
+        MutableStateFlow(PatchHistoryItemState.Failed(
+            io.github.stream29.kodex.app.history.contract.HistoryReadFailure(IllegalStateException("Patch unavailable")),
+        ))
 
     override fun expand() = Unit
 

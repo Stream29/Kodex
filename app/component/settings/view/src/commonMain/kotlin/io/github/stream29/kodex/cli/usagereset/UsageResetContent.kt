@@ -11,6 +11,7 @@ import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.UiColumn
+import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -45,7 +46,11 @@ public actual fun UsageResetContent(
     frame: @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit,
 ) {
     // Recreate branch-local focus when the workflow moves between dialogs.
-    key(state) {
+    key(when (state) {
+        is UsageResetState.ConsumeFailed -> UsageResetState.ConsumeFailed::class
+        is UsageResetState.PreparationFailedWithDiagnostic -> UsageResetState.PreparationFailed
+        else -> state
+    }) {
         when (state) {
             UsageResetState.Hidden -> Unit
             is UsageResetState.Choosing -> frame("Usage limit resets", onDismiss) {
@@ -90,9 +95,12 @@ public actual fun UsageResetContent(
                         "Couldn't confirm the reset result. The reset may have been used.",
                         role = UiTextRole.Error,
                     )
-                    UiText(
-                        "Usage refresh was requested; it may not be up to date. Select again to try again.",
-                    )
+                    state.diagnostic?.let { UiProse(it, UiTextRole.Error) }
+                    if (state.refreshDiagnostic == null) {
+                        UiText("Usage refresh was requested; it may not be up to date. Select again to try again.")
+                    } else {
+                        UiProse("Could not refresh usage: ${state.refreshDiagnostic}", UiTextRole.Error)
+                    }
                     UiActions {
                         UiAction("Close", onClick = onDismiss, autoFocus = true)
                         UiAction("Try again", onClick = onRetry, role = UiActionRole.Primary)
@@ -100,12 +108,16 @@ public actual fun UsageResetContent(
                 }
             }
 
-            UsageResetState.PreparationFailed -> frame("Usage limit resets", onDismiss) {
+            UsageResetState.PreparationFailed,
+            is UsageResetState.PreparationFailedWithDiagnostic -> frame("Usage limit resets", onDismiss) {
                 UiColumn {
                     UiText(
                         "Reset details unavailable. Select a specific reset before using it.",
                         role = UiTextRole.Error,
                     )
+                    (state as? UsageResetState.PreparationFailedWithDiagnostic)?.let {
+                        UiProse(it.diagnostic, UiTextRole.Error)
+                    }
                     UiText("Refresh usage and try again.")
                     UiActions {
                         UiAction("Close", onClick = onDismiss, autoFocus = true)

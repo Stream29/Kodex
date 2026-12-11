@@ -8,6 +8,9 @@ import io.github.stream29.kodex.app.application.contract.SidebarWidthRequests
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.formatBusinessCallFailureMessage
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -87,22 +90,43 @@ public actual class RpcGlobalSettings private constructor(
                 mutableAcpClients.value = rpc.listAcpClientConfigs()
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                // Keep last observed list on auxiliary refresh failure.
+            } catch (failure: Exception) {
+                reportOperationFailure("Could not refresh ACP clients", failure)
             }
         }
     }
 
     internal val requestedSidebarWidths = widths.asStateFlow()
     public actual val sidebarWidths: StateFlow<Pair<Int, Int>> = WholeColumnWidths(requestedSidebarWidths)
-    private val mutableOperationFailure = MutableStateFlow(false)
-    internal val operationFailure: StateFlow<Boolean> = mutableOperationFailure.asStateFlow()
+    private val mutableOperationFailure = MutableStateFlow<SettingsOperationFailure?>(null)
+    internal val operationFailure: StateFlow<SettingsOperationFailure?> = mutableOperationFailure.asStateFlow()
+    // Existing child indicators are projections of this one application-owned failure.
+    internal val hasOperationFailure: StateFlow<Boolean> = operationFailure.projectState { it != null }
     public actual fun ensureActive(): Unit = owner.ensureActive()
-    internal fun reportOperationFailure(error: Throwable) {
-        SettingsOperationLogger.error { "A Settings operation failed (${error::class.simpleName ?: "unknown"})." }
-        mutableOperationFailure.value = true
+    internal fun reportOperationFailure(error: Throwable) =
+        reportOperationFailure("Settings operation failed", error)
+
+    internal fun reportOperationFailure(operation: String, error: Throwable) {
+        if (error is CancellationException) return
+        val business = error.findBusinessCall()
+        val reported = business?.reportedError
+        val failure = SettingsOperationFailure(
+            operation = operation,
+            message = if (business != null && business === error) {
+                business.detail?.takeIf(String::isNotBlank) ?: formatBusinessCallFailureMessage(business.failure)
+                    .takeIf { reported == null }.orEmpty().ifBlank { "The backend rejected the request." }
+            } else error.message?.takeIf(String::isNotBlank) ?: error.toString(),
+            route = business?.routeId,
+            httpStatus = reported?.code?.status,
+            errorCode = reported?.code?.name,
+            requestId = reported?.requestId?.takeIf(String::isNotBlank),
+            details = reported?.details?.toString(),
+            cause = error.cause?.frontendDiagnostic(),
+        )
+        SettingsOperationLogger.error { failure.displayText() }
+        mutableOperationFailure.value = failure
     }
-    internal fun dismissOperationFailure() { mutableOperationFailure.value = false }
+    internal fun dismissOperationFailure() { mutableOperationFailure.value = null }
 
     public actual fun resizeSidebars(left: Int, right: Int) {
         ensureActive()
@@ -174,8 +198,8 @@ public actual class RpcGlobalSettings private constructor(
                                 instance.updateAcpClients(rpc.listAcpClientConfigs())
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
-                            } catch (_: Exception) {
-                                // Auxiliary ACP client inventory refresh never fails global settings.
+                            } catch (failure: Exception) {
+                                instance.reportOperationFailure("Could not load ACP clients", failure)
                             }
                         }
                     }

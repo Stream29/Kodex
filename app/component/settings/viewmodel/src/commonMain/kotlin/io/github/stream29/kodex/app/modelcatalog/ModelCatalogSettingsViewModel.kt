@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.modelcatalog
 
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -30,36 +31,39 @@ private class DefaultModelCatalogSettingsViewModel(
     }
 
     override fun loadStatus() {
-        if (!active) return
-        mutable.value = mutable.value.copy(loadingStatus = true, statusLoadFailed = false)
+        if (!active || mutable.value.loadingStatus || mutable.value.refreshing) return
+        mutable.value = mutable.value.copy(loadingStatus = true, statusLoadFailed = false, statusLoadDiagnostic = null)
         scope.launch {
             try {
                 val loaded = dependencies.getStatus()
                 if (!active) return@launch
                 mutable.value = mutable.value.copy(
                     status = loaded,
-                    loadingStatus = false,
                     statusLoadFailed = false,
+                    statusLoadDiagnostic = null,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Throwable) {
+            } catch (failure: Throwable) {
                 if (!active) return@launch
                 mutable.value = mutable.value.copy(
-                    loadingStatus = false,
                     statusLoadFailed = mutable.value.status == null,
+                    statusLoadDiagnostic = formatMcpDiagnostic(failure),
                 )
+            } finally {
+                if (active) mutable.value = mutable.value.copy(loadingStatus = false)
             }
         }
     }
 
     override fun refresh() {
-        if (!active || mutable.value.refreshing) return
+        if (!active || mutable.value.refreshing || mutable.value.loadingStatus) return
         mutable.value = mutable.value.copy(
             refreshing = true,
             lastRefreshOutcome = null,
             retryAfterAt = null,
             statusLoadFailed = false,
+            statusLoadDiagnostic = null,
         )
         scope.launch {
             try {
@@ -78,19 +82,23 @@ private class DefaultModelCatalogSettingsViewModel(
             } catch (failure: Throwable) {
                 if (!active) return@launch
                 // Never auto-replay POST on disconnect; reconcile read-only status instead.
+                var reconcileDiagnostic: String? = null
                 val reconciled = try {
                     dependencies.getStatus()
                 } catch (reconcileCancelled: CancellationException) {
                     throw reconcileCancelled
-                } catch (_: Throwable) {
+                } catch (reconcileFailure: Throwable) {
+                    reconcileDiagnostic = formatMcpDiagnostic(reconcileFailure)
                     null
                 }
                 if (!active) return@launch
                 mutable.value = mutable.value.copy(
                     status = reconciled ?: mutable.value.status,
-                    refreshing = false,
+                    statusLoadDiagnostic = reconcileDiagnostic,
                 )
                 dependencies.reportFailure(failure)
+            } finally {
+                if (active) mutable.value = mutable.value.copy(refreshing = false)
             }
         }
     }

@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.formatBusinessCallFailureMessage
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
+import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.rpc.models.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,26 +51,14 @@ private class AccessSettingsPageOwner(
     }
 
     override fun refresh() = runOperation("Could not load access metadata.") {
-        var failed = false
-        try {
-            refreshTokens()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            failed = true
-        }
-        try {
-            refreshPasskeys()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            failed = true
-        }
-        if (failed) fail("Could not load all access metadata. Refresh to try again.")
+        val tokenFailure = metadataFailure("Could not load device tokens.", ::refreshTokens)
+        val passkeyFailure = metadataFailure("Could not load passkeys.", ::refreshPasskeys)
+        val failures = listOfNotNull(tokenFailure, passkeyFailure)
+        if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
     }
 
     override fun createToken(request: CreateAccessDeviceToken) =
-        runOperation("Could not confirm token creation. Refresh and check the token list before retrying.") {
+        runOperation("Could not confirm token creation. Refresh and check the token list before retrying.", credentialPayload = true) {
             val version = revealVersion
             val issued = source.createDeviceToken(request)
             currentCoroutineContext().ensureActive()
@@ -79,26 +72,46 @@ private class AccessSettingsPageOwner(
 
     override fun revokeToken(id: String) = runOperation("Could not confirm token revocation. Refresh before retrying.") {
         val revoked = source.revokeDeviceToken(id)
-        refreshTokens()
-        if (!revoked) fail("The token was not revoked. Check the current token list.")
+        val refreshFailure = metadataFailure("Could not refresh device tokens.", ::refreshTokens)
+        val message = if (revoked) null else "The token was not revoked. Check the current token list."
+        if (message != null || refreshFailure != null) fail(listOfNotNull(message, refreshFailure).joinToString("\n"))
     }
 
     override fun deletePasskey(id: String) = runOperation("Could not confirm passkey deletion. Refresh before retrying.") {
         val deleted = source.deletePasskey(id)
-        refreshPasskeys()
-        if (!deleted) fail("The passkey was not deleted. Check the current passkey list.")
+        val refreshFailure = metadataFailure("Could not refresh passkeys.", ::refreshPasskeys)
+        val message = if (deleted) null else "The passkey was not deleted. Check the current passkey list."
+        if (message != null || refreshFailure != null) fail(listOfNotNull(message, refreshFailure).joinToString("\n"))
     }
 
     override fun registerPasskey(label: String, register: suspend (String) -> Unit) {
         if (label.isBlank()) return
         runOperation("Could not confirm passkey registration. Refresh before retrying.") {
-            register(label.trim())
-            refreshPasskeys()
+            try {
+                register(label.trim())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: AccessPasskeyRegistrationException) {
+                currentCoroutineContext().ensureActive()
+                fail("Could not confirm passkey registration. ${failure.message}")
+                return@runOperation
+            } catch (_: Exception) {
+                // Unclassified WebAuthn failures can contain the authenticator response.
+                currentCoroutineContext().ensureActive()
+                fail("Could not confirm passkey registration. Refresh before retrying.")
+                return@runOperation
+            }
+            metadataFailure("Passkey registered, but the passkey list could not be refreshed.", ::refreshPasskeys)
+                ?.let(::fail)
         }
     }
 
     override fun changePassword(currentPassword: String, newPassword: String) =
-        runOperation("Could not confirm the password change. Browser sessions may have been signed out.") {
+        runOperation(
+            "Could not confirm the password change. Browser sessions may have been signed out.",
+            credentialPayload = true,
+            knownSecrets = listOf(currentPassword, newPassword),
+        ) {
             val result = source.changePassword(ChangeAccessPassword(currentPassword, newPassword))
             currentCoroutineContext().ensureActive()
             when (result) {
@@ -136,7 +149,22 @@ private class AccessSettingsPageOwner(
         snapshot.update { it.copy(passkeys = passkeys) }
     }
 
-    private fun runOperation(error: String, block: suspend () -> Unit) {
+    private suspend fun metadataFailure(message: String, read: suspend () -> Unit): String? = try {
+        read()
+        null
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        currentCoroutineContext().ensureActive()
+        "$message\n${formatMcpDiagnostic(failure)}"
+    }
+
+    private fun runOperation(
+        error: String,
+        credentialPayload: Boolean = false,
+        knownSecrets: List<String> = emptyList(),
+        block: suspend () -> Unit,
+    ) {
         val scope = pageScope ?: return
         if (!scope.isActive || snapshot.value.busy || reveal.value != null) return
         snapshot.update { it.copy(busy = true, error = null, notice = null) }
@@ -145,17 +173,42 @@ private class AccessSettingsPageOwner(
                 block()
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                // RPC or browser errors can embed credential material. Never forward/log them.
-                if (pageScope === scope && isActive) fail(error)
+            } catch (failure: Exception) {
+                if (pageScope === scope && isActive) {
+                    val diagnostic = if (credentialPayload) failure.credentialOperationDiagnostic(knownSecrets)
+                    else formatMcpDiagnostic(failure)
+                    fail(listOfNotNull(error, diagnostic).joinToString("\n"))
+                }
             } finally {
                 if (pageScope === scope) snapshot.update { it.copy(busy = false) }
             }
         }
     }
 
-    private fun fail(message: String) = snapshot.update { it.copy(error = message) }
+    private fun fail(message: String) {
+        if (pageScope?.isActive == true) snapshot.update { it.copy(error = message) }
+    }
     private fun notice(message: String) = snapshot.update { it.copy(notice = message) }
+}
+
+/**
+ * Token issuance and password change can put secrets in raw HTTP bodies or decode errors.
+ * Keep the validated business error and response metadata, not a sampled body or parser cause.
+ */
+private fun Exception.credentialOperationDiagnostic(knownSecrets: List<String>): String? {
+    val call = this as? BusinessCallException ?: return null
+    val detail = call.detail?.lineSequence()?.firstOrNull()?.takeIf {
+        // These transport summaries precede any sampled body or parser input.
+        it.startsWith("Unexpected HTTP ") || it.startsWith("Could not decode JSON response (HTTP ")
+    }
+    val message = formatBusinessCallFailureMessage(call.failure, call.routeId, detail)
+    val reported = call.reportedError
+    val diagnostic = if (reported == null || reported == (call.failure as? BusinessCallFailure.Reported)?.error) {
+        message
+    } else {
+        "$message; ${formatBusinessCallFailureMessage(BusinessCallFailure.Reported(reported))}"
+    }
+    return redactMcpDiagnostic(diagnostic, knownSecrets)
 }
 
 /** POSIX shell arguments; '=' keeps values starting with '-' from being parsed as other options. */

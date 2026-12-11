@@ -119,9 +119,11 @@ private class DefaultNewSessionViewModel(
                         clients.value = current
                     } catch (cancelled: CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {
+                    } catch (failure: Exception) {
                         // A failed refresh must not leave stale clients eligible to send.
+                        ensureActive()
                         clients.value = emptyList()
+                        acpPort.reportFailure(IllegalStateException("Could not load ACP clients: $failure", failure))
                     }
                 }
             }
@@ -228,7 +230,7 @@ private class DefaultNewSessionViewModel(
                 }.orEmpty(),
                 unavailableReason = if (client == null) ExecutionUnavailableReason.AcpClientUnavailable(provider.clientConfigId) else null,
                 probingOptions = currentProbe != null && currentProbe.result == null,
-                probeError = currentProbe?.result?.exceptionOrNull()?.let { it.message ?: "Could not load ACP options." },
+                probeError = currentProbe?.result?.exceptionOrNull()?.let { "Could not load ACP options: $it" },
                 online = client?.online == true,
             )
         }

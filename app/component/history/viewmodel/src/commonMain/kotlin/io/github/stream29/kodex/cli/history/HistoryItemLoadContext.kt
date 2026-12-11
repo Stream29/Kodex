@@ -24,6 +24,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.defaultHistoryEnvironmentNamesState
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -144,10 +146,12 @@ internal class HistoryItemLoadContext(
         return null
     }
 
-    fun logFailure(descriptor: HistoryItemDescriptor, failure: Throwable) {
+    fun reportFailure(descriptor: HistoryItemDescriptor, failure: Throwable): HistoryReadFailure {
+        if (failure is CancellationException) throw failure
         historyLogger.error(failure) {
             "Failed to load History ${descriptor.source} entry ${descriptor.index} from agent ${agentState.storage.agentId}."
         }
+        return HistoryReadFailure(failure)
     }
 }
 

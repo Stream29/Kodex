@@ -30,8 +30,7 @@ internal class PatchHistoryItemViewModelImpl(
             if (context.isAcpExpanded(event.callId)) PatchHistoryItemState.Expanded(itemHeader, event)
             else PatchHistoryItemState.Collapsed(header = itemHeader)
         } catch (failure: Throwable) {
-            context.logFailure(descriptor, failure)
-            PatchHistoryItemState.Failed
+            PatchHistoryItemState.Failed(context.reportFailure(descriptor, failure))
         }
         patchEvent = resolvedEvent
         header = resolvedHeader

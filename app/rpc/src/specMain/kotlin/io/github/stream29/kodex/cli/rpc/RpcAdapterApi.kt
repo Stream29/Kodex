@@ -114,7 +114,7 @@ public expect class RpcGlobalEditor(
     override val hookSettings: HookSettingsViewModel
     override val frontendErrorHooks: HookSettingsViewModel
     override val effects: Flow<GlobalSettingsEffect>
-    override val operationFailure: StateFlow<Boolean>
+    override val operationFailure: StateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?>
     override fun dismissOperationFailure(): Unit
     override fun close(): Unit
 }

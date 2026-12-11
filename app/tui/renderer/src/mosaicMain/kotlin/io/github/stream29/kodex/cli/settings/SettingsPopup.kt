@@ -163,7 +163,10 @@ private class MosaicSettingsRoot(
     }
 
     @Composable
-    override fun FailureBanner(onDismiss: () -> Unit) { SettingsOperationFailureBanner(true, onDismiss) }
+    override fun FailureBanner(
+        failure: io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure,
+        onDismiss: () -> Unit,
+    ) { SettingsOperationFailureBanner(true, onDismiss, failure.displayText()) }
 
     @Composable
     override fun Modal(kind: SettingsModalFrame, title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) = with(box) {
@@ -400,10 +403,14 @@ private fun SettingsDialogHeader(title: String) {
 }
 
 @Composable
-internal fun SettingsOperationFailureBanner(failed: Boolean, onDismiss: () -> Unit) {
+internal fun SettingsOperationFailureBanner(
+    failed: Boolean,
+    onDismiss: () -> Unit,
+    diagnostic: String = SettingsOperationFailureMessage,
+) {
     if (!failed) return
     Column(Modifier.fillMaxWidth().background(SettingsActionBackground)) {
-        Text(SettingsOperationFailureMessage, color = SettingsErrorForeground)
+        Text(diagnostic, color = SettingsErrorForeground)
         SettingsActionButton("Dismiss", onClick = onDismiss)
     }
 }

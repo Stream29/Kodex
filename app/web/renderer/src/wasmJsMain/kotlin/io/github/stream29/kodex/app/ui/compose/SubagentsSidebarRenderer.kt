@@ -75,8 +75,9 @@ internal fun SubagentsSidebarRenderer(
         when (val current = state) {
             SubagentsSidebarState.Closed, SubagentsSidebarState.Loading -> SubagentsNotice("Loading subagents…")
             SubagentsSidebarState.Draft -> SubagentsNotice("Open a session to see its subagents.")
-            SubagentsSidebarState.Failed -> {
-                SubagentsNotice("Could not load subagents.")
+            is SubagentsSidebarState.Failed -> {
+                Text(current.message, Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 CompactTextButton(viewModel::retry, Modifier.testTag("subagents-retry")) { Text("Retry") }
             }
             is SubagentsSidebarState.Ready -> {

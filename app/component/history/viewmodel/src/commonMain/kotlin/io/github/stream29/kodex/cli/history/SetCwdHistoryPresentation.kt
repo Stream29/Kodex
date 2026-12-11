@@ -9,12 +9,11 @@ public actual fun StableSetCwd.setCwdHistoryPresentation(
     environmentNames: Map<String, String>,
 ): SetCwdHistoryPresentation = when (val outcome = result) {
     is StableSetCwdResult.Failure -> {
-        val reason = outcome.failure?.description
-            ?: outcome.message?.takeIf(String::isNotBlank)?.let { publicFailureReason(it, listOfNotNull(target?.environmentId)) }
+        val reason = outcome.message?.takeIf(String::isNotBlank) ?: outcome.failure?.description
         val summary = "Failed to change working directory"
         val brief = reason?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()
         SetCwdHistoryPresentation(
-            summary = if (brief == null) summary else "$summary: ${if (brief.length > 160) brief.take(159) + "…" else brief}",
+            summary = if (brief == null) summary else "$summary: $brief",
             failureReason = reason,
         )
     }
@@ -33,26 +32,3 @@ public actual fun StableSetCwd.setCwdHistoryPresentation(
         )
     }
 }
-
-private fun publicFailureReason(error: String, legacyIds: List<String>): String {
-    val legacyEnvironmentSuffix = if (error.startsWith("Environment '")) {
-        LegacyEnvironmentFailureSuffixes.firstOrNull(error::endsWith)
-    } else {
-        null
-    }
-    val reason = when {
-        legacyEnvironmentSuffix != null -> "Environment${legacyEnvironmentSuffix.removePrefix("'")}"
-        error.startsWith("Cannot use '") && "' on '" in error && "': " in error ->
-            "Cannot use the requested directory: ${error.substringAfterLast("': ")}"
-        else -> error
-    }
-    return legacyIds.distinct().sortedByDescending(String::length).fold(reason) { text, id ->
-        text.replace(id, "[environment]")
-    }
-}
-
-private val LegacyEnvironmentFailureSuffixes = listOf(
-    "' is offline.",
-    "' has been revoked.",
-    "' disconnected or reconnected during validation. Retry set_cwd.",
-)

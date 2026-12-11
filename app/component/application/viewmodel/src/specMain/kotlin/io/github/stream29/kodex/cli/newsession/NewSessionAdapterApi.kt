@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 public interface NewSessionAcpClientsPort {
     public suspend fun listClientConfigs(): List<AcpClientConfig>
     public suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String): AcpClientConfig
+    public fun reportFailure(failure: Throwable): Unit
 }
 
 public expect class DefaultNewSessionViewModelFactory(

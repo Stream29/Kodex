@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.runtimeconfiguration
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
@@ -32,7 +33,9 @@ public actual fun RuntimeConfigurationMenuContent(
                 scope.launch {
                     if (!isCurrent() || viewModel.state.value.closed) return@launch
                     val failure = try {
-                        viewModel.select(selection).configurationMessage()?.let(::IllegalStateException)
+                        val result = viewModel.select(selection)
+                        if (result == RuntimeConfigurationResult.Applied) null
+                        else result.configurationMessage()?.let(::IllegalStateException)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {

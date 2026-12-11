@@ -52,7 +52,10 @@ public interface SettingsRootRenderer {
     public fun PreparePage(page: SettingsPage)
 
     @Composable public fun Menus(group: SettingsFieldGroup)
-    @Composable public fun FailureBanner(onDismiss: () -> Unit)
+    @Composable public fun FailureBanner(
+        failure: io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure,
+        onDismiss: () -> Unit,
+    )
     @Composable public fun Modal(
         kind: SettingsModalFrame,
         title: String,

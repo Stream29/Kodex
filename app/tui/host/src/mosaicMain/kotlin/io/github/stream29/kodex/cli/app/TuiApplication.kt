@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 
 public actual suspend fun runTuiApplication(application: KodexApplication) {
+    var renderFailure: Throwable? = null
     try {
         runMosaic(mouseTracking = MouseTracking.AnyEvents, screen = TerminalScreen.Alternate) {
             LaunchedEffect(application) {
@@ -32,7 +33,15 @@ public actual suspend fun runTuiApplication(application: KodexApplication) {
                 dismissToast = application::dismissToast,
             )
         }
+    } catch (failure: Throwable) {
+        renderFailure = failure
+        throw failure
     } finally {
-        resetTerminalTitle()
+        try {
+            resetTerminalTitle()
+        } catch (cleanupFailure: Throwable) {
+            val primary = renderFailure ?: throw cleanupFailure
+            if (primary !== cleanupFailure) primary.addSuppressed(cleanupFailure)
+        }
     }
 }

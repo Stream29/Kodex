@@ -71,7 +71,7 @@ public actual fun ContextSourceSettingsDialogHost(
                 renderer.TextField(dialog.token, "Context source path", dialog.draft, autoFocus = true) {
                     viewModel.updateDraft(dialog.token, it)
                 }
-                dialog.error?.let { UiText(it, UiTextRole.Error) }
+                dialog.error?.let { UiProse(it, UiTextRole.Error) }
                 UiActions {
                     UiAction("Cancel", onClick = dismiss)
                     UiAction("Add", onClick = { viewModel.save(dialog.token) }, role = UiActionRole.Primary)

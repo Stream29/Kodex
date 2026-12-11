@@ -35,8 +35,7 @@ internal class ToolHistoryItemViewModelImpl(
                 ToolHistoryItemState.Expanded(itemHeader, completed)
             } else ToolHistoryItemState.Collapsed(header = itemHeader)
         } catch (failure: Throwable) {
-            context.logFailure(descriptor, failure)
-            ToolHistoryItemState.Failed
+            ToolHistoryItemState.Failed(context.reportFailure(descriptor, failure))
         }
         tool = resolvedTool
         mutableState = MutableStateFlow(initialState)
@@ -49,7 +48,7 @@ internal class ToolHistoryItemViewModelImpl(
                         when (current) {
                             is ToolHistoryItemState.Collapsed -> ToolHistoryItemState.Collapsed(updatedHeader)
                             is ToolHistoryItemState.Expanded -> ToolHistoryItemState.Expanded(updatedHeader, current.event)
-                            ToolHistoryItemState.Failed -> current
+                            is ToolHistoryItemState.Failed -> current
                         }
                     }
                 }

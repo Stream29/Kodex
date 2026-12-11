@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
@@ -57,7 +59,7 @@ public sealed interface ToolHistoryItemState {
     }
 
     /** Header decoding failed; the View renders the red error fallback. */
-    public data object Failed : ToolHistoryItemState
+    public data class Failed(public val failure: HistoryReadFailure) : ToolHistoryItemState
 }
 
 /** Lightweight one-line presentation retained in every loaded ordinary-tool state. */

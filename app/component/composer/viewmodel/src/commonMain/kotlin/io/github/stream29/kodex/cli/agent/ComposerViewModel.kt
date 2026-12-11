@@ -169,6 +169,7 @@ private class ComposerViewModelImpl(
                     operation = operation,
                     message = failure.message.takeUnless { it.isNullOrBlank() }
                         ?: failure.toString().ifBlank { "Composer command failed." },
+                    cause = failure,
                 )
                 val failed = finishAdmission(commandId) { current, _ -> current.withFailure(summary, retainDraft = true) }
                 if (failed != null) dependencies.failures.report(failed.ownerId, summary)

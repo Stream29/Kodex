@@ -59,6 +59,11 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlin.test.*
 import kotlin.time.Instant
 
+private val settingsFailure = io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure(
+    "Update Settings", "Backend rejected the update", route = "Settings", httpStatus = 409,
+    errorCode = "CONFLICT", requestId = "settings-test-id", details = "The Settings version changed.",
+)
+
 val offscreenSettingsRootTest by testSuite {
     for ((width, height) in listOf(1200 to 1000, 900 to 240, 320 to 240)) {
         test("Settings surface and tab positions stay stable across page and status changes ${width}x$height") { offscreenTest {
@@ -71,7 +76,7 @@ val offscreenSettingsRootTest by testSuite {
                 renderer.Frame(
                     page, navigation,
                     onSelect = { page = it }, onDismiss = {},
-                    banner = { if (failed) renderer.FailureBanner { failed = false } },
+                    banner = { if (failed) renderer.FailureBanner(settingsFailure) { failed = false } },
                 ) {
                     UiText("Page body")
                     if (page == SettingsPage.Providers && refreshing) UiText("Refreshing usage…")
@@ -105,7 +110,7 @@ val offscreenSettingsRootTest by testSuite {
 
                 for (visible in listOf(true, false)) {
                     failed = visible
-                    scene.settle { scene.hasText(SettingsOperationFailureMessage) == visible }
+                    scene.settle { scene.hasText(settingsFailure.displayText()) == visible }
                     assertStable("failure banner visible=$visible")
                 }
                 assertFalse(contentScrolls(SettingsPage.General))
@@ -442,7 +447,7 @@ val offscreenSettingsRootTest by testSuite {
     for ((width, height) in listOf(1024 to 768, 360 to 640, 320 to 240)) {
         for (fontScale in listOf(1f, 1.5f)) {
             test("all Settings pages keep selected navigation errors and Close reachable ${width}x$height font=$fontScale") { settingsRootScene { fixture ->
-                fixture.global.operationFailure.value = true
+                fixture.global.operationFailure.value = settingsFailure
                 val scene = OffscreenScene.create(width = width, height = height) {
                     CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
                         SettingsContent(
@@ -472,7 +477,7 @@ val offscreenSettingsRootTest by testSuite {
                         assertTrue(selected.boundsInWindow.left >= 0 && selected.boundsInWindow.right <= width)
                         val close = scene.text("Close").boundsInWindow
                         assertTrue(close.top >= 0 && close.bottom <= height, "$page Close at $close")
-                        assertEquals(1, scene.textCount(SettingsOperationFailureMessage))
+                        assertEquals(1, scene.textCount(settingsFailure.displayText()))
                         val body = scene.nodes().single {
                             it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Settings content ${page.name}") == true
                         }
@@ -539,7 +544,7 @@ val offscreenSettingsRootTest by testSuite {
         } finally { scene.close() }
     } }
     test("all seven pages share navigation and suppress child failure duplicates without closing their owner") { settingsRootScene { fixture ->
-        fixture.global.operationFailure.value = true
+        fixture.global.operationFailure.value = settingsFailure
         fixture.global.preferencesPorts.operationFailure.value = true
         fixture.global.titlePorts.operationFailure.value = true
         fixture.global.authPorts.operationFailure.value = true
@@ -576,13 +581,13 @@ val offscreenSettingsRootTest by testSuite {
                 scene.selectSettingsPage(page)
                 scene.settle { scene.hasText(marker) }
                 assertEquals(page, fixture.root.selectedPage.value)
-                assertEquals(1, scene.textCount(SettingsOperationFailureMessage))
+                assertEquals(1, scene.textCount(settingsFailure.displayText()))
                 assertFalse(scene.hasText("A settings operation failed."))
                 scene.frame()
             }
             scene.click("Dismiss")
-            scene.settle { !scene.hasText(SettingsOperationFailureMessage) }
-            assertFalse(fixture.global.operationFailure.value)
+            scene.settle { !scene.hasText(settingsFailure.displayText()) }
+            assertNull(fixture.global.operationFailure.value)
             scene.click("Close")
             assertEquals(1, fixture.dismissals)
         } finally { scene.close() }
@@ -863,10 +868,11 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
     override val hookSettings = createHookSettingsViewModel(hookPorts, owner)
     override val frontendErrorHooks = createHookSettingsViewModel(frontendHookPorts, owner)
     override val mcpSettings = createMcpSettingsViewModel(mcpPorts, owner)
-    override val operationFailure = MutableStateFlow(false)
+    override val operationFailure = MutableStateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?>(null)
+    private val childOperationFailure = MutableStateFlow(false)
     override val environmentSettings = createEnvironmentSettingsViewModel(object : EnvironmentSettingsDependencies {
         override val environments = environmentsState
-        override val operationFailure = this@RootGlobalFixture.operationFailure
+        override val operationFailure = childOperationFailure
         override suspend fun revoke(environmentId: EnvironmentId): Boolean {
             revokedEnvironmentIds += environmentId
             environmentsState.value = environmentsState.value.map {
@@ -892,8 +898,8 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
                 displayName = displayName,
                 foreground = foreground,
             )
-        override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-        override fun dismissFailure() { operationFailure.value = false }
+        override fun reportFailure(failure: Throwable) { reportChildFailure(failure) }
+        override fun dismissFailure() { dismissOperationFailure() }
     }, owner)
     private val usage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     var usageRefreshes = 0
@@ -903,7 +909,7 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         override val providerCatalogs = this@RootGlobalFixture.providerCatalogs
         override val toolRouting = this@RootGlobalFixture.toolRouting
         override val environments = this@RootGlobalFixture.environmentsState
-        override val operationFailure = this@RootGlobalFixture.operationFailure
+        override val operationFailure = childOperationFailure
         override fun openChatGptOAuthLogin(target: OpenAiOAuthTarget) {
             loginTargets += target
             intents.trySend(GlobalSettingsEffect.OpenLogin(target))
@@ -936,11 +942,19 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
             toolRouting.value = requested
             return true
         }
-        override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-        override fun dismissFailure() { operationFailure.value = false }
+        override fun reportFailure(failure: Throwable) { reportChildFailure(failure) }
+        override fun dismissFailure() { dismissOperationFailure() }
     }, owner)
     var closes = 0
-    override fun dismissOperationFailure() { operationFailure.value = false }
+    private fun reportChildFailure(failure: Throwable) {
+        childOperationFailure.value = true
+        operationFailure.value = settingsFailure.copy(message = failure.toString())
+    }
+
+    override fun dismissOperationFailure() {
+        childOperationFailure.value = false
+        operationFailure.value = null
+    }
     override fun close() {
         if (closes != 0) return
         closes++

@@ -69,6 +69,7 @@ val offscreenNewSessionTest by testSuite {
                 "spare" to newSessionAcpClient("spare", "Spare", "desktop-id", online = false),
             )
             val acpPort = object : NewSessionAcpClientsPort {
+                override fun reportFailure(failure: Throwable) = throw failure
                 override suspend fun listClientConfigs(): List<AcpClientConfig> = acpClients.values.toList()
                 override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String): AcpClientConfig {
                     val existing = checkNotNull(acpClients[clientConfigId])

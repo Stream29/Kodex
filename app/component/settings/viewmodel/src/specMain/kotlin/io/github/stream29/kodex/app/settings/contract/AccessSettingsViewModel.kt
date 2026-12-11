@@ -15,7 +15,7 @@ public interface AccessSettingsDataSource {
     public suspend fun logoutAllBrowserSessions(): Unit
 }
 
-/** Only redacted metadata and frontend-authored operation messages. Null lists have not loaded. */
+/** Redacted metadata and credential-safe operation diagnostics. Null lists have not loaded. */
 public data class AccessSettingsState(
     public val tokens: List<AccessDeviceToken>? = null,
     public val passkeys: List<AccessPasskey>? = null,
@@ -26,6 +26,9 @@ public data class AccessSettingsState(
 
 /** In-memory content of the one-time modal. Never persist, log, or publish as an application effect. */
 public class AccessTokenReveal(public val token: String, public val command: String)
+
+/** The browser bridge's display-safe failure, never a raw WebAuthn payload. */
+public class AccessPasskeyRegistrationException(message: String) : IllegalStateException(message)
 
 /** Local to one Settings owner; commands and lifecycle calls run on its interaction dispatcher. */
 public interface AccessSettingsViewModel : AutoCloseable {
@@ -58,7 +61,7 @@ public interface AccessSettingsViewModel : AutoCloseable {
 
 /**
  * Creates an inactive page. Only one operation is admitted at a time while active. Failures
- * use safe local text, and cancellation does not imply rollback of an accepted mutation.
+ * preserve diagnostics without exposing credential payloads. Cancellation does not imply rollback.
  */
 public expect fun createAccessSettingsViewModel(
     dataSource: AccessSettingsDataSource,

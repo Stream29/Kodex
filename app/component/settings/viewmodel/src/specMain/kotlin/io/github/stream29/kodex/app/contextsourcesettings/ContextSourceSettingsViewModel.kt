@@ -95,9 +95,9 @@ public data class ContextSourceSettingsState(
 
 /**
  * Complete source list/add owner. Commands are dispatcher-confined; save starts owner-scoped
- * suspending evaluation and returns without waiting for its result. Unexpected
- * dependency errors are reported once without exposing exception text; rejection retains Add's
- * draft/error and list-command rejection reports the shared generic failure. Cancellation propagates
+ * suspending evaluation and returns without waiting for its result. Unexpected dependency errors
+ * retain their diagnostic; rejection retains Add's draft/error and reports the specific rejection.
+ * Cancellation propagates
  * unchanged, never reports failure or automatically retries. No optimistic sources publication.
  * Close is idempotent/nonthrowing: stop child observations, discard draft, reject future commands;
  * owner completion has identical cleanup. Neither cancels/owns admitted application writes.

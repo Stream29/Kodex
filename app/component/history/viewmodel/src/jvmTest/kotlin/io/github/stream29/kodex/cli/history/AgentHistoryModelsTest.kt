@@ -132,7 +132,8 @@ val agentHistoryModelsTest by testSuite {
                     this, { true },
                 )
                 val item = RequestUserInputHistoryItemViewModelImpl(99, descriptor, context)
-                assertEquals(RequestUserInputHistoryItemState.Failed, item.state.value)
+                val failed = item.state.value as RequestUserInputHistoryItemState.Failed
+                assertEquals("History item 99 is not an ask_user event.", failed.failure.message)
             } finally {
             }
         }

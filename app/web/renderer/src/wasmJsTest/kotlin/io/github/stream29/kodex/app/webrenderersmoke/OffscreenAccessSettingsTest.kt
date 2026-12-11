@@ -33,7 +33,14 @@ val offscreenAccessSettingsTest by testSuite {
             assertTrue(renderer.hasPasskeyRegistration)
             renderer.registerPasskey("Test browser")
             assertEquals("Test browser", registeredTestLabel())
-            assertFailsWith<IllegalStateException> { renderer.registerPasskey("reject") }
+            assertEquals(
+                "The browser did not confirm passkey registration.",
+                assertFailsWith<IllegalStateException> { renderer.registerPasskey("reject") }.message,
+            )
+            assertEquals(
+                "This origin cannot register passkeys.",
+                assertFailsWith<IllegalStateException> { renderer.registerPasskey("display-reject") }.message,
+            )
         } finally {
             removeTestPasskeyBridge()
             scene.close()
@@ -43,8 +50,10 @@ val offscreenAccessSettingsTest by testSuite {
 
 @JsFun(
     """() => {
+        class DisplayError extends Error {}
         globalThis.kodexRegisterPasskey = label => {
             if (label === 'reject') return Promise.reject(new Error('Test diagnostic'));
+            if (label === 'display-reject') return Promise.reject(new DisplayError('This origin cannot register passkeys.'));
             globalThis.kodexAccessTestLabel = label;
             return Promise.resolve();
         };

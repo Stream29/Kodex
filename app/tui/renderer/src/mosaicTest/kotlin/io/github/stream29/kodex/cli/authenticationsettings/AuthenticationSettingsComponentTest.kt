@@ -225,7 +225,9 @@ val authenticationSettingsComponentTest by testSuite {
                                 activeCredentialId = "cred-1",
                                 credentials = emptyList(),
                                 authentication = SettingsAuthenticationState.Authenticated(),
-                                operation = SettingsAuthenticationOperationState.Failed(SettingsAuthenticationOperation.Logout),
+                                operation = SettingsAuthenticationOperationState.Failed(
+                                    SettingsAuthenticationOperation.Logout, "Backend credential store is unavailable",
+                                ),
                                 operationFailure = true,
                             ),
                             onDismissFailure = { dismissals++ },
@@ -233,7 +235,7 @@ val authenticationSettingsComponentTest by testSuite {
                     }
                 }
             }
-            assertTrue("Could not delete credential." in snapshot, snapshot)
+            assertTrue("Backend credential store is unavailable" in snapshot, snapshot)
             assertFalse("A settings operation failed." in snapshot, snapshot)
             repeat(3) {
                 sendKeyEvent(KeyboardEvent(codepoint = 9))

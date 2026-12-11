@@ -184,7 +184,7 @@ private class DefaultMcpSettingsViewModel(
                     // Host effect disposal/failure is release, not an explicit user cancel.
                     cancel = { login.work.cancel() },
                     isActive = { active && logins[name] === login && login.work.isActive },
-                    onLaunchFailed = {
+                    onLaunchFailed = { diagnostic ->
                         if (active && logins[name] === login && login.work.isActive) {
                             login.manual = McpManualAuthorization(
                                 name, redirectUrl,
@@ -194,6 +194,7 @@ private class DefaultMcpSettingsViewModel(
                                         login.cancelExplicitly()
                                     }
                                 },
+                                launchDiagnostic = diagnostic,
                             )
                             bumpAuthorizationRevision()
                         }

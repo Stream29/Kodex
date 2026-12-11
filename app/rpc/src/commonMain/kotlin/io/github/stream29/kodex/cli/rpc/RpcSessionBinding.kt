@@ -352,10 +352,10 @@ internal fun Throwable.toKnownSessionRejectionOrNull(): Throwable? {
         BusinessErrorCode.CACHE_NONCE_MISMATCH -> CacheNonceMismatch()
         BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound()
         else -> null
-    }
+    }?.also { it.addSuppressed(this) }
 }
 
-internal fun Throwable.businessDetailOr(fallback: String): String = message?.takeIf(String::isNotBlank) ?: fallback
+internal fun Throwable.businessDetailOr(fallback: String): String = "$fallback ${frontendDiagnostic()}"
 
 /**
  * Loads the latest completed response or prompt turn with a speed sample.

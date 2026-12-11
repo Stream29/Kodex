@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsViewModel
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.UiColumn
+import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.openai.ModelCatalogAttemptDiagnostic
@@ -75,8 +76,12 @@ public actual fun ModelCatalogStatusContent(
                 }
             }
             state.loadingStatus -> UiText("Loading model catalog status…", UiTextRole.Supporting)
+            state.statusLoadDiagnostic != null -> Unit
             state.statusLoadFailed -> UiText("Could not load model catalog status.", UiTextRole.Error)
             else -> UiText("Model catalog status not loaded yet.", UiTextRole.Supporting)
+        }
+        state.statusLoadDiagnostic?.let {
+            UiProse("Could not load model catalog status: $it", UiTextRole.Error)
         }
         UiActions {
             UiAction(

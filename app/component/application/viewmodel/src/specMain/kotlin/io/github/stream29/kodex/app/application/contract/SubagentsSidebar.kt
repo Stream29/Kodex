@@ -6,7 +6,13 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 
-public enum class SubagentsCatalogEvent { Refresh, Disconnected }
+public sealed interface SubagentsCatalogEvent {
+    public data object Refresh : SubagentsCatalogEvent
+    /** The subscription ended without an exception. */
+    public data object Disconnected : SubagentsCatalogEvent
+    /** The subscription was interrupted; recovery may emit [Refresh] on the same flow. */
+    public data class Interrupted(public val cause: Throwable) : SubagentsCatalogEvent
+}
 
 public interface SubagentsCatalogPort {
     /** Independent SessionCatalog invalidations, not a sixth per-Agent kernel stream. */
@@ -40,7 +46,11 @@ public sealed interface SubagentsSidebarState {
     public data object Closed : SubagentsSidebarState
     public data object Draft : SubagentsSidebarState
     public data object Loading : SubagentsSidebarState
-    public data object Failed : SubagentsSidebarState
+    /** The exact read or subscription failure, or a disconnect without an exception. */
+    public data class Failed(
+        public val message: String,
+        public val cause: Throwable? = null,
+    ) : SubagentsSidebarState
     public data class Ready(
         public val agentId: AgentId,
         public val parent: SubagentSidebarRow?,

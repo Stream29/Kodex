@@ -22,7 +22,7 @@ internal fun AccessSettingsContent(
     val fields = renderer.fields
     var passkeyLabel by remember(viewModel) { mutableStateOf("") }
 
-    state.error?.let { UiText(it, UiTextRole.Error) }
+    state.error?.let { UiProse(it, UiTextRole.Error) }
     state.notice?.let { UiText(it, UiTextRole.Supporting) }
     fields.AccessAction(if (state.busy) "Working…" else "Refresh access metadata", viewModel::refresh, enabled = enabled)
 
@@ -59,7 +59,7 @@ internal fun AccessSettingsContent(
                     key(passkey.id) {
                         fields.Item(
                             safeLabel(passkey.label),
-                            "Created ${passkey.createdAt} · Last used ${passkey.lastUsedAt ?: "never"}",
+                            "Created ${passkey.createdAt}; last used ${passkey.lastUsedAt ?: "never"}",
                             enabled,
                         ) {
                             fields.AccessAction("Delete", onClick = {
@@ -216,11 +216,11 @@ private fun safeLabel(label: String): String = label.map { if (it.isISOControl()
 
 private fun tokenDescription(token: AccessDeviceToken, now: Instant): String = buildString {
     append(if (token.role == AccessDeviceRole.Agent) "agent" else "frontend")
-    token.environmentId?.let { append(" · Environment ").append(safeLabel(it)) }
-    append(" · Created ").append(token.createdAt)
+    token.environmentId?.let { append("; Environment ").append(safeLabel(it)) }
+    append("; Created ").append(token.createdAt)
     val revoked = token.revokedAt
     val expires = token.expiresAt
-    if (expires == null) append(" · No expiry")
-    else append(if (expires <= now) " · Expired " else " · Expires ").append(expires)
-    if (revoked != null) append(" · Revoked ").append(revoked)
+    if (expires == null) append("; No expiry")
+    else append(if (expires <= now) "; Expired " else "; Expires ").append(expires)
+    if (revoked != null) append("; Revoked ").append(revoked)
 }

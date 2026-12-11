@@ -36,7 +36,7 @@ public actual fun McpEditorContent(
                     val id = environment.environmentId.value
                     val name = environment.displayName
                     val label = if (name.isBlank() || name == id) id else "$name ($id)"
-                    UiChoiceOption(id, if (environment.status == EnvironmentStatus.Offline) "$label · Offline" else label)
+                    UiChoiceOption(id, if (environment.status == EnvironmentStatus.Offline) "$label (offline)" else label)
                 }
                 val selected = draft.stdioEnvironmentId
                 renderer.Choice(
@@ -118,6 +118,7 @@ public actual fun McpDetailsContent(
         Detail("Status", status.settingsLabel())
         Detail("Authentication", server.authentication.settingsLabel())
         manualAuthorization?.takeIf { it.isActive() }?.let {
+            it.launchDiagnostic?.let { diagnostic -> UiProse("Could not open the browser: $diagnostic", UiTextRole.Error) }
             UiText("Open this address in your browser:", UiTextRole.Supporting)
             UiProse(it.url, UiTextRole.Supporting)
             UiAction("Cancel manual authorization", onClick = it.cancel)
@@ -149,11 +150,24 @@ public actual fun McpDetailsContent(
             if (status is McpServerSettingsStatus.Failed) UiAction("Reconnect", onClick = onReconnect)
         }
         if (!loginAvailable) UiText("Provider sign-in is unavailable in this host. Use the Native client.", UiTextRole.Supporting)
-        (status as? McpServerSettingsStatus.Failed)?.diagnostic?.takeIf(String::isNotBlank)?.let { diagnostic ->
-            val text = diagnostic.lineSequence().joinToString("\n") { it.filterNot(Char::isISOControl) }
-            UiText("Failure details: $text", UiTextRole.Error, maximumLines = 3)
+        status.connectionFailureDiagnostic()?.takeIf(String::isNotBlank)?.let { diagnostic ->
+            // Keep terminal control characters visible as escapes, without dropping the surrounding diagnostic.
+            val text = buildString {
+                diagnostic.forEach { char ->
+                    if (char != '\n' && char != '\t' && char.isISOControl()) {
+                        append("\\u").append(char.code.toString(16).padStart(4, '0'))
+                    } else append(char)
+                }
+            }
+            UiProse("Failure details: $text", UiTextRole.Error)
         }
     }
+}
+
+private fun McpServerSettingsStatus.connectionFailureDiagnostic(): String? = when (this) {
+    is McpServerSettingsStatus.Failed -> diagnostic
+    is McpServerSettingsStatus.AuthenticationBlocked -> connectionDiagnostic
+    else -> null
 }
 
 @Composable private fun Detail(label: String, value: String) { UiText("$label: $value", UiTextRole.Supporting) }

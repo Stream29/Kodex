@@ -39,7 +39,11 @@ val applicationMenuContentTest by testSuite {
         assertEquals("", ready(emptyList()).revertAndEditText())
         assertNull(ready(listOf(ContentItem.InputText("text"), ContentItem.InputImage("https://example.invalid/image"))).revertAndEditText())
         assertNull(MessageHistoryItemState.Ready(StableAssistantMessage(listOf(ContentItem.OutputText("text"))), Duration.ZERO).revertAndEditText())
-        assertNull(MessageHistoryItemState.Failed.revertAndEditText())
+        assertNull(
+            MessageHistoryItemState.Failed(
+                io.github.stream29.kodex.app.history.contract.HistoryReadFailure(IllegalStateException("History unavailable")),
+            ).revertAndEditText(),
+        )
         assertNull(null.revertAndEditText())
     }
 }

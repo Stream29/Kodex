@@ -19,7 +19,7 @@ public actual fun SettingsContent(
 ) {
     key(viewModel) {
         val selectedPage = viewModel.selectedPage.collectAsState().value
-        val failed = viewModel.global.operationFailure.collectAsState().value
+        val failure = viewModel.global.operationFailure.collectAsState().value
         val currentOpenLogin by rememberUpdatedState(onOpenLogin)
         val loginAvailable by rememberUpdatedState(capabilities.providerLogin)
         LaunchedEffect(viewModel.global) {
@@ -40,7 +40,7 @@ public actual fun SettingsContent(
             SettingsPage.entries.map { SettingsNavigationEntry(it, it.settingsLabel()) },
             viewModel::selectPage,
             onDismissRequest,
-            banner = { if (failed) renderer.FailureBanner(viewModel.global::dismissOperationFailure) },
+            banner = { failure?.let { renderer.FailureBanner(it, viewModel.global::dismissOperationFailure) } },
         ) {
             when (selectedPage) {
                 SettingsPage.General -> ApplicationPreferencesContent(viewModel.global.applicationPreferences, fields.preferences)

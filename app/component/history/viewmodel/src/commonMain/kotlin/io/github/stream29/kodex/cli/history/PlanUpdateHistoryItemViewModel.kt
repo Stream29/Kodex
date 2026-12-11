@@ -21,8 +21,7 @@ internal class PlanUpdateHistoryItemViewModelImpl(
                 elapsed = descriptor.elapsed,
             )
         } catch (failure: Throwable) {
-            context.logFailure(descriptor, failure)
-            PlanUpdateHistoryItemState.Failed
+            PlanUpdateHistoryItemState.Failed(context.reportFailure(descriptor, failure))
         },
     )
 

@@ -184,11 +184,13 @@ public actual fun AuthenticationSettingsBody(
             SettingsAuthenticationOperationState.SigningOut -> UiText("Deleting credential…")
             SettingsAuthenticationOperationState.Renaming -> UiText("Renaming credential…")
             is SettingsAuthenticationOperationState.Failed -> {
-                val message = when (op.operation) {
-                    SettingsAuthenticationOperation.Logout -> "Could not delete credential. Refresh and check current credentials."
-                    SettingsAuthenticationOperation.Rename -> "Could not rename credential. Make sure the new label is unique."
+                val headline = when (op.operation) {
+                    SettingsAuthenticationOperation.Logout ->
+                        "Could not confirm credential deletion. Check current credentials before retrying."
+                    SettingsAuthenticationOperation.Rename -> "Could not confirm credential rename."
                 }
-                UiText(message, UiTextRole.Error)
+                UiText(headline, UiTextRole.Error)
+                op.diagnostic?.let { UiProse(it, UiTextRole.Error) }
                 UiAction("Dismiss", onClick = onDismissFailure)
             }
         }
@@ -238,7 +240,7 @@ private fun CloudOpenAiCredentialSummary.supportingSummary(): String {
         CloudOpenAiCredentialStatus.Active -> "Active"
         CloudOpenAiCredentialStatus.RefreshFailed -> "Refresh failed" + (lastError?.let { ": $it" } ?: "")
     }
-    return listOfNotNull(identity, plan, statusText).joinToString(" · ")
+    return listOfNotNull(identity, plan, statusText).joinToString(", ")
 }
 
 private fun SettingsAuthenticationState.summary(): String = when (this) {

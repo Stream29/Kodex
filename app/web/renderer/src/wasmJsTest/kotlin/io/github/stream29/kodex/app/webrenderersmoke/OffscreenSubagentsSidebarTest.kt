@@ -21,7 +21,9 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
         val row = SubagentSidebarRow(child, "Work #2", "/repo", null, true, true)
         val initial = SubagentsSidebarState.Ready(root, null, listOf(SubagentSidebarGroup(SubagentGroupKind.Running, listOf(row))))
         val vm = object : SubagentsSidebarViewModel {
-            override val state = MutableStateFlow<SubagentsSidebarState>(SubagentsSidebarState.Failed)
+            override val state = MutableStateFlow<SubagentsSidebarState>(
+                SubagentsSidebarState.Failed("Could not load subagents: catalog unavailable"),
+            )
             var visible = false
             override fun setVisible(visible: Boolean) { this.visible = visible }
             override fun retry() { state.value = initial }
@@ -39,7 +41,7 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
         }
         fun OffscreenScene.tagged(tag: String) = nodes().single { it.config.getOrNull(SemanticsProperties.TestTag) == tag }
         try {
-            scene.settle { scene.hasText("Retry") }
+            scene.settle { scene.hasText("Retry") && scene.hasText("Could not load subagents: catalog unavailable") }
             assertTrue(vm.visible)
             scene.click("Retry")
             scene.settle { scene.hasText("Work #2") }

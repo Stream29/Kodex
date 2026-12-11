@@ -37,5 +37,6 @@ public data class AgentHistorySource(
 /** The v0.15 runtime and its ordered replay-and-live subscription, bound to the same Agent. */
 public data class HistoryStreamingSource(
     public val turnState: StateFlow<TurnState>,
+    public val reportFailure: (Throwable) -> Unit = {},
     public val observe: (StreamingCursor) -> Flow<StreamingContentFrame>,
 )

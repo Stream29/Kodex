@@ -145,7 +145,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 drained.await()
                 store.settings.first { it.hooks == listOf(replacement, added) }
                 assertEquals(listOf(replacement, added), services.global.getFrontendSettings().hooks)
-                assertFalse(global.operationFailure.value)
+                assertEquals(null, global.operationFailure.value)
             } finally {
                 proceed.complete(Unit)
                 queue.close { drained.complete(Unit) }
@@ -551,7 +551,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 proceed.complete(Unit)
                 global.settings.first { it.hooks == listOf(hook) }
                 global.settings.first { "ordered" in it.mcpServers }
-                assertFalse(global.operationFailure.value)
+                assertEquals(null, global.operationFailure.value)
             } finally { proceed.complete(Unit); page.close(); global.close(); global.join() }
         }
     }
@@ -593,16 +593,16 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 entered.await()
                 page.close()
                 proceed.complete(Unit)
-                global.operationFailure.first { it }
+                global.operationFailure.first { it != null }
                 assertFalse(services.global.getSettings().sessionTitle.enabled)
                 val reopened = RpcGlobalEditor(global, services.global, this, home.toString())
                 try {
-                    assertTrue(reopened.operationFailure.value)
+                    assertTrue(reopened.operationFailure.value != null)
         reopened.sessionTitleSettings.setEnabled(true)
                     global.settings.first { it.sessionTitle.enabled }
-                    global.operationFailure.first { !it }
+                    global.operationFailure.first { it == null }
                     reopened.dismissOperationFailure()
-                    assertFalse(global.operationFailure.value)
+                    assertEquals(null, global.operationFailure.value)
                 } finally { reopened.close() }
             } finally { proceed.complete(Unit); page.close(); global.close(); global.join() }
         }
@@ -621,10 +621,10 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             try {
                 val originalModel = (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model
                 page.updateModel(page.state.value.revision, OpenAiModelId("failed-default"))
-                global.operationFailure.first { it }
+                global.operationFailure.first { it != null }
                 assertEquals(originalModel, (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model)
                 global.dismissOperationFailure()
-                assertFalse(global.operationFailure.value)
+                assertEquals(null, global.operationFailure.value)
             } finally { page.close(); global.close(); global.join() }
         }
     }

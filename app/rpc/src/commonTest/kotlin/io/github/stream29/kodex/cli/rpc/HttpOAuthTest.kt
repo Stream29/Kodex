@@ -141,12 +141,13 @@ class HttpOAuthTest {
     @Test
     fun sanitizedErrorsCoverStartBusyAnd410TerminalWithoutSecrets() = runTest {
         val startFailed = FakeOAuthAttemptBusiness(
-            onStart = { throw IllegalStateException("secret-token-leak $secretUrl") },
+            onStart = { throw IllegalStateException("Upstream connection refused: Bearer secret-token-leak at $secretUrl") },
         )
         val startError = assertFailsWith<IllegalStateException> { startHttpOAuth(startFailed, target, this) }
         assertEquals(1, startFailed.starts)
         assertNoSecrets(startError)
         assertFalse("secret-token-leak" in startError.message.orEmpty())
+        assertTrue("Upstream connection refused" in startError.message.orEmpty())
 
         val busy = FakeOAuthAttemptBusiness(
             onStart = {
@@ -157,6 +158,7 @@ class HttpOAuthTest {
         )
         val busyError = assertFailsWith<IllegalStateException> { startHttpOAuth(busy, target, this) }
         assertTrue(busyError.message!!.contains("already in progress"))
+        assertTrue("req-1" in busyError.message.orEmpty())
         assertNoSecrets(busyError)
 
         val gone = FakeOAuthAttemptBusiness(
@@ -175,6 +177,8 @@ class HttpOAuthTest {
         val goneAttempt = startHttpOAuth(gone, target, this)
         val goneError = assertFailsWith<IllegalStateException> { goneAttempt.awaitCompletion() }
         assertNoSecrets(goneError)
+        assertTrue("OAUTH_RESULT_UNAVAILABLE" in goneError.message.orEmpty())
+        assertTrue("req-2" in goneError.message.orEmpty())
         assertEquals(0, gone.releases)
     }
 

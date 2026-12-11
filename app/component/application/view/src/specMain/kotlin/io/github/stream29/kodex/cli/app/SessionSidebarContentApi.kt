@@ -109,3 +109,4 @@ public expect fun AgentShellSession.terminalIntentTitle(): String
 
 public expect fun terminalOutputItemLabel(item: TerminalOutputItem): String
 public expect fun terminalOutputStatus(phase: TerminalOutputPhase, hasOutput: Boolean): String
+public expect fun terminalOutputDiagnostic(state: TerminalOutputState): String?

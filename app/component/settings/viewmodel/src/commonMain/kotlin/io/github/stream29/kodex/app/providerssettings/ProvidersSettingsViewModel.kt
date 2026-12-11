@@ -18,6 +18,7 @@ import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.openai.CustomModelSpec
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
@@ -431,7 +432,7 @@ private class DefaultProvidersSettingsViewModel(
                         catalogRefreshStates = mutableState.value.catalogRefreshStates + (
                             providerId to ProviderModelRefreshState(
                                 refreshing = false,
-                                error = failure.message?.takeIf(String::isNotBlank) ?: "Could not refresh model catalog.",
+                                error = "Could not refresh model catalog: ${formatMcpDiagnostic(failure)}",
                             )
                         ),
                     )
@@ -728,7 +729,7 @@ private class DefaultProvidersSettingsViewModel(
                 throw cancelled
             } catch (failure: Throwable) {
                 if (active) {
-                    val message = "Could not probe ACP options. Check the client command and environment, then try again."
+                    val message = "Could not probe ACP options: ${formatMcpDiagnostic(failure)}"
                     val dlg = mutableState.value.dialog
                     val nextDialog = if (dlg is ProvidersSettingsDialog.AcpClientDetails && dlg.token == currentDetails?.token) {
                         dlg.copy(probing = false, probeError = message)

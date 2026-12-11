@@ -56,15 +56,15 @@ internal fun ComposeSchedulesCatalog(
                 SidebarFilterOptions("Schedules options", fallback, restoration,
                     listOf(SidebarFilter("Show archived", state.showArchived, actions::showArchived)))
             }
-            state.loadError?.let {
-                UiText(it, UiTextRole.Error)
+            if (state.loadError != null) {
                 UiAction("Retry", actions::refresh)
             }
-            state.actionError?.let { UiText(it, UiTextRole.Error) }
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(start = 4.dp, end = 4.dp + endInset, top = 4.dp, bottom = 4.dp),
             ) {
+                state.loadError?.let { item(key = "load-error") { UiText(it, UiTextRole.Error) } }
+                state.actionError?.let { item(key = "action-error") { UiText(it, UiTextRole.Error) } }
                 if (state.loading) item { CatalogListNotice("Loading schedules…") }
                 if (!state.loading && state.groups.isEmpty() && state.loadError == null) item { CatalogListNotice("No schedules") }
                 for (environment in state.groups) {

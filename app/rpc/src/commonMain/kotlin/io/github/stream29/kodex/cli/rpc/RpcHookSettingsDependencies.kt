@@ -17,7 +17,7 @@ internal class RpcHookSettingsDependencies(
     private val backend: Boolean = false,
     private val accept: (suspend () -> Unit) -> Boolean,
 ) : HookSettingsDependencies {
-    override val operationFailure: StateFlow<Boolean> = global.operationFailure
+    override val operationFailure: StateFlow<Boolean> = global.hasOperationFailure
     override val environments = global.environments
     override val supportedTypes: Set<NotificationHookType> =
         if (backend) NotificationHookType.entries.toSet() else setOf(NotificationHookType.StopUnhandledError)
@@ -69,7 +69,7 @@ internal class RpcHookSettingsDependencies(
         }
     })
 
-    override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
+    override fun reportFailure(failure: Throwable) { global.reportOperationFailure("Hook settings operation failed", failure) }
     override fun dismissFailure() { global.dismissOperationFailure() }
 }
 

@@ -34,6 +34,7 @@ import io.github.stream29.kodex.cli.components.ScrollOrientation
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPressable
 import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.cli.components.terminalDiagnosticText
 import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
@@ -161,7 +162,8 @@ internal class MosaicHistoryListRenderer(
     }
     @Composable override fun Marker(value: String, failed: Boolean) {
         WrappedHistoryText(
-            value, textStyle = if (failed) TextStyle.Unspecified else TextStyle.Dim,
+            if (failed) value.terminalDiagnosticText() else value,
+            textStyle = if (failed) TextStyle.Unspecified else TextStyle.Dim,
             color = if (failed) TuiTheme.colorScheme.error else Color.Unspecified,
         )
     }

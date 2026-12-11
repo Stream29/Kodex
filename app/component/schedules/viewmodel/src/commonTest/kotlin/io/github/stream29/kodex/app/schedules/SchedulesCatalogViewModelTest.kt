@@ -77,7 +77,7 @@ class SchedulesCatalogViewModelTest {
         }
         val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
         runCurrent()
-        assertEquals("stream failed", vm.state.value.loadError)
+        assertEquals("Could not subscribe to schedule updates: stream failed", vm.state.value.loadError)
         assertEquals(4L, vm.state.value.groups.single().directories.single().sessions.single().items.single().scheduleId)
 
         vm.deleteSchedule(4)
@@ -132,7 +132,7 @@ class SchedulesCatalogViewModelTest {
         runCurrent()
         vm.updateSchedule(4, null, "Edited")
         runCurrent()
-        assertEquals("update failed", vm.state.value.actionError)
+        assertEquals("Could not update schedule #4: update failed", vm.state.value.actionError)
         val gate = CompletableDeferred<Unit>()
         port.updateGate = gate
         vm.updateSchedule(4, ScheduleTriggerSpec.Cron("* * * * *"), "Edited")

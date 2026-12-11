@@ -3,8 +3,10 @@ package io.github.stream29.kodex.app.contextsourcesettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
+import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluationFailure
 import io.github.stream29.kodex.app.settings.contract.BuiltInContextSource
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -88,7 +90,12 @@ private class DefaultContextSourceSettingsViewModel(
             val evaluated = when (result) {
                 is ContextPathEvaluation.Evaluated -> result
                 is ContextPathEvaluation.Failure -> {
-                    error(token, "The context path could not be evaluated. Try again.")
+                    val reason = when (result.reason) {
+                        ContextPathEvaluationFailure.InvalidLaunchBase -> "the backend launch directory is invalid"
+                        ContextPathEvaluationFailure.EnvironmentUnavailable -> "the backend environment is unavailable"
+                        ContextPathEvaluationFailure.LimitExceeded -> "the path evaluation limit was exceeded"
+                    }
+                    error(token, "Could not evaluate '${request.input}': $reason.")
                     return
                 }
             }
@@ -113,14 +120,18 @@ private class DefaultContextSourceSettingsViewModel(
             submitting = request
             when (val admission = dependencies.replaceCustomSources(request.original, updated.toList())) {
                 SettingsWriteAdmission.Accepted -> dismiss(token)
-                is SettingsWriteAdmission.Rejected -> error(token, admission.message)
+                is SettingsWriteAdmission.Rejected -> {
+                    error(token, admission.message)
+                    dependencies.reportFailure(IllegalStateException(admission.message))
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
             if (current(request) && unchangedBaseline(request)) {
                 dependencies.reportFailure(failure)
-                error(token, "The context source could not be queued.")
+                val operation = if (submitting === request) "Could not queue" else "Could not evaluate"
+                error(token, "$operation '${request.input}': ${formatMcpDiagnostic(failure)}")
             }
         } finally {
             if (pending === request) pending = null
@@ -168,8 +179,9 @@ private class DefaultContextSourceSettingsViewModel(
 
     private fun admit(write: () -> SettingsWriteAdmission) {
         try {
-            if (write() is SettingsWriteAdmission.Rejected) {
-                dependencies.reportFailure(IllegalStateException("Context source admission rejected."))
+            val admission = write()
+            if (admission is SettingsWriteAdmission.Rejected) {
+                dependencies.reportFailure(IllegalStateException(admission.message))
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

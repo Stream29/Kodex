@@ -45,11 +45,18 @@ val runtimeConfigurationCommandTransitionTest by testSuite {
             ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "busy detail"),
             "Custom rejected message",
         )
-        assertEquals("Custom rejected message", rejected.configurationMessage())
+        assertEquals("busy detail", rejected.configurationMessage())
         val turnRejected = RuntimeConfigurationResult.TurnRejected(
             TurnError("cmd-1", "reconfigure_execution", "ERR", "Live turn rejection"),
         )
         assertEquals("Live turn rejection", turnRejected.configurationMessage())
+        for (code in listOf("Cancelled", "PRECONDITION_FAILED", "EXECUTION_FAILED", "DIRECT_REPLAY:UnreadableNativeCheckpoint")) {
+            val diagnostic = RuntimeConfigurationResult.TurnRejected(
+                TurnError("cmd-1", "reconfigure_execution", code, "Cannot switch while streaming."),
+            ).configurationMessage().orEmpty()
+            assertTrue("Cannot switch while streaming." in diagnostic)
+            assertFalse("still running" in diagnostic)
+        }
         assertEquals(
             "Configuration outcome unknown. Check the current configuration.",
             RuntimeConfigurationResult.OutcomeUnknown("cmd-1").configurationMessage(),

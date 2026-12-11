@@ -89,13 +89,17 @@ public actual fun McpSettingsEffects(viewModel: McpSettingsViewModel, openUrl: s
             when (effect) {
                 is McpSettingsEffect.OpenAuthorizationUrl -> {
                     if (!effect.isActive()) return@collect
-                    try {
-                        if (!currentOpen(effect.url) && effect.isActive()) effect.onLaunchFailed()
+                    val diagnostic = try {
+                        if (currentOpen(effect.url)) null
+                        else "This host did not open the browser automatically."
                     } catch (cancelled: CancellationException) {
                         effect.cancel()
                         throw cancelled
-                    } catch (_: Throwable) {
-                        if (effect.isActive()) effect.onLaunchFailed()
+                    } catch (failure: Throwable) {
+                        formatMcpDiagnostic(failure, knownSecrets = listOf(effect.url))
+                    }
+                    if (diagnostic != null && effect.isActive()) {
+                        effect.onLaunchFailed(diagnostic)
                     }
                 }
             }

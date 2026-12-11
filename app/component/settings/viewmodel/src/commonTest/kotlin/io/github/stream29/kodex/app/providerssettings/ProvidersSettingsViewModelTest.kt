@@ -195,6 +195,17 @@ val providersSettingsViewModelTest by testSuite {
                 runCurrent()
                 assertEquals(1, vm.state.value.acpClients.single().cachedConfigOptions.size)
 
+                val failure = IllegalStateException("ACP command exited with status 127", IllegalArgumentException("/opt/acp is missing"))
+                ds.probeFailure = failure
+                vm.probeAcpClientOptions("acp-1")
+                runCurrent()
+                val details = assertIs<ProvidersSettingsDialog.AcpClientDetails>(vm.state.value.dialog)
+                val diagnostic = assertNotNull(details.probeError)
+                assertContains(diagnostic, "ACP command exited with status 127")
+                assertContains(diagnostic, "/opt/acp is missing")
+                assertFalse(details.probing)
+                assertEquals(1, vm.state.value.acpClients.single().cachedConfigOptions.size)
+
                 // Add ACP client
                 vm.openAddAcpClient()
                 val add = assertIs<ProvidersSettingsDialog.EditAcpClient>(vm.state.value.dialog)
@@ -309,6 +320,7 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
     val consumedResets = mutableListOf<Pair<String, String>>()
     val acpClientsData = mutableListOf<AcpClientConfig>()
     val deletedAcpClients = mutableListOf<String>()
+    var probeFailure: Throwable? = null
     val toolRoutingWrites = mutableListOf<Pair<ToolRoutingSettings, ToolRoutingSettings>>()
 
     private val usageFlow = MutableStateFlow<SettingsAccountUsageState>(
@@ -427,6 +439,7 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
     }
 
     override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig {
+        probeFailure?.let { throw it }
         val current = acpClientsData.first { it.id == id }
         val probed = current.copy(
             cachedConfigOptions = listOf(

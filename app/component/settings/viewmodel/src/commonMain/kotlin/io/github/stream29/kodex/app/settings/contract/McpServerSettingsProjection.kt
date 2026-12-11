@@ -13,7 +13,9 @@ public actual fun McpManagedServerState.asMcpServerSettingsState(): McpServerSet
         status = when {
             !enabled -> McpServerSettingsStatus.Disabled
             authentication.isBlocked() || connection == McpClientState.AuthenticationBlocked ->
-                McpServerSettingsStatus.AuthenticationBlocked(authentication)
+                McpServerSettingsStatus.AuthenticationBlocked(
+                    authentication, (connection as? McpClientState.Failed)?.diagnostic,
+                )
             else -> when (val clientState = connection) {
                 McpClientState.Initializing -> McpServerSettingsStatus.Initializing
                 null, McpClientState.Connecting -> McpServerSettingsStatus.Connecting

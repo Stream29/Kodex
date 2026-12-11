@@ -11,6 +11,7 @@ import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
@@ -24,7 +25,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryPresentation
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
@@ -55,6 +55,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.getAndUpdate
@@ -99,6 +100,8 @@ internal class AgentHistoryViewModelImpl(
     private val mutableLoadState =
         MutableStateFlow<AgentHistoryLoadState>(AgentHistoryLoadState.Initializing)
     private val mutablePendingTools = MutableStateFlow<List<PendingRecord>>(emptyList())
+    private val mutablePendingToolsFailure = MutableStateFlow<HistoryReadFailure?>(null)
+    override val pendingToolsFailure: StateFlow<HistoryReadFailure?> = mutablePendingToolsFailure.asStateFlow()
     private val mutablePendingAcpExpansion = MutableStateFlow<Set<String>>(emptySet())
     override val pendingAcpExpansion: StateFlow<Set<String>> = mutablePendingAcpExpansion.asStateFlow()
 
@@ -168,28 +171,36 @@ internal class AgentHistoryViewModelImpl(
             }
         }
         scope.launch {
-            val observable = agentState.storage as? ObservableKodexAgentStorage
+            val legacyNonce = agentState.cacheNonce ?: (agentState.storage as? ObservableKodexAgentStorage)?.cacheNonce
             val timeline = atomicHead?.map { it.headIndex to it.revertClock.value }
-                ?: if (observable == null) agentState.latestIndex.map { it to null }
-                else combine(agentState.latestIndex, observable.cacheNonce) { index, nonce -> index to nonce }
+                ?: if (legacyNonce == null) agentState.latestIndex.map { it to null }
+                else combine(agentState.latestIndex, legacyNonce) { index, nonce -> index to nonce }
             val changes = agentState.readEpoch?.let { epochs ->
-                combine(timeline, epochs.filterNotNull()) { position, epoch -> position to epoch }
+                combine(timeline, epochs) { position, epoch -> position to epoch }
             } ?: timeline.map { it to null }
-            changes.collect { (position, epoch) ->
+            var pendingGeneration: Long? = null
+            changes.collectLatest { (position, epoch) ->
                 val (latestIndex, nonce) = position
-                try {
-                    val pending = loadPendingTools(latestIndex, nonce)
-                    if (nonce == (atomicHead?.value?.revertClock?.value ?: observable?.cacheNonce?.value) &&
+                if (pendingGeneration != nonce) {
+                    pendingGeneration = nonce
+                    publishPendingTools(emptyList())
+                    mutablePendingToolsFailure.value = null
+                }
+                if (agentState.readEpoch != null && epoch == null) return@collectLatest
+                fun isCurrentRead(): Boolean =
+                    !closed && latestIndex == this@AgentHistoryViewModelImpl.latestIndex &&
+                        nonce == (atomicHead?.value?.revertClock?.value ?: legacyNonce?.value) &&
                         epoch === agentState.readEpoch?.value
-                    ) publishPendingTools(pending)
-                } catch (failure: CacheNonceMismatch) {
-                    if (observable == null && atomicHead == null) throw failure
-                } catch (failure: RevertClockMismatchException) {
-                    if (atomicHead == null) throw failure
+                try {
+                    val pending = loadPendingTools(latestIndex, nonce, epoch)
+                    if (isCurrentRead()) {
+                        publishPendingTools(pending)
+                        mutablePendingToolsFailure.value = null
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    if (agentState.readEpoch == null) throw failure
+                    if (isCurrentRead()) mutablePendingToolsFailure.value = HistoryReadFailure(failure)
                 }
             }
         }
@@ -1117,7 +1128,7 @@ internal class AgentHistoryViewModelImpl(
                 olderDemandPending.value = false
                 newerDemandPending.value = false
                 mutableLoadState.value = AgentHistoryLoadState.Failed(
-                    failure.message ?: failure.toString(),
+                    HistoryReadFailure(failure).message, failure,
                 )
             }
             // One retained intent, not a journal. A full command buffer itself guarantees
@@ -1128,8 +1139,8 @@ internal class AgentHistoryViewModelImpl(
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: Throwable) {
-                    if (!navigation.intent.exactAnchor || (failure is Error && isCurrent(navigation.intent))) {
-                        mutableLoadState.value = AgentHistoryLoadState.Failed(failure.message ?: failure.toString())
+                    if (!navigation.intent.exactAnchor || isCurrent(navigation.intent)) {
+                        mutableLoadState.value = AgentHistoryLoadState.Failed(HistoryReadFailure(failure).message, failure)
                     }
                 }
             }
@@ -1138,8 +1149,8 @@ internal class AgentHistoryViewModelImpl(
         }
     }
 
-    private suspend fun loadPendingTools(latestIndex: Int, generation: Long?): List<PendingRecord> =
-        readInCurrentEpoch {
+    private suspend fun loadPendingTools(latestIndex: Int, generation: Long?, epoch: Any?): List<PendingRecord> =
+        readInCurrentEpoch(epoch) {
             if (latestIndex >= 0 && generation != null && agentState.head != null) {
                 val pending = agentState.storage.getLastCommitsIn(
                     0..latestIndex, AgentCommitType.UnstableTypes, 1, RevertClock(generation),

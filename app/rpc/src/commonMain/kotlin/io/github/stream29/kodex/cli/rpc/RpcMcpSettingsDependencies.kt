@@ -18,7 +18,7 @@ internal class RpcMcpSettingsDependencies(
     private val accept: (suspend () -> Unit) -> Boolean,
 ) : McpSettingsDependencies {
     override val servers: StateFlow<List<McpServerSettingsState>> = mcp.servers
-    override val operationFailure: StateFlow<Boolean> = global.operationFailure
+    override val operationFailure: StateFlow<Boolean> = global.hasOperationFailure
 
     override fun captureEditor(serverName: String?): McpEditHandle? {
         val captured = if (serverName == null) emptyMap() else mcp.capture()
@@ -81,7 +81,7 @@ internal class RpcMcpSettingsDependencies(
     }
     override suspend fun reconnect(serverName: String) { mcp.reconnect(serverName) }
     override suspend fun logout(serverName: String) { mcp.logout(serverName) }
-    override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
+    override fun reportFailure(failure: Throwable) { global.reportOperationFailure("MCP settings operation failed", failure) }
     override fun dismissFailure() { global.dismissOperationFailure() }
 }
 

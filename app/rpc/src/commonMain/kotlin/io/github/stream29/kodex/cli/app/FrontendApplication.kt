@@ -82,6 +82,7 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
                 global.listAcpClientConfigs().also { domains.settings.updateAcpClients(it) }
             override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String) =
                 global.probeAcpClientConfigOptions(clientConfigId, cwd)
+            override fun reportFailure(failure: Throwable) = context.reportUnhandledError(failure)
         }
         val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acpClientsPort)
         val catalog = domains.sessionGroups(
@@ -228,7 +229,7 @@ private suspend fun <R> assembleFrontendApplication(
             ApplicationLogger.error(error) { "Application operation failed." }
             if (error.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) onAuthExpired(error)
             else toasts.show(error.diagnostic(), FrontendToastSeverity.Error, key = "operation:${error.diagnosticKey()}")
-            unhandledErrors.tryEmit(error.message)
+            unhandledErrors.tryEmit(error.diagnostic())
         }
     }
     val supervisedScope = CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->
@@ -313,7 +314,9 @@ private suspend fun <R> assembleFrontendApplication(
 
 private val ApplicationLogger = KotlinLogging.logger {}
 
-private fun Throwable.diagnostic(): String = message?.takeIf(String::isNotBlank) ?: toString()
+private fun Throwable.diagnostic(): String =
+    if (this !is BusinessCallException && cause == null && suppressedExceptions.isEmpty()) message?.takeIf(String::isNotBlank) ?: toString()
+    else frontendDiagnostic()
 
 // Keep the first complete diagnostic visible, but do not use route or per-attempt IDs as outage identity.
 private fun Throwable.diagnosticKey(): String {

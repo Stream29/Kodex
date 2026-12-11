@@ -166,7 +166,7 @@ val contextSourceSettingsViewModelTest by testSuite {
             runCurrent()
             assertEquals("/new", vm.editor().draft)
             assertEquals("Queue unavailable.", vm.editor().error)
-            assertTrue(deps.failures.isEmpty())
+            assertEquals("Queue unavailable.", deps.failures.single().message)
             deps.admission = SettingsWriteAdmission.Accepted
             vm.save(next)
             runCurrent()
@@ -175,7 +175,7 @@ val contextSourceSettingsViewModelTest by testSuite {
             vm.close()
         }
     }
-    test("environment and admission exceptions report shared authority without leaking details") {
+    test("environment and admission exceptions preserve the non-credential context path diagnostic") {
         runTest {
             val deps = ContextPorts()
             val vm = createContextSourceSettingsViewModel(deps, backgroundScope)
@@ -187,13 +187,14 @@ val contextSourceSettingsViewModelTest by testSuite {
             runCurrent()
             assertEquals(1, deps.failures.size)
             assertTrue(vm.state.value.operationFailure)
-            assertEquals("The context source could not be queued.", vm.editor().error)
+            assertContains(assertNotNull(vm.editor().error), "Could not evaluate '/valid': IllegalStateException: private home path")
             deps.policyFailure = null
-            deps.writeFailure = IllegalStateException("remote secret")
+            deps.writeFailure = IllegalStateException("write queue is full")
             vm.save(token)
             runCurrent()
             assertEquals(2, deps.failures.size)
             assertEquals("/valid", vm.editor().draft)
+            assertContains(assertNotNull(vm.editor().error), "Could not queue '/valid': IllegalStateException: write queue is full")
             deps.writeFailure = null
             vm.save(token)
             runCurrent()
@@ -528,7 +529,7 @@ val contextSourceSettingsViewModelTest by testSuite {
             assertSame(failure, deps.failures.single())
             assertSame(token, vm.editor().token)
             assertEquals("  ~/retry  ", vm.editor().draft)
-            assertEquals("The context source could not be queued.", vm.editor().error)
+            assertContains(assertNotNull(vm.editor().error), "Could not evaluate '~/retry'")
             assertTrue(vm.state.value.operationFailure)
             assertTrue(deps.lists.isEmpty())
             deps.evaluation = null
@@ -551,7 +552,13 @@ val contextSourceSettingsViewModelTest by testSuite {
                 vm.save(token)
                 runCurrent()
                 assertEquals("/retry", vm.editor().draft)
-                assertEquals("The context path could not be evaluated. Try again.", vm.editor().error)
+                val diagnostic = assertNotNull(vm.editor().error)
+                assertContains(diagnostic, "'/retry'")
+                assertContains(diagnostic, when (reason) {
+                    ContextPathEvaluationFailure.InvalidLaunchBase -> "launch directory is invalid"
+                    ContextPathEvaluationFailure.EnvironmentUnavailable -> "backend environment is unavailable"
+                    ContextPathEvaluationFailure.LimitExceeded -> "path evaluation limit was exceeded"
+                })
                 assertTrue(deps.failures.isEmpty())
                 assertTrue(deps.lists.isEmpty())
                 deps.evaluation = { _, _ ->
@@ -562,7 +569,7 @@ val contextSourceSettingsViewModelTest by testSuite {
                 vm.save(token)
                 runCurrent()
                 assertEquals("/retry", vm.editor().draft)
-                assertEquals("The context source could not be queued.", vm.editor().error)
+                assertContains(assertNotNull(vm.editor().error), "different number of original paths")
                 assertEquals(1, deps.failures.size)
                 assertTrue(deps.lists.isEmpty())
                 deps.evaluation = null

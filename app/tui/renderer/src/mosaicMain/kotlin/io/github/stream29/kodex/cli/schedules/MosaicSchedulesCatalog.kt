@@ -43,6 +43,7 @@ import io.github.stream29.kodex.cli.components.rememberLazyListState
 import io.github.stream29.kodex.cli.components.rememberRunningIndicatorFrame
 import io.github.stream29.kodex.cli.components.rememberTuiPopupAnchor
 import io.github.stream29.kodex.cli.components.runningIndicatorLabel
+import io.github.stream29.kodex.cli.components.terminalDiagnosticText
 import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
 import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
@@ -88,12 +89,15 @@ private class SchedulesRenderer(
                     textStyle = TuiTheme.typography.headline)
                 TuiCheckbox("Show archived".ellipsizeToTerminalWidth((columns - 4).coerceAtLeast(0)),
                     state.showArchived, actions::showArchived)
-                state.loadError?.let {
-                    EllipsizedText(it.visiblePathText(), color = colors.error)
+                if (state.loadError != null) {
                     TuiButton("Retry", onClick = actions::refresh)
                 }
-                state.actionError?.let { EllipsizedText(it.visiblePathText(), color = colors.error) }
                 LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list) {
+                    listOfNotNull(state.loadError, state.actionError).forEach { diagnostic ->
+                        for (line in diagnostic.terminalDiagnosticText().wrapToTerminalWidth(columns)) {
+                            item { Text(line.ifEmpty { " " }, color = colors.error) }
+                        }
+                    }
                     if (state.loading) item { EllipsizedText("Loading schedules…") }
                     if (!state.loading && state.groups.isEmpty() && state.loadError == null) item { Text("No schedules") }
                     for (environment in state.groups) {

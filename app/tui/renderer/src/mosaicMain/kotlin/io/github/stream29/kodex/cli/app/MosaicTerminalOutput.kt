@@ -50,7 +50,7 @@ internal fun BoxScope.MosaicTerminalHover(
     val detailsHeight = if (height < 4) (height - 1).coerceAtLeast(0) else minOf(lines.size, (height - 1) / 2)
     val showStatus = height - detailsHeight >= 2
     val outputHeight = (height - 1 - detailsHeight - if (showStatus) 1 else 0).coerceAtLeast(0)
-    val layout = remember(state, width) { TerminalCellLines(state.items, width) }
+    val layout = remember(state, width) { TerminalCellLines(state, width) }
     var pausedAt by remember(anchor) { mutableStateOf<TerminalLineAnchor?>(null) }
     val start = layout.start(pausedAt, outputHeight)
     TuiPopup(
@@ -92,7 +92,11 @@ internal fun BoxScope.MosaicTerminalHover(
                 layout.visible(start, outputHeight).forEach { line ->
                     Text(
                         line.text,
-                        color = if (line.marker) colors.onSurfaceVariant else colors.onSurface,
+                        color = when {
+                            line.isFailure -> colors.error
+                            line.marker -> colors.onSurfaceVariant
+                            else -> colors.onSurface
+                        },
                     )
                 }
             }
@@ -114,7 +118,7 @@ internal fun BoxScope.MosaicTerminalOutput(
     var pausedAt by remember { mutableStateOf<TerminalLineAnchor?>(null) }
     val affordance = pausedAt != null && height >= 4
     val bodyHeight = (height - 1 - listOf(showTitle, status, showCommand, affordance).count { it }).coerceAtLeast(0)
-    val layout = remember(state, width) { TerminalCellLines(state.items, width) }
+    val layout = remember(state, width) { TerminalCellLines(state, width) }
     val start = layout.start(pausedAt, bodyHeight)
     val back = remember { FocusRequester() }
     val commandLine = remember(command) {
@@ -172,7 +176,11 @@ internal fun BoxScope.MosaicTerminalOutput(
                     if (start != null) layout.visible(start, bodyHeight).forEach { line ->
                         Text(
                             line.text,
-                            color = if (line.marker) TuiTheme.colorScheme.onSurfaceVariant else TuiTheme.colorScheme.onSurface,
+                            color = when {
+                                line.isFailure -> TuiTheme.colorScheme.error
+                                line.marker -> TuiTheme.colorScheme.onSurfaceVariant
+                                else -> TuiTheme.colorScheme.onSurface
+                            },
                         )
                     }
                 }
@@ -191,38 +199,43 @@ private data class TerminalCellPosition(val index: Int, val line: Int) : Compara
     override fun compareTo(other: TerminalCellPosition): Int =
         if (index != other.index) index.compareTo(other.index) else line.compareTo(other.line)
 }
-private data class TerminalCellLine(val text: String, val marker: Boolean)
+private data class TerminalCellLine(val text: String, val marker: Boolean, val isFailure: Boolean)
 
 /** Wrap only records in or immediately adjacent to the bounded viewport; do not lay out the retained log. */
-private class TerminalCellLines(private val items: List<TerminalOutputItem>, private val width: Int) {
+private class TerminalCellLines(state: TerminalOutputState, private val width: Int) {
+    // Project the failure as a scrollable final row, not into the retained command output.
+    private val diagnostic = terminalOutputDiagnostic(state)?.terminalDiagnosticText()
+    private val items = state.items
+    private val lastIndex = if (diagnostic == null) items.lastIndex else items.size
     private val lines = LinkedHashMap<Int, List<String>>()
     private fun at(index: Int): List<String> {
         lines[index]?.let { return it }
         // Avoid retaining earlier pages' projections while following or paging a single snapshot.
         if (lines.size >= 96) lines.remove(lines.keys.first())
-        return terminalOutputItemLabel(items[index]).wrapToTerminalWidth(width)
+        val text = items.getOrNull(index)?.let(::terminalOutputItemLabel) ?: checkNotNull(diagnostic)
+        return text.wrapToTerminalWidth(width)
             .ifEmpty { listOf("") }.also { lines[index] = it }
     }
     private fun advance(position: TerminalCellPosition, forward: Boolean): TerminalCellPosition? {
         val (index, line) = position
         return if (forward) {
             if (line < at(index).lastIndex) position.copy(line = line + 1)
-            else if (index < items.lastIndex) TerminalCellPosition(index + 1, 0) else null
+            else if (index < lastIndex) TerminalCellPosition(index + 1, 0) else null
         } else {
             if (line > 0) position.copy(line = line - 1)
             else if (index > 0) TerminalCellPosition(index - 1, at(index - 1).lastIndex) else null
         }
     }
     private fun terminalStart(height: Int): TerminalCellPosition {
-        var edge = TerminalCellPosition(items.lastIndex, at(items.lastIndex).lastIndex)
+        var edge = TerminalCellPosition(lastIndex, at(lastIndex).lastIndex)
         repeat((height - 1).coerceAtLeast(0)) { edge = advance(edge, false) ?: return edge }
         return edge
     }
     fun start(saved: TerminalLineAnchor?, height: Int): TerminalCellPosition? {
-        if (items.isEmpty() || height <= 0) return null
+        if (lastIndex < 0 || height <= 0) return null
         val end = terminalStart(height)
         if (saved == null) return end
-        val index = items.binarySearchBy(saved.id) { it.id }
+        val index = if (saved.id == Long.MAX_VALUE && diagnostic != null) lastIndex else items.binarySearchBy(saved.id) { it.id }
         if (index < 0) return TerminalCellPosition(0, 0)
         return minOf(TerminalCellPosition(index, saved.line.coerceAtMost(at(index).lastIndex)), end)
     }
@@ -232,13 +245,14 @@ private class TerminalCellLines(private val items: List<TerminalOutputItem>, pri
         return minOf(target, terminalStart(height))
     }
     fun anchor(position: TerminalCellPosition): TerminalLineAnchor =
-        TerminalLineAnchor(items[position.index].id, position.line)
+        TerminalLineAnchor(items.getOrNull(position.index)?.id ?: Long.MAX_VALUE, position.line)
 
     fun visible(from: TerminalCellPosition, height: Int): List<TerminalCellLine> = buildList {
         var position = from
         repeat(height) {
             val text = at(position.index)[position.line].takeFirstFittingTerminalWidth(width).ifEmpty { " " }
-            add(TerminalCellLine(text, items[position.index] !is TerminalOutputItem.Text))
+            val item = items.getOrNull(position.index)
+            add(TerminalCellLine(text, item !is TerminalOutputItem.Text, isFailure = item == null))
             position = advance(position, true) ?: return@buildList
         }
     }

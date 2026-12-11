@@ -244,7 +244,7 @@ internal class RpcAgentViewModel(
         },
         failureReporter = ComposerFailureReporter { _, failure ->
             // Retain the failed draft, but report through the Application's local Hook outlet.
-            if (owner.isActive) report(IllegalStateException(failure.message))
+            if (owner.isActive) report(failure.cause ?: IllegalStateException(failure.message))
         },
     )
     private val mutableHistoryAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
@@ -263,7 +263,7 @@ internal class RpcAgentViewModel(
             storage = binding.storage,
             latestIndex = binding.latestIndex,
             head = head,
-            streaming = HistoryStreamingSource(turnState, binding::observeStreamingContent),
+            streaming = HistoryStreamingSource(turnState, reportFailure = ::report, observe = binding::observeStreamingContent),
         ),
         CoroutineScope(local.coroutineContext + Job(owner)),
         binding.running,
@@ -577,8 +577,15 @@ internal class RpcAgentViewModel(
             binding.reconfigureExecution(request)
         } catch (failure: BusinessCallException) {
             if (failure.failure is BusinessCallFailure.Unconfirmed && binding.hasWorkspaceApi) {
-                refreshWorkspaceAfterAmbiguousWrite()
-                error("Could not confirm the execution reconfiguration; refreshed the current workspace.")
+                val refreshFailure = refreshWorkspaceAfterAmbiguousWrite()
+                val message = if (refreshFailure == null) {
+                    "Could not confirm the execution reconfiguration; refreshed the current workspace."
+                } else {
+                    "Could not confirm the execution reconfiguration; workspace refresh failed: ${refreshFailure.frontendDiagnostic()}"
+                }
+                throw IllegalStateException("$message ${failure.frontendDiagnostic()}", failure).also {
+                    if (refreshFailure != null && refreshFailure !== failure) it.addSuppressed(refreshFailure)
+                }
             }
             throw failure
         }
@@ -651,17 +658,19 @@ internal class RpcAgentViewModel(
         ).cwd
     }
 
-    private suspend fun refreshWorkspaceAfterAmbiguousWrite() {
+    private suspend fun refreshWorkspaceAfterAmbiguousWrite(): Throwable? {
         val startedGeneration = currentWorkspaceGeneration()
-        try {
+        return try {
             val refreshed = binding.getWorkspace()
             applyWorkspaceReadIfCurrent(refreshed, startedGeneration)
             onWorkspaceReadSuccess()
+            null
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (refreshFailure: Throwable) {
             currentCoroutineContext().ensureActive()
             onWorkspaceReadFailure(refreshFailure, startedGeneration)
+            refreshFailure
         }
     }
 
@@ -750,7 +759,7 @@ internal class RpcAgentViewModel(
             } catch (failure: BusinessCallException) {
                 val code = (failure.failure as? BusinessCallFailure.Reported)?.error?.code
                 if (code == io.github.stream29.kodex.backend.http.BusinessErrorCode.SHELL_NOT_REGISTERED) {
-                    throw ShellSessionNotRegistered()
+                    throw ShellSessionNotRegistered().also { it.addSuppressed(failure) }
                 } else {
                     throw failure
                 }

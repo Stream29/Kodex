@@ -54,7 +54,7 @@ private class SchedulesCatalogViewModelImpl(
                     } catch (failure: CancellationException) {
                         throw failure
                     } catch (failure: Exception) {
-                        loadFailed(failure.message ?: "Could not subscribe to schedule updates.")
+                        loadFailed("Could not subscribe to schedule updates: ${failure.scheduleDiagnostic()}")
                     }
                     delay(retryMillis)
                     retryMillis = (retryMillis * 2).coerceAtMost(8_000L)
@@ -106,13 +106,14 @@ private class SchedulesCatalogViewModelImpl(
     }
 
     override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
-        mutate { port.updateSchedule(scheduleId, trigger, description) }
+        mutate("Could not update schedule #$scheduleId") { port.updateSchedule(scheduleId, trigger, description) }
 
-    override fun deleteSchedule(scheduleId: Long) = mutate { port.deleteSchedule(scheduleId) }
+    override fun deleteSchedule(scheduleId: Long) =
+        mutate("Could not delete schedule #$scheduleId") { port.deleteSchedule(scheduleId) }
 
     override fun close() = owner.cancel()
 
-    private fun mutate(block: suspend () -> Unit) {
+    private fun mutate(operation: String, block: suspend () -> Unit) {
         commands.launch {
             actionMutex.withLock {
                 mutableState.update { it.copy(actionError = null) }
@@ -121,7 +122,7 @@ private class SchedulesCatalogViewModelImpl(
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: Exception) {
-                    mutableState.update { it.copy(actionError = failure.message ?: "Could not change schedule.") }
+                    mutableState.update { it.copy(actionError = "$operation: ${failure.scheduleDiagnostic()}") }
                 }
             }
         }
@@ -161,4 +162,17 @@ private class SchedulesCatalogViewModelImpl(
                     })
                 })
             }
+}
+
+private fun Throwable.scheduleDiagnostic(): String = buildString {
+    val seen = mutableListOf<Throwable>()
+    var next: Throwable? = this@scheduleDiagnostic
+    while (next != null) {
+        val current = next
+        if (seen.any { it === current }) break
+        if (seen.isNotEmpty()) append("; caused by ")
+        append(current.message?.takeIf(String::isNotBlank) ?: current.toString())
+        seen += current
+        next = current.cause
+    }
 }

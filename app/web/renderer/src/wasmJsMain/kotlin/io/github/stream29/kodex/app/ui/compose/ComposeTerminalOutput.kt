@@ -6,8 +6,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -36,6 +38,7 @@ import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.app.SidebarShellOutputPlacement
+import io.github.stream29.kodex.cli.app.terminalOutputDiagnostic
 import io.github.stream29.kodex.cli.app.terminalOutputItemLabel
 import io.github.stream29.kodex.cli.app.terminalOutputStatus
 import kotlinx.coroutines.flow.StateFlow
@@ -111,6 +114,7 @@ internal fun ComposeTerminalOutput(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    ComposeTerminalReadDiagnostic(state)
                     SelectionContainer(Modifier.weight(1f).fillMaxWidth()) {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize().onSizeChanged { viewport = it.height.coerceAtLeast(1) }.nestedScroll(gestures),
@@ -139,6 +143,14 @@ internal fun ComposeTerminalOutput(
                 if (try { back.requestFocus() } catch (_: IllegalStateException) { false }) return@LaunchedEffect
             }
         }
+    }
+}
+
+@Composable
+internal fun ComposeTerminalReadDiagnostic(state: TerminalOutputState) {
+    val detail = remember(state.failure) { terminalOutputDiagnostic(state) } ?: return
+    SelectionContainer(Modifier.fillMaxWidth().heightIn(max = 84.dp).verticalScroll(rememberScrollState())) {
+        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     }
 }
 

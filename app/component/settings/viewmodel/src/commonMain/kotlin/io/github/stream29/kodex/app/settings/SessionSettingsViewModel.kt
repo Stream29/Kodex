@@ -23,6 +23,8 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationRes
 import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
+import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -326,14 +328,14 @@ private class SessionSettingsViewModelImpl(
         val sent = commands.trySend(Command(snapshot.settings.cwd.path) {
             if (configurations[attempt.id] !== attempt) return@Command
             if (currentWritable(snapshot.revision) == null) {
-                finishConfiguration(attempt, null)
+                finishConfiguration(attempt, baselineMismatch())
                 return@Command
             }
             attempt.observer = scope.launch(start = CoroutineStart.UNDISPATCHED) { observeConfiguration(attempt, matches) }
             try {
                 val receipt = source.submitExecutionConfiguration(snapshot.revision, attempt.id, intent)
                 if (receipt == null) {
-                    finishConfiguration(attempt, null)
+                    finishConfiguration(attempt, baselineMismatch())
                 } else {
                     check(receipt.commandId == attempt.id) { "Configuration admission ID did not match the request." }
                     attempt.admitted.value = true
@@ -345,6 +347,11 @@ private class SessionSettingsViewModelImpl(
         })
         if (sent.isFailure) finishConfiguration(attempt, null)
         if (active) refresh()
+    }
+
+    private fun baselineMismatch(): RuntimeConfigurationResult.Rejected {
+        val reason = ReconfigureAgentExecutionRejection.BaselineMismatch
+        return RuntimeConfigurationResult.Rejected(ReconfigureAgentExecutionResult.Rejected(reason), reason.configurationMessage())
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)

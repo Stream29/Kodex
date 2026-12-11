@@ -40,6 +40,8 @@ public sealed interface McpServerSettingsStatus {
     public data object Disabled : McpServerSettingsStatus
     public data class AuthenticationBlocked(
         public val state: McpAuthenticationState,
+        /** A concurrent connection failure reported by the backend; auth status still takes precedence. */
+        public val connectionDiagnostic: String? = null,
     ) : McpServerSettingsStatus
     public data object Initializing : McpServerSettingsStatus
     public data object Connecting : McpServerSettingsStatus

@@ -196,10 +196,11 @@ class UnifiedApplicationViewModelTest {
             assertEquals(SubagentsSidebarState.Loading, sidebar.state.value)
             vm.openSession(second)
             runCurrent()
-            assertEquals(SubagentsSidebarState.Failed, sidebar.state.value)
+            val failed = sidebar.state.value as SubagentsSidebarState.Failed
+            assertTrue("Read failed" in failed.message)
             blocked.complete(SubagentsSnapshot(listOf(subagent(9)), null))
             runCurrent()
-            assertEquals(SubagentsSidebarState.Failed, sidebar.state.value)
+            assertEquals(failed, sidebar.state.value)
             fail = false
             sidebar.retry()
             runCurrent()
@@ -207,9 +208,12 @@ class UnifiedApplicationViewModelTest {
             reconnecting = true
             port.frames.emit(SubagentsCatalogEvent.Refresh)
             runCurrent()
-            port.frames.emit(SubagentsCatalogEvent.Disconnected)
+            val interrupted = IllegalStateException("subscription down", IllegalArgumentException("catalog nonce unavailable"))
+            port.frames.emit(SubagentsCatalogEvent.Interrupted(interrupted))
             runCurrent()
-            assertEquals(SubagentsSidebarState.Failed, sidebar.state.value)
+            val disconnected = sidebar.state.value as SubagentsSidebarState.Failed
+            assertEquals(interrupted, disconnected.cause)
+            assertTrue("catalog nonce unavailable" in disconnected.message)
             reconnecting = false
             port.frames.emit(SubagentsCatalogEvent.Refresh)
             runCurrent()
@@ -289,6 +293,7 @@ class UnifiedApplicationViewModelTest {
             client.copy(id = "other-host", environmentId = "env-2"))
         val probes = mutableListOf<Pair<String, String>>()
         val acpPort = object : NewSessionAcpClientsPort {
+            override fun reportFailure(failure: Throwable) = throw failure
             override suspend fun listClientConfigs() = clients
             override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String) =
                 client.copy(cachedConfigOptions = listOf(probedOption)).also { probes += clientConfigId to cwd }
@@ -381,6 +386,7 @@ class UnifiedApplicationViewModelTest {
         )
         var listCalls = 0
         val acpPort = object : NewSessionAcpClientsPort {
+            override fun reportFailure(failure: Throwable) = throw failure
             override suspend fun listClientConfigs(): List<AcpClientConfig> {
                 listCalls++
                 return listOf(acpClient)

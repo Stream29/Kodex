@@ -1,11 +1,13 @@
 package io.github.stream29.kodex.app.usagereset
 
+import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.UsageResetOption
 import io.github.stream29.kodex.app.settings.contract.UsageResetRequest
 import io.github.stream29.kodex.app.settings.contract.UsageResetState
 import io.github.stream29.kodex.app.settings.contract.snapshotOrNull
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetDependencies
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -40,7 +42,8 @@ private class DefaultUsageResetViewModel(
     override fun show() {
         if (!owner.isActive || operationActive) return
         generation++
-        val credits = dependencies.usage.value.snapshotOrNull()?.resetCredits
+        val usage = dependencies.usage.value
+        val credits = usage.snapshotOrNull()?.resetCredits
         val options = credits?.credits.orEmpty().filter { it.id.isNotBlank() }.map { credit ->
             UsageResetOption(
                 credit.id,
@@ -49,7 +52,11 @@ private class DefaultUsageResetViewModel(
                 credit.expiresAt,
             )
         }
-        mutable.value = if (options.isEmpty()) UsageResetState.PreparationFailed
+        mutable.value = if (options.isEmpty()) {
+            val message = (usage as? SettingsAccountUsageState.Failed)?.message
+            if (message == null) UsageResetState.PreparationFailed
+            else UsageResetState.PreparationFailedWithDiagnostic(message)
+        }
         else UsageResetState.Choosing(
             UsageResetRequest(
                 (credits?.availableCount ?: options.size.toLong()).coerceAtLeast(options.size.toLong()),
@@ -79,13 +86,13 @@ private class DefaultUsageResetViewModel(
                     UsageResetState.Completed(outcome)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Throwable) {
+                } catch (failure: Throwable) {
                     currentCoroutineContext().ensureActive()
                     if (!owner.isActive) return@launch
-                    UsageResetState.ConsumeFailed(expected.option)
+                    UsageResetState.ConsumeFailed(expected.option, diagnostic = formatMcpDiagnostic(failure))
                 }
                 mutable.value = result
-                if (result is UsageResetState.Completed) return@launch
+                if (result !is UsageResetState.ConsumeFailed) return@launch
                 currentCoroutineContext().ensureActive()
                 if (!owner.isActive) return@launch
                 try {
@@ -93,9 +100,11 @@ private class DefaultUsageResetViewModel(
                     currentCoroutineContext().ensureActive()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Throwable) {
-                    // Refresh does not establish whether an unknown command committed.
-                    // Keep the unknown failure; normal results bypass this refresh.
+                } catch (failure: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    if (owner.isActive && mutable.value === result) {
+                        mutable.value = result.copy(refreshDiagnostic = formatMcpDiagnostic(failure))
+                    }
                 }
             } finally {
                 operationActive = false
@@ -112,8 +121,10 @@ private class DefaultUsageResetViewModel(
     }
 
     override fun refreshChoices() {
-        if (!owner.isActive || operationActive || choicesRefreshing ||
-            mutable.value !== UsageResetState.PreparationFailed
+        if (!owner.isActive || operationActive || choicesRefreshing) return
+        val previous = mutable.value
+        if (previous !== UsageResetState.PreparationFailed &&
+            previous !is UsageResetState.PreparationFailedWithDiagnostic
         ) return
         choicesRefreshing = true
         val expectedGeneration = generation
@@ -124,8 +135,13 @@ private class DefaultUsageResetViewModel(
                 if (owner.isActive && generation == expectedGeneration) show()
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Throwable) {
-                // No new snapshot is claimed after a failed refresh.
+            } catch (failure: Throwable) {
+                currentCoroutineContext().ensureActive()
+                if (owner.isActive && generation == expectedGeneration) {
+                    mutable.value = UsageResetState.PreparationFailedWithDiagnostic(
+                        "Could not refresh usage: ${formatMcpDiagnostic(failure)}",
+                    )
+                }
             } finally {
                 choicesRefreshing = false
             }

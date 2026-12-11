@@ -194,9 +194,12 @@ private class ComposeSettingsRoot(
 
     @Composable override fun PreparePage(page: SettingsPage) = Unit
     @Composable override fun Menus(group: SettingsFieldGroup) = Unit
-    @Composable override fun FailureBanner(onDismiss: () -> Unit) {
+    @Composable override fun FailureBanner(
+        failure: io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure,
+        onDismiss: () -> Unit,
+    ) {
         Column {
-            UiText(SettingsOperationFailureMessage, UiTextRole.Error)
+            UiText(failure.displayText(), UiTextRole.Error)
             UiAction("Dismiss", onClick = onDismiss)
         }
     }

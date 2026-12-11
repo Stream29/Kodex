@@ -211,10 +211,12 @@ val offscreenAuthenticationTest by testSuite {
             scene.click("Delete")
             assertEquals(0, calls)
             state.value = state.value.copy(
-                operation = SettingsAuthenticationOperationState.Failed(SettingsAuthenticationOperation.Logout),
+                operation = SettingsAuthenticationOperationState.Failed(
+                    SettingsAuthenticationOperation.Logout, "Backend credential store is unavailable",
+                ),
                 operationFailure = true,
             )
-            scene.settle { scene.hasText("Could not delete credential. Refresh and check current credentials.") }
+            scene.settle { scene.hasText("Backend credential store is unavailable") }
             assertFalse(scene.hasText("A settings operation failed."))
             scene.click("Dismiss")
             assertEquals(1, dismissals)

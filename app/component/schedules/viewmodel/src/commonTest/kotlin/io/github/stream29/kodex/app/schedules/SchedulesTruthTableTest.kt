@@ -292,7 +292,7 @@ val schedulesTruthTableTest by testSuite {
                 assertEquals(1, port.subscriptions)
                 advanceTimeBy(1); runCurrent()
                 assertEquals(2, port.subscriptions)
-                assertEquals("broker unreachable", vm.state.value.loadError)
+                assertEquals("Could not subscribe to schedule updates: broker unreachable", vm.state.value.loadError)
 
                 // Backoff 2s -> attempt 3 (err)
                 advanceTimeBy(1_999); runCurrent()
@@ -332,7 +332,7 @@ val schedulesTruthTableTest by testSuite {
                     managedEntry(10L, 1, "mac", "/repo", baseInstant, "Build"),
                     managedEntry(11L, 1, "mac", "/repo", baseInstant, "Build"),
                 )
-                deleteError = IllegalStateException("delete refused")
+                deleteError = IllegalStateException("delete refused", IllegalArgumentException("schedule is locked"))
                 updateError = IllegalStateException("update refused")
             }
             val vm = createSchedulesCatalogViewModel(backgroundScope, port, TruthSessionActions())
@@ -340,11 +340,11 @@ val schedulesTruthTableTest by testSuite {
                 runCurrent()
                 vm.deleteSchedule(10L)
                 runCurrent()
-                assertEquals("delete refused", vm.state.value.actionError)
+                assertEquals("Could not delete schedule #10: delete refused; caused by schedule is locked", vm.state.value.actionError)
 
                 vm.updateSchedule(11L, ScheduleTriggerSpec.DelaySeconds(60), "Updated build")
                 runCurrent()
-                assertEquals("update refused", vm.state.value.actionError)
+                assertEquals("Could not update schedule #11: update refused", vm.state.value.actionError)
                 assertEquals(
                     listOf<Triple<Long, ScheduleTriggerSpec?, String?>>(
                         Triple(11L, ScheduleTriggerSpec.DelaySeconds(60), "Updated build"),

@@ -240,7 +240,7 @@ private class StubGlobalSettingsViewModel(
         override fun close() = Unit
     }
     override val effects: Flow<GlobalSettingsEffect> = emptyFlow()
-    override val operationFailure = MutableStateFlow(false)
+    override val operationFailure = MutableStateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?>(null)
     override fun dismissOperationFailure() = Unit
     override fun close() {
         events += "global:close"

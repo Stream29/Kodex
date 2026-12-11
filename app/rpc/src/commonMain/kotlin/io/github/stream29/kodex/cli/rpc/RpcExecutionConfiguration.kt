@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchExcepti
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
+import io.github.stream29.kodex.app.runtimeconfiguration.configurationRejectionMessage
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
@@ -93,13 +94,21 @@ internal suspend fun BuiltInSessionCore.switchExecution(
             } else false
         }
         checkNotNull(applied)
-    } catch (_: RevertClockMismatchException) {
-        ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch)
-    } catch (rejection: AgentTimelineControlRejected) {
+    } catch (mismatch: RevertClockMismatchException) {
         ReconfigureAgentExecutionResult.Rejected(
-            ReconfigureAgentExecutionRejection.entries.firstOrNull { it.name.equals(rejection.error.code, ignoreCase = true) }
-                ?: ReconfigureAgentExecutionRejection.Unsupported,
-            rejection.error.message,
+            ReconfigureAgentExecutionRejection.BaselineMismatch,
+            mismatch.message,
+        )
+    } catch (rejection: AgentTimelineControlRejected) {
+        val reason = when (rejection.error.code) {
+            "StaleEpoch", "FrontierChanged" -> ReconfigureAgentExecutionRejection.BaselineMismatch
+            else -> ReconfigureAgentExecutionRejection.entries.firstOrNull {
+                it.name.equals(rejection.error.code, ignoreCase = true)
+            } ?: throw IllegalStateException(rejection.error.configurationRejectionMessage(), rejection)
+        }
+        ReconfigureAgentExecutionResult.Rejected(
+            reason,
+            rejection.error.message.takeIf(String::isNotBlank),
         )
     }
 }

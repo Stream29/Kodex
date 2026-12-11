@@ -28,7 +28,7 @@ private fun WorkGroupContent(
 ) {
     val state by group.state.collectAsState()
     when (val current = state) {
-        WorkGroupHistoryItemState.Failed -> renderer.Error()
+        is WorkGroupHistoryItemState.Failed -> renderer.Error("Could not load work group: ${current.failure.message}")
         is WorkGroupHistoryItemState.Collapsed,
         is WorkGroupHistoryItemState.Expanding,
         is WorkGroupHistoryItemState.Expanded -> {
@@ -136,21 +136,21 @@ private fun StoredContent(
         is RequestUserInputHistoryItemViewModel -> {
             val state by item.state.collectAsState()
             when (val current = state) {
-                RequestUserInputHistoryItemState.Failed -> renderer.Error()
+                is RequestUserInputHistoryItemState.Failed -> renderer.Error("Could not load input request: ${current.failure.message}")
                 is RequestUserInputHistoryItemState.Ready -> renderer.Event(current.event, current.elapsed, null, shellSessions)
             }
         }
         is PlanUpdateHistoryItemViewModel -> {
             val state by item.state.collectAsState()
             when (val current = state) {
-                PlanUpdateHistoryItemState.Failed -> renderer.Error()
+                is PlanUpdateHistoryItemState.Failed -> renderer.Error("Could not load plan update: ${current.failure.message}")
                 is PlanUpdateHistoryItemState.Ready -> renderer.Event(current.event, current.elapsed, null, shellSessions)
             }
         }
         is ToolHistoryItemViewModel -> {
             val state by item.state.collectAsState()
             when (val current = state) {
-                ToolHistoryItemState.Failed -> renderer.Error()
+                is ToolHistoryItemState.Failed -> renderer.Error("Could not load tool entry: ${current.failure.message}")
                 is ToolHistoryItemState.Collapsed -> ToolCollapsed(current.header, item::expand, renderer)
                 is ToolHistoryItemState.Expanded -> renderer.Event(current.event, current.header.elapsed, item::collapse, shellSessions)
             }
@@ -158,7 +158,7 @@ private fun StoredContent(
         is PatchHistoryItemViewModel -> {
             val state by item.state.collectAsState()
             when (val current = state) {
-                PatchHistoryItemState.Failed -> renderer.Error()
+                is PatchHistoryItemState.Failed -> renderer.Error("Could not load patch: ${current.failure.message}")
                 is PatchHistoryItemState.Collapsed -> renderer.Collapsed(
                     current.header.summary(), current.header.status.historyStatus(), current.header.elapsed,
                     item::expand,

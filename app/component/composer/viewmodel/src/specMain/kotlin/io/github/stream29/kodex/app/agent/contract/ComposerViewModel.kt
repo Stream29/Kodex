@@ -31,6 +31,8 @@ public data class ComposerFailure(
     public val message: String,
     /** A rejection received on the live stream, not a transport failure. */
     public val turnError: TurnError? = null,
+    /** Original exception from submission or receipt validation, when applicable. */
+    public val cause: Throwable? = null,
 ) {
     init {
         require(message.isNotBlank()) { "A Composer failure message must not be blank." }

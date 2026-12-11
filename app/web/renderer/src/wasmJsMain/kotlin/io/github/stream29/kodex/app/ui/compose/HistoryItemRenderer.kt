@@ -142,7 +142,7 @@ internal fun rememberComposeHistoryItemRenderer(
 private class ComposeHistoryItemRenderer(
     base: HistoryContentRenderer, private val contextMenu: State<((HistoryItemViewModel, Int, ApplicationHistoryMenuPlacement) -> Unit)?>,
 ) : HistoryItemRenderer, HistoryContentRenderer by base {
-    @Composable override fun Error() { Text("Error", color = MaterialTheme.colorScheme.error) }
+    @Composable override fun Error(value: String) { RecordedError(value, HistoryTextStyle.Normal) }
     @Composable override fun ItemHeading(value: String, elapsed: Duration, style: HistoryTextStyle) {
         rememberComposeHistoryContentRenderer(elapsed).Heading(value, style)
     }

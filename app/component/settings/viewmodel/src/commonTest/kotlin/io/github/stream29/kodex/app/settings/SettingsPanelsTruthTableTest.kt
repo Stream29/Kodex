@@ -78,7 +78,7 @@ val settingsPanelsPureTruthTableTest by testSuite(compartment = { TestCompartmen
                     val expected = when {
                         !enabled -> McpServerSettingsStatus.Disabled
                         authBlocks || conn == McpClientState.AuthenticationBlocked ->
-                            McpServerSettingsStatus.AuthenticationBlocked(auth)
+                            McpServerSettingsStatus.AuthenticationBlocked(auth, (conn as? McpClientState.Failed)?.diagnostic)
                         conn == McpClientState.Initializing -> McpServerSettingsStatus.Initializing
                         conn == null || conn == McpClientState.Connecting -> McpServerSettingsStatus.Connecting
                         conn == McpClientState.Healthy -> McpServerSettingsStatus.Healthy(5)
@@ -185,7 +185,7 @@ val settingsPanelsTruthTableTest by testSuite {
                 runCurrent()
                 val adding = assertIs<ContextSourceSettingsDialog.Adding>(vm.state.value.dialog)
                 assertEquals("/some/path", adding.draft)
-                assertEquals("The context path could not be evaluated. Try again.", adding.error)
+                assertEquals("Could not evaluate '/some/path': the backend environment is unavailable.", adding.error)
                 assertEquals(3, ports.failures.size)
             } finally {
                 vm.close()

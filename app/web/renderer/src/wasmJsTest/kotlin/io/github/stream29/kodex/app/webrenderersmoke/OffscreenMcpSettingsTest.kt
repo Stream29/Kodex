@@ -250,7 +250,7 @@ val offscreenMcpSettingsTest by testSuite {
             McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
         }
         val targetPrompt = "Target environment: Select an environment"
-        val offlineLabel = "Target environment: Windows workstation (windows-dev) · Offline"
+        val offlineLabel = "Target environment: Windows workstation (windows-dev) (offline)"
         val command = """Set-Location -LiteralPath 'D:\docs\..\workspace'; doc-server --stdio"""
         try {
             scene.awaitMcp { scene.hasDescription(targetPrompt) }
@@ -339,14 +339,17 @@ val offscreenMcpSettingsTest by testSuite {
         child.details("server")
         val token = (child.state.value.dialog as McpSettingsDialog.Details).token
         val scene = OffscreenScene.create {
-            McpSettingsEffects(child) { false }
+            McpSettingsEffects(child) { url -> error("Browser blocked the navigation to $url") }
             McpSettingsPage(child, rememberComposeSettingsRenderer())
             McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
         }
         try {
             scene.awaitMcp { scene.hasText("MCP servers") }
             child.login(token)
-            scene.awaitMcp { scene.hasText("https://example.invalid/authorize") }
+            scene.awaitMcp {
+                scene.hasText("https://example.invalid/authorize") &&
+                    scene.hasText("Could not open the browser: IllegalStateException: Browser blocked the navigation to <redacted>")
+            }
             assertEquals(0, ports.logins.single().releases)
             ports.logins.single().completion.complete(Unit)
             scene.awaitMcp { ports.logins.single().releases == 1 && !scene.hasText("https://example.invalid/authorize") }

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
@@ -84,5 +86,5 @@ public sealed interface WorkGroupHistoryItemState {
     }
 
     /** Nested-child loading failed; the View renders the red error fallback. */
-    public data object Failed : WorkGroupHistoryItemState
+    public data class Failed(public val failure: HistoryReadFailure) : WorkGroupHistoryItemState
 }

@@ -25,6 +25,9 @@ public expect fun SessionTreeCliScreen(
     toasts: List<FrontendToast> = emptyList(),
     dismissToast: (Long) -> Unit = {},
     openMcpUrl: suspend (String) -> Boolean = { url ->
-        openExternalUrl(url) !is OpenExternalUrlResult.Failed
+        when (val result = openExternalUrl(url)) {
+            OpenExternalUrlResult.Started -> true
+            is OpenExternalUrlResult.Failed -> error(result.message)
+        }
     },
 ): Unit

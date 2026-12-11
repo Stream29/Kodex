@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.authenticationsettings
 
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationOperation
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationOperationState
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -106,7 +107,9 @@ private class DefaultAuthenticationSettingsViewModel(
             } catch (failure: Throwable) {
                 if (active) {
                     mutable.value = mutable.value.copy(
-                        operation = SettingsAuthenticationOperationState.Failed(SettingsAuthenticationOperation.Rename),
+                        operation = SettingsAuthenticationOperationState.Failed(
+                            SettingsAuthenticationOperation.Rename, formatMcpDiagnostic(failure),
+                        ),
                     )
                 }
                 dependencies.reportFailure(failure)
@@ -137,7 +140,9 @@ private class DefaultAuthenticationSettingsViewModel(
             } catch (failure: Throwable) {
                 if (active) {
                     mutable.value = mutable.value.copy(
-                        operation = SettingsAuthenticationOperationState.Failed(SettingsAuthenticationOperation.Logout),
+                        operation = SettingsAuthenticationOperationState.Failed(
+                            SettingsAuthenticationOperation.Logout, formatMcpDiagnostic(failure),
+                        ),
                     )
                 }
                 dependencies.reportFailure(failure)

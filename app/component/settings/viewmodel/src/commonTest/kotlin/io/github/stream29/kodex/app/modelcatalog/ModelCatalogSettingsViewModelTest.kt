@@ -15,7 +15,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
@@ -37,10 +39,12 @@ val modelCatalogSettingsViewModelTest by testSuite(testConfig = TestConfig.testS
                 ),
             )
             var currentStatus = initialStatus
+            var statusFailure: Throwable? = null
             val vm = createModelCatalogSettingsViewModel(
                 dependencies = object : ModelCatalogSettingsDependencies {
                     override suspend fun getStatus(): ModelCatalogStatus {
                         statusCalls++
+                        statusFailure?.let { throw it }
                         return currentStatus
                     }
 
@@ -97,6 +101,19 @@ val modelCatalogSettingsViewModelTest by testSuite(testConfig = TestConfig.testS
                 assertEquals(2, statusCalls)
                 assertEquals(1, failuresReported)
                 assertFalse(vm.state.value.refreshing)
+
+                statusFailure = IllegalStateException("catalog response was interrupted")
+                vm.loadStatus()
+                runCurrent()
+                assertEquals(remoteStatus, vm.state.value.status)
+                assertFalse(vm.state.value.statusLoadFailed)
+                assertContains(assertNotNull(vm.state.value.statusLoadDiagnostic), "catalog response was interrupted")
+                vm.refresh()
+                runCurrent()
+                assertEquals(3, refreshCalls)
+                assertEquals(4, statusCalls)
+                assertEquals(2, failuresReported)
+                assertContains(assertNotNull(vm.state.value.statusLoadDiagnostic), "catalog response was interrupted")
             } finally {
                 vm.close()
             }

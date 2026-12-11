@@ -85,6 +85,7 @@ private class MosaicAgentPageRenderer(
         workspaceSyncState = workspaceSyncState,
         onRetryWorkspaceSync = onRetryWorkspaceSync,
         executionUnavailable = executionUnavailable,
+        rows = rows,
     )
     override val separator = MosaicHistorySeparatorRenderer(columns)
 

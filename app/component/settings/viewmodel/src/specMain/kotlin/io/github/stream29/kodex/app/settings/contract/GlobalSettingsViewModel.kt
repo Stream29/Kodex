@@ -50,7 +50,7 @@ public interface GlobalSettingsViewModel : AutoCloseable {
      */
     public val effects: Flow<GlobalSettingsEffect>
     /** Shared application failure authority; render once and retain across popup reopening. */
-    public val operationFailure: StateFlow<Boolean>
+    public val operationFailure: StateFlow<SettingsOperationFailure?>
     /** Acknowledge the shared flag without rolling back commands or closing a child. */
     public fun dismissOperationFailure(): Unit
 

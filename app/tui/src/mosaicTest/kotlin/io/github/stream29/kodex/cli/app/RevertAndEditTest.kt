@@ -52,7 +52,11 @@ val revertAndEditTest by testSuite {
                 StableDeveloperMessage(listOf(ContentItem.InputText(text))), Duration.ZERO,
             ).revertAndEditText(),
         )
-        assertNull(MessageHistoryItemState.Failed.revertAndEditText())
+        assertNull(
+            MessageHistoryItemState.Failed(
+                io.github.stream29.kodex.app.history.contract.HistoryReadFailure(IllegalStateException("History unavailable")),
+            ).revertAndEditText(),
+        )
         assertNull(null.revertAndEditText())
     }
 

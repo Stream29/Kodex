@@ -62,9 +62,9 @@ public actual class TerminalOutputReader public actual constructor(
         }
     }
 
-    private fun finish(phase: TerminalOutputPhase) {
+    private fun finish(phase: TerminalOutputPhase, failure: Throwable? = null) {
         mutableState.update {
-            if (it.phase == TerminalOutputPhase.Reading) TerminalOutputState(it.items, phase) else it
+            if (it.phase == TerminalOutputPhase.Reading) TerminalOutputState(it.items, phase, failure) else it
         }
     }
 
@@ -118,30 +118,35 @@ public actual class TerminalOutputReader public actual constructor(
             finish(TerminalOutputPhase.Removed)
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: ShellSessionNotRegistered) {
-            finish(TerminalOutputPhase.Removed)
-        } catch (_: SessionNotActive) {
-            finish(TerminalOutputPhase.SessionInactive)
-        } catch (_: AgentNotActive) {
-            finish(TerminalOutputPhase.SessionInactive)
-        } catch (_: AgentNotFound) {
-            finish(TerminalOutputPhase.SessionInactive)
-        } catch (_: Exception) {
-            finish(TerminalOutputPhase.ReadFailed)
+        } catch (failure: Exception) {
+            val phase = when (failure) {
+                is ShellSessionNotRegistered -> TerminalOutputPhase.Removed
+                is SessionNotActive, is AgentNotActive, is AgentNotFound -> TerminalOutputPhase.SessionInactive
+                else -> TerminalOutputPhase.ReadFailed
+            }
+            finish(phase, failure)
         }
     }
 }
 
 private fun StdoutSlice.checkCursor(expected: ULong, previousTotal: ULong, exited: Boolean) {
-    check(offset >= expected && offset - expected <= MaxUtf8BoundaryBytes)
-    check(totalByteCount >= previousTotal && nextOffset in offset..totalByteCount)
+    check(offset >= expected && offset - expected <= MaxUtf8BoundaryBytes) {
+        "Invalid terminal output start offset $offset for requested offset $expected."
+    }
+    check(totalByteCount >= previousTotal && nextOffset in offset..totalByteCount) {
+        "Invalid terminal output cursor: start=$offset, next=$nextOffset, total=$totalByteCount, previous total=$previousTotal."
+    }
     val retained = retainedByteCount
     val advance = nextOffset - offset
-    check(retained <= ReadLimit.toULong() && retained <= advance && advance - retained == omittedByteCount)
+    check(retained <= ReadLimit.toULong() && retained <= advance && advance - retained == omittedByteCount) {
+        "Invalid terminal output byte counts: retained=$retained, omitted=$omittedByteCount, advance=$advance, limit=$ReadLimit."
+    }
     // With this read limit, an anchored read can stall before the end only on an
     // incomplete final code point. G66 accounts for those bytes once the process exits.
     check(
         nextOffset > expected || nextOffset == totalByteCount ||
             (!exited && totalByteCount - nextOffset <= MaxUtf8BoundaryBytes)
-    )
+    ) {
+        "Terminal output cursor stalled at $nextOffset of $totalByteCount bytes (exited=$exited)."
+    }
 }

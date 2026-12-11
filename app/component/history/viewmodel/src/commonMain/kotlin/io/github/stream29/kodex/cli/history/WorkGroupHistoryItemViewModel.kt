@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
@@ -55,9 +56,9 @@ internal class WorkGroupHistoryItemViewModelImpl(
                 }
             } catch (failure: CancellationException) {
                 throw failure
-            } catch (_: Throwable) {
+            } catch (failure: Throwable) {
                 if (context.isCurrent() && mutableState.value.isExpanding(loadingJob)) {
-                    mutableState.value = WorkGroupHistoryItemState.Failed
+                    mutableState.value = WorkGroupHistoryItemState.Failed(HistoryReadFailure(failure))
                 }
             } finally {
                 if (!retainedByExpandedState) {

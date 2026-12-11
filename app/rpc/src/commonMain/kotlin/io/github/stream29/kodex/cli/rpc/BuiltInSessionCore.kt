@@ -212,8 +212,8 @@ internal class BuiltInSessionCore(
                 if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) notifications.onAuthExpired(failure)
                 coreSyncLogger.warn(failure) { "Agent #${agentId.value} observations stopped." }
                 val reason = when (failure.businessErrorCode) {
-                    BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound()
-                    BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound()
+                    BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound().also { it.addSuppressed(failure) }
+                    BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound().also { it.addSuppressed(failure) }
                     else -> failure
                 }
                 initialized.completeExceptionally(reason)

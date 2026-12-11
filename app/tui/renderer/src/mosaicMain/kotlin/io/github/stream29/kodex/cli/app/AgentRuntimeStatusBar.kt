@@ -2,8 +2,15 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import com.jakewharton.mosaic.layout.background
+import com.jakewharton.mosaic.layout.heightIn
+import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
+import com.jakewharton.mosaic.ui.Box
+import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text as MosaicText
 import com.jakewharton.mosaic.ui.TextStyle
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -26,6 +33,10 @@ import io.github.stream29.kodex.cli.components.SettingsStatusButton
 import io.github.stream29.kodex.cli.components.StatusBarLayout
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.cli.components.TuiDialog
+import io.github.stream29.kodex.cli.components.rememberScrollState
+import io.github.stream29.kodex.cli.components.verticalScroll
+import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
 import io.github.stream29.kodex.cli.components.WorkingDirectoryStatusButton
 import io.github.stream29.kodex.cli.components.buttonWidth
 import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
@@ -39,6 +50,7 @@ import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
 internal val LocalStatusMetricsActionWidths = compositionLocalOf<List<Int>> { emptyList() }
+private val LocalOpenWorkspaceDiagnostic = compositionLocalOf<() -> Unit> { {} }
 
 internal class MosaicAgentStatusRenderer(
     private val columns: Int,
@@ -46,10 +58,31 @@ internal class MosaicAgentStatusRenderer(
     private val workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     private val onRetryWorkspaceSync: () -> Unit = {},
     private val executionUnavailable: ExecutionUnavailableReason? = null,
+    private val rows: Int = 16,
 ) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
-        StatusBarLayout(columns = columns, regularContent = regular, settingsContent = settings)
+        val details = (workspaceSyncState as? AgentWorkspaceSyncState.Unsynced)?.detail
+        val showing = remember(details) { mutableStateOf(false) }
+        Box {
+            CompositionLocalProvider(LocalOpenWorkspaceDiagnostic provides { showing.value = true }) {
+                StatusBarLayout(columns = columns, regularContent = regular, settingsContent = settings)
+            }
+            if (showing.value && details != null) {
+                val width = columns.coerceIn(1, 96)
+                val close = { showing.value = false }
+                val colors = TuiTheme.colorScheme
+                TuiDialog(onDismissRequest = close, modifier = Modifier.width(width).background(colors.surfaceContainer)) {
+                    Column {
+                        MosaicText("Workspace sync failure", color = colors.error)
+                        Column(Modifier.heightIn(max = (rows / 2).coerceAtLeast(1)).verticalScroll(rememberScrollState())) {
+                            details.wrapToTerminalWidth(width).forEach { MosaicText(it, color = colors.onSurface) }
+                        }
+                        TuiButton("Close", autoFocus = true, onClick = close)
+                    }
+                }
+            }
+        }
     }
 
     @Composable
@@ -149,10 +182,11 @@ internal class MosaicAgentStatusRenderer(
             }
             is AgentWorkspaceSyncState.Unsynced -> {
                 workspaceSyncStatusLabel(syncState, columns)?.let { label ->
-                    MosaicText(
-                        value = label,
+                    TuiButton(
+                        label = label.trim(),
                         modifier = Modifier.background(colors.error),
                         color = colors.onError,
+                        onClick = LocalOpenWorkspaceDiagnostic.current,
                     )
                 }
                 TuiButton(
@@ -294,7 +328,7 @@ internal fun agentRuntimeStatusBarRows(
             ),
         )
         workspaceSyncStatusLabel(workspaceSyncState, columns)?.let { label ->
-            add(label.terminalCellWidth())
+            add(if (workspaceSyncState is AgentWorkspaceSyncState.Unsynced) buttonWidth(label.trim()) else label.terminalCellWidth())
         }
         if (workspaceSyncState is AgentWorkspaceSyncState.Unsynced) {
             add(buttonWidth(WorkspaceSyncRetryLabel))

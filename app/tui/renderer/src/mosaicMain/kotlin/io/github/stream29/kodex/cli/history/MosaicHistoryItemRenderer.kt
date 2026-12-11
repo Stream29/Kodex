@@ -20,7 +20,9 @@ internal class MosaicHistoryItemRenderer(
     private val focusRequester: FocusRequester?,
     private val onOpenContextMenu: ((Long, Int, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit)?,
 ) : HistoryItemRenderer, HistoryContentRenderer by MosaicHistoryContentRenderer() {
-    @Composable override fun Error() { Text("Error", color = TuiTheme.colorScheme.error) }
+    @Composable override fun Error(value: String) {
+        WrappedHistoryText(value.terminalDiagnosticText(), color = TuiTheme.colorScheme.error)
+    }
     @Composable override fun ItemHeading(value: String, elapsed: Duration, style: HistoryTextStyle) {
         HistoryItemHeader(value, elapsed, Modifier.fillMaxWidth(), textStyle = style.mosaicStyle())
     }

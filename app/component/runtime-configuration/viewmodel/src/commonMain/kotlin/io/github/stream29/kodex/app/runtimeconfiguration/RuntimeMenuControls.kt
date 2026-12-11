@@ -175,6 +175,7 @@ private fun buildAcpRoot(client: AcpClientConfig, active: RuntimeRunnerConfigura
             label = if (online) client.name else "${client.name} (offline)",
             selected = active != null,
             selection = RuntimeMenuSelection.AcpConfiguration(client.id, overrides),
+            description = active?.probeError,
             enabled = online,
         )
     }

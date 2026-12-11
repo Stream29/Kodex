@@ -160,7 +160,9 @@ val authenticationSettingsViewModelTest by testSuite {
             vm.renameCredential("cred-1", "Taken")
             runCurrent()
             assertEquals(
-                SettingsAuthenticationOperationState.Failed(SettingsAuthenticationOperation.Rename),
+                SettingsAuthenticationOperationState.Failed(
+                    SettingsAuthenticationOperation.Rename, "IllegalStateException: duplicate label",
+                ),
                 vm.state.value.operation,
             )
             assertEquals<List<Throwable>>(listOf(failure), deps.failures)
@@ -182,7 +184,9 @@ val authenticationSettingsViewModelTest by testSuite {
             vm.confirmLogout(assertNotNull(vm.state.value.confirmation))
             runCurrent()
             assertEquals(
-                SettingsAuthenticationOperationState.Failed(SettingsAuthenticationOperation.Logout),
+                SettingsAuthenticationOperationState.Failed(
+                    SettingsAuthenticationOperation.Logout, "IllegalStateException: private diagnostic",
+                ),
                 vm.state.value.operation,
             )
             assertEquals<List<Throwable>>(listOf(failure), deps.failures)

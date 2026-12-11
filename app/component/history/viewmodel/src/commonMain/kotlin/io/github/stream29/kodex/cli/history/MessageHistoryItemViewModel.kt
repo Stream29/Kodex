@@ -26,8 +26,7 @@ internal class MessageHistoryItemViewModelImpl(
                 turnDuration = descriptor.turnDuration,
             )
         } catch (failure: Throwable) {
-            context.logFailure(descriptor, failure)
-            MessageHistoryItemState.Failed
+            MessageHistoryItemState.Failed(context.reportFailure(descriptor, failure))
         },
     )
 
@@ -40,8 +39,8 @@ internal class MessageHistoryItemViewModelImpl(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            if (context.isCurrent()) context.logFailure(descriptor, failure)
-            null
+            if (context.isCurrent()) context.reportFailure(descriptor, failure)
+            throw failure
         }
     }
 

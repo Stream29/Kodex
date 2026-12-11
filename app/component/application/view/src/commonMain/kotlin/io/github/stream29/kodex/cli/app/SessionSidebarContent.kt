@@ -5,6 +5,8 @@ import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
 import io.github.stream29.kodex.app.application.contract.TerminalOutputPhase
 import io.github.stream29.kodex.app.application.contract.TerminalOutputReader
+import io.github.stream29.kodex.app.application.contract.TerminalOutputState
+import io.github.stream29.kodex.app.application.contract.describeFrontendFailure
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexSide
 import kotlinx.coroutines.CoroutineStart
@@ -152,3 +154,6 @@ public actual fun terminalOutputStatus(phase: TerminalOutputPhase, hasOutput: Bo
     TerminalOutputPhase.SessionInactive -> "Session is inactive. Showing only the last captured output."
     TerminalOutputPhase.ReadFailed -> "Could not read output. Reopen the inspector to try again."
 }
+
+public actual fun terminalOutputDiagnostic(state: TerminalOutputState): String? =
+    state.failure?.let(::describeFrontendFailure)

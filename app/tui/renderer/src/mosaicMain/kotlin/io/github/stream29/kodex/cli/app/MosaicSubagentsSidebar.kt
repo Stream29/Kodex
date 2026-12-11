@@ -6,6 +6,7 @@ import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
+import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.cli.sessioncatalog.relativeTimeFrom
@@ -38,7 +39,7 @@ public actual fun MosaicSubagentsSidebar(
         val focus = remember { FocusRequester() }
         val list = rememberLazyListState()
         val ready = state as? SubagentsSidebarState.Ready
-        val items = remember(state) { sidebarItems(state) }
+        val items = remember(state, columns) { sidebarItems(state, columns) }
         var keyboardIndex by remember(ready?.agentId) { mutableStateOf(0) }
         var focused by remember { mutableStateOf(false) }
         val actions = items.indices.filter { items[it] is SidebarItem.Agent || items[it] is SidebarItem.Retry }
@@ -102,6 +103,7 @@ public actual fun MosaicSubagentsSidebar(
                 when (val item = items[index]) {
                     is SidebarItem.Heading -> EllipsizedText(item.label, textStyle = TuiTheme.typography.headline)
                     is SidebarItem.Notice -> EllipsizedText(item.label, color = TuiTheme.colorScheme.onSurfaceVariant)
+                    is SidebarItem.Error -> Text(item.line, color = TuiTheme.colorScheme.error)
                     SidebarItem.Retry -> MosaicSubagentRow("Retry", null, null, focused && selected == index) { activate(item) }
                     is SidebarItem.Agent -> {
                         val row = item.row
@@ -119,14 +121,17 @@ public actual fun MosaicSubagentsSidebar(
 private sealed interface SidebarItem {
     data class Heading(val label: String) : SidebarItem
     data class Notice(val label: String) : SidebarItem
+    data class Error(val line: String) : SidebarItem
     data class Agent(val row: SubagentSidebarRow, val parent: Boolean = false) : SidebarItem
     data object Retry : SidebarItem
 }
 
-private fun sidebarItems(state: SubagentsSidebarState): List<SidebarItem> = when (state) {
+private fun sidebarItems(state: SubagentsSidebarState, columns: Int): List<SidebarItem> = when (state) {
     SubagentsSidebarState.Closed, SubagentsSidebarState.Loading -> listOf(SidebarItem.Notice("Loading subagents…"))
     SubagentsSidebarState.Draft -> listOf(SidebarItem.Notice("Open a session to see its subagents."))
-    SubagentsSidebarState.Failed -> listOf(SidebarItem.Notice("Could not load subagents."), SidebarItem.Retry)
+    is SubagentsSidebarState.Failed ->
+        state.message.terminalDiagnosticText().wrapToTerminalWidth(columns.coerceAtLeast(1))
+            .map { SidebarItem.Error(it.ifEmpty { " " }) } + SidebarItem.Retry
     is SubagentsSidebarState.Ready -> buildList {
         state.parent?.let { add(SidebarItem.Agent(it, parent = true)) }
         if (state.groups.isEmpty()) add(SidebarItem.Notice("No subagents yet"))

@@ -618,7 +618,12 @@ val offscreenHistoryItemsTest by testSuite {
     } }
 
     test("shared item state branches retain Error and exact expand and collapse callbacks") { offscreenTest {
-        val states = MutableStateFlow<ToolHistoryItemState>(ToolHistoryItemState.Failed)
+        val unavailable = "Could not load tool entry: tool record unavailable"
+        val states = MutableStateFlow<ToolHistoryItemState>(
+            ToolHistoryItemState.Failed(
+                io.github.stream29.kodex.app.history.contract.HistoryReadFailure(IllegalStateException("tool record unavailable")),
+            ),
+        )
         var expands = 0
         var collapses = 0
         val item = object : ToolHistoryItemViewModel {
@@ -629,13 +634,13 @@ val offscreenHistoryItemsTest by testSuite {
         }
         val scene = OffscreenScene.create { HistoryItemContent(item, rememberComposeHistoryItemRenderer()) }
         try {
-            scene.settle { scene.hasDescription("History entry 42") && scene.hasText("Error") }
+            scene.settle { scene.hasDescription("History entry 42") && scene.hasText(unavailable) }
             val header = ToolHistoryItemHeader.CommandExecution(
                 CommandExecutionHistoryAction.Run("Check cwd"), CommandExecutionHistoryResult.Failure, 1.milliseconds,
             )
             states.value = ToolHistoryItemState.Collapsed(header)
             scene.settle { scene.hasDescription("Expand History item: Check cwd") }
-            assertFalse(scene.hasText("Error"))
+            assertFalse(scene.hasText(unavailable))
             scene.clickDescription("Expand History item: Check cwd")
             assertEquals(1, expands)
             assertEquals(0, collapses)

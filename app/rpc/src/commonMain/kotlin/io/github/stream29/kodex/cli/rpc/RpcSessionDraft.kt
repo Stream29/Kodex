@@ -263,8 +263,18 @@ public actual class RpcSessionDraft actual constructor(
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            null
+        } catch (failure: Exception) {
+            if (!closed && owner.isActive && location.value == expected) {
+                views.reportDraftFailure(
+                    IllegalStateException("Could not resolve '~' in environment ${expected.environmentId}: ${failure.frontendDiagnostic()}", failure),
+                )
+            }
+            return
+        }
+        if (validated is DirectoryValidationResult.Failure && !closed && owner.isActive && location.value == expected) {
+            views.reportDraftFailure(
+                IllegalStateException("Could not resolve '~' in environment ${expected.environmentId}: ${validated.reason}"),
+            )
         }
         if (validated is DirectoryValidationResult.Directory && validated.path.isNotBlank() && '\u0000' !in validated.path) {
             if (!closed && owner.isActive) {

@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import io.github.stream29.kodex.app.settings.contract.AccessPasskeyRegistrationException
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiText
@@ -43,10 +44,10 @@ private class ComposeAccessSettingsRenderer(override val fields: SettingsRendere
     }
 
     override suspend fun registerPasskey(label: String) {
-        val registered = suspendCancellableCoroutine { continuation ->
+        val error = suspendCancellableCoroutine { continuation ->
             registerNativePasskey(label) { if (continuation.isActive) continuation.resume(it) }
         }
-        check(registered) { "Browser passkey registration could not be confirmed." }
+        if (error.isNotBlank()) throw AccessPasskeyRegistrationException(error)
     }
 }
 
@@ -73,12 +74,16 @@ private external fun hasNativePasskeyRegistration(): Boolean
 @JsFun(
     """(label, done) => {
         try {
-            if (typeof globalThis.kodexRegisterPasskey !== 'function') { done(false); return; }
-            Promise.resolve(globalThis.kodexRegisterPasskey(label)).then(() => done(true), () => done(false));
-        } catch (_) { done(false); }
+            if (typeof globalThis.kodexRegisterPasskey !== 'function') {
+                done("Browser passkey registration is unavailable."); return;
+            }
+            const failed = error => done(error?.constructor?.name === "DisplayError" && typeof error.message === "string"
+                ? error.message : "The browser did not confirm passkey registration.");
+            Promise.resolve(globalThis.kodexRegisterPasskey(label)).then(() => done(""), failed);
+        } catch (_) { done("The browser could not start passkey registration."); }
     }""",
 )
-private external fun registerNativePasskey(label: String, done: (Boolean) -> Unit)
+private external fun registerNativePasskey(label: String, done: (String) -> Unit)
 
 @JsFun(
     """(value, done) => {

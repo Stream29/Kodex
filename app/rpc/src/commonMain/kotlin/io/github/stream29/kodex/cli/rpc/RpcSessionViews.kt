@@ -119,6 +119,8 @@ public actual class RpcSessionViews private constructor(
     internal suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
         backend.validateDirectory(query)
 
+    internal fun reportDraftFailure(failure: Throwable) = reportUnhandledError(failure)
+
     internal suspend fun spawnSession(request: SessionSpawnRequest): AgentId =
         when (val result = backend.spawnSession(request)) {
             is SessionSpawnResult.Created -> result.rootAgentId
@@ -533,7 +535,9 @@ internal class RpcAgentTab(
                 }
                 is AgentNotFound, is SessionNotFound -> {
                     mutableStatus.value = SessionViewStatus.Missing
-                    initial.completeExceptionally(if (isRoot && reason is AgentNotFound) SessionNotFound() else reason)
+                    initial.completeExceptionally(
+                        if (isRoot && reason is AgentNotFound) SessionNotFound().also { it.addSuppressed(reason) } else reason,
+                    )
                     awaitCancellation()
                 }
                 else -> {
@@ -965,8 +969,8 @@ private fun classifyFatalWorkspaceReadFailure(error: Throwable): Throwable? {
     }
     val reported = (error as? BusinessCallException)?.failure as? BusinessCallFailure.Reported ?: return null
     return when (reported.error.code) {
-        BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound()
-        BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound()
+        BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound().also { it.addSuppressed(error) }
+        BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound().also { it.addSuppressed(error) }
         BusinessErrorCode.UNAUTHENTICATED,
         BusinessErrorCode.FORBIDDEN,
         -> error
@@ -975,47 +979,16 @@ private fun classifyFatalWorkspaceReadFailure(error: Throwable): Throwable? {
 }
 
 private fun Throwable.toWorkspaceSyncUnsynced(fallbackPrefix: String): AgentWorkspaceSyncState.Unsynced {
-    val callFailure = (this as? BusinessCallException)?.failure
-    return when (callFailure) {
-        is BusinessCallFailure.Reported -> {
-            val code = callFailure.error.code.name
-            val requestId = callFailure.error.requestId.trim().takeIf(String::isNotBlank)
-            val label = code.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }
-            val detail = buildString {
-                append(fallbackPrefix)
-                append(" (")
-                append(label)
-                if (requestId != null) {
-                    append(", request ")
-                    append(requestId)
-                }
-                append(").")
-            }
-            AgentWorkspaceSyncState.Unsynced(
-                detail = detail,
-                errorCode = code,
-                requestId = requestId,
-            )
-        }
-        BusinessCallFailure.Unconfirmed -> AgentWorkspaceSyncState.Unsynced(
-            detail = "$fallbackPrefix (Unconfirmed).",
-            errorCode = "UNCONFIRMED",
-            requestId = null,
-        )
-        BusinessCallFailure.NotSent -> AgentWorkspaceSyncState.Unsynced(
-            detail = "$fallbackPrefix (Not sent).",
-            errorCode = "NOT_SENT",
-            requestId = null,
-        )
-        BusinessCallFailure.Transient -> AgentWorkspaceSyncState.Unsynced(
-            detail = "$fallbackPrefix (Transient).",
-            errorCode = "TRANSIENT",
-            requestId = null,
-        )
-        null -> AgentWorkspaceSyncState.Unsynced(
-            detail = "$fallbackPrefix.",
-            errorCode = null,
-            requestId = null,
-        )
+    val business = findBusinessCall()
+    val code = business?.reportedError?.code?.name ?: when (business?.failure) {
+        BusinessCallFailure.Unconfirmed -> "UNCONFIRMED"
+        BusinessCallFailure.NotSent -> "NOT_SENT"
+        BusinessCallFailure.Transient -> "TRANSIENT"
+        else -> null
     }
+    return AgentWorkspaceSyncState.Unsynced(
+        detail = "$fallbackPrefix: ${frontendDiagnostic()}",
+        errorCode = code,
+        requestId = business?.reportedError?.requestId?.takeIf(String::isNotBlank),
+    )
 }

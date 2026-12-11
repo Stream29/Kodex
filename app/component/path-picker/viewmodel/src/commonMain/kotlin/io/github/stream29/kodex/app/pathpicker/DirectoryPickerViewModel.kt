@@ -8,12 +8,12 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.parentDirectory
-import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -126,8 +126,10 @@ internal class DirectoryPickerViewModelImpl(
                     is DirectoryValidationResult.Failure ->
                         publish(stamp, current.failed(validated.reason, validated.parentDirectory))
                 }
-            } catch (_: BusinessCallException) {
-                publish(stamp, current.failed(directoryCallFailed))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                publish(stamp, current.failed(directoryCallFailure(failure)))
             } finally {
                 confirmingRequestStamp.compareAndSet(stamp, null)
             }
@@ -186,8 +188,10 @@ internal class DirectoryPickerViewModelImpl(
 
                     is DirectoryListResult.Failure -> request.failed(result.reason, result.parentDirectory)
                 }
-            } catch (_: BusinessCallException) {
-                request.failed(directoryCallFailed)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                request.failed(directoryCallFailure(failure))
             }
             publish(stamp, completed)
         }
@@ -210,7 +214,8 @@ internal class DirectoryPickerViewModelImpl(
 
 private val unsupportedPathSpelling =
     DirectoryPickerFailure.FileSystem("Backend path spelling cannot be represented by this frontend.")
-private val directoryCallFailed = DirectoryPickerFailure.FileSystem("Could not reach the directory service.")
+private fun directoryCallFailure(failure: Exception): DirectoryPickerFailure =
+    DirectoryPickerFailure.FileSystem("Directory service request failed: $failure")
 
 private fun String.isRepresentablePath(): Boolean = isNotEmpty() && '\u0000' !in this
 

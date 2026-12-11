@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
@@ -29,5 +31,5 @@ public sealed interface RequestUserInputHistoryItemState {
         }
     }
 
-    public data object Failed : RequestUserInputHistoryItemState
+    public data class Failed(public val failure: HistoryReadFailure) : RequestUserInputHistoryItemState
 }

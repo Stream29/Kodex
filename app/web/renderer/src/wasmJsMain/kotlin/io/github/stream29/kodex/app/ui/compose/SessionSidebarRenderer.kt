@@ -184,6 +184,7 @@ private class ComposeSessionSidebarRenderer(
                 }
             }
             Text(terminalOutputStatus(state.phase, state.items.isNotEmpty()), style = MaterialTheme.typography.labelMedium)
+            ComposeTerminalReadDiagnostic(state)
             val list = rememberLazyListState()
             var follows by remember { mutableStateOf(true) }
             val gestures = remember(list) {

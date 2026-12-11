@@ -104,10 +104,11 @@ internal suspend fun HistoryStreamingSource.collectOutput(
                     throw cancelled
                 } catch (failure: Exception) {
                     // A gap, or a disconnected subscription, leaves the next unapplied cursor intact.
+                    reportFailure(failure)
                 }
                 delay(250)
             }
         }
 }
 
-private class InvalidHistoryStreamFrame : Exception()
+private class InvalidHistoryStreamFrame : Exception("History stream returned an invalid frame for the current output cursor.")

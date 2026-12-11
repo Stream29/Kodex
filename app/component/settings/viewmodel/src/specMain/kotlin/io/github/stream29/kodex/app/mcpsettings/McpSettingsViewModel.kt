@@ -176,7 +176,7 @@ public sealed interface McpSettingsEffect {
         public val url: String,
         public val cancel: () -> Unit,
         public val isActive: () -> Boolean,
-        public val onLaunchFailed: () -> Unit,
+        public val onLaunchFailed: (diagnostic: String) -> Unit,
     ) : McpSettingsEffect {
         override fun toString(): String = "OpenAuthorizationUrl(serverName=$serverName, url=<redacted>)"
     }
@@ -260,6 +260,7 @@ public class McpManualAuthorization(
     public val url: String,
     public val isActive: () -> Boolean,
     public val cancel: () -> Unit,
+    public val launchDiagnostic: String? = null,
 ) {
     override fun toString(): String = "McpManualAuthorization(serverName=$serverName, url=<redacted>)"
 }

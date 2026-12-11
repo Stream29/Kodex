@@ -2,11 +2,14 @@ package io.github.stream29.kodex.cli.history
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -43,6 +46,41 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val historyV015Test by testSuite {
+    test("pending-tool read failures preserve the cause and recover independently of committed History") {
+        withContext(Dispatchers.Default) {
+            val storage = HistoryTestStorage()
+            storage.commit(user("readable message"))
+            val failure = IllegalStateException("pending snapshot unavailable", IllegalArgumentException("read timed out"))
+            val pendingFailure = MutableStateFlow<Throwable?>(failure)
+            val proxy = object : KodexAgentStorage by storage {
+                override suspend fun getLastCommitsIn(
+                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
+                ): List<IndexedAgentCommit> {
+                    if (types == AgentCommitType.UnstableTypes) pendingFailure.value?.let { throw it }
+                    return storage.getLastCommitsIn(range, types, limit, expectedRevertClock)
+                }
+            }
+            val epoch = MutableStateFlow<Any?>(Any())
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(proxy, storage.latestIndexFlow, head = storage.head, readEpoch = epoch),
+                supervisorChildScope(), MutableStateFlow(false),
+            )
+            try {
+                val diagnostic = checkNotNull(model.pendingToolsFailure)
+                val failed = withTimeout(5_000) { checkNotNull(diagnostic.first { it != null }) }
+                assertEquals(failure.message, failed.cause.message)
+                assertTrue("read timed out" in failed.message)
+                assertEquals(1, withTimeout(5_000) { model.historyItems.first { it.size == 1 } }.size)
+                pendingFailure.value = null
+                epoch.value = Any()
+                withTimeout(5_000) { diagnostic.first { it == null } }
+                assertTrue(model.pendingTools.value.isEmpty())
+            } finally {
+                model.close()
+            }
+        }
+    }
+
     test("both page directions keep all ordinals of a boundary group") {
         val storage = HistoryTestStorage()
         storage.commit(user("older"))

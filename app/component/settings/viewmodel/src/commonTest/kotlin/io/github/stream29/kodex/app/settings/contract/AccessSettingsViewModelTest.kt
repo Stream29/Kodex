@@ -1,6 +1,10 @@
 package io.github.stream29.kodex.app.settings.contract
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.models.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -125,6 +129,49 @@ val accessSettingsViewModelTest by testSuite {
             } finally { vm.close() }
         }
     }
+
+    test("metadata retains both read failures and token creation reports only safe reply diagnostics") {
+        runTest {
+            val source = AccessSettingsSource().apply {
+                beforeListTokens = { error("device index is not reachable") }
+                beforeListPasskeys = { error("passkey query timed out") }
+            }
+            val vm = createAccessSettingsViewModel(source, backgroundScope, null)
+            try {
+                vm.showPage()
+                val diagnostic = assertNotNull(vm.state.value.error)
+                assertContains(diagnostic, "device index is not reachable")
+                assertContains(diagnostic, "passkey query timed out")
+                assertNull(vm.state.value.tokens)
+                assertNull(vm.state.value.passkeys)
+
+                val request = CreateAccessDeviceToken("Node", AccessDeviceRole.Agent, "dev-1")
+                source.beforeCreate = {
+                    throw BusinessCallException(
+                        BusinessCallFailure.Unconfirmed,
+                        routeId = "G02",
+                        detail = "Could not decode JSON response (HTTP 200); requestId=trace-1",
+                        cause = IllegalArgumentException("raw response: ${AccessSettingsSource.issuedSecret}"),
+                    )
+                }
+                vm.createToken(request)
+                val decodeFailure = assertNotNull(vm.state.value.error)
+                assertContains(decodeFailure, "Could not decode JSON response")
+                assertContains(decodeFailure, "trace-1")
+                assertFalse(decodeFailure.contains(AccessSettingsSource.issuedSecret))
+                assertNull(vm.tokenReveal.value)
+
+                source.beforeCreate = {
+                    throw BusinessCallException(
+                        BusinessCallFailure.Reported(BusinessError(BusinessErrorCode.INVALID_ACCESS_TARGET, "trace-2")),
+                        routeId = "G02",
+                    )
+                }
+                vm.createToken(request)
+                assertContains(assertNotNull(vm.state.value.error), "HTTP 422 INVALID_ACCESS_TARGET requestId=trace-2")
+            } finally { vm.close() }
+        }
+    }
 }
 
 private class AccessSettingsSource : AccessSettingsDataSource {
@@ -136,10 +183,13 @@ private class AccessSettingsSource : AccessSettingsDataSource {
     val passkeys = mutableListOf<AccessPasskey>()
     private val tokens = mutableListOf<AccessDeviceToken>()
     var beforeCreate: suspend () -> Unit = {}
+    var beforeListTokens: suspend () -> Unit = {}
+    var beforeListPasskeys: suspend () -> Unit = {}
     var changePassword: (String, String) -> AccessPasswordChangeResult = { _, _ -> error("Unexpected password change") }
 
     override suspend fun listDeviceTokens(): List<AccessDeviceToken> {
         tokenLists++
+        beforeListTokens()
         return tokens.toList()
     }
 
@@ -159,7 +209,10 @@ private class AccessSettingsSource : AccessSettingsDataSource {
         return true
     }
 
-    override suspend fun listPasskeys(): List<AccessPasskey> = passkeys.toList()
+    override suspend fun listPasskeys(): List<AccessPasskey> {
+        beforeListPasskeys()
+        return passkeys.toList()
+    }
 
     override suspend fun deletePasskey(id: String): Boolean {
         deleted += id

@@ -34,6 +34,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -51,12 +52,16 @@ val composerViewModelTest by testSuite {
                 model.state.value.copy(running = false),
             )
 
-            ports.submitAction = { _, _ -> error("append failed") }
+            val cause = IllegalArgumentException("rejected write")
+            val failure = IllegalStateException("append failed", cause)
+            ports.submitAction = { _, _ -> throw failure }
             model.submit(1)
             val failed = model.state.value
             assertEquals("draft", failed.text)
             assertEquals(2, failed.revision)
             assertEquals("append failed", assertIs<ComposerSubmissionState.Failed>(failed.submission).failure.message)
+            assertSame(failure, assertIs<ComposerSubmissionState.Failed>(failed.submission).failure.cause)
+            assertSame(cause, ports.reportedFailures.single().second.cause?.cause)
             assertEquals(
                 "append failed",
                 ports.reportedFailures.single().second.message,

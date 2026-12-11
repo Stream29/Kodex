@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.history.contract.item
 
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
@@ -22,5 +24,5 @@ public sealed interface PlanUpdateHistoryItemState {
         }
     }
 
-    public data object Failed : PlanUpdateHistoryItemState
+    public data class Failed(public val failure: HistoryReadFailure) : PlanUpdateHistoryItemState
 }

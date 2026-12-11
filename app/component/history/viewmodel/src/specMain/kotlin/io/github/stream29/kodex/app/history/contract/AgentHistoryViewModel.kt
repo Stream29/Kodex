@@ -79,9 +79,29 @@ public sealed interface AgentHistoryLoadState {
      */
     public data class Failed(
         public val message: String,
+        public val cause: Throwable? = null,
     ) : AgentHistoryLoadState {
         init {
             require(message.isNotBlank()) { "A history failure message must not be blank." }
+        }
+    }
+}
+
+/** A local or remote History read failure, retaining the exception for diagnostics. */
+public data class HistoryReadFailure(public val cause: Throwable) {
+    public val message: String get() = buildString {
+        val seen = mutableListOf<Throwable>()
+        var next: Throwable? = cause
+        while (next != null) {
+            val current = next
+            if (seen.any { it === current }) break
+            val detail = current.message?.takeIf(String::isNotBlank) ?: current.toString()
+            if (seen.none { it.message?.contains(detail) == true }) {
+                if (isNotEmpty()) append("; caused by ")
+                append(detail)
+            }
+            seen += current
+            next = current.cause
         }
     }
 }
@@ -198,6 +218,9 @@ public interface AgentHistoryViewModel : AutoCloseable {
 
     /** Pending tools in storage order; renderer reverses them independently of stored rows. */
     public val pendingTools: StateFlow<List<PendingRecord>>
+
+    /** Failure of the current pending-tool read; cleared by a successful read or generation change. */
+    public val pendingToolsFailure: StateFlow<HistoryReadFailure?>? get() = null
 
     /** Transient newest row, or null when no streaming presentation is active. */
     public val streamingItem: StateFlow<HistoryStreamingItem?>

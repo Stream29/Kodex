@@ -36,7 +36,7 @@ private class RpcNewSessionDefaultsDependencies(
     private var closed = false
     override val defaults = global.settings.projectState { it.newSession }
     override val providerCatalogs = global.providerCatalogs
-    override val operationFailure = global.operationFailure
+    override val operationFailure = global.hasOperationFailure
     override val environments = global.environments
     override val acpClients = global.acpClients
 
@@ -62,7 +62,7 @@ private class RpcNewSessionDefaultsDependencies(
                     { it.copy(newSession = replace(it.newSession)) }, global::ensureActive)
                 global.dismissOperationFailure()
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Throwable) { global.reportOperationFailure(failure) }
+            catch (failure: Throwable) { reportFailure(failure) }
         }
     }
     private fun <F> admitResponses(
@@ -86,7 +86,7 @@ private class RpcNewSessionDefaultsDependencies(
         admitResponses(expected, { it.serviceTier }, { it.copy(serviceTier = requested) })
     override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) =
         admit(expected, { it.requestUserInputMode }, { it.copy(requestUserInputMode = requested) })
-    override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
+    override fun reportFailure(failure: Throwable) { global.reportOperationFailure("New session defaults operation failed", failure) }
     override fun dismissFailure() { global.dismissOperationFailure() }
     override fun close() { closed = true; updates.close() }
 }

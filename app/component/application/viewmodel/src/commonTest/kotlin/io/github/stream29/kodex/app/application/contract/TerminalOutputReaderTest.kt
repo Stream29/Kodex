@@ -279,14 +279,19 @@ val terminalOutputReaderTest by testSuite {
             job.cancelAndJoin()
             assertEquals(TerminalOutputPhase.Reading, reader.state.value.phase)
             for ((failure, expected) in listOf(
-                ShellSessionNotRegistered() to TerminalOutputPhase.Removed,
+                ShellSessionNotRegistered().also { it.addSuppressed(IllegalStateException("registration expired")) } to
+                    TerminalOutputPhase.Removed,
                 SessionNotActive() to TerminalOutputPhase.SessionInactive,
-                IllegalStateException("private reason") to TerminalOutputPhase.ReadFailed,
+                IllegalStateException("proxy failed", IllegalArgumentException("read timeout")) to TerminalOutputPhase.ReadFailed,
             )) {
                 val broken = TestTerminal { throw failure }
                 val stopped = TerminalOutputReader(broken, TestRegistry(broken))
                 stopped.observe()
                 assertEquals(expected, stopped.state.value.phase)
+                assertSame(failure, stopped.state.value.failure)
+                if (expected == TerminalOutputPhase.Removed) {
+                    assertContains(describeFrontendFailure(failure), "registration expired")
+                }
                 assertEquals(1, broken.reads)
                 assertEquals(0, broken.closeCalls)
             }
@@ -302,6 +307,7 @@ val terminalOutputReaderTest by testSuite {
                 val invalid = TerminalOutputReader(broken, TestRegistry(broken))
                 invalid.observe()
                 assertEquals(TerminalOutputPhase.ReadFailed, invalid.state.value.phase)
+                assertContains(assertNotNull(invalid.state.value.failure?.message), "Invalid terminal output")
                 assertEquals("safe", invalid.state.value.plainText())
             }
         }

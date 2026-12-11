@@ -271,7 +271,7 @@ private fun AgentHistoryViewModel.historyDiagnostics(viewState: AgentHistoryView
     val layout = list.layoutInfo
     fun MessageHistoryItemViewModel.payloadDescription(): String = when (state.value) {
         is MessageHistoryItemState.Ready -> "Ready"
-        MessageHistoryItemState.Failed -> "Failed"
+        is MessageHistoryItemState.Failed -> "Failed"
     }
     val children = (0 until window.size).map { position ->
         val child = window.peek(position) as MessageHistoryItemViewModel

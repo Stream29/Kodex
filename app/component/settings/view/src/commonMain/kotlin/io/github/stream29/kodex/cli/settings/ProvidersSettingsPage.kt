@@ -29,6 +29,7 @@ import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.app.ui.UiColumn
+import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.accountusage.AccountUsageContent
@@ -402,7 +403,7 @@ private fun ProviderDetailsModal(
                     ),
                     onRefresh = { viewModel.refreshProviderModels(provider.id) },
                 )
-                refreshState?.error?.let { UiText(it, UiTextRole.Error) }
+                refreshState?.error?.let { UiProse(it, UiTextRole.Error) }
             }
 
             if (provider.protocol == ProviderProtocol.ChatGptOAuth) {
@@ -606,7 +607,7 @@ private fun AcpClientDetailsModal(
             dialog.probedOptionNames?.let { names ->
                 UiText("Probed: ${names.joinToString(", ").ifEmpty { "no options advertised" }}", UiTextRole.Supporting)
             }
-            dialog.probeError?.let { UiText(it, UiTextRole.Error) }
+            dialog.probeError?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
                 UiAction(
                     label = "Edit",

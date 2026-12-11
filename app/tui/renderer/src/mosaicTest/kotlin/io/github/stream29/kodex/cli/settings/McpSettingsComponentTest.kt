@@ -204,7 +204,7 @@ val mcpSettingsComponentTest by testSuite {
                 sendKeyEvent(KeyboardEvent(codepoint = 9))
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 val menu = awaitMcpSnapshot("[offline-dev")
-                assertTrue(menu.lines().any { "offline-dev" in it && "Offline" in it }, menu)
+                assertTrue(menu.lines().any { "offline-dev" in it && "(offline)" in it }, menu)
                 assertFalse("revoked-dev" in menu, menu)
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 awaitMcpSnapshot("Target environment [offline-dev")

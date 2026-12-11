@@ -22,12 +22,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCr
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.ui.UiColumn
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -41,26 +41,39 @@ internal fun HistoryMessageRow(
     body: @Composable (String, supporting: Boolean) -> Unit,
     turnMarker: @Composable (Duration) -> Unit,
     assistantBody: @Composable (String) -> Unit,
-    renderer: HistoryContentRenderer,
+    renderer: HistoryItemRenderer,
     renderEvent: @Composable (AgentCommit.ConversationMessage, Duration) -> Unit,
 ) {
     val state by model.state.collectAsState()
     when (val current = state) {
-        MessageHistoryItemState.Failed -> UiText("Error", UiTextRole.Error)
+        is MessageHistoryItemState.Failed ->
+            renderer.Error("Could not load message: ${current.failure.message}")
         is MessageHistoryItemState.Ready -> UiColumn {
             val event = current.event
             if (event is StableTerminalExitedEvent) {
                 key(model) { renderEvent(event, current.elapsed) }
             } else {
-                val child = if (event is StableSubagentCompletedEvent) {
-                    produceState<IndexedAgentCommit?>(null, model, event) { value = model.readSubagentCreation() }.value
+                val creation = if (event is StableSubagentCompletedEvent) {
+                    produceState<Result<IndexedAgentCommit?>?>(null, model, event) {
+                        value = try {
+                            Result.success(model.readSubagentCreation())
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            Result.failure(failure)
+                        }
+                    }.value
                 } else null
+                val child = creation?.getOrNull()
                 HistoryMessageContent(
                     event, { heading(it, current.elapsed) }, body, assistantBody, renderer,
                     model.index.takeIf { event is StableSubagentCreatedEvent } ?: child?.index,
                     (child?.commit as? StableSubagentCreatedEvent)?.childName,
                     current.elapsed,
                 )
+                creation?.exceptionOrNull()?.let {
+                    renderer.Error("Could not load subagent creation: ${HistoryReadFailure(it).message}")
+                }
             }
             current.turnDuration?.let { turnMarker(it) }
         }

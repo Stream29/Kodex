@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.history.contract.item
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 import kotlin.time.Instant
@@ -10,6 +11,7 @@ import kotlin.time.Instant
 public interface MessageHistoryItemViewModel : WorkGroupChildHistoryItemViewModel {
     public override val index: Int
     public val state: StateFlow<MessageHistoryItemState>
+    /** Returns null when there is no matching creation; read failures propagate to the row. */
     public suspend fun readSubagentCreation(): IndexedAgentCommit? = null
 
     /**
@@ -41,6 +43,6 @@ public sealed interface MessageHistoryItemState {
         }
     }
 
-    /** The message could not be loaded; the View renders the red error fallback. */
-    public data object Failed : MessageHistoryItemState
+    /** The message could not be loaded; the View renders the read diagnostic. */
+    public data class Failed(public val failure: HistoryReadFailure) : MessageHistoryItemState
 }

@@ -11,7 +11,7 @@ public enum class HistoryDisclosureState { Collapsed, Loading, Expanded }
 
 /** Item geometry, focus, context-menu anchors and expansion mounting; never a second row state machine. */
 public interface HistoryItemRenderer : HistoryContentRenderer {
-    @Composable public fun Error()
+    @Composable public fun Error(value: String)
     @Composable public fun ItemHeading(value: String, elapsed: Duration, style: HistoryTextStyle)
     @Composable public fun TurnMarker(duration: Duration)
     @Composable public fun Entry(item: HistoryItemViewModel, storageIndex: Int, content: @Composable () -> Unit)

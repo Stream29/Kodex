@@ -74,7 +74,7 @@ val setCwdHistoryPresentationTest by testSuite {
         assertEquals(SetCwdHistoryPresentation("Changed working directory"), event.setCwdHistoryPresentation())
     }
 
-    test("structured and fallback failures format reason cleanly without quoting private IDs") {
+    test("structured failures have a fallback and legacy diagnostics preserve path and environment") {
         val structured = StableSetCwd(
             callId = "cwd-5",
             result = StableSetCwdResult.Failure(failure = SetCwdFailure.UnknownEnvironment),
@@ -92,14 +92,12 @@ val setCwdHistoryPresentationTest by testSuite {
         )
         assertEquals(SetCwdHistoryPresentation("Failed to change working directory"), emptyFailure.setCwdHistoryPresentation())
 
-        for ((raw, safe) in listOf(
-            "Environment 'implicit-private' is offline." to "Environment is offline.",
-            "Environment 'implicit-private' has been revoked." to "Environment has been revoked.",
-            "Environment 'implicit-private' disconnected or reconnected during validation. Retry set_cwd." to
-                "Environment disconnected or reconnected during validation. Retry set_cwd.",
-            "Cannot use '/user\\'s project' on 'implicit-private': the path does not exist or is not a directory." to
-                "Cannot use the requested directory: the path does not exist or is not a directory.",
-            "Workspace change rejected on explicit-private." to "Workspace change rejected on [environment].",
+        for (raw in listOf(
+            "Environment 'implicit-private' is offline.",
+            "Environment 'implicit-private' has been revoked.",
+            "Environment 'implicit-private' disconnected or reconnected during validation. Retry set_cwd.",
+            "Cannot use '/user\\'s project' on 'implicit-private': the path does not exist or is not a directory.",
+            "Workspace change rejected on explicit-private.",
         )) {
             val event = StableSetCwd(
                 callId = "cwd-legacy",
@@ -107,7 +105,7 @@ val setCwdHistoryPresentationTest by testSuite {
                 result = StableSetCwdResult.Failure(message = raw),
                 legacy = true,
             )
-            assertEquals(safe, event.setCwdHistoryPresentation().failureReason)
+            assertEquals(raw, event.setCwdHistoryPresentation().failureReason)
         }
     }
 

@@ -19,10 +19,11 @@ public sealed interface SettingsAuthenticationOperationState {
     public data object Renaming : SettingsAuthenticationOperationState
 
     /**
-     * Render a safe acknowledgement/retry-via-confirmation prompt. An unknown failure does not
+     * Render the operation-specific diagnostic and an acknowledgement. An unknown failure does not
      * prove credentials were kept or removed. The host remains the shared failure authority.
      */
     public data class Failed(
         public val operation: SettingsAuthenticationOperation,
+        public val diagnostic: String? = null,
     ) : SettingsAuthenticationOperationState
 }

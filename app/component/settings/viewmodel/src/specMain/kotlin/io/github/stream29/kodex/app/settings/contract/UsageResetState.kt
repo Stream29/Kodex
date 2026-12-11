@@ -89,7 +89,11 @@ public sealed interface UsageResetState {
      * The single refresh may still be active, during which commands are ignored.
      * @property option The submitted row, not an attempt/replay token.
      */
-    public data class ConsumeFailed(public val option: UsageResetOption) : UsageResetState
+    public data class ConsumeFailed(
+        public val option: UsageResetOption,
+        public val diagnostic: String? = null,
+        public val refreshDiagnostic: String? = null,
+    ) : UsageResetState
 
     /**
      * No usable detail rows (including count-only, known empty and no snapshot).
@@ -97,6 +101,9 @@ public sealed interface UsageResetState {
      * Refresh explicitly reloads usage and then rebuilds choices. No autochoice.
      */
     public data object PreparationFailed : UsageResetState
+
+    /** No choices could be loaded; render the diagnostic with the same recovery actions. */
+    public data class PreparationFailedWithDiagnostic(public val diagnostic: String) : UsageResetState
 
     /**
      * Render all four outcomes distinctly: Reset => "Usage reset.";

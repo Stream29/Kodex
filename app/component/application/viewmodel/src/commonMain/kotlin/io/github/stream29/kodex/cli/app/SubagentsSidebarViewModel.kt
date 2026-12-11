@@ -63,22 +63,28 @@ internal class SubagentsSidebarViewModelImpl(
                     when (event) {
                         SubagentsCatalogEvent.Refresh -> refresh(observation)
                         SubagentsCatalogEvent.Disconnected -> disconnect(observation)
+                        is SubagentsCatalogEvent.Interrupted -> disconnect(observation, event.cause)
                     }
                 }
                 disconnect(observation)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                disconnect(observation)
+            } catch (failure: Exception) {
+                disconnect(observation, failure)
             }
         }
     }
 
-    private fun disconnect(observation: Observation) {
+    private fun disconnect(observation: Observation, cause: Throwable? = null) {
         if (!isCurrent(observation)) return
         observation.connection++
         observation.read?.cancel()
-        mutableState.value = SubagentsSidebarState.Failed
+        // A clean end must not overwrite an interruption already reported by this subscription.
+        if (cause == null && (state.value as? SubagentsSidebarState.Failed)?.cause != null) return
+        mutableState.value = SubagentsSidebarState.Failed(
+            if (cause == null) "Subagent updates disconnected." else "Subagent updates interrupted: ${describeFrontendFailure(cause)}",
+            cause,
+        )
     }
 
     private fun isCurrent(observation: Observation): Boolean =
@@ -93,8 +99,8 @@ internal class SubagentsSidebarViewModelImpl(
                 catalog.read(observation.tab.agentId).sidebarState(observation.tab.agentId)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                SubagentsSidebarState.Failed
+            } catch (failure: Exception) {
+                SubagentsSidebarState.Failed("Could not load subagents: ${describeFrontendFailure(failure)}", failure)
             }
             ensureActive()
             if (isCurrent(observation)) mutableState.value = result
@@ -104,7 +110,7 @@ internal class SubagentsSidebarViewModelImpl(
 
     override fun retry() {
         val current = observed ?: return
-        if (!isCurrent(current) || state.value != SubagentsSidebarState.Failed) return
+        if (!isCurrent(current) || state.value !is SubagentsSidebarState.Failed) return
         if (current.subscription?.isActive == true) refresh(current)
         else {
             mutableState.value = SubagentsSidebarState.Loading

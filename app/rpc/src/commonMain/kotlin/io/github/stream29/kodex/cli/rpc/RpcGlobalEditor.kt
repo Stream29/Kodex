@@ -44,13 +44,14 @@ public actual class RpcGlobalEditor actual constructor(
     private val effectsChannel = Channel<GlobalSettingsEffect>(Channel.BUFFERED)
     private var closed = false
     actual override val effects: Flow<GlobalSettingsEffect> = effectsChannel.receiveAsFlow()
-    actual override val operationFailure: StateFlow<Boolean> = global.operationFailure
+    actual override val operationFailure: StateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?> =
+        global.operationFailure
     actual override fun dismissOperationFailure() { global.dismissOperationFailure() }
 
     actual override val environmentSettings: EnvironmentSettingsViewModel = createEnvironmentSettingsViewModel(
         object : EnvironmentSettingsDependencies {
             override val environments = global.environments
-            override val operationFailure = global.operationFailure
+            override val operationFailure = global.hasOperationFailure
             override suspend fun revoke(environmentId: EnvironmentId): Boolean =
                 rpc.revokeEnvironment(environmentId)
             override suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor =
@@ -65,7 +66,7 @@ public actual class RpcGlobalEditor actual constructor(
                         foreground = foreground,
                     ),
                 )
-            override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
+            override fun reportFailure(failure: Throwable) { global.reportOperationFailure("Environment settings operation failed", failure) }
             override fun dismissFailure() { global.dismissOperationFailure() }
         },
         scope,
@@ -92,7 +93,7 @@ public actual class RpcGlobalEditor actual constructor(
             override val providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
             override val toolRouting: StateFlow<ToolRoutingSettings> = global.settings.projectState { it.toolRouting }
             override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
-            override val operationFailure: StateFlow<Boolean> = global.operationFailure
+            override val operationFailure: StateFlow<Boolean> = global.hasOperationFailure
 
             override fun openChatGptOAuthLogin(target: OpenAiOAuthTarget) {
                 if (!owner.isActive) return
@@ -151,7 +152,7 @@ public actual class RpcGlobalEditor actual constructor(
                 requested: ToolRoutingSettings,
             ): Boolean = writes.edit(expected, { it.toolRouting }) { it.copy(toolRouting = requested) }
 
-            override fun reportFailure(failure: Throwable) { global.reportOperationFailure(failure) }
+            override fun reportFailure(failure: Throwable) { global.reportOperationFailure("Provider settings operation failed", failure) }
             override fun dismissFailure() { global.dismissOperationFailure() }
         },
         scope,

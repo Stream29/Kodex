@@ -38,6 +38,8 @@ public sealed interface TerminalOutputPhase {
 public class TerminalOutputState(
     public val items: List<TerminalOutputItem>,
     public val phase: TerminalOutputPhase,
+    /** Original failure of the last read, if the phase was reached by an exception. */
+    public val failure: Throwable? = null,
 )
 
 /** One bounded snapshot stream for a single explicitly opened inspector. */

@@ -30,10 +30,11 @@ public data class ModelCatalogSettingsState(
     public val lastRefreshOutcome: ModelCatalogRefreshOutcome? = null,
     public val retryAfterAt: Instant? = null,
     public val closed: Boolean = false,
+    public val statusLoadDiagnostic: String? = null,
 ) {
     /** Disable manual refresh while closed or while a refresh request is already in flight. */
     public val refreshEnabled: Boolean
-        get() = !closed && !refreshing && status?.refreshing != true
+        get() = !closed && !loadingStatus && !refreshing && status?.refreshing != true
 }
 
 /**
