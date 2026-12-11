@@ -1,302 +1,295 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
+import io.github.stream29.kodex.app.session.contract.AgentSessionSubscriptions
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
-import io.github.stream29.kodex.backend.http.BusinessError
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
-import io.github.stream29.kodex.rpc.client.http.HttpAgentPreview
-import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
-import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
-import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
-import io.github.stream29.kodex.rpc.models.ActiveTextMaxFieldBytes
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AttemptRef
-import io.github.stream29.kodex.rpc.models.OAuthAttemptState
-import io.github.stream29.kodex.rpc.models.OutputPart
-import io.github.stream29.kodex.rpc.models.OutputPresentation
-import io.github.stream29.kodex.rpc.models.OutputSlot
-import io.github.stream29.kodex.rpc.models.OutputToolKind
-import io.github.stream29.kodex.rpc.models.TextKey
-import kotlinx.coroutines.CancellationException
+import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.StreamingDelta
+import io.github.stream29.kodex.rpc.models.streamingCursor
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HttpOutputTest {
-    private val agentId = AgentId(55)
-    private val keyA = TextKey("AAAAAAAAAAAAAAAAAAAAAA")
-    private val keyB = TextKey("AAAAAAAAAAAAAAAAAAAAAQ")
-    private val keyC = TextKey("AAAAAAAAAAAAAAAAAAAAAg")
+    private val stream = TurnStream(RevertClock(5), TurnClock(9), "first", 7)
 
     @Test
-    fun multiFieldStreamingKeyReplacementAndNonceDetachWithoutWaitingForEof() = runTest {
-        val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
-        val streams = mutableMapOf<Pair<Long, TextKey>, MutableSharedFlow<String>>()
-        val cancelledStreams = mutableListOf<Pair<Long, TextKey>>()
-        val openCounts = mutableMapOf<Pair<Long, TextKey>, Int>()
-
-        val preview = object : HttpAgentPreview {
-            override suspend fun getState(agentId: AgentId): AgentStateSnapshot = state.value
-            override fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot> = state
-            override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String> = flow {
-                val id = nonce to textKey
-                openCounts[id] = (openCounts[id] ?: 0) + 1
-                val src = streams.getOrPut(id) { MutableSharedFlow(replay = 16) }
-                try {
-                    src.collect { emit(it) }
-                    awaitCancellation()
-                } catch (cancelled: CancellationException) {
-                    cancelledStreams.add(id)
-                    throw cancelled
-                }
-            }
+    fun resumesAtFirstUnappliedDeltaAfterAGapAndDisconnect() = runTest {
+        val requests = mutableListOf<StreamingCursor>()
+        val output = mutableListOf<HistoryStreamingOutput>()
+        val first = stream.streamingCursor()
+        val frames = listOf(
+            StreamingDelta.PartStarted(0u),
+            StreamingDelta.ReasoningDelta(0u, "Think"),
+            StreamingDelta.PartStarted(1u),
+            StreamingDelta.MessageDelta(1u, MessagePhase.Commentary, "Working"),
+            StreamingDelta.ReasoningDelta(0u, " carefully"),
+            StreamingDelta.PartEnded(0u),
+            StreamingDelta.PartEnded(1u),
+            StreamingDelta.PartStarted(2u),
+            StreamingDelta.ToolCallDelta(2u, "call", "lookup", "{\"q\":"),
+            StreamingDelta.ToolCallDelta(2u, "call", "lookup", "\"x\"}"),
+            StreamingDelta.PartEnded(2u),
+            StreamingDelta.PartStarted(3u),
+            StreamingDelta.MessageDelta(3u, MessagePhase.FinalAnswer, "Done"),
+            StreamingDelta.PartEnded(3u),
+        )
+        backgroundScope.launch {
+            stream.collectHttpOutput(
+                observe = { requested ->
+                    flow {
+                        requests += requested
+                        emit(StreamingContentFrame.Snapshot(requested, frames.size.toULong()))
+                        when (requests.size) {
+                            1 -> {
+                                for (index in 0..3) emit(first.deltaAt(index, frames[index]))
+                                emit(first.deltaAt(5, frames[5])) // Gap; neither offset nor part state advances.
+                            }
+                            2 -> {
+                                emit(first.deltaAt(3, frames[3])) // Replay overlap.
+                                emit(first.copy(epoch = RevertClock(4)).deltaAt(4, frames[4]))
+                                emit(first.copy(turnClock = TurnClock(8)).deltaAt(4, frames[4]))
+                                emit(first.copy(flowId = "stale").deltaAt(4, frames[4]))
+                                for (index in 4..8) emit(first.deltaAt(index, frames[index]))
+                                throw BusinessCallException(BusinessCallFailure.Transient)
+                            }
+                            else -> {
+                                for (index in 9..frames.lastIndex) emit(first.deltaAt(index, frames[index]))
+                                awaitCancellation()
+                            }
+                        }
+                    }
+                },
+                publish = { output += it },
+            )
         }
-
-        val business = httpAgentBusiness(DummyHttpClient(), preview)
-        val output = backgroundScope.openHttpOutput(agentId, business)
         runCurrent()
-        assertEquals(AgentStateSnapshot.Empty, output.snapshot.value)
-
-        // Start ActiveOutput with two text fields and an image placeholder.
-        val snap1 = AgentStateSnapshot.ActiveOutput.Message(
-            nonce = 101L,
-            presentation = OutputPresentation.Message(MessageRole.Assistant),
-            parts = listOf(
-                OutputPart.Text(OutputSlot.MessageContent(0), keyA),
-                OutputPart.ImagePlaceholder(OutputSlot.MessageContent(1)),
-                OutputPart.Text(OutputSlot.MessageContent(2), keyB),
-            ),
-        )
-        state.value = snap1
-        runCurrent()
-
-        streams.getValue(101L to keyA).emit("Hello ")
-        streams.getValue(101L to keyB).emit("Second")
-        runCurrent()
-
-        val preview1 = output.preview.value
-        assertEquals(
-            listOf(
-                HttpOutputPartState.Text(OutputSlot.MessageContent(0), "Hello "),
-                HttpOutputPartState.ImagePlaceholder(OutputSlot.MessageContent(1)),
-                HttpOutputPartState.Text(OutputSlot.MessageContent(2), "Second"),
-            ),
-            preview1.parts,
-        )
-        val displayMsg = assertIs<KodexAgentStateValue.RequestResponse.Message>(output.displayState.value)
-        assertTrue(displayMsg.events.replayCache.isNotEmpty())
-
-        // Replace only keyA with keyC (prefix changed); keyB must stay open without reopening!
-        state.value = snap1.copy(
-            parts = listOf(
-                OutputPart.Text(OutputSlot.MessageContent(0), keyC),
-                OutputPart.ImagePlaceholder(OutputSlot.MessageContent(1)),
-                OutputPart.Text(OutputSlot.MessageContent(2), keyB),
-            ),
-        )
-        runCurrent()
-        assertTrue((101L to keyA) in cancelledStreams)
-        assertEquals(1, openCounts[101L to keyB])
-        assertEquals(1, openCounts[101L to keyC])
-
-        // Late chunk on old keyA cannot touch slot 0; new keyC starts from empty.
-        streams.getValue(101L to keyA).emit("STALE")
-        streams.getValue(101L to keyC).emit("Replaced")
-        runCurrent()
-        assertEquals(
-            HttpOutputPartState.Text(OutputSlot.MessageContent(0), "Replaced"),
-            output.preview.value.parts[0],
-        )
-
-        // Detach to AssistantMessage: must cancel remaining streams immediately without waiting for EOF.
-        state.value = AgentStateSnapshot.AssistantMessage
-        runCurrent()
-        assertTrue((101L to keyB) in cancelledStreams)
-        assertTrue((101L to keyC) in cancelledStreams)
-        assertTrue(output.preview.value.parts.isEmpty())
-        assertEquals(KodexAgentStateValue.AssistantMessage, output.displayState.value)
-
-        output.close()
-    }
-
-    @Test
-    fun unavailableFieldAndClientCapacityOverflowDegradeWithoutFailingOutput() = runTest {
-        val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
-        val streams = mutableMapOf<Pair<Long, TextKey>, MutableSharedFlow<String>>()
-        val failSecond = MutableSharedFlow<String>(replay = 0)
-
-        val preview = object : HttpAgentPreview {
-            override suspend fun getState(agentId: AgentId): AgentStateSnapshot = state.value
-            override fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot> = state
-            override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String> = flow {
-                if (textKey == keyB) {
-                    throw BusinessCallException(
-                        BusinessCallFailure.Reported(BusinessError(BusinessErrorCode.OUTPUT_NOT_RETAINED, "req-1")),
-                    )
-                }
-                streams.getOrPut(nonce to textKey) { MutableSharedFlow(replay = 16) }.collect { emit(it) }
-                failSecond.collect { emit(it) }
-            }
-        }
-
-        val business = httpAgentBusiness(DummyHttpClient(), preview)
-        val output = backgroundScope.openHttpOutput(agentId, business)
-        state.value = AgentStateSnapshot.ActiveOutput.Message(
-            nonce = 202L,
-            presentation = OutputPresentation.Message(MessageRole.Assistant),
-            parts = listOf(
-                OutputPart.Text(OutputSlot.MessageContent(0), keyA),
-                OutputPart.Text(OutputSlot.MessageContent(1), keyB),
-            ),
-        )
-        runCurrent()
-
-        // Field B degraded immediately on OUTPUT_NOT_RETAINED while Field A stays healthy.
-        assertEquals(
-            HttpOutputPartState.Text(OutputSlot.MessageContent(1), "", unavailable = true),
-            output.preview.value.parts[1],
-        )
-
-        // Exceed ActiveTextMaxFieldBytes on Field A in bounded chunks.
-        val chunk = "x".repeat(ActiveTextMaxChunkBytes)
-        val iterations = (ActiveTextMaxFieldBytes / ActiveTextMaxChunkBytes) + 1
-        repeat(iterations) {
-            streams.getValue(202L to keyA).emit(chunk)
+        repeat(2) {
+            advanceTimeBy(OutputRetryDelayMillis)
             runCurrent()
         }
+        assertEquals(listOf(0uL, 4uL, 9uL), requests.map { it.offset })
+        assertTrue(requests.all { it.copy(offset = 0uL) == first })
+        assertEquals(6, output.size)
         assertEquals(
-            HttpOutputPartState.Text(OutputSlot.MessageContent(0), "x".repeat(ActiveTextMaxFieldBytes), unavailable = true),
-            output.preview.value.parts[0],
+            HistoryStreamingOutput(
+                stream,
+                listOf(
+                    HistoryStreamingPart.Reasoning(0u, "Think carefully"),
+                    HistoryStreamingPart.Message(1u, MessagePhase.Commentary, "Working"),
+                    HistoryStreamingPart.ToolCall(2u, "call", "lookup", "{\"q\":\"x\"}"),
+                    HistoryStreamingPart.Message(3u, MessagePhase.FinalAnswer, "Done"),
+                ),
+            ),
+            output.last(),
         )
-
-        output.close()
     }
 
     @Test
-    fun nonTextPlaceholdersToolProgressUnknownAndUnbindWithoutEof() = runTest {
-        val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
-        val toolStream = MutableSharedFlow<String>(replay = 4)
-        var unmountedCleanly = false
-
-        val preview = object : HttpAgentPreview {
-            override suspend fun getState(agentId: AgentId): AgentStateSnapshot = state.value
-            override fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot> = state
-            override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String> = flow {
-                try {
-                    toolStream.collect { emit(it) }
-                } catch (cancelled: CancellationException) {
-                    unmountedCleanly = true
-                    throw cancelled
-                }
-            }
+    fun rejectsMissingSnapshotAndMetadataChangesWithoutConsumingTheirOffsets() = runTest {
+        val attempts = mutableListOf<ULong>()
+        val parts = mutableListOf<List<HistoryStreamingPart>>()
+        val first = stream.streamingCursor()
+        backgroundScope.launch {
+            stream.collectHttpOutput(
+                observe = { requested ->
+                    flow {
+                        attempts += requested.offset
+                        if (attempts.size != 1) emit(StreamingContentFrame.Snapshot(requested, requested.offset))
+                        when (attempts.size) {
+                            1 -> emit(first.deltaAt(0, StreamingDelta.PartStarted(0u)))
+                            2 -> {
+                                emit(first.deltaAt(0, StreamingDelta.PartStarted(0u)))
+                                emit(first.deltaAt(1, StreamingDelta.MessageDelta(0u, MessagePhase.Commentary, "partial")))
+                                emit(first.deltaAt(2, StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, "wrong")))
+                            }
+                            3 -> emit(first.deltaAt(2, StreamingDelta.ReasoningDelta(0u, "wrong kind")))
+                            else -> {
+                                emit(first.deltaAt(2, StreamingDelta.MessageDelta(0u, MessagePhase.Commentary, " answer")))
+                                emit(first.deltaAt(3, StreamingDelta.PartEnded(0u)))
+                                awaitCancellation()
+                            }
+                        }
+                    }
+                },
+                publish = { parts += it.parts },
+            )
         }
+        runCurrent()
+        repeat(3) {
+            advanceTimeBy(OutputRetryDelayMillis)
+            runCurrent()
+        }
+        assertEquals(listOf(0uL, 0uL, 2uL, 2uL), attempts)
+        assertEquals(
+            listOf<List<HistoryStreamingPart>>(
+                listOf(HistoryStreamingPart.Message(0u, MessagePhase.Commentary, "partial")),
+                listOf(HistoryStreamingPart.Message(0u, MessagePhase.Commentary, "partial answer")),
+            ),
+            parts,
+        )
+    }
 
-        val http = DummyHttpClient(state)
-        val binding = backgroundScope.bindHttpAgentRuntimeWithPreview(agentId, httpAgentBusiness(http, preview)) { throw it }
+    @Test
+    fun preservesTheSubscriptionAcrossParallelWritesAndRetiresItAtHandoff() = runTest {
+        val source = ProjectionFixture(stream)
+        val owner = Job(backgroundScope.coroutineContext.job)
+        val output = CoroutineScope(backgroundScope.coroutineContext + owner)
+            .projectOutput(source, source, source.head, source.turnState)
+        runCurrent()
+        val initial = assertNotNull(output.value)
+        assertEquals(stream, initial.stream)
+
+        val parallel = AgentCommitType.All.groupBy { it.track }
+            .filterKeys { !it.invalidatesDisplayStream }.values.map { it.first() }
+        parallel.forEachIndexed { i, type ->
+            source.append(8 + i, type)
+            runCurrent()
+        }
+        assertSame(initial, output.value)
+        assertEquals(listOf(stream.streamingCursor()), source.opened)
+        assertTrue(source.closed.isEmpty())
+
+        source.append(10, AgentCommitType.AssistantMessageFinal)
+        runCurrent()
+        assertNull(output.value)
+        assertEquals(listOf(stream.flowId), source.closed)
+        assertEquals(listOf(8..8, 9..9, 10..10), source.checked)
+
+        // TurnState arrives after Head, then starts a new flow at the committed frontier.
+        val replacement = stream.copy(flowId = "second", mainTrackIndex = 10)
+        source.turnState.value = replacement.active()
+        runCurrent()
+        assertEquals(replacement, assertNotNull(output.value).stream)
+        assertEquals(replacement.streamingCursor(), source.opened.last())
+        source.turnState.value = TurnState.NotActive
+        runCurrent()
+        assertNull(output.value)
+        assertEquals(listOf(stream.flowId, replacement.flowId), source.closed)
+
+        owner.cancel()
+        runCurrent()
+        assertNull(output.value)
+    }
+
+    @Test
+    fun doesNotOpenAnEpochUntilHeadAgreesAndCancelsWithTheOwner() = runTest {
+        val source = ProjectionFixture(stream)
+        val owner = Job(backgroundScope.coroutineContext.job)
+        val output = CoroutineScope(backgroundScope.coroutineContext + owner)
+            .projectOutput(source, source, source.head, source.turnState)
+        runCurrent()
+        val reverted = stream.copy(revertClock = RevertClock(6), turnClock = TurnClock(10), mainTrackIndex = 2)
+        source.turnState.value = reverted.active()
+        runCurrent()
+        assertNull(output.value)
+        assertEquals(listOf(stream.streamingCursor()), source.opened)
+
+        source.head.value = TimelineHead(reverted.revertClock, 2)
+        runCurrent()
+        assertEquals(reverted, assertNotNull(output.value).stream)
+        source.head.value = TimelineHead(RevertClock(7), 2)
+        runCurrent()
+        assertNull(output.value)
+        assertEquals(listOf(stream.streamingCursor(), reverted.streamingCursor()), source.opened)
+        assertEquals(2, source.closed.size)
+
+        source.turnState.value = reverted.copy(revertClock = RevertClock(7)).active()
+        runCurrent()
+        assertNotNull(output.value)
+        owner.cancel()
+        runCurrent()
+        assertEquals(3, source.closed.size)
+        assertNull(output.value)
+    }
+}
+
+private fun StreamingCursor.deltaAt(index: Int, delta: StreamingDelta): StreamingContentFrame.Delta =
+    StreamingContentFrame.Delta(copy(offset = index.toULong()), delta)
+
+private fun TurnStream.active(): TurnState =
+    TurnState.Active(TurnLeaseId("lease"), turnClock, TurnPhase.RequestLlm(this))
+
+private class ProjectionFixture(stream: TurnStream) : AgentSessionSubscriptions, ObservableKodexAgentStorage {
+    override val head = MutableStateFlow(TimelineHead(stream.revertClock, stream.mainTrackIndex))
+    override val turnState = MutableStateFlow(stream.active())
+    override val controls = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
+    override val turnErrors = MutableSharedFlow<TurnError>()
+    override val cacheNonce = MutableStateFlow(stream.revertClock.value)
+    override val latestIndexFlow = MutableStateFlow(stream.mainTrackIndex)
+    val opened = mutableListOf<StreamingCursor>()
+    val closed = mutableListOf<String>()
+    val checked = mutableListOf<IntRange>()
+    private val commits = mutableMapOf<Int, AgentCommitType>()
+
+    fun append(index: Int, type: AgentCommitType) {
+        commits[index] = type
+        head.value = head.value.copy(headIndex = index)
+    }
+
+    override fun observeStreamingContent(cursor: StreamingCursor): Flow<StreamingContentFrame> = flow {
+        opened += cursor
         try {
-            val output = requireNotNull(binding.previewState)
-            state.value = AgentStateSnapshot.ActiveOutput.AgentMessage(
-                nonce = 303L,
-                presentation = OutputPresentation.AgentMessage("parent", "child"),
-                parts = listOf(OutputPart.EncryptedPlaceholder(OutputSlot.AgentMessageContent(0))),
-            )
-            runCurrent()
-            assertEquals(
-                listOf(HttpOutputPartState.EncryptedPlaceholder(OutputSlot.AgentMessageContent(0))),
-                output.preview.value.parts,
-            )
-            assertIs<KodexAgentStateValue.RequestResponse.AgentMessage>(output.displayState.value)
-
-            state.value = AgentStateSnapshot.ActiveOutput.ToolCall(
-                nonce = 304L,
-                presentation = OutputPresentation.Tool(OutputToolKind.WebSearch, "ws_1", "hosted_web_search", "Searching the web", "searching"),
-                parts = listOf(OutputPart.Text(OutputSlot.ToolInput("ws_1"), keyA)),
-            )
-            runCurrent()
-            toolStream.emit("""{"q":"kodex"}""")
-            runCurrent()
-            val toolDisplay = assertIs<KodexAgentStateValue.RequestResponse.ToolCall>(output.displayState.value)
-            assertTrue(toolDisplay.events.replayCache.any { it is AgentStreamEvent.ToolCallStarted && it.kind == "web_search" })
-
-            state.value = AgentStateSnapshot.ActiveOutput.Unknown(
-                nonce = 305L,
-                presentation = OutputPresentation.Unknown(OutputPresentation.UnknownDiagnostic(JsonPrimitive("diag"))),
-                parts = emptyList(),
-            )
-            runCurrent()
-            val unknownDisplay = assertIs<KodexAgentStateValue.RequestResponse.Unknown>(output.displayState.value)
-            assertTrue(unknownDisplay.events.replayCache.any { it is AgentStreamEvent.UnknownItem })
-
-            // Re-enter active text and close binding without stream EOF.
-            state.value = AgentStateSnapshot.ActiveOutput.ToolCall(
-                nonce = 306L,
-                presentation = OutputPresentation.Tool(OutputToolKind.Function, "call_1", "shell", "Run", "streaming"),
-                parts = listOf(OutputPart.Text(OutputSlot.ToolInput("call_1"), keyA)),
-            )
-            runCurrent()
-            assertNull(binding.storage.latestIndexFlow.value.takeIf { it > 1 })
-        } finally {
-            binding.close()
-            runCurrent()
-        }
-        assertTrue(unmountedCleanly)
-    }
-
-    private class DummyHttpClient(
-        private val stateFlow: MutableStateFlow<AgentStateSnapshot> = MutableStateFlow(AgentStateSnapshot.Empty),
-    ) : BusinessHttpClient {
-        @Suppress("UNCHECKED_CAST")
-        override suspend fun <P, B, R> unary(
-            route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
-        ): R = when (route) {
-            A.keepAgentAlive -> Unit
-            A.getCacheNonce -> 1L
-            A.getLatestIndex -> 1
-            A.getRunningTurn -> false
-            A.getState -> stateFlow.value
-            else -> error("Unexpected unary ${route.id}")
-        } as R
-
-        @Suppress("UNCHECKED_CAST")
-        override fun <P, B, R> snapshots(
-            route: BusinessHttpRoute<P, B, R>, parameters: P, body: B,
-        ): Flow<R> = flow {
-            emit(when (route) {
-                A.getCacheNonceFlow -> 1L
-                A.getLatestIndexFlow -> 1
-                A.getRunningTurnFlow -> false
-                A.observeControls -> ControlQueueSnapshot(emptyList())
-                else -> error("Unexpected snapshots ${route.id}")
-            } as R)
+            assertEquals(0uL, cursor.offset)
+            emit(StreamingContentFrame.Snapshot(cursor, 2uL))
+            emit(cursor.deltaAt(0, StreamingDelta.PartStarted(0u)))
+            emit(cursor.deltaAt(1, StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, cursor.flowId)))
             awaitCancellation()
+        } finally {
+            closed += cursor.flowId
         }
-
-        override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = error("Unused")
-        override suspend fun followText(
-            start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit,
-        ) = error("Unused")
     }
+
+    override suspend fun currentHead(): TimelineHead = head.value
+    override suspend fun currentMainTrackFrontier(): MainTrackFrontier = error("No frontier read expected")
+
+    override suspend fun countCommitsIn(
+        range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?,
+    ): Int {
+        assertEquals(head.value.revertClock, expectedRevertClock)
+        checked += range
+        return commits.count { (index, type) -> index in range && type in types }
+    }
+
+    override suspend fun getFirstCommitsIn(
+        range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = error("No payload read expected")
+
+    override suspend fun getLastCommitsIn(
+        range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = error("No payload read expected")
 }

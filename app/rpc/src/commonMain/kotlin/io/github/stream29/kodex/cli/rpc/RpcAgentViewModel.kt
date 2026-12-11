@@ -8,6 +8,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
@@ -28,6 +31,7 @@ import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogSt
 import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceSyncState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
@@ -39,6 +43,7 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.cli.agent.createHistoryIndexViewModel
 import io.github.stream29.kodex.cli.agent.createRequestUserInputViewModel
 import io.github.stream29.kodex.cli.history.AgentHistorySource
+import io.github.stream29.kodex.cli.history.HistoryStreamingSource
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -48,7 +53,6 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
@@ -56,10 +60,9 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -209,8 +212,9 @@ internal class RpcAgentViewModel(
     override val models: StateFlow<List<ModelInfo>> = combine(settings, providerCatalog, ::boundModels)
         .stateIn(local, SharingStarted.Eagerly, boundModels(settings.value, providerCatalog.value))
     override val state = binding.state
-    override val running = binding.running
-    override val latestIndex = binding.latestIndex
+    override val turnState = binding.turnState
+    override val head = binding.head
+    override val timelineControlFeedback = binding.timelineControls.feedback
     override val pendingSteer = binding.pendingSteer
     override val coreSync = binding.coreSync
     override val llmRequestMeta: StateFlow<LlmRequestMeta?> = binding.llmRequestMeta
@@ -233,7 +237,11 @@ internal class RpcAgentViewModel(
         binding = binding,
         ownerScope = local,
         sendBlocked = pending.projectState { it != null },
-        submitContent = ::submit,
+        submitContent = { request ->
+            owner.ensureActive()
+            check(validPending() == null) { SelectProviderToSend }
+            binding.admitSubmit(request)
+        },
         failureReporter = ComposerFailureReporter { _, failure ->
             // Retain the failed draft, but report through the Application's local Hook outlet.
             if (owner.isActive) report(IllegalStateException(failure.message))
@@ -251,7 +259,12 @@ internal class RpcAgentViewModel(
         list.associate { it.environmentId.value to it.displayName }
     }
     override val history: AgentHistoryViewModel = createAgentHistoryViewModel(
-        AgentHistorySource(binding.storage, binding.latestIndex, binding.displayState, binding.storage.cacheNonce, binding.historyReadEpoch),
+        AgentHistorySource(
+            storage = binding.storage,
+            latestIndex = binding.latestIndex,
+            head = head,
+            streaming = HistoryStreamingSource(turnState, binding::observeStreamingContent),
+        ),
         CoroutineScope(local.coroutineContext + Job(owner)),
         binding.running,
         environmentNames,
@@ -261,24 +274,27 @@ internal class RpcAgentViewModel(
         dependencies = object : HistoryIndexDependencies {
             override val storage = binding.storage
             override val latestIndex = binding.latestIndex
-            override val cacheNonce = binding.storage.cacheNonce
-            override val externalWrite = binding.displayState.projectState {
-                it == io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue.ExternalWrite
-            }
+            override val head = this@RpcAgentViewModel.head
+            override val cacheNonce = null
+            override val externalWrite: StateFlow<Boolean> = notExternallyWriting
             override val canRevertAndFork: StateFlow<Boolean> = this@RpcAgentViewModel.canRevertAndFork
             override fun requestScrollToStorageIndex(index: Int) {
                 binding.ensureActive()
                 history.requestScrollToStorageIndex(index)
+            }
+            override fun requestScrollToStorageRow(index: Int, ordinal: Int) {
+                binding.ensureActive()
+                history.requestScrollToRow(HistoryRowKey(index, ordinal))
             }
         },
         ownerScope = local,
     )
     override val requestUserInput: RequestUserInputViewModel = createRequestUserInputViewModel(
         dependencies = object : RequestUserInputDependencies {
-            override val pending = binding.pendingAskUser
-            override suspend fun submitAnswer(askId: AskId, response: RequestUserInputResponse) {
-                binding.submitAskUserAnswer(askId, response)
-            }
+            override val askUserUpdates = binding.askUserUpdates
+            override val turnErrors = binding.turnErrors
+            override suspend fun submitAnswer(askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer) =
+                binding.admitAskUserAnswer(askId, request)
         },
         ownerScope = local,
     )
@@ -321,12 +337,12 @@ internal class RpcAgentViewModel(
     }
 
     override fun resume() {
-        if (binding.running.value || binding.controls.value.commands.any { it is TurnControl.Resume }) return
+        if (turnState.value != TurnState.NotActive || binding.controls.value.commands.any { it is TurnControl.Resume }) return
         operate { binding.resume() }
     }
     override fun cancel(): Unit = operate { binding.stop() }
-    override fun forceCompact(): Unit = operate { binding.forcedCompact() }
-    override fun clearPending(): Unit = operate { binding.clearPending() }
+    override fun forceCompact(): Unit = operate { binding.timelineControls.compact() }
+    override fun clearPending(): Unit = operate { binding.timelineControls.clearPending() }
 
     override fun requestHistoryRevert(untilExclusive: Int, expectedGeneration: Long): Long {
         validateHistory(untilExclusive, expectedGeneration)
@@ -354,19 +370,18 @@ internal class RpcAgentViewModel(
         require(captured.requestId == requestId) { "History confirmation is stale." }
         validateHistory(captured.untilExclusive, captured.expectedGeneration)
         check(mutableHistoryAction.compareAndSet(captured, AgentHistoryActionState.None))
-        binding.revertHistory(captured.untilExclusive, captured.expectedGeneration)
+        revertHistory(captured.untilExclusive, captured.expectedGeneration)
     }
 
-    private fun validateHistory(untilExclusive: Int, nonce: Long) {
+    private fun validateHistory(untilExclusive: Int, generation: Long) {
         owner.ensureActive()
         binding.ensureActive()
         binding.commandEpoch()
-        check(!binding.running.value) { "The Agent is running." }
-        check(binding.state.value !is AgentStateValue.RequestResponse &&
-            binding.state.value != AgentStateValue.Compacting &&
-            binding.state.value != AgentStateValue.ExternalWrite) { "History is not currently editable." }
-        if (binding.storage.cacheNonce.value != nonce) throw CacheNonceMismatch()
-        require(untilExclusive > 0 && untilExclusive.toLong() <= binding.latestIndex.value.toLong() + 1)
+        check(turnState.value == TurnState.NotActive) { "The Agent is running." }
+        val current = head.value
+        val expected = RevertClock(generation)
+        if (current.revertClock != expected) throw RevertClockMismatchException(expected, current.revertClock)
+        require(untilExclusive > 0 && untilExclusive.toLong() <= current.headIndex.toLong() + 1)
     }
 
     private fun operate(requiresCore: Boolean = true, action: suspend () -> Unit) {
@@ -554,7 +569,7 @@ internal class RpcAgentViewModel(
         owner.ensureActive()
         binding.ensureActive()
         val request = ReconfigureAgentExecutionRequest(
-            expectNonce = binding.storage.cacheNonce.value.toString(),
+            expectNonce = head.value.revertClock.value.toString(),
             targetCwd = targetCwd,
             targetProviderConfig = targetProviderConfig,
         )
@@ -695,12 +710,11 @@ internal class RpcAgentViewModel(
     }
 
     override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long) {
-        owner.ensureActive()
-        binding.ensureActive()
+        validateHistory(untilExclusive, expectedGeneration)
         check(binding.settings.value.runner !is AgentRunnerSettings.Acp) {
             "History revert and fork are unavailable for ACP sessions."
         }
-        binding.revertHistory(untilExclusive, expectedGeneration)
+        binding.timelineControls.revert(untilExclusive, RevertClock(expectedGeneration))
     }
 
     override fun close() {
@@ -765,6 +779,8 @@ internal class RpcAgentViewModel(
         }
     }
 }
+
+private val notExternallyWriting: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
 
 private fun projectAcpClients(clients: List<AcpClientConfig>?, environments: List<EnvironmentDescriptor>): List<AcpClientConfig> =
     clients.orEmpty().map { client ->

@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
@@ -50,7 +51,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             val childTab = assertNotNull(application.navigation.value.selectedTab)
             val child = assertIs<RpcAgentViewModel>(childTab.agent.value)
             withTimeout(10_000) {
-                child.running.first { it }
+                child.turnState.first { it is TurnState.Active }
                 val anchor = view.observeCompletionAnchor(childId)
                 assertFalse(anchor.first())
                 val completionVisible = async { anchor.first { it } }
@@ -72,8 +73,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
     }
 
     test("selects only opened Agents; returns by typed anchor without stopping work") {
-        lateinit var raw: RpcClient
-        frontend(response = { awaitCancellation() }, decorate = { raw = it; it }) {
+        frontend(response = { awaitCancellation() }) {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = assertIs<SessionSpawnResult.Created>(services.global.spawnSession(fixtureSpawnRequest(home)))
             val view = application.openSession(root.rootAgentId)
@@ -91,17 +91,8 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(a, selected.binding.agentId)
             assertEquals(listOf(root.rootAgentId, a), application.navigation.value.builtInTabs.map { it.agentId })
             assertSame(original, view.rootAgent.value)
-            selected.running.first { it }
+            selected.turnState.first { it is TurnState.Active }
             selected.composer.update("unsent at A")
-            var activations = 0
-            val replacement = RpcServices(object : RpcClient by raw {
-                override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "keepAgentAlive") activations++
-                    return raw.call(call)
-                }
-            })
-            views.reactivate(replacement) { true }
-            assertEquals(2, activations)
             assertSame(selected, childTab.agent.value)
             application.returnToParent(selectedTarget(), AgentParentAnchor.Completion)
             assertSame(view, application.navigation.value.selectedTab)
@@ -114,9 +105,6 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             assertTrue(application.closeTab(view))
             assertSame(childTab, application.navigation.value.selectedTab)
             assertSame(selected, childTab.agent.value)
-            activations = 0
-            views.reactivate(replacement) { true }
-            assertEquals(1, activations)
             services.global.archiveSession(root.rootAgentId)
             application.returnToParent(selectedTarget(), AgentParentAnchor.Creation)
             val reopened = assertNotNull(application.navigation.value.selectedTab)
@@ -129,9 +117,6 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             assertTrue(application.closeTab(childTab))
             selected.composer.state.first { it.lifecycle == ComposerLifecycle.Closed }
             assertTrue(services.runtime.getRunningTurn(a))
-            activations = 0
-            views.reactivate(replacement) { true }
-            assertEquals(1, activations)
             assertSame(reopened, application.navigation.value.selectedTab)
             enter(reopened, a)
             val reopenedChildTab = assertNotNull(application.navigation.value.selectedTab)
@@ -142,7 +127,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
-    for (change in listOf("tab", "history", "close", "activation failure")) {
+    for (change in listOf("tab", "history", "close", "subscription failure")) {
         test("does not publish a late child after $change changes") {
             val entered = CompletableDeferred<Unit>()
             val proceed = CompletableDeferred<Unit>()
@@ -150,12 +135,12 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             frontend(response = { awaitCancellation() }, decorate = { raw ->
                 object : RpcClient by raw {
                     override suspend fun <T> call(call: RpcCall): T {
-                        if (call.callableName == "keepAgentAlive" && gatedAgentId != null &&
+                        if (call.callableName == "getCacheNonce" && gatedAgentId != null &&
                             call.parameters.firstOrNull() == gatedAgentId && !entered.isCompleted
                         ) {
                             entered.complete(Unit)
                             proceed.await()
-                            if (change == "activation failure") throw IllegalStateException("fixture activation failed")
+                            if (change == "subscription failure") throw IllegalStateException("fixture subscription failed")
                         }
                         return raw.call(call)
                     }
@@ -202,7 +187,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
                 }
                 proceed.complete(Unit)
                 val result = opening.await()
-                if (change == "activation failure") assertEquals("fixture activation failed", result.exceptionOrNull()?.message)
+                if (change == "subscription failure") assertEquals("fixture subscription failed", result.exceptionOrNull()?.message)
                 assertFalse(application.navigation.value.builtInTabs.any { it.agentId == child })
                 if (change != "close") assertSame(view, application.navigation.value.selectedTab)
             }

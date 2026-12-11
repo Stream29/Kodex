@@ -3,32 +3,42 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
-import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
+import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcomeUnknown
+import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
+import io.github.stream29.kodex.app.session.contract.AgentSessionSubscriptions
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessSseInitialBackoff
 import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
 import io.github.stream29.kodex.backend.http.BusinessSseMaxBackoff
-import io.github.stream29.kodex.rpc.client.http.builtInSessionObservations
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpCachedAgentStorage
-import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
+import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
@@ -36,17 +46,24 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.supervisorScope
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -54,284 +71,257 @@ import kotlin.time.Duration.Companion.seconds
 internal class BuiltInSessionCore(
     private val page: CoroutineScope,
     private val agentId: AgentId,
-    private val runtime: AgentBusiness,
+    client: BusinessHttpClient,
+    private val errorSubscription: TurnErrorSubscription,
     private val invalidate: (Throwable) -> Unit,
     private val jitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
     private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
+    val runtime: StatelessAgentBusiness = httpStatelessAgentBusiness(client),
 ) {
-    class Initial(
-        val storage: ObservableKodexAgentStorage,
-        val output: HttpOutput,
-        val tokenCount: StateFlow<LlmRequestMeta?>,
-        val latestResponseTpsSample: StateFlow<ResponseTpsSample?>,
+    private data class Derived(
+        val state: AgentStateSnapshot,
+        val settings: KodexAgentSettings,
+        val ask: AskUserSnapshot?,
     )
 
-    private data class Timeline(val nonce: Long, val tail: Int)
-    private data class Derived(val settings: KodexAgentSettings, val ask: AskUserEntry?)
-    private data class Exit(val failure: Throwable, val healthy: Boolean)
-
-    private val firstProjection = CompletableDeferred<Initial>()
-    private val opened = MutableStateFlow(false)
-    private val writable = MutableStateFlow<Round?>(null)
-    private val historyEpoch = MutableStateFlow<Round?>(null)
-    val readEpoch: StateFlow<Any?> = historyEpoch.asStateFlow()
-    private val mutableSync = MutableStateFlow(AgentCoreSyncState.Ready)
-    val sync: StateFlow<AgentCoreSyncState> = mutableSync.asStateFlow()
-    private val timeline = MutableStateFlow<Timeline?>(null)
-    private val snapshot = MutableStateFlow<AgentStateSnapshot?>(null)
-    val state = snapshot.projectState { checkNotNull(it).toLegacyAgentStateValue() }
-    private val mutableRunning = MutableStateFlow<Boolean?>(null)
-    private val mutableControls = MutableStateFlow<ControlQueueSnapshot?>(null)
+    private val head = MutableStateFlow<TimelineHead?>(null)
+    private val turn = MutableStateFlow<TurnState?>(null)
+    private val queue = MutableStateFlow<ControlsSnapshot?>(null)
+    private val errors = MutableSharedFlow<TurnError>()
     private val derived = MutableStateFlow<Derived?>(null)
-    val running = mutableRunning.projectState { checkNotNull(it) }
-    val controls = mutableControls.projectState { checkNotNull(it) }
-    val settings = derived.projectState { checkNotNull(it).settings }
-    val pendingAskUser = derived.projectState { checkNotNull(it).ask }
+    private val available = MutableStateFlow<Round?>(null)
+    private val initialized = CompletableDeferred<Unit>()
+    private val mutableSync = MutableStateFlow(AgentCoreSyncState.Reconnecting)
+    val sync = mutableSync.asStateFlow()
 
-    init {
-        page.launch { coordinate() }
+    val subscriptions: AgentSessionSubscriptions = object : AgentSessionSubscriptions {
+        override val head = this@BuiltInSessionCore.head.projectState { checkNotNull(it) }
+        override val turnState = turn.projectState { checkNotNull(it) }
+        override val controls = queue.projectState { checkNotNull(it) }
+        override val turnErrors = errors.asSharedFlow()
+        override fun observeStreamingContent(cursor: StreamingCursor) = checkedOutputAttempt(cursor) {
+            runtime.observeStreamingContent(agentId, it)
+        }
     }
 
-    suspend fun awaitInitial(): Initial = firstProjection.await()
+    // The cache survives transport rounds. Only the durable RevertClock invalidates history.
+    val storage by lazy { page.httpCachedAgentStorage(agentId, client, subscriptions.head) { Unit } }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val acpConfigOptions = derived.map { observed ->
+        val settings = observed?.settings ?: return@map null
+        (settings.runner as? AgentRunnerSettings.Acp)?.let { settings.cwd.environmentId to it.providerConfig.clientConfigId }
+    }.distinctUntilChanged().transformLatest { clientKey ->
+        emit(emptyList())
+        if (clientKey != null) emitAll(resilientRpcFlow("ACP options", { runtime.observeAcpConfigOptions(agentId) }, notifications))
+    }.stateIn(page, SharingStarted.Eagerly, emptyList())
+    val state = derived.projectState { checkNotNull(it).state }
+    val settings = derived.projectState { checkNotNull(it).settings }
+    val askUserUpdates = derived.projectState { checkNotNull(it).ask }
+    val pendingAskUser = askUserUpdates.projectState { snapshot ->
+        snapshot?.entries?.filter { it.answer == null }?.minByOrNull(AskUserEntry::askId)
+    }
 
-    /** Set only after the original initial queries, including the unarchive receipt, succeed. */
-    fun opened() { opened.value = true }
+    init {
+        page.launch { coordinate() }.invokeOnCompletion { failure ->
+            if (failure != null) initialized.completeExceptionally(failure)
+        }
+    }
 
-    fun commandEpoch(): Any = checkNotNull(writable.value) { "The Agent is not synchronized." }
+    suspend fun awaitInitial() = initialized.await()
+    fun commandEpoch(): Any = activeRound()
+    private fun activeRound(): Round {
+        page.coroutineContext.ensureActive()
+        return checkNotNull(available.value?.takeUnless { it.failure.isCompleted }) {
+            "The Agent subscriptions are not synchronized."
+        }
+    }
 
-    suspend fun rejectCommand(epoch: Any, failure: Throwable) {
-        val round = writable.value?.takeIf { it === epoch } ?: return
-        round.fail(failure)
+    suspend fun admit(write: suspend () -> TurnControlAccepted): TurnControlAccepted {
+        activeRound()
+        return write()
+    }
+
+    /**
+     * The local error collector starts before the request; the transport's registration
+     * and queue snapshot are already required by activeRound(). Never replay an admission.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    suspend fun observeCommand(
+        commandId: String,
+        write: suspend (TimelineHead) -> TurnControlAccepted,
+        extraObservation: Flow<Any?>? = null,
+        effect: suspend (before: TimelineHead, now: TimelineHead, turn: TurnState) -> Boolean,
+    ): TimelineHead = supervisorScope {
+        val round = activeRound()
+        val before = subscriptions.head.value
+        val queueBefore = subscriptions.controls.value.version
+        val rejection = CompletableDeferred<TurnError>()
+        val tap = launch(start = CoroutineStart.UNDISPATCHED) {
+            errors.collect { if (it.commandId == commandId) rejection.complete(it) }
+        }
+        try {
+            check(round === activeRound()) { "The Agent subscriptions changed before admission." }
+            val accepted = write(before)
+            check(accepted.commandId == commandId) { "Admission returned a different command ID." }
+            val settlement = async {
+                var seenQueued = false
+                combine(subscriptions.head, subscriptions.controls, subscriptions.turnState, extraObservation ?: flowOf(null)) { head, queue, turn, _ ->
+                    val queued = queue.commands.any { it.commandId == commandId }
+                    seenQueued = seenQueued || queued
+                    val left = !queued && (seenQueued || queue.version < queueBefore || queue.version - queueBefore >= 2)
+                    Triple(head, turn, left)
+                }.transformLatest { (head, turn, left) ->
+                    if (head.revertClock != before.revertClock) throw AgentTimelineControlOutcomeUnknown(commandId)
+                    val applied = try {
+                        effect(before, head, turn)
+                    } catch (_: RevertClockMismatchException) {
+                        false
+                    } catch (_: CacheNonceMismatch) {
+                        false
+                    }
+                    if (applied) {
+                        emit(head)
+                    } else if (left && turn == TurnState.NotActive) {
+                        // Claim precedes execution; Head and TurnErrors are independent of the queue.
+                        delay(2.seconds)
+                        throw AgentTimelineControlOutcomeUnknown(commandId)
+                    }
+                }.first()
+            }
+            try {
+                select {
+                    rejection.onAwait { throw AgentTimelineControlRejected(it) }
+                    round.failure.onAwait { throw AgentTimelineControlOutcomeUnknown(commandId) }
+                    settlement.onAwait { it }
+                }
+            } finally {
+                settlement.cancel()
+            }
+        } finally {
+            tap.cancel()
+        }
     }
 
     private suspend fun coordinate() {
         val backoff = SessionRecoveryBackoff(jitter)
-        var first = true
+        var recovered = false
         while (true) {
-            currentCoroutineContext().ensureActive()
-            val exit = runRound(first)
-            if (exit.healthy) backoff.reset()
-            if (!opened.value || exit.failure.recoveryState() == null) {
-                val failure = exit.failure
+            val (failure, healthy) = runRound(recovered)
+            if (healthy) backoff.reset()
+            if (!initialized.isCompleted || failure.recoveryState() == null) {
                 if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) notifications.onAuthExpired(failure)
-                logTerminal(failure)
-                val reason = when (failure.errorCode()) {
+                coreSyncLogger.warn(failure) { "Agent #${agentId.value} observations stopped." }
+                val reason = when (failure.businessErrorCode) {
                     BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound()
                     BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound()
                     else -> failure
                 }
-                firstProjection.completeExceptionally(reason)
+                initialized.completeExceptionally(reason)
                 invalidate(reason)
                 return
             }
-            first = false
-            notifications.onFailure("Agent #${agentId.value}", exit.failure)
+            recovered = true
+            notifications.onFailure("Agent #${agentId.value}", failure)
             delay(backoff.next())
         }
     }
 
-    private suspend fun runRound(first: Boolean): Exit = coroutineScope {
-        val round = Round(this)
-        val reads = builtInSessionObservations(runtime, round::streamHealthy)
-        round.launch {
-            if (!first) verifyAdmission(reads)
-            round.launch {
-                while (true) {
-                    delay(20.seconds)
-                    renew(reads)
-                }
+    private suspend fun runRound(recovering: Boolean): Pair<Throwable, Boolean> = coroutineScope {
+        val round = Round()
+        val localHead = MutableStateFlow<TimelineHead?>(null)
+        val haveTurn = CompletableDeferred<Unit>()
+        val haveQueue = CompletableDeferred<Unit>()
+        val haveErrors = CompletableDeferred<Unit>()
+        fun <T> observe(name: String, stream: () -> Flow<T>, receive: suspend (T) -> Unit) = launch {
+            try {
+                stream().collect(receive)
+                round.failure.complete(BusinessCallException(BusinessCallFailure.Transient, detail = "$name ended (EOF)"))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                round.failure.complete(failure)
             }
-            val nonce = round.observe(first, { runtime.getCacheNonce(agentId) }) { reads.getCacheNonceFlow(agentId) }
-            val tail = round.observe(first, { runtime.getLatestIndex(agentId) }) { reads.getLatestIndexFlow(agentId) }
-            val state = round.observe(first, { runtime.getState(agentId) }, { snapshot.value = it }) {
-                reads.getStateFlow(agentId)
-            }
-            val running = round.observe(first, { runtime.getRunningTurn(agentId) }, { mutableRunning.value = it }) {
-                reads.getRunningTurnFlow(agentId)
-            }
-            val controlQueue = round.observe(first, initial = null, publish = { mutableControls.value = it }) {
-                reads.observeControls(agentId)
-            }
-
-            val output = CompletableDeferred<HttpOutput>()
-            if (first) round.launch {
-                state.filterNotNull().first()
-                round.apply {
-                    val initial = checkNotNull(state.value)
-                    snapshot.value = initial
-                    output.complete(page.projectHttpOutput(agentId, runtime, initial, snapshot.filterNotNull()))
-                }
-            }
-            val initialTimeline = Timeline(nonce.filterNotNull().first(), tail.filterNotNull().first())
-            var initialStorage: ObservableKodexAgentStorage? = null
-            var tokenCount: StateFlow<LlmRequestMeta?>? = null
-            var latestResponseTpsSample: StateFlow<ResponseTpsSample?>? = null
-            if (first) round.apply {
-                timeline.value = initialTimeline
-                historyEpoch.value = round
-                val storage = page.httpCachedAgentStorage(
-                    agentId, runtime, timeline.projectState { checkNotNull(it).nonce },
-                    timeline.projectState { checkNotNull(it).tail },
-                ) { historyEpoch.value }
-                initialStorage = storage
-                tokenCount = page.auxiliaryVisibleValue(storage, sync) { position ->
-                    if (position >= 0) storage.getLlmRequestMetaAtOrNull(position) else null
-                }
-                latestResponseTpsSample = page.observeLatestResponseTpsSample(storage, sync)
-            }
-
-            combine(nonce.filterNotNull(), tail.filterNotNull()) { n, t -> Timeline(n, t) }.collectLatest { key ->
-                val values = try {
-                    loadDerived(reads, key)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    if (nonce.value != key.nonce || tail.value != key.tail) return@collectLatest
-                    throw failure
-                } ?: return@collectLatest
-                // A10 overlaps the three other initial observations. On recovery the first
-                // frame of each stream counts, including a frame equal to the retained value.
-                state.filterNotNull().first()
-                running.filterNotNull().first()
-                controlQueue.filterNotNull().first()
-                val preview = if (first) output.await() else null
-                round.apply {
-                    if (nonce.value != key.nonce || tail.value != key.tail) return@apply
-                    if (!round.published.value) {
-                        snapshot.value = checkNotNull(state.value)
-                        mutableRunning.value = checkNotNull(running.value)
-                        mutableControls.value = checkNotNull(controlQueue.value)
-                        round.published.value = true
-                        if (!first) notifications.onRecovered()
-                        round.launch {
+        }
+        observe("TurnErrors", { errorSubscription.observe(agentId) { haveErrors.complete(Unit) } }) {
+            check(haveErrors.isCompleted) { "TurnErrors was delivered before subscription registration." }
+            errors.emit(it)
+        }
+        observe("ControlsSnapshot", { runtime.observeControlsSnapshot(agentId) }) {
+            queue.value = it
+            haveQueue.complete(Unit)
+        }
+        observe("TurnState", { runtime.observeTurnState(agentId) }) {
+            turn.value = it
+            haveTurn.complete(Unit)
+        }
+        observe("Head", { runtime.observeHead(agentId) }) {
+            head.value = it
+            localHead.value = it
+        }
+        launch {
+            try {
+                localHead.filterNotNull().collectLatest { key ->
+                    val values = try {
+                        loadDerived(storage, key)
+                    } catch (_: RevertClockMismatchException) {
+                        return@collectLatest
+                    } catch (_: CacheNonceMismatch) {
+                        return@collectLatest
+                    } catch (failure: BusinessCallException) {
+                        if (failure.businessErrorCode == BusinessErrorCode.REVERT_CLOCK_MISMATCH) return@collectLatest
+                        throw failure
+                    }
+                    haveErrors.await()
+                    haveQueue.await()
+                    haveTurn.await()
+                    if (round.failure.isCompleted || localHead.value != key) return@collectLatest
+                    derived.value = values
+                    if (available.value == null) {
+                        available.value = round
+                        mutableSync.value = AgentCoreSyncState.Ready
+                        initialized.complete(Unit)
+                        if (recovering) notifications.onRecovered()
+                        launch {
                             delay(BusinessSseKeepaliveInterval)
-                            // A stalled connection can take longer than one keepalive interval to
-                            // time out. Silence after the first frame must not reset the budget.
-                            round.healthyStreams.first { it.size == CoreObservationCount }
-                            round.apply { round.healthy = true }
+                            round.healthy = true
                         }
                     }
-                    derived.value = values
-                    timeline.value = key
-                    historyEpoch.value = round
-                    writable.value = round
-                    mutableSync.value = AgentCoreSyncState.Ready
-                    if (preview != null && !firstProjection.isCompleted) {
-                        firstProjection.complete(Initial(
-                            checkNotNull(initialStorage), preview, checkNotNull(tokenCount), checkNotNull(latestResponseTpsSample),
-                        ))
-                    }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                round.failure.complete(failure)
             }
         }
         val failure = round.failure.await()
-        // Normal scope exit joins all children, including cancellation cleanup, before another round.
+        available.value = null
+        mutableSync.value = failure.recoveryState() ?: AgentCoreSyncState.Reconnecting
         coroutineContext.cancelChildren()
-        Exit(failure, round.healthy)
+        failure to round.healthy
     }
 
-    private suspend fun verifyAdmission(reads: AgentBusiness) {
-        try {
-            reads.getCacheNonce(agentId)
-        } catch (failure: Throwable) {
-            if (failure !is AgentNotActive && failure.errorCode() != BusinessErrorCode.AGENT_NOT_ACTIVE) throw failure
-            currentCoroutineContext().ensureActive()
-            renew(reads)
+    private suspend fun loadDerived(storage: ObservableKodexAgentStorage, head: TimelineHead): Derived = coroutineScope {
+        val state = async { runtime.getStateAt(AgentStatePosition(agentId, head.revertClock, head.headIndex)) }
+        val settings = async {
+            storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.SettingsTypes, 1, head.revertClock)
+                .lastOrNull()?.commit as? KodexAgentSettings
         }
-    }
-
-    private suspend fun renew(reads: AgentBusiness) {
-        try {
-            reads.keepAgentAlive(agentId)
-        } catch (failure: BusinessCallException) {
-            if (failure.failure == BusinessCallFailure.Unconfirmed ||
-                failure.errorCode() == BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED
-            ) throw BusinessCallException(BusinessCallFailure.Transient, failure.routeId, cause = failure)
-            throw failure
+        val ask = async {
+            storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.AskUserTypes, 1, head.revertClock)
+                .lastOrNull()?.commit as? AskUserSnapshot
         }
+        Derived(state.await(), checkNotNull(settings.await()) { "Agent timeline is missing settings." }, ask.await())
     }
 
-    private suspend fun loadDerived(reads: AgentBusiness, key: Timeline): Derived? = try {
-        coroutineScope {
-            check(key.tail >= 0) { "Agent timeline is missing its initialization." }
-            val settings = async {
-                reads.getLastCommitsIn(agentId, key.nonce, 0, key.tail, AgentCommitType.SettingsTypes, 1)
-                    .lastOrNull()?.commit as? KodexAgentSettings
-            }
-            val ask = async {
-                (reads.getLastCommitsIn(agentId, key.nonce, 0, key.tail, AgentCommitType.AskUserTypes, 1)
-                    .lastOrNull()?.commit as? AskUserSnapshot)
-                    ?.entries?.filter { it.answer == null }?.minByOrNull { it.askId }
-            }
-            Derived(checkNotNull(settings.await()) { "Agent timeline is missing settings." }, ask.await())
-        }
-    } catch (failure: Exception) {
-        // The nonce observer supplies the next key. Do not poll or re-read a rejected key.
-        if (failure is CacheNonceMismatch || failure.errorCode() == BusinessErrorCode.CACHE_NONCE_MISMATCH) null else throw failure
-    }
-
-    private inner class Round(private val scope: CoroutineScope) {
-        private val lock = Mutex()
+    private class Round {
         val failure = CompletableDeferred<Throwable>()
-        val published = MutableStateFlow(false)
-        val healthyStreams = MutableStateFlow(setOf<String>())
         var healthy = false
-
-        fun streamHealthy(routeId: String) {
-            if (published.value && !failure.isCompleted) healthyStreams.update { it + routeId }
-        }
-
-        fun launch(block: suspend () -> Unit) {
-            scope.launch {
-                try {
-                    block()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Throwable) {
-                    currentCoroutineContext().ensureActive()
-                    fail(error)
-                }
-            }
-        }
-
-        suspend fun fail(error: Throwable) = lock.withLock {
-            if (!failure.isCompleted) {
-                writable.value = null
-                historyEpoch.value = null
-                mutableSync.value = error.recoveryState() ?: AgentCoreSyncState.Reconnecting
-                failure.complete(error)
-            }
-        }
-
-        suspend fun apply(block: () -> Unit) = lock.withLock {
-            currentCoroutineContext().ensureActive()
-            if (!failure.isCompleted) block()
-        }
-
-        fun <T : Any> observe(
-            first: Boolean, initial: (suspend () -> T)?, publish: (T) -> Unit = {}, stream: () -> Flow<T>,
-        ): StateFlow<T?> {
-            val sample = MutableStateFlow<T?>(null)
-            suspend fun receive(value: T) = apply {
-                sample.value = value
-                if (published.value || first) publish(value)
-            }
-            launch {
-                if (first && initial != null) receive(initial())
-                stream().collect { receive(it) }
-                throw BusinessCallException(BusinessCallFailure.Transient, detail = "Agent #${agentId.value} observation ended unexpectedly (EOF)")
-            }
-            return sample
-        }
     }
 }
-
-private const val CoreObservationCount = 5
 
 internal class SessionRecoveryBackoff(private val jitter: () -> Double) {
     private var base = BusinessSseInitialBackoff
 
-    // Jitter below the ceiling as well, so a sustained outage never synchronizes busy tabs.
     fun next(): Duration =
         (base.coerceAtMost(BusinessSseMaxBackoff / 1.2) * jitter()).also {
             base = (base * 2).coerceAtMost(BusinessSseMaxBackoff)
@@ -342,16 +332,9 @@ internal class SessionRecoveryBackoff(private val jitter: () -> Double) {
 
 private val coreSyncLogger = KotlinLogging.logger {}
 
-private fun Throwable.errorCode(): BusinessErrorCode? =
-    ((this as? BusinessCallException)?.failure as? BusinessCallFailure.Reported)?.error?.code
-
 private fun Throwable.recoveryState(): AgentCoreSyncState? = when {
-    errorCode() == BusinessErrorCode.BUSY -> AgentCoreSyncState.Busy
-    errorCode() in setOf(BusinessErrorCode.AGENT_NOT_ACTIVE, BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.DEADLINE_EXCEEDED) ||
-        this is AgentNotActive || (this is BusinessCallException && failure == BusinessCallFailure.Transient) ->
-        AgentCoreSyncState.Reconnecting
+    businessErrorCode == BusinessErrorCode.BUSY -> AgentCoreSyncState.Busy
+    businessErrorCode in setOf(BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.DEADLINE_EXCEEDED) ||
+        (this is BusinessCallException && failure == BusinessCallFailure.Transient) -> AgentCoreSyncState.Reconnecting
     else -> null
 }
-
-private fun logTerminal(failure: Throwable) =
-    coreSyncLogger.warn(failure) { "Core Agent sync stopped: ${failure.message ?: failure::class.simpleName}" }

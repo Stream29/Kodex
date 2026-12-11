@@ -1,134 +1,138 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
-import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcomeUnknown
+import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.client.http.HttpAgentPreview
-import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
-import io.github.stream29.kodex.rpc.models.TextKey
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HttpAgentRuntimeBindingTest {
-    @Test
-    fun explicitKeepAliveAndHistoryAreOwnedByOneBindingWithoutPreviewOrStop() = runTest {
-        val id = AgentId(41)
-        val http = TrackingHttp()
-        val binding = backgroundScope.bindHttpAgentRuntime(id, httpAgentBusiness(http, NoPreview)) { throw it }
+    @Test fun waitsForQueueAndRegisteredErrorTapAndCorrelatesEarlyRejection() = runTest {
+        val http = SessionKernelFixture()
+        val opening = async { backgroundScope.bindHttpAgentRuntime(AgentId(7), http, http.tap) { throw it } }
         runCurrent()
-        assertEquals(1, http.calls.count { it.first == "A03" })
-        assertEquals(9_007_199_254_740_997L, binding.storage.cacheNonce.value)
-        assertEquals(4, http.activeStreams)
-        assertFalse(binding.running.value)
-        advanceTimeBy(20_000)
+        assertFalse(opening.isCompleted)
+        http.registered.complete(Unit)
         runCurrent()
-        assertEquals(2, http.calls.count { it.first == "A03" })
-
-        val submit = async { binding.submit(listOf(ContentItem.InputText("original")), "old-exact-invocation") }
-        http.submitWait.await()
+        assertFalse(opening.isCompleted)
+        http.queueReady.complete(Unit)
+        val binding = opening.await()
+        http.onSubmit = { request ->
+            http.errors.send(TurnError("other", "steer", "OTHER", "Another command"))
+            http.errors.send(TurnError(request.commandId, "steer", "REJECTED", "Not applied"))
+        }
+        val failure = assertFailsWith<AgentTimelineControlRejected> {
+            binding.submit(listOf(ContentItem.InputText("hello")), "exact-invocation")
+        }
+        val request = http.requests.single()
+        assertEquals(request.commandId, failure.error.commandId)
+        assertEquals("exact-invocation", request.expectedInvocationId)
+        assertEquals(RevertClock(7), request.targetEpoch)
         binding.close()
-        runCurrent()
-        assertTrue(submit.isCancelled)
-        assertEquals(0, http.activeStreams)
-        assertEquals(
-            BusinessRequests.Submit(listOf(ContentItem.InputText("original")), "old-exact-invocation"),
-            http.calls.single { it.first == "A15" }.third,
-        )
-        advanceTimeBy(40_000)
-        runCurrent()
-        assertEquals(2, http.calls.count { it.first == "A03" })
-        assertTrue(http.calls.all { it.second == BusinessParameters.Agent(id) })
-        assertTrue(http.calls.none { it.first in setOf("A12", "A13", "A14", "A34") })
     }
 
-    @Test
-    fun unknownRevertDoesNotRefreshNonceOrResend() = runTest {
-        val http = TrackingHttp()
-        val binding = backgroundScope.bindHttpAgentRuntime(AgentId(7), httpAgentBusiness(http, NoPreview)) { throw it }
-        try {
-            val old = -9_007_199_254_740_997L
-            val failure = assertFailsWith<BusinessCallException> { binding.revertHistory(11, old) }
-            assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
-            assertEquals(BusinessRequests.HistoryBoundary(11, old), http.calls.single { it.first == "A26" }.third)
-            assertEquals(1, http.calls.count { it.first == "A04" })
-        } finally {
-            binding.close()
+    @Test fun queueDrainWithoutMatchingCommitIsUnknownAndNeverResends() = runTest {
+        val http = SessionKernelFixture()
+        http.registered.complete(Unit)
+        http.queueReady.complete(Unit)
+        val binding = backgroundScope.bindHttpAgentRuntime(AgentId(7), http, http.tap) { throw it }
+        http.onSubmit = { http.queue.value = ControlsSnapshot(2, emptyList()) }
+        val failure = assertFailsWith<AgentTimelineControlOutcomeUnknown> {
+            binding.submit(listOf(ContentItem.InputText("hello")))
         }
+        assertEquals(http.requests.single().commandId, failure.commandId)
+        binding.close()
     }
 }
 
-private object NoPreview : HttpAgentPreview {
-    override suspend fun getState(agentId: AgentId): AgentStateSnapshot = error("History must not request a preview")
-    override fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot> = error("History must not subscribe to a preview")
-    override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String> =
-        error("Not a preview test")
-}
-
-private class TrackingHttp : BusinessHttpClient {
-    val calls = mutableListOf<Triple<String, Any?, Any?>>()
-    val submitWait = CompletableDeferred<Unit>()
-    var activeStreams = 0
-        private set
-
-    @Suppress("UNCHECKED_CAST")
-    override suspend fun <P, B, R> unary(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean): R {
-        calls.add(Triple(route.id, parameters, body))
-        return when (route) {
-            A.keepAgentAlive -> Unit
-            A.getCacheNonce -> 9_007_199_254_740_997L
-            A.getLatestIndex -> 1
-            A.getRunningTurn -> false
-            A.submit -> {
-                submitWait.complete(Unit)
-                awaitCancellation()
-            }
-            A.revertHistory -> throw BusinessCallException(BusinessCallFailure.Unconfirmed)
-            else -> error("Unexpected Agent route ${route.id}")
-        } as R
-    }
+private class SessionKernelFixture : BusinessHttpClient {
+    val registered = CompletableDeferred<Unit>()
+    val queueReady = CompletableDeferred<Unit>()
+    val queue = MutableStateFlow(ControlsSnapshot(0, emptyList()))
+    val errors = Channel<TurnError>()
+    val requests = mutableListOf<TurnControlRequests.Submit>()
+    var onSubmit: suspend (TurnControlRequests.Submit) -> Unit = {}
+    val tap = TurnErrorSubscription { _, ready -> flow {
+        registered.await()
+        ready()
+        emitAll(errors.receiveAsFlow())
+    } }
+    private val head = MutableStateFlow(TimelineHead(RevertClock(7), 0))
+    private val turn = MutableStateFlow<TurnState>(TurnState.NotActive)
+    private val settings = KodexAgentSettings(
+        cwd = AgentCwd("env", "/repo"),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("provider", OpenAiModelId("model"))),
+    )
 
     @Suppress("UNCHECKED_CAST")
-    override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
-        activeStreams++
-        try {
-            emit(when (route) {
-                A.getCacheNonceFlow -> 9_007_199_254_740_997L
-                A.getLatestIndexFlow -> 1
-                A.getRunningTurnFlow -> false
-                A.observeControls -> ControlQueueSnapshot(emptyList())
-                else -> error("Unexpected Agent stream ${route.id}")
-            } as R)
-            awaitCancellation()
-        } finally {
-            activeStreams--
+    override suspend fun <P, B, R> unary(
+        route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+    ): R = when (route.id) {
+        StatelessAgentRoutes.stateAt.id -> AgentStateSnapshot.Empty
+        AgentBusinessRoutes.getLastCommitsIn.id -> {
+            val page = body as BusinessRequests.HistoryPage
+            if (io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType.SettingsSnapshot in page.types) {
+                listOf(IndexedAgentCommit(index = 0, ordinal = 0, commit = settings, createdAt = Instant.DISTANT_PAST))
+            } else emptyList()
         }
-    }
+        StatelessAgentRoutes.submit.id -> {
+            val request = body as TurnControlRequests.Submit
+            requests += request
+            onSubmit(request)
+            TurnControlAccepted(request.commandId)
+        }
+        else -> error("Unexpected unary route ${route.id}")
+    } as R
 
-    override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = error("Not an OAuth test")
-    override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) {
-        error("Not a preview test")
-    }
+    @Suppress("UNCHECKED_CAST")
+    override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> =
+        when (route) {
+            StatelessAgentRoutes.headChanges -> head
+            StatelessAgentRoutes.turnState -> turn
+            StatelessAgentRoutes.controlsSnapshot -> flow { queueReady.await(); emitAll(queue) }
+            AgentBusinessRoutes.getAcpConfigOptionsFlow -> MutableStateFlow(emptyList<Nothing>())
+            else -> error("Unexpected stream ${route.id}")
+        } as Flow<R>
+
+    override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = error("Not used")
+    override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
+        error("Not used")
 }

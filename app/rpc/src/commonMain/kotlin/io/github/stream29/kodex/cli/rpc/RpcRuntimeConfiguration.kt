@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.app.runtimeconfiguration.*
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.CoroutineScope
@@ -49,7 +50,10 @@ internal fun createBoundRuntimeConfigurationViewModel(
             override val providerCatalog = target.providerCatalog
             override val effectiveEnvironmentId = workspace
             override val acpClients = target.onlineAcpClients
-            override val executionConfigurationQueued = target.binding.executionConfigurationQueued
+            override val controlsSnapshot = combine(target.coreSync, target.binding.controls) { sync, controls ->
+                controls.takeIf { sync == AgentCoreSyncState.Ready }
+            }.stateIn(ownerScope, SharingStarted.Eagerly, target.binding.controls.value)
+            override val turnErrors = target.binding.turnErrors
 
             override suspend fun updateModelConfiguration(
                 providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier,

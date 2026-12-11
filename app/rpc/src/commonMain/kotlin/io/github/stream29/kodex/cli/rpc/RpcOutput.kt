@@ -1,82 +1,107 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.utils.rpcexception.NoMatchException
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
+import io.github.stream29.kodex.app.session.contract.AgentSessionSubscriptions
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 
-/** One remote collector and one complete replay per active output, independent of history reads. */
+private val DisplayInvalidatingTypes = AgentCommitType.All.filterTo(mutableSetOf()) {
+    it.track.invalidatesDisplayStream
+}
+
+/** One owner, one active subscription, and one immutable typed preview at any point in time. */
+@OptIn(ExperimentalCoroutinesApi::class)
 internal fun CoroutineScope.projectOutput(
-    agentId: AgentId,
-    runtime: AgentRuntimeRpc,
-    state: StateFlow<AgentStateValue>,
-): StateFlow<KodexAgentStateValue> {
-    var nonce = state.value.nonce()
-    var events = MutableSharedFlow<AgentStreamEvent>(replay = Int.MAX_VALUE)
-    val result = MutableStateFlow(state.value.display(events.asSharedFlow()))
+    subscriptions: AgentSessionSubscriptions,
+    storage: ObservableKodexAgentStorage,
+    head: StateFlow<TimelineHead>,
+    turnState: StateFlow<TurnState>,
+): StateFlow<HistoryStreamingOutput?> {
+    val result = MutableStateFlow<HistoryStreamingOutput?>(null)
     launch {
-        coroutineScope {
-            var collector: Job? = null
-            var initialized = false
-            state.collect { current ->
-                val nextNonce = current.nonce()
-                if (!initialized || nextNonce != nonce) {
-                    collector?.cancelAndJoin()
-                    if (initialized) events = MutableSharedFlow(replay = Int.MAX_VALUE)
-                    nonce = nextNonce
-                    initialized = true
-                    collector = nextNonce?.let { capturedNonce ->
-                        val capturedEvents = events
-                        launch {
-                            try {
-                                runtime.currentFlow(agentId, capturedNonce).collect(capturedEvents::emit)
-                            } catch (_: NoMatchException) {
-                                // Only a new state can supersede this expired reference.
+        try {
+            turnState.map { it.displayStream() }.distinctUntilChanged()
+                .transformLatest {
+                    // Do not retain the old flow while verifying a replacement's storage anchor.
+                    emit(null)
+                    if (it != null) emitAll(head.streamAtHead(storage, it))
+                }.distinctUntilChanged().collectLatest { stream ->
+                    result.value = null
+                    if (stream != null) {
+                        stream.collectHttpOutput(subscriptions::observeStreamingContent) { output ->
+                            // A late frame must not be published while replacement is being scheduled.
+                            if (head.value.revertClock == stream.revertClock &&
+                                turnState.value.displayStream() == stream
+                            ) {
+                                result.value = output
                             }
                         }
                     }
                 }
-                result.value = current.display(events.asSharedFlow())
-            }
+        } finally {
+            result.value = null
         }
     }
     return result.asStateFlow()
 }
 
-private fun AgentStateValue.nonce(): Long? = when (this) {
-    is AgentStateValue.RequestResponse.Message -> nonce
-    is AgentStateValue.RequestResponse.AgentMessage -> nonce
-    is AgentStateValue.RequestResponse.Reasoning -> nonce
-    is AgentStateValue.RequestResponse.ToolCall -> nonce
-    is AgentStateValue.RequestResponse.Unknown -> nonce
-    else -> null
-}
+private fun TurnState.displayStream(): TurnStream? =
+    ((this as? TurnState.Active)?.phase as? TurnPhase.RequestLlm)?.stream
 
-private fun AgentStateValue.display(events: SharedFlow<AgentStreamEvent>): KodexAgentStateValue = when (this) {
-    AgentStateValue.Empty -> KodexAgentStateValue.Empty
-    AgentStateValue.UserMessage -> KodexAgentStateValue.UserMessage
-    AgentStateValue.AssistantMessage -> KodexAgentStateValue.AssistantMessage
-    is AgentStateValue.ToolPending -> KodexAgentStateValue.ToolPending(this.events)
-    AgentStateValue.ToolCompleted -> KodexAgentStateValue.ToolCompleted
-    AgentStateValue.ExternalWrite -> KodexAgentStateValue.ExternalWrite
-    AgentStateValue.Compacting -> KodexAgentStateValue.Compacting
-    AgentStateValue.RequestResponse.Started -> KodexAgentStateValue.RequestResponse.Started
-    is AgentStateValue.RequestResponse.Message -> KodexAgentStateValue.RequestResponse.Message(events)
-    is AgentStateValue.RequestResponse.AgentMessage -> KodexAgentStateValue.RequestResponse.AgentMessage(events)
-    is AgentStateValue.RequestResponse.Reasoning -> KodexAgentStateValue.RequestResponse.Reasoning(events)
-    is AgentStateValue.RequestResponse.ToolCall -> KodexAgentStateValue.RequestResponse.ToolCall(events)
-    is AgentStateValue.RequestResponse.Unknown -> KodexAgentStateValue.RequestResponse.Unknown(events)
-}
+@OptIn(ExperimentalCoroutinesApi::class)
+private fun StateFlow<TimelineHead>.streamAtHead(
+    storage: ObservableKodexAgentStorage,
+    stream: TurnStream,
+): Flow<TurnStream?> =
+    flow {
+        var checkedThrough = stream.mainTrackIndex
+        var retired = false
+        emitAll(this@streamAtHead.transformLatest { head ->
+            if (head.revertClock != stream.revertClock || retired) {
+                emit(null)
+                return@transformLatest
+            }
+            // A and O can both advance Head, so equality with the anchor is not a fence.
+            while (checkedThrough < head.headIndex) {
+                try {
+                    retired = storage.countCommitsIn(
+                        (checkedThrough + 1)..head.headIndex, DisplayInvalidatingTypes, stream.revertClock,
+                    ) > 0
+                    checkedThrough = head.headIndex
+                } catch (mismatch: RevertClockMismatchException) {
+                    // The storage cache may observe the new epoch before or after Head.
+                    if (mismatch.actual.value > stream.revertClock.value) retired = true
+                    else delay(OutputRetryDelayMillis)
+                } catch (_: CacheNonceMismatch) {
+                    // The storage binding changed during the query; Head still owns its generation.
+                    delay(OutputRetryDelayMillis)
+                } catch (failure: BusinessCallException) {
+                    if (failure.isRetryableOutputRead) delay(OutputRetryDelayMillis)
+                    else return@transformLatest
+                }
+                if (retired) break
+            }
+            emit(stream.takeUnless { retired })
+        })
+    }

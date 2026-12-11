@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.ComposerDependencies
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
@@ -11,6 +10,8 @@ import io.github.stream29.kodex.app.agent.contract.ComposerRuntimePort
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmitPort
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.cli.agent.createComposerViewModel
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,7 +24,7 @@ internal fun createRpcComposerViewModel(
     binding: RpcSessionBinding,
     ownerScope: CoroutineScope,
     sendBlocked: StateFlow<Boolean> = MutableStateFlow(false),
-    submitContent: suspend (List<io.github.stream29.kodex.openai.ContentItem>) -> Unit = binding::submit,
+    submitContent: suspend (TurnControlRequests.Submit) -> TurnControlAccepted = binding::admitSubmit,
     failureReporter: ComposerFailureReporter,
 ): ComposerViewModel {
     val presentation = binding.pendingAskUser.map { pending ->
@@ -40,7 +41,8 @@ internal fun createRpcComposerViewModel(
         dependencies = object : ComposerDependencies {
             override val runtime = object : ComposerRuntimePort {
                 override val running: StateFlow<Boolean> = binding.running
-                override val pendingSteer: StateFlow<List<AgentCommit.Steerable>> = binding.pendingSteer
+                override val controlsSnapshot = binding.controls
+                override val turnErrors = binding.turnErrors
                 override val submitEnabled = combine(binding.coreSync, sendBlocked) { sync, blocked ->
                     sync == AgentCoreSyncState.Ready && !blocked
                 }.stateIn(ownerScope, SharingStarted.Eagerly, binding.coreSync.value == AgentCoreSyncState.Ready && !sendBlocked.value)

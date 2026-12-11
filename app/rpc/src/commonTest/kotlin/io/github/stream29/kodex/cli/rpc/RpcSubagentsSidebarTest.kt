@@ -20,11 +20,13 @@ class RpcSubagentsSidebarTest {
             list = { id -> requested = id; SubagentsSnapshot(emptyList(), null) },
             nonce = {
                 flow {
-                    emit(4L)
                     if (++subscriptions == 1) {
+                        emit(4L)
+                        emit(4L)
                         emit(5L)
                         error("disconnected")
                     }
+                    emit(5L)
                     awaitCancellation()
                 }
             },

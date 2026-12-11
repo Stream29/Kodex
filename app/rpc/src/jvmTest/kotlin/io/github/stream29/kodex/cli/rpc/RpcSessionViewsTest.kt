@@ -6,10 +6,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -32,11 +33,11 @@ import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.update
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as Kernel
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.local.BackendConnectionLost
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -56,7 +57,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
-import io.github.stream29.kodex.utils.rpcexception.NoMatchException
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
@@ -124,7 +124,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                     assertNotSame(oldAgent, view.rootAgent.value)
                     assertEquals(ComposerLifecycle.Closed, oldAgent.composer.state.value.lifecycle)
                     assertSame(view, views.open(view.rootAgentId))
-                    assertEquals(AgentStateValue.AssistantMessage, rebound.state.value)
+                    assertEquals(AgentStateSnapshot.AssistantFinal, rebound.snapshot.value)
                 }
                 assertEquals(1, submits)
             }
@@ -144,42 +144,6 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("a live-transport reactivation failure affects only its captured Session owner") {
-        lateinit var client: RpcClient
-        frontend(decorate = { delegate -> client = delegate; delegate }) {
-            val bad = views.open(services.global.spawnFixtureSession(home.toString()))
-            val healthy = views.open(services.global.spawnFixtureSession(home.toString()))
-            val retainedAgent = healthy.rootAgent.value
-            var activations = 0
-            val replacement = RpcServices(object : RpcClient by client {
-                override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "keepAgentAlive" && ++activations == 1) {
-                        throw Throwable("damaged Session fixture")
-                    }
-                    return client.call(call)
-                }
-            })
-            views.reactivate(replacement) { true }
-            val failed = bad.status.filterIsInstance<SessionViewStatus.Failed>().first()
-            assertEquals("damaged Session fixture", failed.cause.message)
-            assertEquals(2, activations)
-            assertEquals(SessionViewStatus.Ready, healthy.status.value)
-            assertSame(retainedAgent, healthy.rootAgent.value)
-        }
-    }
-    test("a lost replacement transport is not recorded as a Session business failure") {
-        lateinit var client: RpcClient
-        frontend(decorate = { delegate -> client = delegate; delegate }) {
-            val view = views.open(services.global.spawnFixtureSession(home.toString()))
-            val retained = view.rootAgent.value
-            val replacement = RpcServices(object : RpcClient by client {
-                override suspend fun <T> call(call: RpcCall): T = error("fixture socket ended")
-            })
-            assertFailsWith<IllegalStateException> { views.reactivate(replacement) { false } }
-            assertEquals(SessionViewStatus.Ready, view.status.value)
-            assertSame(retained, view.rootAgent.value)
-        }
-    }
     test("blank drafts allocate nothing") {
         frontend {
             val draft = RpcSessionDraft(home.toString(), views, global, this)
@@ -202,7 +166,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val originalNonce = view.current().storage.cacheNonce.value
             views.release(view)
             assertEquals(SessionViewStatus.Closed, view.status.value)
-            assertTrue(services.global.getSessionCatalog(false).single().isActive)
+            assertEquals(index, services.global.getSessionCatalog(false).single().rootAgentId)
             val reopened = views.open(index)
             assertNotSame(view, reopened)
             assertEquals(originalNonce, reopened.current().storage.cacheNonce.value)
@@ -217,13 +181,13 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("a first activation failure is evicted and a later open can succeed") {
+    test("a first subscription setup failure is evicted and a later open can succeed") {
         var attempts = 0
         frontend(decorate = { delegate ->
             object : RpcClient by delegate {
                 override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "keepAgentAlive" && ++attempts == 1) {
-                        error("initial activation failed")
+                    if (call.callableName == "getState" && ++attempts == 1) {
+                        error("initial state read failed")
                     }
                     return delegate.call(call)
                 }
@@ -243,7 +207,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         frontend(decorate = { delegate ->
             object : RpcClient by delegate {
                 override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "keepAgentAlive" && ++attempts == 1) {
+                    if (call.callableName == "getState" && ++attempts == 1) {
                         throw SessionNotFound()
                     }
                     return delegate.call(call)
@@ -266,10 +230,10 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         frontend(decorate = { delegate ->
             object : RpcClient by delegate {
                 override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "keepAgentAlive" && ++attempts == 1) {
+                    if (call.callableName == "getState" && ++attempts == 1) {
                         entered.complete(Unit)
                         proceed.await()
-                        error("initial activation failed")
+                        error("initial state read failed")
                     }
                     return delegate.call(call)
                 }
@@ -296,7 +260,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         frontend(decorate = { delegate ->
             object : RpcClient by delegate {
                 override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "keepAgentAlive") {
+                    if (call.callableName == "getState") {
                         attempts++
                         entered.complete(Unit)
                         proceed.await()
@@ -348,13 +312,13 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("submit and rollback refresh the original history using the backend nonce") {
+    test("submit and rollback refresh the original history using RevertClock") {
         frontend {
             val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             binding.submit(listOf(ContentItem.InputText("history")))
-            binding.state.first { it == AgentStateValue.AssistantMessage }
+            binding.snapshot.first { it == AgentStateSnapshot.AssistantFinal }
             binding.running.first { !it }
             val nonce = binding.storage.cacheNonce.value
             val committed = services.runtime.getFirstCommitsIn(
@@ -602,7 +566,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                 val revision = draft.composer.update("first")
                 val view = assertNotNull(draft.submit(revision, views::open))
                 assertEquals("", draft.composer.state.value.text)
-                view.current().state.first { it == AgentStateValue.AssistantMessage }
+                view.current().snapshot.first { it == AgentStateSnapshot.AssistantFinal }
                 assertNull(draft.submit(revision, views::open))
                 val next = draft.composer.update("second")
                 assertNull(draft.submit(revision, views::open))
@@ -614,34 +578,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("current output has shared replay and stops observing when the view closes") {
-        val emitted = CompletableDeferred<Unit>()
-        val finish = CompletableDeferred<Unit>()
-        frontend(response = {
-            emit(ResponsesStreamEvent.OutputItemAdded(0, ResponseItem.Message(
-                id = ResponseItemId("stream"), role = MessageRole.Assistant, content = emptyList(),
-            )))
-            emit(ResponsesStreamEvent.OutputTextDelta("stream", 0, 0, "part"))
-            emitted.complete(Unit)
-            finish.await()
-            answer()
-        }) {
-            val view = views.open(services.global.spawnFixtureSession(home.toString()))
-            val binding = view.current()
-            binding.submit(listOf(ContentItem.InputText("stream please")))
-            emitted.await()
-            val output = binding.displayState.filterIsInstance<KodexAgentStateValue.RequestResponse.Message>().first()
-            val first = async { output.events.first { it is AgentStreamEvent.TextDelta } }
-            val second = async { output.events.first { it is AgentStreamEvent.TextDelta } }
-            assertEquals(first.await(), second.await())
-            views.release(view)
-            finish.complete(Unit)
-            services.runtime.getRunningTurnFlow(binding.agentId).first { !it }
-            assertEquals(SessionViewStatus.Closed, view.status.value)
-        }
-    }
-
-    test("an inactive upstream rebuilds all bindings without replaying an accepted submit") {
+    test("an inactive upstream fails the exact binding without reopening it or replaying submit") {
         val fail = CompletableDeferred<Unit>()
         var subscribed = false
         var keepalives = 0
@@ -669,66 +606,19 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val old = view.current()
             val oldAgent = requireNotNull(view.rootAgent.value)
-            val oldComposer = oldAgent.composer
             old.submit(listOf(ContentItem.InputText("once")))
-            old.state.first { it == AgentStateValue.AssistantMessage }
+            old.snapshot.first { it == AgentStateSnapshot.AssistantFinal }
             old.running.first { !it }
             fail.complete(Unit)
-            val recovered = view.binding.filterNotNull().first { it !== old }
-            view.status.first { it == SessionViewStatus.Ready }
-            val recoveredAgent = requireNotNull(view.rootAgent.value)
-            assertNotSame(oldAgent, recoveredAgent)
-            assertNotSame(oldComposer, recoveredAgent.composer)
-            assertSame(recovered.settings, recoveredAgent.settings)
-            oldAgent.lifecycle.first { it == io.github.stream29.kodex.app.agent.contract.AgentLifecycleState.Closed }
-            assertEquals(ComposerLifecycle.Closed, oldComposer.state.value.lifecycle)
-            oldComposer.submit(oldComposer.state.value.revision)
-            assertFailsWith<CancellationException> { oldAgent.rename("expired binding") }
-            assertSame(recoveredAgent, view.rootAgent.value)
-            assertEquals(2, keepalives)
-            assertEquals(1, submits)
-            assertEquals(AgentStateValue.AssistantMessage, recovered.state.value)
-            assertFailsWith<CancellationException> { old.storage.getSettingsAt(0) }
-            assertSame(view, views.open(view.rootAgentId))
-        }
-    }
-
-    test("close during reactivation cancels the frontend wait and never resurrects the view") {
-        val fail = CompletableDeferred<Unit>()
-        val reactivating = CompletableDeferred<Unit>()
-        var subscribed = false
-        var keepalives = 0
-        frontend(decorate = { delegate ->
-            object : RpcClient by delegate {
-                override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "keepAgentAlive" && ++keepalives == 2) {
-                        reactivating.complete(Unit)
-                        awaitCancellation()
-                    }
-                    return delegate.call(call)
-                }
-                override fun <T> callServerStreaming(call: RpcCall): Flow<T> {
-                    val upstream = delegate.callServerStreaming<T>(call)
-                    if (call.callableName != "getStateFlow" || subscribed) return upstream
-                    subscribed = true
-                    return flow {
-                        coroutineScope {
-                            val breaker = launch { fail.await(); throw SessionNotActive() }
-                            try { upstream.collect { emit(it) } } finally { breaker.cancel() }
-                        }
-                    }
-                }
-            }
-        }) {
-            val view = views.open(services.global.spawnFixtureSession(home.toString()))
-            fail.complete(Unit)
-            reactivating.await()
-            views.release(view)
-            assertEquals(SessionViewStatus.Closed, view.status.value)
+            assertIs<SessionNotActive>(view.status.filterIsInstance<SessionViewStatus.Failed>().first().cause)
             assertNull(view.binding.value)
             assertNull(view.rootAgent.value)
-            assertEquals(2, keepalives)
-            assertTrue(services.global.getSessionCatalog(true).single().isActive)
+            oldAgent.lifecycle.first { it == io.github.stream29.kodex.app.agent.contract.AgentLifecycleState.Closed }
+            assertEquals(ComposerLifecycle.Closed, oldAgent.composer.state.value.lifecycle)
+            assertFailsWith<CancellationException> { oldAgent.rename("expired binding") }
+            assertEquals(0, keepalives)
+            assertEquals(1, submits)
+            assertFailsWith<CancellationException> { old.storage.getSettingsAt(0) }
         }
     }
 
@@ -758,7 +648,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val failure = view.status.filterIsInstance<SessionViewStatus.Failed>().first()
             assertEquals("observer failure", failure.cause.message)
             assertNull(view.binding.value)
-            assertEquals(1, keepalives)
+            assertEquals(0, keepalives)
             assertFailsWith<IllegalStateException> { view.current() }
         }
     }
@@ -790,108 +680,23 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("an idle background view renews without UI collectors and stops renewing on release") {
-        val renewed = CompletableDeferred<Unit>()
-        var keepalives = 0
-        frontend(decorate = { delegate ->
-            object : RpcClient by delegate {
-                override suspend fun <T> call(call: RpcCall): T {
-                    val result = delegate.call<T>(call)
-                    if (call.callableName == "keepAgentAlive" && ++keepalives == 2) renewed.complete(Unit)
-                    return result
-                }
-            }
-        }) {
-            val view = views.open(services.global.spawnFixtureSession(home.toString()))
-            withTimeout(25.seconds) { renewed.await() }
-            views.release(view)
-            assertEquals(2, keepalives)
-            assertEquals(SessionViewStatus.Closed, view.status.value)
-        }
-    }
-
-    test("output nonce switch discards old replay and same nonce never resubscribes") {
-        frontend {
-            val state = MutableStateFlow<AgentStateValue>(AgentStateValue.RequestResponse.Message(-7))
-            val first = MutableSharedFlow<AgentStreamEvent>(replay = 10)
-            val second = MutableSharedFlow<AgentStreamEvent>(replay = 10)
-            val calls = MutableStateFlow(emptyList<Long>())
-            val rpc = object : AgentRuntimeRpc by services.runtime {
-                override fun currentFlow(agentId: AgentId, nonce: Long): Flow<AgentStreamEvent> = flow {
-                    calls.value += nonce
-                    emitAll(if (nonce == -7L) first else second)
-                }
-            }
-            val owner = Job(coroutineContext[Job])
-            val local = CoroutineScope(coroutineContext + owner)
-            try {
-                val display = local.projectOutput(AgentId(1), rpc, state)
-                first.subscriptionCount.first { it == 1 }
-                val oldEvent = AgentStreamEvent.TextDelta("0", "old")
-                first.emit(oldEvent)
-                val old = assertIs<KodexAgentStateValue.RequestResponse.Message>(display.value).events
-                assertEquals(oldEvent, old.first())
-                state.value = AgentStateValue.RequestResponse.AgentMessage(-7)
-                display.filterIsInstance<KodexAgentStateValue.RequestResponse.AgentMessage>().first()
-                assertEquals(listOf(-7L), calls.value)
-                state.value = AgentStateValue.RequestResponse.Message(0)
-                second.subscriptionCount.first { it == 1 }
-                val next = display.filterIsInstance<KodexAgentStateValue.RequestResponse.Message>().first()
-                assertTrue(next.events.replayCache.isEmpty())
-                assertEquals(0, first.subscriptionCount.value)
-                val newEvent = AgentStreamEvent.TextDelta("0", "new")
-                second.emit(newEvent)
-                assertEquals(newEvent, next.events.first())
-                state.value = AgentStateValue.Compacting
-                display.first { it == KodexAgentStateValue.Compacting }
-                first.subscriptionCount.first { it == 0 }
-                second.subscriptionCount.first { it == 0 }
-                assertEquals(listOf(-7L, 0L), calls.value)
-            } finally { owner.cancelAndJoin() }
-        }
-    }
-
-    test("expired output waits for subscribed state without polling or reopening the old nonce") {
-        frontend {
-            val state = MutableStateFlow<AgentStateValue>(AgentStateValue.RequestResponse.Message(42))
-            val requested = CompletableDeferred<Unit>()
-            var calls = 0
-            val rpc = object : AgentRuntimeRpc by services.runtime {
-                override fun currentFlow(agentId: AgentId, nonce: Long): Flow<AgentStreamEvent> = flow {
-                    calls++
-                    requested.complete(Unit)
-                    throw NoMatchException()
-                }
-            }
-            val owner = Job(coroutineContext[Job])
-            try {
-                val display = CoroutineScope(coroutineContext + owner).projectOutput(AgentId(1), rpc, state)
-                requested.await()
-                state.value = AgentStateValue.ToolCompleted
-                display.first { it == KodexAgentStateValue.ToolCompleted }
-                assertEquals(1, calls)
-                assertTrue(owner.isActive)
-            } finally { owner.cancelAndJoin() }
-        }
-    }
-
-    test("history confirmation retains its selected nonce rather than upgrading a stale target") {
+    test("history confirmation retains its selected RevertClock rather than upgrading a stale target") {
         frontend {
             val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             binding.submit(listOf(ContentItem.InputText("one")))
-            binding.state.first { it == AgentStateValue.AssistantMessage }
+            binding.snapshot.first { it == AgentStateSnapshot.AssistantFinal }
             binding.running.first { !it }
             val index = 1
-            val nonce = binding.storage.cacheNonce.value
-            val request = agent.requestHistoryRevert(index, nonce)
-            binding.revertHistory(index, nonce)
-            binding.storage.cacheNonce.first { it != nonce }
-            binding.state.first { it == AgentStateValue.Empty }
+            val clock = binding.head.value.revertClock
+            val request = agent.requestHistoryRevert(index, clock.value)
+            binding.revertHistory(index, clock.value)
+            binding.head.first { it.revertClock != clock }
+            binding.snapshot.first { it == AgentStateSnapshot.Empty }
             agent.confirmHistoryRevert(request)
             failures.first { it.size == 1 }
-            assertEquals(AgentStateValue.Empty, binding.state.value)
+            assertEquals(AgentStateSnapshot.Empty, binding.snapshot.value)
             assertEquals(request, assertIs<io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState.ConfirmRevert>(
                 agent.historyAction.value,
             ).requestId)
@@ -1002,13 +807,13 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("closing a tab during its first activation releases the pending local binding") {
+    test("closing a tab during its initial state read releases the pending local binding") {
         val entered = CompletableDeferred<Unit>()
         val released = CompletableDeferred<Unit>()
         frontend(decorate = { delegate ->
             object : RpcClient by delegate {
                 override suspend fun <T> call(call: RpcCall): T {
-                    if (call.callableName == "keepAgentAlive") {
+                    if (call.callableName == "getState") {
                         entered.complete(Unit)
                         try { awaitCancellation() } finally { released.complete(Unit) }
                     }
@@ -1045,7 +850,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             questions.submit(observed.askId, observed.revision)
             assertEquals(edited, questions.state.value)
             questions.submit(edited.askId, edited.revision)
-            view.current().state.first { it == AgentStateValue.AssistantMessage }
+            view.current().snapshot.first { it == AgentStateSnapshot.AssistantFinal }
             view.current().running.first { !it }
             questions.state.first { it == RequestUserInputState.Idle }
             val answered = view.current().storage.getAskUsersAt(view.current().latestIndex.value).single()
@@ -1186,6 +991,7 @@ private fun openHttpTerminalTestViews(
     onKill: suspend (EnvironmentTerminalRef) -> Unit = {},
 ): RpcSessionViews {
     val state = MutableStateFlow(AgentStateSnapshot.Empty)
+    val head = MutableStateFlow(TimelineHead(RevertClock(1), 0))
     val initCommit = io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit(
         index = 0,
         commit = io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings(
@@ -1198,9 +1004,9 @@ private fun openHttpTerminalTestViews(
         override suspend fun <P, B, R> unary(
             route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
         ): R = when (route) {
-            A.keepAgentAlive, G.unarchiveSession -> Unit
-            A.getCacheNonce -> 1L
-            A.getLatestIndex -> 0
+            G.unarchiveSession -> Unit
+            Kernel.head -> head.value
+            Kernel.stateAt -> state.value
             A.countCommitsIn -> {
                 val query = body as io.github.stream29.kodex.rpc.contract.http.BusinessRequests.HistoryCount
                 if (initCommit.commit.commitType in query.types && 0 in query.fromInclusive..query.toInclusive) 1 else 0
@@ -1213,7 +1019,6 @@ private fun openHttpTerminalTestViews(
                     emptyList()
                 }
             }
-            A.getRunningTurn -> false
             A.getWorkspace -> io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd("env-1", "/work")
             G.isRootAgent -> true
             G.listEnvironmentTerminals -> terminals.value
@@ -1227,10 +1032,9 @@ private fun openHttpTerminalTestViews(
             route: BusinessHttpRoute<P, B, R>, parameters: P, body: B,
         ): Flow<R> = when (route) {
             G.listEnvironmentTerminalsFlow -> terminals
-            A.getCacheNonceFlow -> flow<Any?> { emit(1L); awaitCancellation() }
-            A.getLatestIndexFlow -> flow<Any?> { emit(0); awaitCancellation() }
-            A.getRunningTurnFlow -> flow<Any?> { emit(false); awaitCancellation() }
-            A.observeControls -> flow<Any?> { emit(ControlQueueSnapshot(emptyList())); awaitCancellation() }
+            Kernel.headChanges -> head
+            Kernel.turnState -> flow<Any?> { emit(TurnState.NotActive); awaitCancellation() }
+            Kernel.controlsSnapshot -> flow<Any?> { emit(ControlsSnapshot(0, emptyList())); awaitCancellation() }
             else -> flow<Any?> { awaitCancellation() }
         } as Flow<R>
 
@@ -1253,6 +1057,10 @@ private fun openHttpTerminalTestViews(
         scope,
         httpGlobalBusiness(http, oauth),
         httpAgentBusiness(http, preview),
+        http,
+        TurnErrorSubscription { _, onReady ->
+            flow { onReady(); awaitCancellation() }
+        },
         MutableStateFlow(emptyList()),
         { throw it },
         MutableStateFlow(emptyList()),

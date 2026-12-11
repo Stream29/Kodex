@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
@@ -28,6 +29,7 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.local.BackendConnectionLost
@@ -35,10 +37,7 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
-import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
-import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -83,8 +82,7 @@ internal interface SessionViewsBackend {
     suspend fun openBinding(
         agentId: AgentId,
         scope: CoroutineScope,
-        connectionAvailable: () -> Boolean,
-        afterActivation: suspend () -> Unit,
+        unarchiveIfNeeded: suspend () -> Unit,
         invalidate: (Throwable) -> Unit,
     ): RpcSessionBinding
 }
@@ -95,6 +93,8 @@ internal fun openHttpSessionViews(
     scope: CoroutineScope,
     global: GlobalBusiness,
     agent: AgentBusiness,
+    client: BusinessHttpClient,
+    turnErrors: TurnErrorSubscription,
     models: StateFlow<List<ModelInfo>>,
     reportUnhandledError: (Throwable) -> Unit,
     environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -102,13 +102,13 @@ internal fun openHttpSessionViews(
     acpClients: StateFlow<List<AcpClientConfig>?> = defaultUnloadedAcpClients,
     reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
 ): RpcSessionViews = RpcSessionViews.createHttp(
-    scope, global, agent, models, reportUnhandledError, environments, providerCatalogs, acpClients, reconnectNotifications,
+    scope, global, agent, client, turnErrors, models, reportUnhandledError, environments, providerCatalogs, acpClients,
+    reconnectNotifications,
 )
 
 public actual class RpcSessionViews private constructor(
     scope: CoroutineScope,
     private val backend: SessionViewsBackend,
-    private val legacyServices: RpcServices?,
     private val models: StateFlow<List<ModelInfo>>,
     private val reportUnhandledError: (Throwable) -> Unit,
     private val connectionAvailable: () -> Boolean,
@@ -116,30 +116,6 @@ public actual class RpcSessionViews private constructor(
     private val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     private val acpClients: StateFlow<List<AcpClientConfig>?>,
 ) : PersistedSessionViewModelRegistry, AutoCloseable {
-    public actual constructor(
-        scope: CoroutineScope,
-        services: RpcServices,
-        models: StateFlow<List<ModelInfo>>,
-        reportUnhandledError: (Throwable) -> Unit,
-        connectionAvailable: () -> Boolean,
-        environments: StateFlow<List<EnvironmentDescriptor>>,
-        providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
-        acpClients: StateFlow<List<AcpClientConfig>>?,
-    ) : this(
-        scope = scope,
-        backend = legacySessionViewsBackend(services),
-        legacyServices = services,
-        models = models,
-        reportUnhandledError = reportUnhandledError,
-        connectionAvailable = connectionAvailable,
-        environments = environments,
-        providerCatalogs = providerCatalogs,
-        acpClients = acpClients?.projectState { it } ?: defaultUnloadedAcpClients,
-    )
-
-    public actual val services: RpcServices
-        get() = requireNotNull(legacyServices) { "HTTP session views do not expose legacy RpcServices." }
-
     internal suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
         backend.validateDirectory(query)
 
@@ -154,6 +130,8 @@ public actual class RpcSessionViews private constructor(
             scope: CoroutineScope,
             global: GlobalBusiness,
             agent: AgentBusiness,
+            client: BusinessHttpClient,
+            turnErrors: TurnErrorSubscription,
             models: StateFlow<List<ModelInfo>>,
             reportUnhandledError: (Throwable) -> Unit,
             environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -174,20 +152,20 @@ public actual class RpcSessionViews private constructor(
                 override suspend fun openBinding(
                     agentId: AgentId,
                     scope: CoroutineScope,
-                    connectionAvailable: () -> Boolean,
-                    afterActivation: suspend () -> Unit,
+                    unarchiveIfNeeded: suspend () -> Unit,
                     invalidate: (Throwable) -> Unit,
                 ): RpcSessionBinding = RpcSessionBinding.createFromHttp(
                     global = global,
                     runtime = agent,
+                    client = client,
+                    turnErrors = turnErrors,
                     scope = scope,
                     agentId = agentId,
-                    afterActivation = afterActivation,
+                    unarchiveIfNeeded = unarchiveIfNeeded,
                     invalidate = invalidate,
                     reconnectNotifications = reconnectNotifications,
                 )
             },
-            legacyServices = null,
             models = models,
             reportUnhandledError = reportUnhandledError,
             connectionAvailable = { true },
@@ -376,25 +354,7 @@ public actual class RpcSessionViews private constructor(
         }
     }
 
-    /** Reconnect activates still-open frontend tabs before publishing the new connection. */
-    public actual suspend fun reactivate(replacement: RpcServices, isConnected: () -> Boolean): Unit {
-        val targets = mutex.withLock {
-            owner.ensureActive()
-            (views.values.map { it.tab } + standalone.values).mapNotNull { tab ->
-                tab.binding.value?.takeIf { tab.isInitiallyReady }?.let { tab to it }
-            }
-        }
-        targets.forEach { (view, binding) ->
-            if (!view.isOpenBinding(binding)) return@forEach
-            try { replacement.runtime.keepAgentAlive(binding.agentId) }
-            catch (failure: Throwable) {
-                currentCoroutineContext().ensureActive()
-                if (!isConnected()) throw failure
-                // A business failure belongs to that exact binding, not another tab or Agent.
-                binding.failRecovery(failure)
-            }
-        }
-    }
+    /** Compatibility entry point until the Application reconnect hook is removed. */
 
     actual override fun close() { owner.cancel() }
     public actual suspend fun join(): Unit = owner.join()
@@ -521,7 +481,7 @@ internal class RpcAgentTab(
                         parentScope = bindingScope,
                         getWorkspace = next::getWorkspace,
                         openGroupChangesFlow = if (isRoot) backend::getSessionGroupsNonceFlow else null,
-                        latestIndex = next.latestIndex,
+                        head = next.head,
                         isCurrentBinding = { isOpenBinding(next) },
                         onTerminalFailure = { terminal -> failed.complete(terminal) },
                     )
@@ -567,7 +527,6 @@ internal class RpcAgentTab(
                 }
             }
             when (val reason = requireNotNull(failure).remoteReason()) {
-                is AgentNotActive, is SessionNotActive -> delay(50)
                 is BackendConnectionLost -> {
                     mutableStatus.value = SessionViewStatus.Loading
                     do { delay(50) } while (!connectionAvailable())
@@ -587,11 +546,11 @@ internal class RpcAgentTab(
         }
     }
 
-    /** Root and child use the same binding, renewal cadence, and connection admission. */
+    /** Root and child open the same read binding; only root Session management may unarchive. */
     private suspend fun openBinding(
         agentId: AgentId, scope: CoroutineScope, failed: CompletableDeferred<Throwable>,
-        afterActivation: suspend () -> Unit = {},
-    ): RpcSessionBinding = backend.openBinding(agentId, scope, connectionAvailable, afterActivation) { failed.complete(it) }
+        unarchiveIfNeeded: suspend () -> Unit,
+    ): RpcSessionBinding = backend.openBinding(agentId, scope, unarchiveIfNeeded) { failed.complete(it) }
 
     fun isOpenBinding(target: RpcSessionBinding): Boolean = owner.isActive && binding.value === target
 
@@ -600,7 +559,7 @@ internal class RpcAgentTab(
         binding.flatMapLatest { captured -> flow {
             emit(false)
             if (captured != null) {
-                emitAll(captured.storage.observeSubagentCompletionAnchor(childAgentId) { isOpenBinding(captured) })
+                emitAll(captured.storage.observeSubagentCompletionAnchor(captured.head, childAgentId) { isOpenBinding(captured) })
             }
         } }
 
@@ -614,11 +573,11 @@ internal class RpcAgentTab(
             AgentParentAnchor.Creation -> AgentCommitType.EventSubagentCreated
             AgentParentAnchor.Completion -> AgentCommitType.EventSubagentCompleted
         }
-        val found = findSubagentReturnAnchor(captured.storage, childAgentId, type, isBound = ::stillCurrent)
+        val found = findSubagentReturnAnchor(captured.storage, captured.head, childAgentId, type, isBound = ::stillCurrent)
             as? SubagentReturnAnchorResult.Found ?: return
         currentCoroutineContext().ensureActive()
-        if (stillCurrent() && captured.storage.cacheNonce.value == found.cacheNonce) {
-            source.history.requestScrollToAnchor(found.index, found.cacheNonce, ::stillCurrent)
+        if (stillCurrent() && captured.head.value.revertClock == found.revertClock) {
+            source.history.requestScrollToAnchor(found.index, found.revertClock.value, ::stillCurrent)
         }
     }
 
@@ -724,7 +683,7 @@ private class WorkspaceSyncCoordinator(
     parentScope: CoroutineScope,
     private val getWorkspace: suspend () -> AgentCwd,
     private val openGroupChangesFlow: (() -> Flow<Long>)?,
-    private val latestIndex: StateFlow<Int>,
+    private val head: StateFlow<TimelineHead>,
     private val isCurrentBinding: () -> Boolean,
     private val onTerminalFailure: (Throwable) -> Unit,
 ) {
@@ -761,7 +720,7 @@ private class WorkspaceSyncCoordinator(
             launchG39Collector(subscriptionId = 1L, isResubscribe = false, start = CoroutineStart.DEFAULT)
         }
         coordinatorScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            latestIndex.drop(1).collect {
+            head.drop(1).collect {
                 onChangeNotification()
             }
         }
@@ -1001,14 +960,13 @@ private class WorkspaceSyncCoordinator(
 }
 
 private fun classifyFatalWorkspaceReadFailure(error: Throwable): Throwable? {
-    if (error is AgentNotFound || error is SessionNotFound || error is AgentNotActive || error is SessionNotActive) {
+    if (error is AgentNotFound || error is SessionNotFound) {
         return error
     }
     val reported = (error as? BusinessCallException)?.failure as? BusinessCallFailure.Reported ?: return null
     return when (reported.error.code) {
         BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound()
         BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound()
-        BusinessErrorCode.AGENT_NOT_ACTIVE -> AgentNotActive()
         BusinessErrorCode.UNAUTHENTICATED,
         BusinessErrorCode.FORBIDDEN,
         -> error
@@ -1059,43 +1017,5 @@ private fun Throwable.toWorkspaceSyncUnsynced(fallbackPrefix: String): AgentWork
             errorCode = null,
             requestId = null,
         )
-    }
-}
-
-private fun legacySessionViewsBackend(services: RpcServices): SessionViewsBackend = object : SessionViewsBackend {
-    override suspend fun unarchiveSession(rootAgentId: AgentId) = services.global.unarchiveSession(rootAgentId)
-    override suspend fun isRootAgent(agentId: AgentId): Boolean = services.global.isRootAgent(agentId)
-    override suspend fun archiveSession(rootAgentId: AgentId) = services.global.archiveSession(rootAgentId)
-    override suspend fun deleteSession(rootAgentId: AgentId): Boolean = services.global.deleteSession(rootAgentId)
-    override fun getSessionGroupsNonceFlow(): Flow<Long> = services.global.getSessionGroupsNonceFlow()
-    override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult =
-        services.global.validateDirectory(query)
-    override suspend fun spawnSession(request: SessionSpawnRequest) = services.global.spawnSession(request)
-    override suspend fun openBinding(
-        agentId: AgentId,
-        scope: CoroutineScope,
-        connectionAvailable: () -> Boolean,
-        afterActivation: suspend () -> Unit,
-        invalidate: (Throwable) -> Unit,
-    ): RpcSessionBinding {
-        services.runtime.keepAgentAlive(agentId)
-        scope.launch {
-            while (true) {
-                delay(20_000)
-                if (connectionAvailable()) {
-                    try { services.runtime.keepAgentAlive(agentId) }
-                    catch (failure: Throwable) {
-                        currentCoroutineContext().ensureActive()
-                        if (connectionAvailable()) throw failure
-                    }
-                }
-            }
-        }
-        return coroutineScope {
-            val unarchiveDeferred = async { afterActivation() }
-            val bindingDeferred = async { RpcSessionBinding.create(services, scope, agentId = agentId, invalidate = invalidate) }
-            unarchiveDeferred.await()
-            bindingDeferred.await()
-        }
     }
 }

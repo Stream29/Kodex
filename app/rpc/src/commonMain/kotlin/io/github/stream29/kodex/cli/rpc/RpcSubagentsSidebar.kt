@@ -7,6 +7,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 
 internal class RpcSubagentsSidebar(
@@ -24,7 +25,9 @@ internal class RpcSubagentsSidebar(
     override fun changes(): Flow<SubagentsCatalogEvent> = resilientRpcFlow("Subagents", {
         flow {
             try {
-                nonce().collect { emit(SubagentsCatalogEvent.Refresh) }
+                // G87 is the catalog's signal, not an Agent history revision. Deduplicate only
+                // within an attempt so reconnect still refreshes an equal catalog snapshot.
+                nonce().distinctUntilChanged().collect { emit(SubagentsCatalogEvent.Refresh) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
