@@ -256,10 +256,8 @@ moduleTree("rpc") {
     module("connection")
     module("client")
     module("in-memory")
-    module("krpc-utils-patch")
     module("models")
     module("server")
-    module("websocket")
 }
 
 moduleTree("tool") {

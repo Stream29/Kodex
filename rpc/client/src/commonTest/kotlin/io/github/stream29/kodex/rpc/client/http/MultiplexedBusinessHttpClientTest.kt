@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -12,15 +13,9 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseContentType
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
 import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
@@ -28,7 +23,6 @@ import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
-import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.rpc.models.UpdateSubscriptionStreamRequest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -57,11 +51,12 @@ class MultiplexedBusinessHttpClientTest {
     private val secondRef = SubscriptionStreamRef("AAAAAAAAAAAAAAAAAAAAAQ")
     private val agentId = AgentId(37)
     private val badAgentId = AgentId(99)
-    private val textKey = TextKey("AAAAAAAAAAAAAAAAAAAAAg")
+    private val headChanges = StatelessAgentRoutes.headChanges
+    private val initialHead = TimelineHead(RevertClock(0), -1)
 
     @Test
     fun multiplexedSubEofNamesTheSubscriptionAndTheReason() = runTest {
-        val route = AgentBusinessRoutes.getStateFlow
+        val route = headChanges
         val transport = object : BusinessHttpTransport {
             override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
                 val sub = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
@@ -84,7 +79,7 @@ class MultiplexedBusinessHttpClientTest {
 
     @Test
     fun failedSubscriptionUpdatePreservesPhysicalFailureAndUnderlyingCause() = runTest {
-        val route = AgentBusinessRoutes.getStateFlow
+        val route = headChanges
         val coreReady = CompletableDeferred<Unit>()
         val rootCause = IllegalStateException("write to subscription socket failed")
         val transport = object : BusinessHttpTransport {
@@ -95,7 +90,7 @@ class MultiplexedBusinessHttpClientTest {
                 val frames = Channel<String>(2)
                 frames.trySend(frame(SubscriptionStreamFrame.Opened(streamRef)))
                 frames.trySend(frame(SubscriptionStreamFrame.Snapshot(
-                    sub.subId, BusinessJson.encodeToElement(route.responseSerializer, AgentStateSnapshot.AssistantFinal),
+                    sub.subId, BusinessJson.encodeToElement(route.responseSerializer, initialHead),
                 )))
                 return StreamingReply(200, BusinessSseContentType, request.requestId, frames)
             }
@@ -169,13 +164,13 @@ class MultiplexedBusinessHttpClientTest {
                         BusinessJson.encodeToElement(GlobalBusinessRoutes.getProvidersFlow.responseSerializer, emptyList()),
                     ),
                 )
-                GlobalBusinessRoutes.getSessionGroupNonceFlow.id -> emitMux(
+                GlobalBusinessRoutes.unifiedSessionCatalogNonce.id -> emitMux(
                     SubscriptionStreamFrame.Snapshot(
                         item.subId,
-                        BusinessJson.encodeToElement(GlobalBusinessRoutes.getSessionGroupNonceFlow.responseSerializer, 42L),
+                        BusinessJson.encodeToElement(GlobalBusinessRoutes.unifiedSessionCatalogNonce.responseSerializer, 42L),
                     ),
                 )
-                AgentBusinessRoutes.getStateFlow.id -> {
+                StatelessAgentRoutes.turnState.id -> {
                     val requestedAgent = item.target.path["agentId"]?.toInt()
                     if (requestedAgent == badAgentId.value) {
                         emitMux(
@@ -189,38 +184,20 @@ class MultiplexedBusinessHttpClientTest {
                             SubscriptionStreamFrame.Snapshot(
                                 item.subId,
                                 BusinessJson.encodeToElement(
-                                    AgentBusinessRoutes.getStateFlow.responseSerializer,
-                                    AgentStateSnapshot.AssistantFinal,
+                                    StatelessAgentRoutes.turnState.responseSerializer,
+                                    io.github.stream29.kodex.agentturn.contract.TurnState.NotActive,
                                 ),
                             ),
                         )
                     }
                 }
-                AgentBusinessRoutes.followText.id -> {
-                    emitMux(SubscriptionStreamFrame.Text(item.subId, "你好"))
-                    emitMux(SubscriptionStreamFrame.Text(item.subId, "世界"))
-                }
-                AgentBusinessRoutes.awaitAskUserAnswer.id -> {
-                    if (item.target.path["askId"] == "1") {
-                        emitMux(
-                            SubscriptionStreamFrame.Snapshot(
-                                item.subId,
-                                BusinessJson.encodeToElement(
-                                    AgentBusinessRoutes.awaitAskUserAnswer.responseSerializer,
-                                    RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("ok")))),
-                                ),
-                            ),
-                        )
-                    }
-                    emitMux(SubscriptionStreamFrame.SubEof(item.subId))
-                }
-                AgentBusinessRoutes.getCacheNonceFlow.id -> {
+                headChanges.id -> {
                     // Rapid burst of 200 snapshots + keepalive to verify O(1) conflation without head-of-line blocking.
                     for (seq in 1L..200L) {
                         emitMux(
                             SubscriptionStreamFrame.Snapshot(
                                 item.subId,
-                                BusinessJson.encodeToElement(AgentBusinessRoutes.getCacheNonceFlow.responseSerializer, seq),
+                                BusinessJson.encodeToElement(headChanges.responseSerializer, TimelineHead(RevertClock(seq), -1)),
                             ),
                         )
                     }
@@ -253,18 +230,18 @@ class MultiplexedBusinessHttpClientTest {
         }
 
         withMultiplexedBusinessHttpClient(transport) { http ->
-            val groupWaiters = (1..8).map { index ->
+            val groupWaiters = (1..8).map {
                 async {
                     http.snapshots(
-                        GlobalBusinessRoutes.getSessionGroupNonceFlow,
+                        GlobalBusinessRoutes.unifiedSessionCatalogNonce,
                         Unit,
-                        BusinessRequests.SessionGroup("/proj/$index", "env"),
+                        Unit,
                     ).first()
                 }
             }
             val providersWaiter = async { http.snapshots(GlobalBusinessRoutes.getProvidersFlow, Unit, Unit).first() }
             val stateWaiter = async {
-                http.snapshots(AgentBusinessRoutes.getStateFlow, BusinessParameters.Agent(agentId), Unit).take(2).toList()
+                http.snapshots(StatelessAgentRoutes.turnState, BusinessParameters.Agent(agentId), Unit).take(2).toList()
             }
 
             assertEquals(List(8) { 42L }, groupWaiters.awaitAll())
@@ -272,66 +249,46 @@ class MultiplexedBusinessHttpClientTest {
 
             // Late server frames for already-cancelled .first() subscriptions must never disrupt sibling streams.
             val cancelledGroupSubId = mutex.withLock {
-                allSubscribed.first { it.target.routeId == GlobalBusinessRoutes.getSessionGroupNonceFlow.id }.subId
+                allSubscribed.first { it.target.routeId == GlobalBusinessRoutes.unifiedSessionCatalogNonce.id }.subId
             }
             emitMux(
                 SubscriptionStreamFrame.Snapshot(
                     cancelledGroupSubId,
-                    BusinessJson.encodeToElement(GlobalBusinessRoutes.getSessionGroupNonceFlow.responseSerializer, 999L),
+                    BusinessJson.encodeToElement(GlobalBusinessRoutes.unifiedSessionCatalogNonce.responseSerializer, 999L),
                 ),
             )
 
             // Isolated SubError on another agent leaves sibling streams healthy.
             val err = assertFailsWith<BusinessCallException> {
-                http.snapshots(AgentBusinessRoutes.getStateFlow, BusinessParameters.Agent(badAgentId), Unit).first()
+                http.snapshots(StatelessAgentRoutes.turnState, BusinessParameters.Agent(badAgentId), Unit).first()
             }
             assertEquals(BusinessErrorCode.AGENT_NOT_FOUND, assertIs<BusinessCallFailure.Reported>(err.failure).error.code)
 
             // Slow/bursty snapshot consumer conflates 200 updates + keepalive to the latest value (200L).
             assertEquals(
                 200L,
-                http.snapshots(AgentBusinessRoutes.getCacheNonceFlow, BusinessParameters.Agent(agentId), Unit).first(),
+                http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).first().revertClock.value,
             )
 
-            // Cancel active text explicitly; finite ACP text completes on SubEof.
-            val chunks = mutableListOf<Pair<UInt, String>>()
-            val receivedText = CompletableDeferred<Unit>()
-            val textReader = launch {
-                http.followText(BusinessParameters.Output(agentId, 1L, textKey, 0u), { true }) { off, text ->
-                    chunks += off to text
-                    if (chunks.size == 2) receivedText.complete(Unit)
-                }
-            }
-            receivedText.await()
-            textReader.cancelAndJoin()
-            assertEquals(listOf(0u to "你好", 6u to "世界"), chunks)
-            assertEquals(
-                listOf(RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("ok"))))),
-                http.snapshots(AgentBusinessRoutes.awaitAskUserAnswer, BusinessParameters.Ask(agentId, AskId(1)), Unit).toList(),
-            )
-            assertEquals(
-                emptyList(),
-                http.snapshots(AgentBusinessRoutes.awaitAskUserAnswer, BusinessParameters.Ask(agentId, AskId(2)), Unit).toList(),
-            )
             val stateless = httpStatelessAgentBusiness(http)
             assertEquals(content, stateless.observeStreamingContent(agentId, cursor).toList())
             assertEquals(turnErrors, stateless.observeTurnErrors(agentId).toList())
 
             val stateSubId = mutex.withLock {
                 allSubscribed.first {
-                    it.target.routeId == AgentBusinessRoutes.getStateFlow.id && it.target.path["agentId"] == "${agentId.value}"
+                    it.target.routeId == StatelessAgentRoutes.turnState.id && it.target.path["agentId"] == "${agentId.value}"
                 }.subId
             }
             emitMux(
                 SubscriptionStreamFrame.Snapshot(
                     stateSubId,
                     BusinessJson.encodeToElement(
-                        AgentBusinessRoutes.getStateFlow.responseSerializer,
-                        AgentStateSnapshot.UserMessage,
+                        StatelessAgentRoutes.turnState.responseSerializer,
+                        io.github.stream29.kodex.agentturn.contract.TurnState.NotActive,
                     ),
                 ),
             )
-            assertEquals(listOf(AgentStateSnapshot.AssistantFinal, AgentStateSnapshot.UserMessage), stateWaiter.await())
+            assertEquals(List(2) { io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }, stateWaiter.await())
         }
 
         val streamOpens = seenTargets.count { it == "/api/subscriptions/streams" }
@@ -370,7 +327,7 @@ class MultiplexedBusinessHttpClientTest {
                                     SubscriptionStreamFrame.serializer(),
                                     SubscriptionStreamFrame.Snapshot(
                                         item.subId,
-                                        BusinessJson.encodeToElement(GlobalBusinessRoutes.getSessionGroupNonceFlow.responseSerializer, value),
+                                        BusinessJson.encodeToElement(GlobalBusinessRoutes.unifiedSessionCatalogNonce.responseSerializer, value),
                                     ),
                                 ),
                             )
@@ -389,9 +346,9 @@ class MultiplexedBusinessHttpClientTest {
             val jobs = (0 until 6).map { idx ->
                 launch {
                     http.snapshots(
-                        GlobalBusinessRoutes.getSessionGroupNonceFlow,
+                        GlobalBusinessRoutes.unifiedSessionCatalogNonce,
                         Unit,
-                        BusinessRequests.SessionGroup("/group/$idx", "env"),
+                        Unit,
                     ).collect { value ->
                         if (value == 10L) firstWaveReady[idx].complete(Unit)
                         if (value == 20L) secondWaveValues[idx].complete(value)
@@ -437,12 +394,12 @@ class MultiplexedBusinessHttpClientTest {
                         ),
                     )
                 }
-                AgentBusinessRoutes.getCacheNonceFlow.id -> {
+                headChanges.id -> {
                     activeSubId.complete(item.subId)
                     emitMux(
                         SubscriptionStreamFrame.Snapshot(
                             item.subId,
-                            BusinessJson.encodeToElement(AgentBusinessRoutes.getCacheNonceFlow.responseSerializer, 0L),
+                            BusinessJson.encodeToElement(headChanges.responseSerializer, initialHead),
                         ),
                     )
                 }
@@ -486,9 +443,9 @@ class MultiplexedBusinessHttpClientTest {
             val activeSeen = CompletableDeferred<Long>()
             var lastActive = -1L
             val activeJob = launch {
-                attempts.observeOnce(AgentBusinessRoutes.getCacheNonceFlow, BusinessParameters.Agent(agentId), Unit) {}.collect {
-                    lastActive = it
-                    if (it == 7L) activeSeen.complete(it)
+                attempts.observeOnce(headChanges, BusinessParameters.Agent(agentId), Unit) {}.collect {
+                    lastActive = it.revertClock.value
+                    if (lastActive == 7L) activeSeen.complete(lastActive)
                 }
             }
             try {
@@ -501,7 +458,7 @@ class MultiplexedBusinessHttpClientTest {
                     emitMux(
                         SubscriptionStreamFrame.Snapshot(
                             activeId,
-                            BusinessJson.encodeToElement(AgentBusinessRoutes.getCacheNonceFlow.responseSerializer, seq),
+                            BusinessJson.encodeToElement(headChanges.responseSerializer, TimelineHead(RevertClock(seq), -1)),
                         ),
                     )
                 }

@@ -2,8 +2,6 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.rpc.contract.http.*
-import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
-import io.github.stream29.kodex.rpc.models.ActiveTextMaxFieldBytes
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import kotlinx.coroutines.coroutineScope
@@ -146,24 +144,7 @@ internal class HttpBusinessClient(
 
     override suspend fun followText(
         start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit,
-    ) {
-        val route = AgentBusinessRoutes.followText
-        var offset = start.offset
-        recoverStream(route.id, mux) { _, healthy ->
-            if (!deliver(isCurrent)) return@recoverStream
-            stream(route, prepare(route, start.copy(offset = offset), Unit), healthy) { text ->
-                if (!deliver(isCurrent)) return@stream false
-                val next = decodeReply { BusinessUtf8.advance(offset, text) }
-                if (next - offset > ActiveTextMaxChunkBytes.toUInt() || next > ActiveTextMaxFieldBytes.toUInt()) {
-                    invalidReply("Active text chunk or field exceeds its byte limit at offset $offset")
-                }
-                currentCoroutineContext().ensureActive()
-                deliver { apply(offset, text) }
-                offset = next
-                true
-            }
-        }
-    }
+    ): Unit = retiredAgentHttpMethod("stateless StreamingContent")
 
     private suspend fun <P, B, R> stream(
         route: BusinessHttpRoute<P, B, R>,

@@ -2,30 +2,19 @@ package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
-import io.github.stream29.kodex.agentturn.contract.ControlResult
-import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
@@ -39,21 +28,13 @@ import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
-import io.github.stream29.kodex.openai.CallToolResult
-import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
-import io.github.stream29.kodex.openai.SearchCommands
-import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.*
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
-import kotlinx.serialization.json.JsonObject
 
 /** Service ports borrow backend capabilities. There is no shared connection or generic invocation in this API. */
 public interface FrontendBusiness {
@@ -100,7 +81,6 @@ public interface GlobalBusiness {
     public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome
 
     // --- ACP Client Profiles ---
-    public suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary>
     public suspend fun listAcpClientConfigs(): List<AcpClientConfig>
     public suspend fun upsertAcpClientConfig(
         id: String? = null,
@@ -129,7 +109,6 @@ public interface GlobalBusiness {
     public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState
     public suspend fun reconnectMcpServer(serverName: String)
     public suspend fun logoutMcpServer(serverName: String)
-    public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry>
     public suspend fun getEnvironments(): List<EnvironmentDescriptor>
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>>
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
@@ -144,17 +123,10 @@ public interface GlobalBusiness {
     /** Reads direct children and the immediate parent without opening an Agent. Refresh on [unifiedSessionCatalogNonce]. */
     public suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot =
         throw UnsupportedOperationException("Subagent catalog is not available.")
-    public suspend fun listSessionGroups(): List<SessionGroupSummary>
-    public fun getSessionGroupNonceFlow(cwd: String?, environmentId: String = ""): Flow<Long>
-    public suspend fun listSessionsInGroup(
-        cwd: String?, includeArchived: Boolean, limit: Int? = null, environmentId: String = "",
-    ): SessionGroupPage
     public suspend fun isRootAgent(agentId: AgentId): Boolean
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     public suspend fun queryAgentSql(sql: String): AgentSqlQueryResult
     public suspend fun getAgentSqlSchema(): AgentSqlSchemaResult
-    public suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord
-    public suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord>
     public suspend fun deleteSchedule(scheduleId: Long): Boolean
     /** Operator catalog of active schedules across all sessions. */
     public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
@@ -166,14 +138,8 @@ public interface GlobalBusiness {
         trigger: ScheduleTriggerSpec? = null,
         description: String? = null,
     ): ScheduleRecord
-    public suspend fun listMcpTools(): List<McpCatalogTool>
-    /** Cancellation affects this invocation, not shared MCP clients or already effected work. */
-    public suspend fun callMcpTool(
-        serverName: String, toolName: String, arguments: JsonObject = JsonObject(emptyMap()),
-    ): CallToolResult
     public suspend fun archiveSession(rootAgentId: AgentId)
     public suspend fun unarchiveSession(rootAgentId: AgentId)
-    public suspend fun forkAgent(agentId: AgentId): AgentId
     public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean
     public suspend fun spawnEnvironmentTerminal(request: EnvironmentTerminalSpawnRequest): EnvironmentTerminalOutputResult
@@ -199,11 +165,7 @@ public interface GlobalBusiness {
         ref: EnvironmentTerminalRef,
         request: EnvironmentTerminalWriteRequest,
     ): EnvironmentTerminalOutputResult
-    /** One SSE attempt; callers own any retry and its remaining timeout. */
-    public fun awaitEvents(request: AwaitEventsRequest): Flow<AwaitEventsResult>
     public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
-    public suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse
-    public suspend fun generateGlobalImage(arguments: ImageGenToolArguments): GeneratedImagePayload
 }
 
 /**
@@ -211,9 +173,7 @@ public interface GlobalBusiness {
  * roll back work accepted by the Agent owner; Stop is explicit and targets the current turn.
  */
 public interface AgentBusiness {
-    public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
     public suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String? = null)
-    public suspend fun keepAgentAlive(agentId: AgentId)
     public suspend fun getCacheNonce(agentId: AgentId): Long
     public fun getCacheNonceFlow(agentId: AgentId): Flow<Long>
     public suspend fun getLatestIndex(agentId: AgentId): Int
@@ -239,10 +199,6 @@ public interface AgentBusiness {
     public suspend fun compareAndSetWorkspace(
         agentId: AgentId, expect: AgentCwd, update: AgentCwd,
     ): AgentWorkspaceUpdateResult = error("Workspace update is unavailable.")
-    public suspend fun reconfigureAgentExecution(
-        agentId: AgentId,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult
     public suspend fun renameSession(agentId: AgentId, name: String)
     public suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption>
     public fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>>
@@ -251,37 +207,8 @@ public interface AgentBusiness {
     public fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot>
     /** Append-only text for this exact field from a UTF-8 byte offset; EOF is not business completion. */
     public fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt): Flow<String>
-    public suspend fun submit(agentId: AgentId, content: List<ContentItem>, expectedInvocationId: String? = null)
     public suspend fun submitAskUserAnswer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse)
-    public suspend fun getPendingSteer(agentId: AgentId): List<AgentCommit.Steerable>
-    public fun getPendingSteerFlow(agentId: AgentId): Flow<List<AgentCommit.Steerable>>
-    public suspend fun createAskUser(
-        agentId: AgentId,
-        arguments: RequestUserInputArgs,
-        deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
-    ): AskUserEntry
-    public suspend fun awaitAskUserAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse
-    public suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands): SearchResponse
-    public suspend fun generateImage(agentId: AgentId, arguments: ImageGenToolArguments): GeneratedImagePayload
-    /** Waits for completion. Cancelling this wait does not request Stop. */
-    public suspend fun resume(agentId: AgentId)
-    /** A true return denotes acceptance, not completion. */
-    public suspend fun requestResume(agentId: AgentId): Boolean
-    public suspend fun forcedCompact(agentId: AgentId): Int
-    public suspend fun clearPending(agentId: AgentId): Int
-    public suspend fun revertHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long)
-    public suspend fun getRunningTurn(agentId: AgentId): Boolean
-    public fun getRunningTurnFlow(agentId: AgentId): Flow<Boolean>
     /** Requests cancellation of the current turn; does not wait for the slot to clear. */
     public suspend fun cancelRunningTurn(agentId: AgentId)
-    public suspend fun submitControl(
-        agentId: AgentId,
-        command: TurnControl,
-        expectedInvocationId: String? = null,
-    ): ControlAdmission
-    public fun observeControls(agentId: AgentId): Flow<ControlQueueSnapshot>
-    public suspend fun getControlResult(agentId: AgentId, commandId: String): ControlResult?
-    public suspend fun getControlLease(agentId: AgentId): AgentControlLease?
-    public fun observeControlLease(agentId: AgentId): Flow<AgentControlLease?>
-    public suspend fun stopTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): AgentControlStopResult
+    public fun observeControls(agentId: AgentId): Flow<ControlsSnapshot>
 }

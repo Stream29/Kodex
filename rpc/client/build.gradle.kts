@@ -10,8 +10,6 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain") {
-            // The old kRPC service declarations stay on disk for T20's cutover.
-            kotlin.exclude("**/AgentRuntimeRpc.kt", "**/GlobalRpc.kt")
             dependencies {
                 api(project(":acp-contract"))
                 api(project(":app-rpc-protocol"))

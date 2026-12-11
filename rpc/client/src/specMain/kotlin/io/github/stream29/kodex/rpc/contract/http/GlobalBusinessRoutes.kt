@@ -1,14 +1,10 @@
 package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
-import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
@@ -23,16 +19,12 @@ import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequ
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
-import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
-import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget.*
 import io.github.stream29.kodex.rpc.contract.http.BusinessScope.*
 import io.github.stream29.kodex.rpc.models.*
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
@@ -143,9 +135,6 @@ public object GlobalBusinessRoutes {
         .post(providerUrl, BusinessRequests.ConsumeReset.serializer(), CodexRateLimitResetOutcome.serializer(), W)
 
     // --- ACP Client Profiles ---
-    public val listAcpEnvironments: BusinessHttpRoute<Unit, Unit, List<AcpEnvironmentSummary>> =
-        g("G101", GlobalBusiness::listAcpEnvironments, "/acp/environments", Environment, legacy = null)
-        .get(ListSerializer(AcpEnvironmentSummary.serializer()), Q)
     public val listAcpClientConfigs: BusinessHttpRoute<Unit, Unit, List<AcpClientConfig>> =
         g("G102", GlobalBusiness::listAcpClientConfigs, "/acp/clients", AcpConfig, legacy = null)
         .get(ListSerializer(AcpClientConfig.serializer()), QX)
@@ -191,9 +180,6 @@ public object GlobalBusinessRoutes {
         g("G33", GlobalBusiness::logoutMcpServer, "/mcp/servers/logout", McpServer,
         errors = arrayOf(MCP_SERVER_NOT_FOUND, OAUTH_BUSY))
         .command(noUrl, BusinessRequests.McpServer.serializer(), W)
-    public val getSessionCatalog: BusinessHttpRoute<BusinessParameters.Catalog, Unit, List<SessionCatalogEntry>> =
-        g("G34", GlobalBusiness::getSessionCatalog, "/sessions/catalog", Global)
-        .get(catalogUrl, ListSerializer(SessionCatalogEntry.serializer()), QX)
     public val getEnvironments: BusinessHttpRoute<Unit, Unit, List<EnvironmentDescriptor>> =
         g("G35", GlobalBusiness::getEnvironments, "/environments", Global)
         .get(ListSerializer(EnvironmentDescriptor.serializer()), Q)
@@ -211,18 +197,10 @@ public object GlobalBusinessRoutes {
         g("G62", GlobalBusiness::createEnvironmentConnectCommand, "/environments/connect-command", Environment,
         errors = arrayOf(INVALID_REQUEST))
         .post(EnvironmentConnectRequest.serializer(), EnvironmentConnectCommand.serializer(), W)
+    // Root-session workspace refresh still uses this signal, separately from the unified catalog.
     public val getSessionGroupsNonceFlow: BusinessHttpRoute<Unit, Unit, Long> =
         g("G39", GlobalBusiness::getSessionGroupsNonceFlow, "/session-groups/changes", Global)
         .watch(noUrl, Long.serializer())
-    public val listSessionGroups: BusinessHttpRoute<Unit, Unit, List<SessionGroupSummary>> =
-        g("G40", GlobalBusiness::listSessionGroups, "/session-groups", Global)
-        .get(ListSerializer(SessionGroupSummary.serializer()), QX)
-    public val getSessionGroupNonceFlow: BusinessHttpRoute<Unit, BusinessRequests.SessionGroup, Long> =
-        g("G41", GlobalBusiness::getSessionGroupNonceFlow, "/session-groups/entries/changes", SessionGroup)
-        .post(BusinessRequests.SessionGroup.serializer(), Long.serializer(), S, response = BusinessHttpResponse.Snapshot)
-    public val listSessionsInGroup: BusinessHttpRoute<Unit, BusinessRequests.SessionGroupQuery, SessionGroupPage> =
-        g("G42", GlobalBusiness::listSessionsInGroup, "/session-groups/entries/query", SessionGroup)
-        .post(BusinessRequests.SessionGroupQuery.serializer(), SessionGroupPage.serializer(), QX)
     public val isRootAgent: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
         g("G43", GlobalBusiness::isRootAgent, "/agents/{agentId}/is-root", PersistentAgent)
         .get(agentUrl, Boolean.serializer(), Q)
@@ -235,37 +213,18 @@ public object GlobalBusinessRoutes {
     public val getAgentSqlSchema: BusinessHttpRoute<Unit, Unit, AgentSqlSchemaResult> =
         g("G47", GlobalBusiness::getAgentSqlSchema, "/agent-sql/schema", Global, requiresBearer = true)
         .get(AgentSqlSchemaResult.serializer(), Q)
-    public val createSchedule: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.CreateSchedule, ScheduleRecord> =
-        g("G48", GlobalBusiness::createSchedule, "/agents/{agentId}/schedules", PersistentAgent,
-        errors = arrayOf(AGENT_NOT_FOUND, INVALID_SCHEDULE))
-        .post(agentUrl, BusinessRequests.CreateSchedule.serializer(), ScheduleRecord.serializer(), W)
-    public val listSchedules: BusinessHttpRoute<BusinessParameters.Agent, Unit, List<ScheduleRecord>> =
-        g("G49", GlobalBusiness::listSchedules, "/agents/{agentId}/schedules", PersistentAgent,
-        errors = arrayOf(INVALID_SCHEDULE))
-        .get(agentUrl, ListSerializer(ScheduleRecord.serializer()), Q)
     public val deleteSchedule: BusinessHttpRoute<Unit, BusinessRequests.DeleteSchedule, Boolean> =
         g("G50", GlobalBusiness::deleteSchedule, "/schedules/delete", BusinessScope.ScheduleRecord)
         .post(BusinessRequests.DeleteSchedule.serializer(), Boolean.serializer(), W)
-    public val listMcpTools: BusinessHttpRoute<Unit, Unit, List<McpCatalogTool>> =
-        g("G51", GlobalBusiness::listMcpTools, "/mcp/tools", Global)
-        .get(ListSerializer(McpCatalogTool.serializer()), QX)
-    public val callMcpTool: BusinessHttpRoute<Unit, BusinessRequests.CallMcp, CallToolResult> =
-        g("G52", GlobalBusiness::callMcpTool, "/mcp/tools/call", McpTool,
-        errors = arrayOf(MCP_SERVER_NOT_FOUND, MCP_SERVER_DISABLED, MCP_TOOL_NOT_FOUND))
-        .post(BusinessRequests.CallMcp.serializer(), CallToolResult.serializer(), WM)
     public val archiveSession: BusinessHttpRoute<BusinessParameters.Root, Unit, Unit> =
         g("G53", GlobalBusiness::archiveSession, "/sessions/{rootAgentId}/archive", SessionRoot,
         errors = arrayOf(SESSION_NOT_FOUND)).command(rootUrl, W)
     public val unarchiveSession: BusinessHttpRoute<BusinessParameters.Root, Unit, Unit> =
         g("G54", GlobalBusiness::unarchiveSession, "/sessions/{rootAgentId}/unarchive", SessionRoot,
         errors = arrayOf(SESSION_NOT_FOUND)).command(rootUrl, W)
-    public val forkAgent: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentId> =
-        g("G55", GlobalBusiness::forkAgent, "/agents/{agentId}/fork", PersistentAgent,
-        errors = arrayOf(AGENT_NOT_FOUND, TURN_BUSY, FORK_NOT_ALLOWED))
-        .post(agentUrl, AgentId.serializer(), W)
     public val forkAgentHistory: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.HistoryBoundary, AgentId> =
         g("G56", GlobalBusiness::forkAgentHistory, "/agents/{agentId}/history/fork", HistoryWindow,
-        errors = arrayOf(AGENT_NOT_FOUND, AGENT_NOT_ACTIVE, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY, TURN_BUSY, FORK_NOT_ALLOWED))
+        errors = arrayOf(AGENT_NOT_FOUND, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY, TURN_BUSY, FORK_NOT_ALLOWED))
         .post(agentUrl, BusinessRequests.HistoryBoundary.serializer(), AgentId.serializer(), W)
     public val deleteSession: BusinessHttpRoute<BusinessParameters.Root, Unit, Boolean> =
         g("G57", GlobalBusiness::deleteSession, "/sessions/{rootAgentId}/delete", SessionRoot,
@@ -326,22 +285,6 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(SCHEDULE_NOT_FOUND, INVALID_SCHEDULE))
         .post(BusinessRequests.UpdateSchedule.serializer(), ScheduleRecord.serializer(), W)
 
-    public val runGlobalWebSearch: BusinessHttpRoute<Unit, BusinessRequests.GlobalWebSearch, SearchResponse> =
-        g("G75", GlobalBusiness::runGlobalWebSearch, "/tools/web-search", Global,
-            legacy = null, errors = arrayOf(PROVIDER_UNAVAILABLE, PROVIDER_FAILED))
-        .post(BusinessRequests.GlobalWebSearch.serializer(), SearchResponse.serializer(), WP)
-    public val generateGlobalImage: BusinessHttpRoute<Unit, BusinessRequests.GenerateImage, GeneratedImagePayload> =
-        g("G76", GlobalBusiness::generateGlobalImage, "/tools/generate-image", Global,
-            legacy = null,
-            errors = arrayOf(PROVIDER_UNAVAILABLE, PROVIDER_FAILED, UNSUPPORTED_IMAGE_INPUT))
-        .post(BusinessRequests.GenerateImage.serializer(), GeneratedImagePayload.serializer(), WP)
-
-    public val awaitEvents: BusinessHttpRoute<Unit, AwaitEventsRequest, AwaitEventsResult> =
-        g("G79", GlobalBusiness::awaitEvents, "/events/await", Global, legacy = null,
-        errors = arrayOf(SHELL_NOT_REGISTERED, SESSION_NOT_FOUND, AGENT_NOT_FOUND, ASK_NOT_FOUND))
-        .post(noUrl, AwaitEventsRequest.serializer(), AwaitEventsResult.serializer(), S,
-            recovery = BusinessRecovery.SingleSnapshot, response = BusinessHttpResponse.Snapshot)
-
     public val openSubscriptionStream: BusinessHttpRoute<Unit, OpenSubscriptionStreamRequest, SubscriptionStreamFrame> =
         BusinessOperation(BusinessFamily.Global, "G82", "openSubscriptionStream", "/subscriptions/streams", Global,
             setOf(INVALID_REQUEST, BUSY), legacy = null)
@@ -388,19 +331,16 @@ public object GlobalBusinessRoutes {
         listProviders, getProvidersFlow, upsertCodexApiProvider, updateProvider, deleteProvider, testProviderConnection,
         getProviderCatalogs, getProviderCatalogsFlow, refreshProviderModelCatalog,
         getProviderAccountUsage, getProviderAccountUsageFlow, refreshProviderAccountUsage, consumeProviderUsageReset,
-        listAcpEnvironments, listAcpClientConfigs, upsertAcpClientConfig, deleteAcpClientConfig, probeAcpClientConfigOptions,
+        listAcpClientConfigs, upsertAcpClientConfig, deleteAcpClientConfig, probeAcpClientConfigOptions,
         startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
         getMcpServers, getMcpServersFlow, setMcpServerEnabled, reconnectMcpServer, logoutMcpServer,
-        getSessionCatalog, getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment,
-        createEnvironmentConnectCommand,
-        getSessionGroupsNonceFlow, listSessionGroups, getSessionGroupNonceFlow, listSessionsInGroup, isRootAgent,
-        spawnSession, queryAgentSql, getAgentSqlSchema, createSchedule, listSchedules, deleteSchedule,
-        listMcpTools, callMcpTool, archiveSession, unarchiveSession, forkAgent, forkAgentHistory, deleteSession,
-        spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails,
-        readEnvironmentTerminalOutput, followEnvironmentTerminalOutput, writeEnvironmentTerminal,
-        killEnvironmentTerminal, listEnvironmentTerminalsFlow,
+        getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment, createEnvironmentConnectCommand,
+        getSessionGroupsNonceFlow, isRootAgent,
+        spawnSession, queryAgentSql, getAgentSqlSchema, deleteSchedule,
+        archiveSession, unarchiveSession, forkAgentHistory, deleteSession,
+        spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails, readEnvironmentTerminalOutput,
+        followEnvironmentTerminalOutput, writeEnvironmentTerminal, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         listAllSchedules, getSchedule, updateSchedule,
-        runGlobalWebSearch, generateGlobalImage, awaitEvents,
         openSubscriptionStream, updateSubscriptionStream,
         listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,

@@ -2,8 +2,6 @@ package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -18,7 +16,6 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AwaitEventsResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
@@ -30,11 +27,7 @@ import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.TextKey
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
-import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
@@ -56,9 +49,11 @@ import kotlin.time.Instant
 class BusinessHttpClientTest {
     private val id = BusinessParameters.Agent(AgentId(37))
     private val directory = DirectoryQuery(".", ".", "fixture")
-    private val output = BusinessParameters.Output(id.agentId, 9007199254740997L, TextKey("AAAAAAAAAAAAAAAAAAAAAA"), 0u)
+    private val state = TimelineHead(RevertClock(1), 37)
+    private val stateRoute = StatelessAgentRoutes.headChanges
+    private val command = AgentBusinessRoutes.cancelRunningTurn
     private val stateFrame = BusinessSse.frame(
-        BusinessSseEvent.Snapshot, AgentBusinessRoutes.getStateFlow.responseSerializer, AgentStateSnapshot.AssistantFinal,
+        BusinessSseEvent.Snapshot, stateRoute.responseSerializer, state,
     )
 
     @Test fun statelessSubscriptionsDecodeTheirOwnPayloadsAndErrorsNeverReplay() = runTest {
@@ -170,96 +165,20 @@ class BusinessHttpClientTest {
         assertTrue(script.replies.all { it.closed })
     }
 
-    @Test fun eventWaitStopsAtOneSnapshotWithoutInternalRetryAndDistinguishesInterruptedStreams() = runTest {
-        val route = GlobalBusinessRoutes.awaitEvents
-        val body = AwaitEventsRequest(listOf(CliAwaitEventInput.Timeout(5000)))
-        val result = AwaitEventsResult(emptyList(), true, Instant.fromEpochSeconds(10))
-        val snapshot = BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, result)
-        val script = Script { n, req ->
-            assertEquals("/api/events/await", req.target)
-            when (n) {
-                0 -> reply(req, BusinessSseKeepalive + snapshot.dropLast(1), contentType = BusinessSseContentType, split = 1)
-                1 -> errorReply(req, BusinessErrorCode.ASK_NOT_FOUND)
-                2 -> reply(req, BusinessSseKeepalive + snapshot + "unread content", contentType = BusinessSseContentType, split = 1)
-                else -> error("Should not reconnect internally")
-            }
-        }
-        assertEquals(BusinessCallFailure.Transient, assertFailsWith<BusinessCallException> {
-            script.http.snapshots(route, Unit, body).toList()
-        }.failure)
-        assertEquals(1, script.seen.size)
-        assertEquals(BusinessErrorCode.ASK_NOT_FOUND, assertIs<BusinessCallFailure.Reported>(
-            assertFailsWith<BusinessCallException> { script.http.snapshots(route, Unit, body).toList() }.failure,
-        ).error.code)
-        assertEquals(listOf(result), script.http.snapshots(route, Unit, body).toList())
-        assertTrue(script.replies.all { it.closed })
-    }
-
-    @Test fun agentAskUsesTypedRoutesAndFiniteWait() = runTest {
-        val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("choice", "Choice", "Proceed?")))
+    @Test fun agentAskAnswerUsesTyped202Control() = runTest {
         val answer = RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("Yes"))))
-        val entry = AskUserEntry(
-            askId = AskId(1),
-            questions = args,
-            createdAt = Instant.fromEpochMilliseconds(0),
-            deliveryMode = AskUserDeliveryMode.SynchronousCli,
-        )
-        val snapshot = BusinessSse.frame(
-            BusinessSseEvent.Snapshot, AgentBusinessRoutes.awaitAskUserAnswer.responseSerializer, answer,
-        )
-        val script = Script { n, request ->
-            val prefix = "/api/agents/7"
-            with(AgentBusinessRoutes) {
-                when (n) {
-                    0 -> {
-                        assertEquals("$prefix/asks", request.target)
-                        assertTrue(request.nonReplayable)
-                        assertEquals(
-                            BusinessRequests.CreateAsk(args, deliveryMode = AskUserDeliveryMode.SynchronousCli),
-                            BusinessJson.decode(checkNotNull(createAskUser.requestSerializer), checkNotNull(request.body)),
-                        )
-                        reply(request, createAskUser.encodeValue(entry))
-                    }
-                    1, 2 -> {
-                        assertEquals("$prefix/asks/1/await", request.target)
-                        assertFalse(request.nonReplayable)
-                        assertNull(request.body)
-                        reply(
-                            request,
-                            BusinessSseKeepalive + if (n == 1) snapshot else "",
-                            contentType = BusinessSseContentType,
-                            split = 1,
-                            stall = n == 1,
-                        )
-                    }
-                    else -> error("Unexpected replay of an agent ask operation")
-                }
-            }
+        val body = TurnControlRequests.SubmitAskUserAnswer("answer-1", answer)
+        val route = StatelessAgentRoutes.submitAskUserAnswer
+        val accepted = TurnControlAccepted(body.commandId)
+        val script = Script { _, request ->
+            assertEquals("/api/agents/7/asks/1/answer", request.target)
+            assertTrue(request.nonReplayable)
+            assertEquals(body, BusinessJson.decode(route.requestSerializer, checkNotNull(request.body)))
+            reply(request, BusinessJson.encode(route.responseSerializer, accepted), status = 202)
         }
-        val target = AgentId(7)
         assertEquals(
-            entry,
-            script.http.unary(
-                AgentBusinessRoutes.createAskUser,
-                BusinessParameters.Agent(target),
-                BusinessRequests.CreateAsk(args, deliveryMode = AskUserDeliveryMode.SynchronousCli),
-            ),
-        )
-        assertEquals(
-            answer,
-            script.http.snapshots(
-                AgentBusinessRoutes.awaitAskUserAnswer,
-                BusinessParameters.Ask(target, entry.askId),
-                Unit,
-            ).first(),
-        )
-        assertEquals(
-            emptyList(),
-            script.http.snapshots(
-                AgentBusinessRoutes.awaitAskUserAnswer,
-                BusinessParameters.Ask(target, entry.askId),
-                Unit,
-            ).toList(),
+            accepted,
+            httpStatelessAgentBusiness(script.http).submitAskUserAnswer(AgentId(7), AskId(1), body),
         )
         assertTrue(script.replies.all { it.closed })
     }
@@ -278,11 +197,11 @@ class BusinessHttpClientTest {
 
         val missing = Script { _, _ -> awaitCancellation() }
         val timeout = assertFailsWith<BusinessCallException> {
-            missing.http.unary(AgentBusinessRoutes.submit, id, BusinessRequests.Submit(emptyList()))
+            missing.http.unary(command, id, Unit)
         }
         assertEquals(BusinessCallFailure.Unconfirmed, timeout.failure)
         assertContains(timeout.message.orEmpty(), "Timed out after")
-        assertContains(timeout.message.orEmpty(), "waiting for ${AgentBusinessRoutes.submit.id} response")
+        assertContains(timeout.message.orEmpty(), "waiting for ${command.id} response")
         assertContains(timeout.message.orEmpty(), missing.seen.single().requestId)
         assertTrue(missing.seen.single().nonReplayable)
     }
@@ -362,7 +281,7 @@ class BusinessHttpClientTest {
 
     @Test fun explicitCommandsHaveIndependentNonceAndPreAdmissionRejectionsAreUnconfirmed() = runTest {
         val script = Script { _, request -> reply(request, "", status = 204) }
-        repeat(2) { script.http.unary(AgentBusinessRoutes.submit, id, BusinessRequests.Submit(emptyList())) }
+        repeat(2) { script.http.unary(command, id, Unit) }
         val expected = Regex("[1-9][0-9]*\\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
         assertTrue(script.seen.all { r ->
             r.commandNonce?.let { expected.matches(it) && it.substringAfter('.') != r.requestId && it !in r.toString() } == true
@@ -374,7 +293,7 @@ class BusinessHttpClientTest {
             var observed: BusinessCallException? = null
             val failure = assertFailsWith<BusinessCallException> {
                 error.http.withFailureObserver { observed = it }
-                    .unary(AgentBusinessRoutes.submit, id, BusinessRequests.Submit(emptyList()))
+                    .unary(command, id, Unit)
             }
             assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
             assertEquals(code, observed?.reportedError?.code)
@@ -383,7 +302,7 @@ class BusinessHttpClientTest {
             assertEquals(1, error.seen.size)
         }
         val snapshots = Script { _, r -> reply(r, stateFrame, contentType = BusinessSseContentType) }
-        assertEquals(AgentStateSnapshot.AssistantFinal, snapshots.http.snapshots(AgentBusinessRoutes.getStateFlow, id, Unit).first())
+        assertEquals(state, snapshots.http.snapshots(stateRoute, id, Unit).first())
         assertNull(snapshots.seen.single().commandNonce)
     }
 
@@ -395,18 +314,18 @@ class BusinessHttpClientTest {
                 contentType = "text/html") },
             { reply(it, """{"code":"AGENT_NOT_FOUND","requestId":"${it.requestId}","details":"${"a".repeat(16384)}"}""", 404) },
             { reply(it, """{"code":"AGENT_NOT_ACTIVE","requestId":"${it.requestId}","effect":"not_applied"}""", 409) },
-            { errorReply(it, BusinessErrorCode.TURN_BUSY) }, // valid error shape, but not an A15 result
+            { errorReply(it, BusinessErrorCode.TURN_BUSY) }, // Valid shape, but not a result of this route.
         )) {
             val script = Script { _, req -> respond(req) }
             assertEquals(BusinessCallFailure.Unconfirmed, assertFailsWith<BusinessCallException> {
-                script.http.unary(AgentBusinessRoutes.submit, id, BusinessRequests.Submit(emptyList()))
+                script.http.unary(command, id, Unit)
             }.failure)
             assertEquals(1, script.seen.size)
             assertTrue(script.replies.single().closed)
         }
         val authoritative = Script { _, req -> errorReply(req, BusinessErrorCode.AGENT_NOT_FOUND, BusinessEffect.NotApplied) }
         val report = assertIs<BusinessCallFailure.Reported>(assertFailsWith<BusinessCallException> {
-            authoritative.http.unary(AgentBusinessRoutes.submit, id, BusinessRequests.Submit(emptyList()))
+            authoritative.http.unary(command, id, Unit)
         }.failure).error
         assertEquals(BusinessErrorCode.AGENT_NOT_FOUND, report.code)
         assertEquals(BusinessEffect.NotApplied, report.effect)
@@ -414,9 +333,9 @@ class BusinessHttpClientTest {
 
     @Test fun immediatelyClosingSnapshotsPauseRatherThanLoopDespiteReceivingFirstValues() = runTest {
         val script = Script { _, req -> reply(req, stateFrame, contentType = BusinessSseContentType, split = 1) }
-        val values = mutableListOf<AgentStateSnapshot>()
+        val values = mutableListOf<TimelineHead>()
         val failure = assertFailsWith<BusinessCallException> {
-            script.http.snapshots(AgentBusinessRoutes.getStateFlow, id, Unit).toList(values)
+            script.http.snapshots(stateRoute, id, Unit).toList(values)
         }
         assertEquals(BusinessCallFailure.Unconfirmed, failure.failure)
         assertContains(failure.message.orEmpty(), "Unexpected EOF")
@@ -428,7 +347,7 @@ class BusinessHttpClientTest {
 
     @Test fun firstSnapshotTimeoutAndCredentialTerminalDoNotLoopForever() = runTest {
         val quiet = Script { _, req -> reply(req, BusinessSseKeepalive, contentType = BusinessSseContentType, stall = true) }
-        assertFailsWith<BusinessCallException> { quiet.http.snapshots(AgentBusinessRoutes.getStateFlow, id, Unit).first() }
+        assertFailsWith<BusinessCallException> { quiet.http.snapshots(stateRoute, id, Unit).first() }
         assertEquals(BusinessSseMaxConsecutiveFailures, quiet.seen.size)
         assertTrue(quiet.replies.all { it.closed })
 
@@ -436,44 +355,11 @@ class BusinessHttpClientTest {
             val error = BusinessSse.frame(BusinessSseEvent.Error, BusinessError.serializer(), BusinessError(BusinessErrorCode.UNAUTHENTICATED, req.requestId))
             reply(req, stateFrame + error, contentType = BusinessSseContentType)
         }
-        val values = mutableListOf<AgentStateSnapshot>()
-        val failure = assertFailsWith<BusinessCallException> { revoked.http.snapshots(AgentBusinessRoutes.getStateFlow, id, Unit).toList(values) }
-        assertEquals(listOf<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal), values)
+        val values = mutableListOf<TimelineHead>()
+        val failure = assertFailsWith<BusinessCallException> { revoked.http.snapshots(stateRoute, id, Unit).toList(values) }
+        assertEquals(listOf(state), values)
         assertEquals(BusinessErrorCode.UNAUTHENTICATED, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
         assertEquals(1, revoked.seen.size)
-    }
-
-    @Test fun textCursorTracksOnlyAppliedBytesAndNeverRetargets() = runTest {
-        val route = AgentBusinessRoutes.followText
-        val first = BusinessSse.frame(BusinessSseEvent.Text, route.responseSerializer, "a中🙂")
-        val next = BusinessSse.frame(BusinessSseEvent.Text, route.responseSerializer, "\r\n终")
-        val script = Script { n, req ->
-            assertTrue(req.target.startsWith("/api/agents/37/outputs/9007199254740997/parts/AAAAAAAAAAAAAAAAAAAAAA?offset="))
-            assertEquals(if (n == 0) "0" else "8", req.target.substringAfterLast('='))
-            reply(req, if (n == 0) first + next.dropLast(2) else next + next, contentType = BusinessSseContentType, split = 1)
-        }
-        val chunks = mutableListOf<Pair<UInt, String>>()
-        script.http.followText(output, { chunks.size < 2 }) { from, text -> chunks.add(from to text) }
-        assertEquals(listOf(0u to "a中🙂", 8u to "\r\n终"), chunks)
-        assertEquals(2, script.seen.size)
-        assertTrue(script.replies.all { it.closed })
-    }
-
-    @Test fun textLimitsAndConsumerFailureDoNotBecomeTransportRetry() = runTest {
-        val route = AgentBusinessRoutes.followText
-        val tooLong = BusinessSse.frame(BusinessSseEvent.Text, route.responseSerializer, "a".repeat(16 * 1024 + 1))
-        val tooBig = Script { _, req -> reply(req, tooLong, contentType = BusinessSseContentType) }
-        assertFailsWith<BusinessCallException> { tooBig.http.followText(output, { true }) { _, _ -> error("oversize applied") } }
-        assertEquals(1, tooBig.seen.size)
-        val valid = Script { _, req ->
-            reply(req, BusinessSse.frame(BusinessSseEvent.Text, route.responseSerializer, "valid"), contentType = BusinessSseContentType)
-        }
-        val downstream = BusinessTransportUnavailable()
-        val failed = assertFailsWith<BusinessTransportUnavailable> {
-            valid.http.followText(output, { true }) { _, _ -> throw downstream }
-        }
-        assertEquals(downstream, failed)
-        assertEquals(1, valid.seen.size)
     }
 
     @Test fun oauthEofReloadsSameRefAndDoesNotRestartWhenTerminal() = runTest {

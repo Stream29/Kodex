@@ -36,7 +36,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
 
 /** Wire the durable Agent services while retaining the independent history, workspace and ACP routes. */
 internal fun CloudBusinessRoutes.registerAgentDomains(
@@ -62,13 +61,6 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
         agent.stop(p.agentId, AgentControlStopRequest(turn.leaseId))
     }
 
-    agentUnary(A.spawnSubagent) { _, b ->
-        val host = identity.host
-        val request = if (host?.agentId == b.source.agentId && b.source.invocationId.isBlank()) {
-            b.copy(source = b.source.copy(invocationId = host.invocationId))
-        } else b
-        agent.spawnSubagent(request)
-    }
     agentUnary(S.completeAgent) { p, b ->
         val defaultInvocation = identity.host?.takeIf { it.agentId == p.agentId }?.invocationId
         agent.completeAgent(p.agentId, b.copy(expectedInvocationId = b.expectedInvocationId ?: defaultInvocation))
@@ -83,13 +75,6 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentUnary(A.getAcpConfigOptions) { p, _ -> agent.getAcpConfigOptions(p.agentId) }
     agentStream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }
     agentUnary(A.setAcpConfigOption) { p, b -> agent.setAcpConfigOption(p.agentId, b.configId, b.value) }
-
-    agentUnary(A.createAskUser) { p, b -> agent.createAskUser(p.agentId, b) }
-    agentStream(A.awaitAskUserAnswer) { p, _ ->
-        flow { emit(agent.awaitAskUserAnswer(p.agentId, p.askId)) }
-    }
-    agentUnary(A.runWebSearch) { p, b -> agent.runWebSearch(p.agentId, b.commands) }
-    agentUnary(A.generateImage) { p, b -> agent.generateImage(p.agentId, b.arguments) }
 
     agentUnary(A.getWorkspace) { p, _ -> workspaceService.getWorkspace(p.agentId) }
     agentUnary(A.compareAndSetWorkspace) { p, b ->

@@ -1,17 +1,13 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
-import io.github.stream29.kodex.agentsession.postgres.InvalidSessionGroupQuery
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.InvalidFrontendSettings
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
-import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.server.AgentOperationRejected
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
-import io.github.stream29.kodex.rpc.server.GlobalProviderTools
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
@@ -31,11 +27,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.evaluateContextPaths) { _, query -> global.evaluateContextPaths(query) }
 
     stream(G.getSessionGroupsNonceFlow) { _, _ -> global.getSessionGroupsNonceFlow() }
-    unary(G.listSessionGroups) { _, _ -> global.listSessionGroups() }
-    stream(G.getSessionGroupNonceFlow) { _, b -> global.getSessionGroupNonceFlow(b.cwd, b.environmentId) }
-    unary(G.listSessionsInGroup) { _, b ->
-        globalOutcome { global.listSessionsInGroup(b.cwd, b.includeArchived, b.limit, b.environmentId) }
-    }
     stream(G.unifiedSessionCatalogNonce) { _, _ ->
         requireCatalogOperator()
         global.unifiedSessionCatalogNonce()
@@ -96,8 +87,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
         globalOutcome { global.consumeProviderUsageReset(p.providerId, b.creditId) }
     }
 
-    // G101–G105: ACP Client Profiles
-    unary(G.listAcpEnvironments) { _, _ -> global.listAcpEnvironments() }
+    // G102–G105: ACP Client Profiles
     unary(G.listAcpClientConfigs) { _, _ -> global.listAcpClientConfigs() }
     unary(G.upsertAcpClientConfig) { _, b ->
         globalOutcome {
@@ -114,10 +104,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.setMcpServerEnabled) { _, b -> globalOutcome { global.setMcpServerEnabled(b.serverName, b.enabled) } }
     unary(G.reconnectMcpServer) { _, b -> globalOutcome { global.reconnectMcpServer(b.serverName) } }
     unary(G.logoutMcpServer) { _, b -> globalOutcome { global.logoutMcpServer(b.serverName) } }
-    unary(G.listMcpTools) { _, _ -> global.listMcpTools() }
-    unary(G.callMcpTool) { _, b -> globalOutcome { global.callMcpTool(b.serverName, b.toolName, b.arguments) } }
 
-    unary(G.getSessionCatalog) { p, _ -> sessions.getSessionCatalog(p.includeArchived) }
     unary(G.getEnvironments) { _, _ -> global.getEnvironments() }
     stream(G.getEnvironmentsFlow) { _, _ -> global.getEnvironmentsFlow() }
     unary(G.revokeEnvironment) { _, b -> global.revokeEnvironment(b.environmentId) }
@@ -128,8 +115,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
 
     unary(G.queryAgentSql) { _, b -> global.queryAgentSql(b.sql) }
     unary(G.getAgentSqlSchema) { _, _ -> global.getAgentSqlSchema() }
-    unary(G.createSchedule) { p, b -> globalOutcome { global.createSchedule(p.agentId, b.trigger, b.description) } }
-    unary(G.listSchedules) { p, _ -> globalOutcome { global.listSchedules(p.agentId) } }
     unary(G.deleteSchedule) { _, b -> global.deleteSchedule(b.scheduleId) }
     unary(G.listAllSchedules) { _, _ -> global.listAllSchedules() }
     stream(G.getSchedulesFlow) { _, _ -> global.getSchedulesFlow() }
@@ -139,31 +124,13 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
 
     unary(G.archiveSession) { p, _ -> globalOutcome { sessions.archiveSession(p.rootAgentId) } }
     unary(G.unarchiveSession) { p, _ -> globalOutcome { sessions.unarchiveSession(p.rootAgentId) } }
-    unary(G.forkAgent) { p, _ -> globalOutcome { sessions.forkAgent(p.agentId) } }
     unary(G.forkAgentHistory) { p, b -> globalOutcome { sessions.forkAgentHistory(p.agentId, b) } }
     unary(G.deleteSession) { p, _ -> globalOutcome { sessions.deleteSession(p.rootAgentId) } }
-    registerGlobalProviderTools(services.providerTools)
 }
 
 private fun CloudBusinessCall.requireCatalogOperator() {
     if (identity.caller != BusinessCaller.OperatorBearer && identity.caller != BusinessCaller.OperatorCookie) {
         rejectBusiness(BusinessErrorCode.FORBIDDEN)
-    }
-}
-
-internal fun CloudBusinessRoutes.registerGlobalProviderTools(providerTools: GlobalProviderTools) {
-    providerTool(G.runGlobalWebSearch) { body -> providerTools.runGlobalWebSearch(body.commands) }
-    providerTool(G.generateGlobalImage) { body -> providerTools.generateGlobalImage(body.arguments) }
-}
-
-private fun <B, R> CloudBusinessRoutes.providerTool(
-    spec: BusinessHttpRoute<Unit, B, R>,
-    invoke: suspend (B) -> R,
-) = unary(spec) { _, body ->
-    try {
-        invoke(body)
-    } catch (failure: Exception) {
-        throw failure.toAgentBusinessFailure(spec.domainErrors)
     }
 }
 
@@ -179,8 +146,6 @@ private suspend inline fun <T> globalOutcome(call: () -> T): T = try {
     rejectBusiness(BusinessErrorCode.CACHE_NONCE_MISMATCH)
 } catch (_: SessionHasRunningSubagents) {
     rejectBusiness(BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS)
-} catch (_: NonRootScheduleTargetException) {
-    rejectBusiness(BusinessErrorCode.INVALID_SCHEDULE)
 } catch (failure: AgentOperationRejected) {
     throw BusinessRejected(failure.code, BusinessEffect.NotApplied)
 } catch (failure: IllegalArgumentException) {
@@ -189,7 +154,6 @@ private suspend inline fun <T> globalOutcome(call: () -> T): T = try {
         is InvalidFrontendSettings -> rejectBusiness(BusinessErrorCode.INVALID_SETTINGS)
         is InvalidAccessDeviceTarget -> rejectBusiness(BusinessErrorCode.INVALID_ACCESS_TARGET)
         is InvalidEnvironmentConnectRequest -> rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-        is InvalidSessionGroupQuery -> rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
         is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect)
         is McpOperationRejected -> rejectBusiness(when (classified.reason) {
             McpOperationRejected.Reason.MissingServer -> BusinessErrorCode.MCP_SERVER_NOT_FOUND

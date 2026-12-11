@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.rpc.client.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -10,8 +12,7 @@ import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseContentType
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
-import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
@@ -27,8 +28,8 @@ class BuiltInSessionObservationTest {
     @Test fun oneAttemptPreservesTransportRejectionProtocolAndCancellationBoundaries() = runTest {
         val requests = mutableListOf<BusinessHttpRequest>()
         var closed = 0
-        val route = AgentBusinessRoutes.getStateFlow
-        val frame = BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, AgentStateSnapshot.Empty)
+        val route = StatelessAgentRoutes.headChanges
+        val frame = BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, TimelineHead(RevertClock(123), -1))
         val client = businessHttpClient(object : BusinessHttpTransport {
             override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
                 requests += request
@@ -66,26 +67,26 @@ class BuiltInSessionObservationTest {
         })
         val runtime = builtInSessionObservations(httpAgentBusiness(client, httpAgentPreview(client)))
         val agentId = AgentId(37)
-        val delivered = mutableListOf<AgentStateSnapshot>()
+        val delivered = mutableListOf<Long>()
         assertEquals(BusinessCallFailure.Transient, assertFailsWith<BusinessCallException> {
-            runtime.getStateFlow(agentId).toList(delivered)
+            runtime.getCacheNonceFlow(agentId).toList(delivered)
         }.failure)
-        assertEquals(listOf<AgentStateSnapshot>(AgentStateSnapshot.Empty), delivered)
+        assertEquals(listOf(123L), delivered)
         assertEquals(1, requests.size)
         for (expected in listOf(BusinessErrorCode.BUSY, BusinessErrorCode.FORBIDDEN)) {
             val error = assertIs<BusinessCallFailure.Reported>(assertFailsWith<BusinessCallException> {
-                runtime.getStateFlow(agentId).toList()
+                runtime.getCacheNonceFlow(agentId).toList()
             }.failure).error
             assertEquals(expected, error.code)
             assertEquals(requests.last().requestId, error.requestId)
         }
-        val invalid = assertFailsWith<InvalidSessionHttpReply> { runtime.getStateFlow(agentId).toList() }
+        val invalid = assertFailsWith<InvalidSessionHttpReply> { runtime.getCacheNonceFlow(agentId).toList() }
         assertEquals(route.id, invalid.routeId)
         assertEquals(requests.last().requestId, invalid.requestId)
         assertEquals(4, requests.size)
 
         // Downstream first() stops collection; it is not a transport failure or an opportunity to retry.
-        assertEquals(AgentStateSnapshot.Empty, runtime.getStateFlow(agentId).first())
+        assertEquals(123L, runtime.getCacheNonceFlow(agentId).first())
         assertEquals(5, requests.size)
         assertEquals(5, closed)
         assertTrue(requests.all { !it.nonReplayable })

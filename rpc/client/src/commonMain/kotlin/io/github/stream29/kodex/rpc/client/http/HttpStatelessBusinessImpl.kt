@@ -60,20 +60,20 @@ public actual fun httpStatelessAgentBusiness(client: BusinessHttpClient): Statel
         override suspend fun stop(agentId: AgentId, request: AgentControlStopRequest) =
             client.unary(R.stop, P.Agent(agentId), request)
 
-        override suspend fun spawnSubagent(request: SubagentSpawnRequest) =
-            client.unary(AgentBusinessRoutes.spawnSubagent, Unit, request)
+        override suspend fun spawnSubagent(request: SubagentSpawnRequest): Nothing =
+            throw UnsupportedOperationException("Subagent creation is available through POST /api/cli.")
         override suspend fun completeAgent(agentId: AgentId, request: B.CompleteAgent) =
             client.unary(R.completeAgent, P.Agent(agentId), request)
-        override suspend fun createAskUser(agentId: AgentId, request: B.CreateAsk) =
-            client.unary(AgentBusinessRoutes.createAskUser, P.Agent(agentId), request)
+        override suspend fun createAskUser(agentId: AgentId, request: B.CreateAsk): Nothing =
+            throw UnsupportedOperationException("AskUser creation is available through POST /api/cli.")
     }
 
 public actual fun httpStatelessSessionBusiness(client: BusinessHttpClient): StatelessSessionBusiness =
     object : StatelessSessionBusiness {
         override suspend fun spawnSession(request: SessionSpawnRequest) =
             client.unary(GlobalBusinessRoutes.spawnSession, Unit, request)
-        override suspend fun forkAgent(agentId: AgentId) =
-            client.unary(GlobalBusinessRoutes.forkAgent, P.Agent(agentId), Unit)
+        override suspend fun forkAgent(agentId: AgentId): Nothing =
+            throw UnsupportedOperationException("Forking an agent is available through POST /api/cli.")
         override suspend fun forkAgentHistory(agentId: AgentId, boundary: B.HistoryBoundary) =
             client.unary(GlobalBusinessRoutes.forkAgentHistory, P.Agent(agentId), boundary)
         override fun observeSessionCatalog() = client.snapshots(GlobalBusinessRoutes.unifiedSessionCatalogNonce, Unit, Unit)
